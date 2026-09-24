@@ -41,7 +41,8 @@ aws-sdk-s3 = { version = "1.159.0", default-features = false, features = ["defau
 aws-smithy-http-client = { version = "1.5.0", default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-runtime = "1.11.3"
 # floor for BehaviorVersion::v2026_11_17, which aws-config 1.13.2 does not require
-aws-smithy-runtime-api = "1.22.0"
+aws-smithy-runtime-api = { version = "1.22.0", features = ["client"] }
+aws-smithy-types = "1.9.5"
 aws-smithy-types-convert = { version = "0.62.0", features = ["convert-chrono", "convert-streams"] }
 backon = "1.6.0"
 base32 = "0.5.1"

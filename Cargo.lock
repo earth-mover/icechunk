@@ -2449,6 +2449,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "aws-smithy-types-convert",
  "bytes",
  "chrono",
