@@ -305,8 +305,10 @@ pub struct GCSummary {
     /// transaction logs, manifests and chunks, each kind only after the kind
     /// that references it. Values: `transaction_logs`, `manifests`, `chunks`.
     pub skipped_phases: Vec<String>,
-    /// The phase running or next to start when the timeout passed. `FindRetained` means
-    /// nothing was deleted; a later phase means the counts above are progress a rerun continues.
+    /// The phase that ran, or was next, when the timeout passed. `FindRetained` means that GC
+    /// changed nothing. A later phase means that GC removed the expired snapshots from the
+    /// repo info. This is true when all counts are zero too. The counts show what GC deleted.
+    /// A rerun starts from the objects that remain.
     pub timed_out_phase: Option<GCRunPhase>,
 }
 
@@ -463,6 +465,14 @@ async fn garbage_collect_one_attempt(
         repo_info,
         all_snaps,
     } = found?;
+    // Stop before the first write if the deadline passed. Then `FindRetained` means no change.
+    if deadline_passed(deadline) {
+        info!("Timed out before the repo info write, nothing changed");
+        return Ok(GCSummary {
+            timed_out_phase: Some(GCRunPhase::FindRetained),
+            ..Default::default()
+        });
+    }
 
     let mut summary = GCSummary::default();
     // Stops before `phase` once the deadline has passed. Later phases are

@@ -4,7 +4,7 @@
 
 ### Features
 
-- `Repository.garbage_collect` takes a `timeout`. When it passes, GC stops cleanly: no new listings or delete requests start, and the requests in flight finish. `GCSummary.timed_out_phase` then names the phase where GC stopped. `"find_retained"` means nothing was deleted, so a rerun with the same timeout repeats the same work. A delete phase means the deleted counts are progress that a rerun continues.
+- `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped.
 
 ## Python Icechunk Library 2.4.2
 
