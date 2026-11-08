@@ -2068,7 +2068,6 @@ mod tests {
 
     #[rstest]
     #[case::v2(SpecVersionBin::V2)]
-    #[ignore = "FIXME(ic3): chunks in Task 8"]
     #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
     async fn test_chunk_set_and_get(
@@ -2374,7 +2373,6 @@ mod tests {
 
     #[rstest]
     #[case::v2(SpecVersionBin::V2)]
-    #[ignore = "FIXME(ic3): chunks in Task 8"]
     #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
     async fn test_chunk_list(
@@ -2668,7 +2666,6 @@ mod tests {
 
     #[rstest]
     #[case::v2(SpecVersionBin::V2)]
-    #[ignore = "FIXME(ic3): chunks in Task 8"]
     #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
     async fn test_commit_and_checkout(
@@ -2771,7 +2768,6 @@ mod tests {
 
     #[rstest]
     #[case::v2(SpecVersionBin::V2)]
-    #[ignore = "FIXME(ic3): chunks in Task 8"]
     #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
     async fn test_clear(

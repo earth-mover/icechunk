@@ -20,7 +20,10 @@ use std::{
     future::{Future, ready},
     ops::Range,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use thiserror::Error;
 use tokio::task::JoinError;
@@ -52,9 +55,9 @@ use crate::{
         format_constants::SpecVersionBin,
         manifest::{
             ChunkInfo, ChunkPayload, ChunkRef, LocationCompressionConfig, Manifest,
-            ManifestExtents, ManifestRef, ManifestSplits, Overlap, VirtualChunkLocation,
-            VirtualChunkRef, VirtualReferenceError, VirtualReferenceErrorKind,
-            uniform_manifest_split_edges,
+            ManifestExtents, ManifestRef, ManifestSplits, NativeChunkRef, Overlap,
+            VirtualChunkLocation, VirtualChunkRef, VirtualReferenceError,
+            VirtualReferenceErrorKind, uniform_manifest_split_edges,
         },
         repo_info::{RepoInfo, UpdateType},
         snapshot::{
@@ -65,6 +68,7 @@ use crate::{
         transaction_log::TransactionLog,
         v3::{
             fields::split_doc,
+            ids::WriterId,
             page::SnapshotKind as V3SnapshotKind,
             record::{NodeRecord, RecordBody},
         },
@@ -548,6 +552,24 @@ impl<'a> CommitBuilder<'a> {
 
 pub type ReindexOperationResult = Result<Option<ChunkIndices>, SessionError>;
 
+/// The writer id of a session instance and the counter numbering its native chunk
+/// uploads (spec version 3).
+#[derive(Debug)]
+pub struct ChunkWriterState {
+    pub id: WriterId,
+    next_seq: AtomicU64,
+}
+
+impl ChunkWriterState {
+    pub fn fresh() -> Arc<Self> {
+        Arc::new(Self { id: WriterId::random(), next_seq: AtomicU64::new(0) })
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
 /// A transaction context for reading and writing Icechunk data.
 ///
 /// Sessions track a base snapshot, accumulate changes in a [`ChangeSet`],
@@ -569,6 +591,9 @@ pub struct Session {
     snapshot_id: SnapshotId,
     change_set: ChangeSet,
     default_commit_metadata: SnapshotProperties,
+    /// Clones share it; every deserialization draws a new writer id.
+    #[serde(skip, default = "ChunkWriterState::fresh")]
+    chunk_writer: Arc<ChunkWriterState>,
 }
 
 impl Session {
@@ -594,6 +619,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_edits(),
             default_commit_metadata: SnapshotProperties::default(),
+            chunk_writer: ChunkWriterState::fresh(),
         }
     }
 
@@ -627,6 +653,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_edits(),
             default_commit_metadata,
+            chunk_writer: ChunkWriterState::fresh(),
         }
     }
 
@@ -655,6 +682,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_rearranging(),
             default_commit_metadata,
+            chunk_writer: ChunkWriterState::fresh(),
         }
     }
 
@@ -1254,7 +1282,12 @@ impl Session {
         }
         if let NodeData::Array { ref shape, .. } = node.node_data {
             if shape.valid_chunk_coord(&coord) {
-                self.change_set_mut()?.set_chunk_ref(node.id.clone(), coord, data)?;
+                let track_path = self.spec_version() >= SpecVersionBin::V3;
+                let change_set = self.change_set_mut()?;
+                change_set.set_chunk_ref(node.id.clone(), coord, data)?;
+                if track_path {
+                    change_set.track_updated_path(&node.id, &node.path)?;
+                }
                 Ok(())
             } else {
                 Err(SessionError::capture(SessionErrorKind::InvalidIndex {
@@ -1340,6 +1373,9 @@ impl Session {
         path: &Path,
         coords: &ChunkIndices,
     ) -> SessionResult<Option<ChunkPayload>> {
+        if self.spec_version() >= SpecVersionBin::V3 {
+            return self.get_chunk_ref_v3(path, coords).await;
+        }
         let node = self.get_node(path).await?;
         // TODO: it's ugly to have to do this destructuring even if we could be calling `get_array`
         // get_array should return the array data, not a node
@@ -1376,6 +1412,53 @@ impl Session {
                     }
                 }
             }
+        }
+    }
+
+    /// The change set first, then the base snapshot's ref by the record's placement.
+    async fn get_chunk_ref_v3(
+        &self,
+        path: &Path,
+        coords: &ChunkIndices,
+    ) -> SessionResult<Option<ChunkPayload>> {
+        let change_set = self.change_set();
+        let (node, existing) = match change_set.get_new_node(path) {
+            Some(node) => (node, None),
+            None => {
+                let (node, snap, rec) = existing_node_v3(
+                    &self.asset_manager,
+                    change_set,
+                    &self.snapshot_id,
+                    path,
+                )
+                .await?;
+                if change_set.is_deleted(path, &node.id) {
+                    return Err(SessionError::capture(SessionErrorKind::NodeNotFound {
+                        path: path.clone(),
+                        message: "getting node".to_string(),
+                    }));
+                }
+                (node, Some((snap, rec)))
+            }
+        };
+        let NodeData::Array { shape, .. } = &node.node_data else {
+            return Err(SessionError::capture(SessionErrorKind::NotAnArray {
+                node: Box::new(node),
+                message: "getting chunk reference".to_string(),
+            }));
+        };
+        if !shape.valid_chunk_coord(coords) {
+            return Ok(None);
+        }
+        if let Some(payload) = change_set.get_chunk_ref(&node.id, coords) {
+            return Ok(payload.clone());
+        }
+        match existing {
+            Some((snap, rec)) => {
+                ic3::read::existing_chunk_ref(&self.asset_manager, &snap, &rec, coords)
+                    .await
+            }
+            None => Ok(None),
         }
     }
 
@@ -1460,8 +1543,19 @@ impl Session {
                         .inject()
                 })))
             }
-            // FIXME(ic3): read native chunks.
-            Some(ChunkPayload::Native(_)) => unsupported_in_ic3("reading native chunks"),
+            Some(ChunkPayload::Native(native)) => {
+                let byte_range =
+                    construct_valid_byte_range(byte_range, native.offset, native.length)?;
+                let asset_manager = Arc::clone(&self.asset_manager);
+                let array = array_label(path).to_string();
+                let chunk = coords.0.clone();
+                Ok(Some(crate::compat::ic_boxed!(async move {
+                    asset_manager
+                        .fetch_native_chunk(&native, &byte_range, &array, &chunk)
+                        .await
+                        .inject()
+                })))
+            }
             Some(_) => Ok(None),
             None => Ok(None),
         }
@@ -1496,11 +1590,32 @@ impl Session {
         let asset_manager = Arc::clone(&self.asset_manager);
         let array = array_label(path).to_string();
         let chunk = coords.0.clone();
+        let native_writer = (self.spec_version() >= SpecVersionBin::V3)
+            .then(|| Arc::clone(&self.chunk_writer));
         let fut = move |data: Bytes| {
             crate::compat::ic_boxed!(async move {
                 let payload = if data.len() > threshold {
-                    new_materialized_chunk(asset_manager.as_ref(), &array, &chunk, data)
-                        .await?
+                    match native_writer {
+                        Some(writer) => {
+                            new_native_chunk(
+                                asset_manager.as_ref(),
+                                &writer,
+                                &array,
+                                &chunk,
+                                data,
+                            )
+                            .await?
+                        }
+                        None => {
+                            new_materialized_chunk(
+                                asset_manager.as_ref(),
+                                &array,
+                                &chunk,
+                                data,
+                            )
+                            .await?
+                        }
+                    }
                 } else {
                     new_inline_chunk(data)
                 };
@@ -1620,7 +1735,7 @@ impl Session {
         node: &'a NodeSnapshot,
     ) -> impl Stream<Item = SessionResult<(Path, ChunkInfo)>> + 'a {
         updated_node_chunks_iterator(
-            self.asset_manager.as_ref(),
+            &self.asset_manager,
             &self.change_set,
             &self.snapshot_id,
             node.clone(),
@@ -1636,7 +1751,7 @@ impl Session {
     {
         let node = self.get_array(array_path).await?;
         let updated_chunks = updated_node_chunks_iterator(
-            self.asset_manager.as_ref(),
+            &self.asset_manager,
             self.change_set(),
             &self.snapshot_id,
             node.clone(),
@@ -2388,10 +2503,27 @@ impl Session {
 /// Warning: The presence of a single error may mean multiple missing items
 async fn updated_chunk_iterator<'a>(
     parent_group: &Path,
-    asset_manager: &'a AssetManager,
+    asset_manager: &'a Arc<AssetManager>,
     change_set: &'a ChangeSet,
     snapshot_id: &'a SnapshotId,
 ) -> SessionResult<impl Stream<Item = SessionResult<(Path, ChunkInfo)>> + use<'a>> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
+        let records =
+            ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
+        let arrays: Vec<(NodeSnapshot, NodeRecord)> = records
+            .into_iter()
+            .filter(|rec| matches!(rec.body, RecordBody::Array(_)))
+            .map(|rec| Ok::<_, SessionError>((ic3::read::record_to_node(&rec)?, rec)))
+            .filter_ok(|(node, _)| !change_set.is_deleted(&node.path, &node.id))
+            .try_collect()?;
+        let chunks = stream::iter(arrays).flat_map(move |(node, rec)| {
+            let path = node.path.clone();
+            ic3_node_chunks(asset_manager, snapshot_id, change_set, node, Some(rec))
+                .map_ok(move |ci| (path.clone(), ci))
+        });
+        return Ok(Either::Left(chunks));
+    }
     let snapshot = asset_manager.fetch_snapshot(snapshot_id).await.inject()?;
     let nodes = stream::iter(snapshot.iter_arc(parent_group)).map(|r| r.inject());
     let res = nodes.and_then(move |node| async move {
@@ -2402,11 +2534,11 @@ async fn updated_chunk_iterator<'a>(
         Ok(updated_node_chunks_iterator(asset_manager, change_set, snapshot_id, node)
             .await)
     });
-    Ok(res.try_flatten())
+    Ok(Either::Right(res.try_flatten()))
 }
 
 async fn updated_node_chunks_iterator<'a>(
-    asset_manager: &'a AssetManager,
+    asset_manager: &'a Arc<AssetManager>,
     change_set: &'a ChangeSet,
     snapshot_id: &'a SnapshotId,
     node: NodeSnapshot,
@@ -2445,13 +2577,22 @@ async fn node_chunk_iterator<'a>(
 
 /// Warning: The presence of a single error may mean multiple missing items
 async fn verified_node_chunk_iterator<'a>(
-    asset_manager: &'a AssetManager,
+    asset_manager: &'a Arc<AssetManager>,
     snapshot_id: &'a SnapshotId,
     change_set: &'a ChangeSet,
     node: NodeSnapshot,
 ) -> impl Stream<Item = SessionResult<ChunkInfo>> + 'a {
     match node.node_data {
-        NodeData::Group => Either::Left(stream::empty()),
+        NodeData::Group => Either::Left(Either::Left(stream::empty())),
+        NodeData::Array { .. } if asset_manager.spec_version() >= SpecVersionBin::V3 => {
+            Either::Left(Either::Right(ic3_node_chunks(
+                asset_manager,
+                snapshot_id,
+                change_set,
+                node,
+                None,
+            )))
+        }
         NodeData::Array { manifests, .. } => {
             let new_chunk_indices: Box<HashSet<&ChunkIndices>> = Box::new(
                 change_set
@@ -2532,6 +2673,45 @@ async fn verified_node_chunk_iterator<'a>(
     }
 }
 
+/// The chunks of an array at spec version 3: the change set's, then the base
+/// snapshot's that the change set doesn't replace. `rec` is the array's record if
+/// already read; an existing record with another id belongs to a deleted array.
+fn ic3_node_chunks<'a>(
+    asset_manager: &'a Arc<AssetManager>,
+    snapshot_id: &'a SnapshotId,
+    change_set: &'a ChangeSet,
+    node: NodeSnapshot,
+    rec: Option<NodeRecord>,
+) -> impl Stream<Item = SessionResult<ChunkInfo>> + 'a {
+    try_stream! {
+        for (coord, payload) in change_set.array_chunks_iterator(&node.id, &node.path) {
+            if let Some(payload) = payload {
+                yield ChunkInfo {
+                    node: node.id.clone(),
+                    coord: coord.clone(),
+                    payload: payload.clone(),
+                };
+            }
+        }
+        let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
+        let rec = match rec {
+            Some(rec) => Some(rec),
+            None => ic3::read::existing_record(asset_manager, &snap, &node.path).await?,
+        };
+        let rec = rec.filter(|rec| {
+            rec.id == node.id && matches!(rec.body, RecordBody::Array(_))
+        });
+        if let Some(rec) = rec {
+            for await chunk in ic3::read::existing_chunks(asset_manager, &snap, rec) {
+                let (coord, payload) = chunk?;
+                if change_set.get_chunk_ref(&node.id, &coord).is_none() {
+                    yield ChunkInfo { node: node.id.clone(), coord, payload };
+                }
+            }
+        }
+    }
+}
+
 impl From<Session> for ChangeSet {
     fn from(val: Session) -> Self {
         val.change_set
@@ -2565,6 +2745,22 @@ async fn new_materialized_chunk(
         .await
         .inject()?;
     Ok(ChunkPayload::Ref(ChunkRef { id: new_id, offset: 0, length: data.len() as u64 }))
+}
+
+async fn new_native_chunk(
+    asset_manager: &AssetManager,
+    writer: &ChunkWriterState,
+    array: &str,
+    chunk: &[u32],
+    data: Bytes,
+) -> SessionResult<ChunkPayload> {
+    let seq = writer.next_seq();
+    let length = data.len() as u64;
+    asset_manager
+        .write_native_chunk(&writer.id, seq, array, chunk, data)
+        .await
+        .inject()?;
+    Ok(ChunkPayload::Native(NativeChunkRef { writer: writer.id, seq, offset: 0, length }))
 }
 
 fn new_inline_chunk(data: Bytes) -> ChunkPayload {
@@ -2678,14 +2874,9 @@ async fn get_existing_node(
         })
     };
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
-        let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
-        let rec = ic3::read::existing_record(asset_manager, &snap, path)
-            .await?
-            .ok_or_else(not_found)?;
-        return Ok(with_updated_metadata(
-            change_set,
-            Arc::new(ic3::read::record_to_node(&rec)?),
-        ));
+        let (node, _, _) =
+            existing_node_v3(asset_manager, change_set, snapshot_id, path).await?;
+        return Ok(node);
     }
 
     // An existing node is one that is present in a Snapshot file on storage
@@ -2724,6 +2915,28 @@ async fn get_existing_node(
         }) => Err(not_found()),
         Err(err) => Err(err.inject()),
     }
+}
+
+/// An existing node of a spec version 3 snapshot with the session's metadata
+/// update, its snapshot and its record.
+async fn existing_node_v3(
+    asset_manager: &Arc<AssetManager>,
+    change_set: &ChangeSet,
+    snapshot_id: &SnapshotId,
+    path: &Path,
+) -> SessionResult<(NodeSnapshot, Arc<ic3::snapshot::SnapshotV3>, NodeRecord)> {
+    let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
+    let rec = ic3::read::existing_record(asset_manager, &snap, path).await?.ok_or_else(
+        || {
+            SessionError::capture(SessionErrorKind::NodeNotFound {
+                path: path.clone(),
+                message: "existing node not found".to_string(),
+            })
+        },
+    )?;
+    let node =
+        with_updated_metadata(change_set, Arc::new(ic3::read::record_to_node(&rec)?));
+    Ok((node, snap, rec))
 }
 
 /// An existing node with the session's metadata update, if any.
@@ -2765,7 +2978,7 @@ fn with_updated_metadata(
 }
 
 async fn all_chunks<'a>(
-    asset_manager: &'a AssetManager,
+    asset_manager: &'a Arc<AssetManager>,
     change_set: &'a ChangeSet,
     snapshot_id: &'a SnapshotId,
 ) -> SessionResult<impl Stream<Item = SessionResult<(Path, ChunkInfo)>> + 'a> {

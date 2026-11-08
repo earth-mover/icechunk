@@ -53,7 +53,7 @@ use crate::{
         format_constants::{
             self, FileHeader, FileTypeBin, SpecVersionBin, parse_file_header,
         },
-        manifest::Manifest,
+        manifest::{Manifest, NativeChunkRef},
         repo_info::{RepoInfo, WritableShapeMode},
         repo_info_file,
         serializers::{
@@ -63,7 +63,7 @@ use crate::{
         transaction_log::TransactionLog,
         v3::{
             V3Error,
-            ids::{SNAPSHOTS_DIR, fanout_path},
+            ids::{SNAPSHOTS_DIR, WriterId, chunk_name, fanout_path},
             page::{
                 ObjectKind, Page, PageId, SnapshotData, decode_object, decode_snapshot,
                 encode_object, encode_snapshot,
@@ -87,6 +87,14 @@ use crate::{
         VersionedUpdateResult, WriteHint, listing,
     },
 };
+
+/// A cached chunk byte range: an Icechunk 2 chunk by id, or an Icechunk 3 native
+/// chunk by writer and seq.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ChunkCacheKey {
+    V2(ChunkId, Range<ChunkOffset>),
+    Native(WriterId, u64, Range<ChunkOffset>),
+}
 
 /// Reads and writes Icechunk assets with caching and concurrency control.
 #[derive(Debug, Serialize, Deserialize)]
@@ -120,7 +128,7 @@ pub struct AssetManager {
     #[serde(skip)]
     transactions_cache: Cache<SnapshotId, Arc<TransactionLog>, FileWeighter>,
     #[serde(skip)]
-    chunk_cache: Cache<(ChunkId, Range<ChunkOffset>), Bytes, FileWeighter>,
+    chunk_cache: Cache<ChunkCacheKey, Bytes, FileWeighter>,
 
     #[serde(skip)]
     request_semaphore: Semaphore,
@@ -1389,19 +1397,83 @@ impl AssetManager {
         chunk_id: &ChunkId,
         range: &Range<ChunkOffset>,
     ) -> RepositoryResult<Bytes> {
-        let key = (chunk_id.clone(), range.clone());
+        let key = ChunkCacheKey::V2(chunk_id.clone(), range.clone());
+        trace!(%chunk_id, ?range, "Fetching chunk");
+        let path = format!("{CHUNKS_FILE_PATH}/{chunk_id}");
+        self.fetch_chunk_by_key(key, &path, array, chunk, range).await
+    }
+
+    /// Writes a native chunk at its computed key `chunks/{xx}/{yy}/{chunk_name}`.
+    #[instrument(skip(self, bytes))]
+    pub async fn write_native_chunk(
+        &self,
+        writer: &WriterId,
+        seq: u64,
+        array: &str,
+        chunk: &[u32],
+        bytes: Bytes,
+    ) -> RepositoryResult<()> {
+        trace!(seq, size_bytes = bytes.len(), "Writing native chunk");
+        if !self.storage.can_write().await.inject()? {
+            return Err(RepositoryErrorKind::ReadonlyStorage(
+                "Cannot write chunk".to_string(),
+            ))
+            .capture();
+        }
+        let path = fanout_path(CHUNKS_FILE_PATH, &chunk_name(writer, seq));
+        let _permit = self.request_semaphore.acquire().await.capture()?;
+        let settings = storage::Settings {
+            storage_class: self.storage_settings.chunks_storage_class().cloned(),
+            ..self.storage_settings.clone()
+        };
+        let ctx = self.node_context(&settings, array, Some(chunk));
+        self.storage
+            .put_object(
+                &ctx,
+                path.as_str(),
+                bytes,
+                None,
+                Default::default(),
+                WriteHint::NewObject,
+            )
+            .await
+            .inject()?;
+        Ok(())
+    }
+
+    /// `range` is absolute in the chunk object, as for [`Self::fetch_chunk`].
+    #[instrument(skip(self))]
+    pub async fn fetch_native_chunk(
+        &self,
+        r: &NativeChunkRef,
+        range: &Range<ChunkOffset>,
+        array: &str,
+        chunk: &[u32],
+    ) -> RepositoryResult<Bytes> {
+        let key = ChunkCacheKey::Native(r.writer, r.seq, range.clone());
+        let path = fanout_path(CHUNKS_FILE_PATH, &chunk_name(&r.writer, r.seq));
+        self.fetch_chunk_by_key(key, &path, array, chunk, range).await
+    }
+
+    async fn fetch_chunk_by_key(
+        &self,
+        key: ChunkCacheKey,
+        path: &str,
+        array: &str,
+        chunk: &[u32],
+        range: &Range<ChunkOffset>,
+    ) -> RepositoryResult<Bytes> {
         match self.chunk_cache.get_value_or_guard_async(&key).await {
             Ok(chunk) => Ok(chunk),
             Err(guard) => {
-                trace!(%chunk_id, ?range, "Downloading chunk");
-                let path = format!("{CHUNKS_FILE_PATH}/{chunk_id}");
+                trace!(path, ?range, "Downloading chunk");
                 let retry = (|| async {
                     let permit = self.request_semaphore.acquire().await.capture()?;
                     let ctx =
                         self.node_context(&self.storage_settings, array, Some(chunk));
                     let read = self
                         .storage
-                        .get_object(&ctx, &path, Some(range))
+                        .get_object(&ctx, path, Some(range))
                         .await
                         .inject()?;
                     let bytes_result =
@@ -2642,8 +2714,8 @@ impl Weighter<SnapshotId, Arc<Snapshot>> for FileWeighter {
     }
 }
 
-impl Weighter<(ChunkId, Range<ChunkOffset>), Bytes> for FileWeighter {
-    fn weight(&self, _: &(ChunkId, Range<ChunkOffset>), val: &Bytes) -> u64 {
+impl Weighter<ChunkCacheKey, Bytes> for FileWeighter {
+    fn weight(&self, _: &ChunkCacheKey, val: &Bytes) -> u64 {
         val.len() as u64
     }
 }

@@ -1,26 +1,184 @@
 //! Node reads from the node tree (format design §9.2): one record by path, a group's
-//! descendants and a group's children, as range scans of the node keys.
+//! descendants and a group's children, as range scans of the node keys. Chunk refs
+//! (§9.3) by the array's placement: dense or sparse in its record, or in the
+//! chunk-refs tree.
 
 use std::sync::Arc;
 
+use async_stream::try_stream;
 use bytes::Bytes;
-use futures::{TryStreamExt as _, try_join};
+use futures::{Stream, TryStreamExt as _, try_join};
 use icechunk_types::error::ICResultCtxExt as _;
 
-use super::{V3ResultExt as _, snapshot::SnapshotV3, tree::TreeReader};
+use super::{
+    V3ResultExt as _, invalid, malformed, snapshot::SnapshotV3, tree::TreeReader,
+};
 use crate::{
     asset_manager::AssetManager,
     format::{
-        Path,
-        snapshot::{NodeData, NodeSnapshot},
+        ChunkIndices, Path,
+        manifest::ChunkPayload,
+        snapshot::{ArrayShape, NodeData, NodeSnapshot},
         v3::{
-            keys::{children_prefix, group_prefix, node_key, prefix_successor},
-            record::{NodeRecord, RecordBody},
+            keys::{
+                children_prefix, chunk_refs_key, chunk_refs_range, group_prefix,
+                node_key, prefix_successor, split_chunk_refs_key,
+            },
+            page::LeafEntries,
+            record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
         },
     },
     ic3::snapshot::TreeSel,
     session::SessionResult,
 };
+
+/// The dimensions from most to least significant in key order; C order for `None`.
+fn key_dims(ndim: usize, order: Option<&[u8]>) -> Vec<usize> {
+    match order {
+        None => (0..ndim).collect(),
+        Some(order) => order.iter().map(|&d| d as usize).collect(),
+    }
+}
+
+/// `coords` permuted into key order: comparing these compares keys.
+pub(crate) fn key_order_coords(coords: &[u32], order: Option<&[u8]>) -> Vec<u32> {
+    key_dims(coords.len(), order).into_iter().map(|d| coords[d]).collect()
+}
+
+/// Whether `coords` is a chunk of `shape`'s grid.
+pub(crate) fn in_grid(shape: &ArrayShape, coords: &[u32]) -> bool {
+    coords.len() == shape.len() && shape.valid_chunk_coord(&ChunkIndices(coords.to_vec()))
+}
+
+/// The position of `coords` among the chunks of the grid, in key order.
+fn dense_position(meta: &ArrayMeta, coords: &[u32]) -> Option<usize> {
+    let counts: Vec<u32> = meta.shape.num_chunks().collect();
+    key_dims(counts.len(), meta.key_order.as_deref())
+        .into_iter()
+        .try_fold(0usize, |pos, d| {
+            pos.checked_mul(counts[d] as usize)?.checked_add(coords[d] as usize)
+        })
+}
+
+/// The coordinates of the chunk at `pos` in the grid, in key order.
+fn dense_coords(meta: &ArrayMeta, mut pos: usize) -> Vec<u32> {
+    let counts: Vec<u32> = meta.shape.num_chunks().collect();
+    let mut coords = vec![0; counts.len()];
+    for d in key_dims(counts.len(), meta.key_order.as_deref()).into_iter().rev() {
+        let n = counts[d].max(1) as usize;
+        coords[d] = (pos % n) as u32;
+        pos /= n;
+    }
+    coords
+}
+
+/// The refs in the record with their coordinates, in key order; empty for in-tree
+/// refs.
+pub(crate) fn record_refs(meta: &ArrayMeta) -> Vec<(Vec<u32>, ChunkPayload)> {
+    match &meta.refs {
+        RecordRefs::InTree => Vec::new(),
+        RecordRefs::Dense(refs) => refs
+            .iter()
+            .enumerate()
+            .map(|(pos, r)| (dense_coords(meta, pos), r.clone()))
+            .collect(),
+        RecordRefs::Sparse(refs) => refs.clone(),
+    }
+}
+
+fn array_meta(rec: &NodeRecord) -> SessionResult<&ArrayMeta> {
+    match &rec.body {
+        RecordBody::Array(meta) => Ok(meta),
+        RecordBody::Group => {
+            Err(invalid(format!("chunk refs of group {:?}", rec.key))).inject()
+        }
+    }
+}
+
+/// The ref of the chunk at `coords` of an existing array; `None` outside the
+/// record's grid, where stale in-tree refs may remain.
+pub async fn existing_chunk_ref(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    rec: &NodeRecord,
+    coords: &ChunkIndices,
+) -> SessionResult<Option<ChunkPayload>> {
+    let meta = array_meta(rec)?;
+    let coords = coords.0.as_slice();
+    if !in_grid(&meta.shape, coords) {
+        return Ok(None);
+    }
+    match &meta.refs {
+        RecordRefs::Dense(refs) => {
+            Ok(dense_position(meta, coords).and_then(|pos| refs.get(pos)).cloned())
+        }
+        RecordRefs::Sparse(refs) => {
+            let order = meta.key_order.as_deref();
+            let target = key_order_coords(coords, order);
+            Ok(refs
+                .binary_search_by(|(c, _)| key_order_coords(c, order).cmp(&target))
+                .ok()
+                .map(|i| refs[i].1.clone()))
+        }
+        RecordRefs::InTree => {
+            let key = chunk_refs_key(&rec.id, coords, meta.key_order.as_deref())
+                .or_repo()
+                .inject()?;
+            let reader = TreeReader::new(Arc::clone(am), snap);
+            match reader.find(TreeSel::ChunkRefs, &key).await.inject()? {
+                Some((leaf, i)) => Ok(Some(leaf.chunk_ref(i).inject()?)),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// Every ref of an existing array in key order, inside the record's grid only.
+pub fn existing_chunks<'a>(
+    am: &'a Arc<AssetManager>,
+    snap: &'a SnapshotV3,
+    rec: NodeRecord,
+) -> impl Stream<Item = SessionResult<(ChunkIndices, ChunkPayload)>> + 'a {
+    try_stream! {
+        let meta = array_meta(&rec)?;
+        if !matches!(meta.refs, RecordRefs::InTree) {
+            for (coords, payload) in record_refs(meta) {
+                if in_grid(&meta.shape, &coords) {
+                    yield (ChunkIndices(coords), payload);
+                }
+            }
+        } else {
+            let ndim = meta.shape.len();
+            let order = meta.key_order.as_deref();
+            // keys of another length are stale refs from before a change of ndim
+            let key_len = rec.id.0.len() + 4 * ndim;
+            let (lo, hi) = chunk_refs_range(&rec.id);
+            let reader = TreeReader::new(Arc::clone(am), snap);
+            let mut leaves = std::pin::pin!(reader.scan(TreeSel::ChunkRefs, lo, Some(hi)));
+            while let Some((leaf, range)) = leaves.try_next().await.inject()? {
+                let entries = match leaf.entries().inject()? {
+                    LeafEntries::ChunkRefs(entries) => entries,
+                    other => {
+                        let kind = other.kind();
+                        Err::<(), _>(malformed(format!("a {kind:?} in a chunk-refs scan")))
+                            .inject()?;
+                        Vec::new()
+                    }
+                };
+                for (key, payload) in entries.into_iter().take(range.end).skip(range.start) {
+                    if key.len() != key_len {
+                        continue;
+                    }
+                    let (_, coords) =
+                        split_chunk_refs_key(&key, ndim, order).or_repo().inject()?;
+                    if in_grid(&meta.shape, &coords) {
+                        yield (ChunkIndices(coords), payload);
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub async fn existing_record(
     am: &Arc<AssetManager>,

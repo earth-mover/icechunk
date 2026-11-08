@@ -65,8 +65,9 @@ pub struct EditChanges {
     deleted_groups: HashSet<(Path, NodeId)>,
     deleted_arrays: HashSet<(Path, NodeId)>,
 
-    /// The paths of `updated_arrays` and `updated_groups`, tracked for spec version 3
-    /// only: its node tree is keyed by path. Empty, and not serialized, otherwise.
+    /// The paths of `updated_arrays`, `updated_groups` and the existing arrays in
+    /// `set_chunks`, tracked for spec version 3 only: its node tree is keyed by path.
+    /// Empty, and not serialized, otherwise.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     updated_paths: HashMap<NodeId, Path>,
 }
@@ -649,15 +650,18 @@ impl ChangeSet {
         self.edits().updated_groups.get(node_id)
     }
 
-    /// Records the path of an updated existing node (spec version 3).
+    /// Records the path of an existing node with updated metadata or chunks (spec
+    /// version 3).
     pub fn track_updated_path(
         &mut self,
         node_id: &NodeId,
         path: &Path,
     ) -> SessionResult<()> {
         let edits = self.edits_mut()?;
+        let is_new = edits.new_arrays.get(path).is_some_and(|(id, _)| id == node_id);
         if edits.updated_arrays.contains_key(node_id)
             || edits.updated_groups.contains_key(node_id)
+            || (edits.set_chunks.contains_key(node_id) && !is_new)
         {
             edits.updated_paths.insert(node_id.clone(), path.clone());
         }
@@ -1544,6 +1548,17 @@ mod tests {
         // only updated nodes are tracked
         tracked.track_updated_path(&NodeId::random_v2(), &pathify("/b")).unwrap();
         assert_eq!(tracked.updated_path(&id), Some(&pathify("/a")));
+
+        // existing arrays with chunk changes are tracked, new arrays are not
+        let (chunked, new) = (NodeId::random_v2(), NodeId::random_v2());
+        let mut chunks = ChangeSet::for_edits();
+        chunks.add_array(pathify("/n"), new.clone(), sample_array_data()).unwrap();
+        for (node, p) in [(&chunked, "/c"), (&new, "/n")] {
+            chunks.set_chunk_ref(node.clone(), ChunkIndices(vec![0]), None).unwrap();
+            chunks.track_updated_path(node, &pathify(p)).unwrap();
+        }
+        assert_eq!(chunks.updated_path(&chunked), Some(&pathify("/c")));
+        assert_eq!(chunks.updated_path(&new), None);
 
         for cs in [&untracked, &tracked] {
             let bytes = cs.export_to_bytes().unwrap();

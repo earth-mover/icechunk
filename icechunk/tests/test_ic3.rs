@@ -1,7 +1,7 @@
 //! Spec version 3 repositories.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroUsize},
     sync::Arc,
 };
@@ -13,29 +13,34 @@ use icechunk::{
     config::Ic3Config,
     conflicts::detector::ConflictDetector,
     format::{
-        OVERWRITTEN_FILES_PATH, Path, SnapshotId,
+        ByteRange, ChunkIndices, OVERWRITTEN_FILES_PATH, Path, SnapshotId,
         format_constants::SpecVersionBin,
+        manifest::{ChunkPayload, VirtualChunkLocation, VirtualChunkRef},
         repo_info::{RepoAvailability, RepoStatus},
         snapshot::{
             ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
         },
         v3::{
-            ids::{REPO_D_DIR, node_generation},
+            ids::{REPO_D_DIR, chunk_name, node_generation},
             keys::node_key,
+            record::{ArrayMeta, RecordBody, RecordRefs},
         },
     },
+    ic3::read::existing_record,
     new_in_memory_storage,
     ops::{
         GCError,
         gc::{GCConfig, garbage_collect},
     },
     repository::{RepositoryErrorKind, VersionInfo},
-    session::{Session, SessionErrorKind},
+    session::{Session, SessionErrorKind, get_chunk},
     storage::{Settings, StorageContext, latency::LatencyStorage},
+    store::Store,
 };
 use icechunk_macros::tokio_test;
 use itertools::Itertools as _;
 use pretty_assertions::assert_eq;
+use tokio::sync::RwLock;
 
 async fn create_v3(
     storage: &Arc<dyn Storage + Send + Sync>,
@@ -663,5 +668,473 @@ async fn invalid_metadata_and_forks() -> Result<(), Box<dyn std::error::Error>> 
     assert_eq!(fork.snapshot_id(), clean.snapshot_id());
     let err = session.fork().await.expect_err("fork with changes");
     assert_eq!(err.kind.to_string(), "fork with changes is not supported in ic3");
+    Ok(())
+}
+
+fn coords(c: &[u32]) -> ChunkIndices {
+    ChunkIndices(c.to_vec())
+}
+
+/// Above the default inline threshold (512 bytes), distinct per `i`.
+fn chunk_bytes(i: usize) -> Bytes {
+    Bytes::from(format!("{i:08}").repeat(80))
+}
+
+async fn write_chunk(
+    session: &mut Session,
+    p: &str,
+    c: &[u32],
+    data: Bytes,
+) -> Result<ChunkPayload, Box<dyn std::error::Error>> {
+    let payload = session.get_chunk_writer(&path(p), &coords(c))?(data).await?;
+    session.set_chunk_ref(path(p), coords(c), Some(payload.clone())).await?;
+    Ok(payload)
+}
+
+async fn read_chunk(
+    session: &Session,
+    p: &str,
+    c: &[u32],
+) -> Result<Option<Bytes>, Box<dyn std::error::Error>> {
+    let reader = session.get_chunk_reader(&path(p), &coords(c), &ByteRange::ALL).await?;
+    Ok(get_chunk(reader).await?)
+}
+
+async fn chunk_coords(
+    session: &Session,
+    p: &str,
+) -> Result<Vec<Vec<u32>>, Box<dyn std::error::Error>> {
+    let p = path(p);
+    let listed: Vec<ChunkIndices> =
+        session.chunk_coordinates(&p).await?.try_collect().await?;
+    Ok(listed.into_iter().map(|c| c.0).sorted().dedup().collect())
+}
+
+async fn record_at(
+    repo: &Repository,
+    snap: &SnapshotId,
+    p: &str,
+) -> Result<ArrayMeta, Box<dyn std::error::Error>> {
+    let snap = repo.asset_manager().fetch_snapshot_v3(snap).await?;
+    let rec = existing_record(repo.asset_manager(), &snap, &path(p)).await?.expect(p);
+    match rec.body {
+        RecordBody::Array(meta) => Ok(meta),
+        RecordBody::Group => panic!("{p} is a group"),
+    }
+}
+
+async fn chunk_refs_entries(
+    repo: &Repository,
+    snap: &SnapshotId,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(repo.asset_manager().fetch_snapshot_v3(snap).await?.data.chunk_refs.entry_count)
+}
+
+async fn create_v3_with(
+    storage: &Arc<dyn Storage + Send + Sync>,
+    ic3: Ic3Config,
+) -> Result<Repository, Box<dyn std::error::Error>> {
+    let config = RepositoryConfig { ic3: Some(ic3), ..RepositoryConfig::default() };
+    Ok(Repository::create(Arc::clone(storage))
+        .spec_version(SpecVersionBin::V3)
+        .config(config)
+        .execute()
+        .await?)
+}
+
+async fn add_array(
+    session: &mut Session,
+    p: &str,
+    lens: &[u64],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let meta = array_meta(lens, &serde_json::json!({}));
+    session.add_array(path(p), shape(lens), dims(), meta).await?;
+    Ok(())
+}
+
+/// Distinct pseudo-random chunk coordinates in a `rows × cols` grid.
+fn random_coords(n: usize, rows: u32, cols: u32) -> BTreeSet<Vec<u32>> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut out = BTreeSet::new();
+    while out.len() < n {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let x = (state >> 33) as u32;
+        out.insert(vec![x % rows, (x / rows) % cols]);
+    }
+    out
+}
+
+/// Sessions deserialized from the same bytes draw their own writer ids; clones
+/// share theirs.
+#[tokio_test]
+async fn writer_ids_per_session_instance() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[2, 2]).await?;
+    let bytes = session.as_bytes()?;
+    let mut first = Session::from_bytes(&bytes)?;
+    let mut second = Session::from_bytes(&bytes)?;
+    let one = write_chunk(&mut first, "/a", &[0, 0], chunk_bytes(1)).await?;
+    let two = write_chunk(&mut second, "/a", &[0, 0], chunk_bytes(2)).await?;
+    let (ChunkPayload::Native(one), ChunkPayload::Native(two)) = (one, two) else {
+        panic!("native chunks expected");
+    };
+    assert_ne!(one.writer, two.writer);
+    assert_eq!((one.seq, two.seq), (0, 0));
+    assert_ne!(chunk_name(&one.writer, one.seq), chunk_name(&two.writer, two.seq));
+    assert_eq!(read_chunk(&first, "/a", &[0, 0]).await?, Some(chunk_bytes(1)));
+    assert_eq!(read_chunk(&second, "/a", &[0, 0]).await?, Some(chunk_bytes(2)));
+
+    let mut clone = first.clone();
+    let ChunkPayload::Native(three) =
+        write_chunk(&mut clone, "/a", &[1, 1], chunk_bytes(3)).await?
+    else {
+        panic!("native chunk expected");
+    };
+    assert_eq!((three.writer, three.seq), (one.writer, 1));
+
+    // the computed key; deserialized in-memory sessions have their own storage
+    let ChunkPayload::Native(own) =
+        write_chunk(&mut session, "/a", &[0, 1], chunk_bytes(4)).await?
+    else {
+        panic!("native chunk expected");
+    };
+    let keys: Vec<String> = listed(&storage, "")
+        .await?
+        .into_iter()
+        .filter(|key| key.starts_with("chunks/"))
+        .collect();
+    let name = chunk_name(&own.writer, own.seq);
+    assert_eq!(keys, [format!("chunks/{}/{}/{name}", &name[0..2], &name[2..4])]);
+    Ok(())
+}
+
+/// A fully written small array keeps dense refs in its record.
+#[tokio_test]
+async fn dense_refs_in_the_record() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[4, 4]).await?;
+    for (i, c) in (0..4).cartesian_product(0..4).enumerate() {
+        write_chunk(&mut session, "/a", &[c.0, c.1], chunk_bytes(i)).await?;
+    }
+    let snap = session.commit("dense").execute().await?;
+    let meta = record_at(&repo, &snap, "/a").await?;
+    assert!(
+        matches!(&meta.refs, RecordRefs::Dense(refs) if refs.len() == 16),
+        "{meta:?}"
+    );
+    assert!(meta.refs_stamp.is_some());
+    assert_eq!(chunk_refs_entries(&repo, &snap).await?, 0);
+
+    let reader = main_session(&repo).await?;
+    for (i, c) in (0..4).cartesian_product(0..4).enumerate() {
+        assert_eq!(read_chunk(&reader, "/a", &[c.0, c.1]).await?, Some(chunk_bytes(i)));
+    }
+    let all: Vec<Vec<u32>> =
+        (0..4).cartesian_product(0..4).map(|(i, j)| vec![i, j]).collect();
+    assert_eq!(chunk_coords(&reader, "/a").await?, all);
+    assert_eq!(reader.all_chunks().await?.try_collect::<Vec<_>>().await?.len(), 16);
+    Ok(())
+}
+
+fn small_tree_config() -> Ic3Config {
+    Ic3Config {
+        in_record_refs_max_bytes: Some(256),
+        chunk_refs_leaf_target_bytes: Some(1 << 10),
+        internal_target_bytes: Some(1 << 10),
+        root_budget_bytes: Some(1 << 10),
+        ..Ic3Config::default()
+    }
+}
+
+/// A large sparse array keeps its refs in the chunk-refs tree.
+#[tokio_test]
+async fn sparse_refs_in_the_tree() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[100, 100]).await?;
+    let mut model = BTreeMap::new();
+    for (i, c) in random_coords(300, 100, 100).into_iter().enumerate() {
+        write_chunk(&mut session, "/a", &c, chunk_bytes(i)).await?;
+        model.insert(c, chunk_bytes(i));
+    }
+    let snap = session.commit("sparse").execute().await?;
+    assert!(matches!(record_at(&repo, &snap, "/a").await?.refs, RecordRefs::InTree));
+    let stored = repo.asset_manager().fetch_snapshot_v3(&snap).await?;
+    assert_eq!(stored.data.chunk_refs.entry_count, 300);
+    assert!(stored.data.chunk_refs.height >= 1, "{}", stored.data.chunk_refs.height);
+
+    let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
+    let reader = main_session(&reopened).await?;
+    for (c, data) in &model {
+        assert_eq!(read_chunk(&reader, "/a", c).await?.as_ref(), Some(data), "{c:?}");
+    }
+    for c in random_coords(50, 100, 100).iter().filter(|c| !model.contains_key(*c)) {
+        assert_eq!(read_chunk(&reader, "/a", c).await?, None, "{c:?}");
+    }
+    assert_eq!(chunk_coords(&reader, "/a").await?, model.keys().cloned().collect_vec());
+    let iterated: Vec<_> =
+        reader.array_chunk_iterator(&path("/a")).await.try_collect().await?;
+    assert_eq!(iterated.len(), 300);
+    Ok(())
+}
+
+/// An array whose refs outgrow its record moves to the tree and stays there.
+#[tokio_test]
+async fn refs_move_to_the_tree() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[20, 20]).await?;
+    let all = random_coords(108, 20, 20).into_iter().collect_vec();
+    for (i, c) in all.iter().take(8).enumerate() {
+        write_chunk(&mut session, "/a", c, chunk_bytes(i)).await?;
+    }
+    let first = session.commit("small").execute().await?;
+    let meta = record_at(&repo, &first, "/a").await?;
+    assert!(
+        matches!(&meta.refs, RecordRefs::Sparse(refs) if refs.len() == 8),
+        "{meta:?}"
+    );
+
+    let mut session = repo.writable_session("main").await?;
+    for (i, c) in all.iter().enumerate().skip(8) {
+        write_chunk(&mut session, "/a", c, chunk_bytes(i)).await?;
+    }
+    let second = session.commit("grown").execute().await?;
+    let meta = record_at(&repo, &second, "/a").await?;
+    assert!(matches!(meta.refs, RecordRefs::InTree));
+    assert_ne!(meta.refs_stamp, record_at(&repo, &first, "/a").await?.refs_stamp);
+    assert_eq!(chunk_refs_entries(&repo, &second).await?, 108);
+    let reader = main_session(&repo).await?;
+    for (i, c) in all.iter().enumerate() {
+        assert_eq!(read_chunk(&reader, "/a", c).await?, Some(chunk_bytes(i)), "{c:?}");
+    }
+    assert_eq!(chunk_coords(&reader, "/a").await?, all);
+
+    // sticky: back under the threshold, the refs stay in the tree
+    let mut session = repo.writable_session("main").await?;
+    session.delete_chunks(&path("/a"), all.iter().skip(3).map(|c| coords(c))).await?;
+    let third = session.commit("shrunk").execute().await?;
+    assert!(matches!(record_at(&repo, &third, "/a").await?.refs, RecordRefs::InTree));
+    assert_eq!(chunk_refs_entries(&repo, &third).await?, 3);
+    let reader = main_session(&repo).await?;
+    assert_eq!(chunk_coords(&reader, "/a").await?, all[..3].to_vec());
+    assert_eq!(read_chunk(&reader, "/a", &all[3]).await?, None);
+    Ok(())
+}
+
+/// Virtual and inline refs read back as set, in the record and in the tree.
+#[tokio_test]
+async fn virtual_and_inline_refs() -> Result<(), Box<dyn std::error::Error>> {
+    for in_record_max in [None, Some(64)] {
+        let storage = new_in_memory_storage().await?;
+        let ic3 =
+            Ic3Config { in_record_refs_max_bytes: in_record_max, ..Ic3Config::default() };
+        let repo = create_v3_with(&storage, ic3).await?;
+        let mut session = repo.writable_session("main").await?;
+        add_array(&mut session, "/v", &[50, 1]).await?;
+        add_array(&mut session, "/i", &[4, 1]).await?;
+        let location = VirtualChunkLocation::from_url("s3://bucket/data/file.nc")?;
+        let mut offset = 4096;
+        let mut virtual_refs = Vec::new();
+        for row in 0..50u32 {
+            let length = 1000 + 7 * u64::from(row);
+            let r = ChunkPayload::Virtual(VirtualChunkRef {
+                location: location.clone(),
+                offset,
+                length,
+                checksum: None,
+            });
+            offset += length;
+            session.set_chunk_ref(path("/v"), coords(&[row, 0]), Some(r.clone())).await?;
+            virtual_refs.push(r);
+        }
+        let mut inline = Vec::new();
+        for row in 0..3u32 {
+            let data = Bytes::from(format!("inline {row}"));
+            let r = write_chunk(&mut session, "/i", &[row, 0], data.clone()).await?;
+            assert!(matches!(r, ChunkPayload::Inline(_)));
+            inline.push(data);
+        }
+        let snap = session.commit("refs").execute().await?;
+        let (v, i) =
+            (record_at(&repo, &snap, "/v").await?, record_at(&repo, &snap, "/i").await?);
+        match in_record_max {
+            None => {
+                assert!(matches!(v.refs, RecordRefs::Dense(_)), "{v:?}");
+                assert!(matches!(i.refs, RecordRefs::Sparse(_)), "{i:?}");
+                assert_eq!(chunk_refs_entries(&repo, &snap).await?, 0);
+            }
+            Some(_) => {
+                assert!(matches!(v.refs, RecordRefs::InTree));
+                assert!(matches!(i.refs, RecordRefs::InTree));
+                assert_eq!(chunk_refs_entries(&repo, &snap).await?, 53);
+            }
+        }
+
+        let reader = main_session(&repo).await?;
+        for (row, r) in virtual_refs.iter().enumerate() {
+            let got =
+                reader.get_chunk_ref(&path("/v"), &coords(&[row as u32, 0])).await?;
+            assert_eq!(got.as_ref(), Some(r));
+        }
+        for (row, data) in inline.iter().enumerate() {
+            assert_eq!(
+                read_chunk(&reader, "/i", &[row as u32, 0]).await?.as_ref(),
+                Some(data)
+            );
+        }
+        assert_eq!(read_chunk(&reader, "/i", &[3, 0]).await?, None);
+        let locations: Vec<String> =
+            reader.all_virtual_chunk_locations().await?.try_collect().await?;
+        assert_eq!(locations.len(), 50);
+    }
+    Ok(())
+}
+
+/// Deleted chunks read `None`; after a shrink, chunks outside the grid are not read
+/// or iterated, though an in-tree array keeps their refs.
+#[tokio_test]
+async fn delete_chunks_and_shrink() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/t", &[10, 10]).await?;
+    add_array(&mut session, "/r", &[4, 1]).await?;
+    let written = random_coords(40, 10, 10).into_iter().collect_vec();
+    for (i, c) in written.iter().enumerate() {
+        write_chunk(&mut session, "/t", c, chunk_bytes(i)).await?;
+    }
+    for row in 0..4u32 {
+        write_chunk(&mut session, "/r", &[row, 0], chunk_bytes(row as usize)).await?;
+    }
+    let first = session.commit("written").execute().await?;
+    assert!(matches!(record_at(&repo, &first, "/t").await?.refs, RecordRefs::InTree));
+    assert!(matches!(record_at(&repo, &first, "/r").await?.refs, RecordRefs::Dense(_)));
+
+    let mut session = repo.writable_session("main").await?;
+    let deleted = written.iter().step_by(4).cloned().collect_vec();
+    session.delete_chunks(&path("/t"), deleted.iter().map(|c| coords(c))).await?;
+    for (p, lens) in [("/t", [5, 10]), ("/r", [2, 1])] {
+        let meta = array_meta(&lens, &serde_json::json!({}));
+        session.update_array(&path(p), shape(&lens), dims(), meta).await?;
+    }
+    let second = session.commit("deleted and shrunk").execute().await?;
+    // stale refs outside the grid stay in the tree
+    assert_eq!(chunk_refs_entries(&repo, &second).await?, 30);
+    let meta = record_at(&repo, &second, "/r").await?;
+    assert!(matches!(&meta.refs, RecordRefs::Dense(refs) if refs.len() == 2), "{meta:?}");
+    assert_ne!(meta.refs_stamp, record_at(&repo, &first, "/r").await?.refs_stamp);
+
+    let reader = main_session(&repo).await?;
+    let mut expected = Vec::new();
+    for (i, c) in written.iter().enumerate() {
+        let got = read_chunk(&reader, "/t", c).await?;
+        if deleted.contains(c) || c[0] >= 5 {
+            assert_eq!(got, None, "{c:?}");
+        } else {
+            assert_eq!(got, Some(chunk_bytes(i)), "{c:?}");
+            expected.push(c.clone());
+        }
+    }
+    assert!(!expected.is_empty() && expected.len() < 30);
+    assert_eq!(chunk_coords(&reader, "/t").await?, expected);
+    let all: Vec<_> = reader.all_chunks().await?.try_collect().await?;
+    assert_eq!(all.len(), expected.len() + 2);
+    assert_eq!(chunk_coords(&reader, "/r").await?, vec![vec![0, 0], vec![1, 0]]);
+    Ok(())
+}
+
+/// Deleting an in-tree array deletes its range of the chunk-refs tree.
+#[tokio_test]
+async fn delete_an_in_tree_array() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[10, 10]).await?;
+    add_array(&mut session, "/b", &[10, 10]).await?;
+    for (p, n) in [("/a", 40), ("/b", 60)] {
+        for (i, c) in random_coords(n, 10, 10).iter().enumerate() {
+            write_chunk(&mut session, p, c, chunk_bytes(i)).await?;
+        }
+    }
+    let first = session.commit("two arrays").execute().await?;
+    assert_eq!(chunk_refs_entries(&repo, &first).await?, 100);
+
+    let mut session = repo.writable_session("main").await?;
+    session.delete_array(path("/a")).await?;
+    let second = session.commit("delete /a").execute().await?;
+    assert_eq!(chunk_refs_entries(&repo, &second).await?, 60);
+    let reader = main_session(&repo).await?;
+    let b = random_coords(60, 10, 10).into_iter().collect_vec();
+    assert_eq!(chunk_coords(&reader, "/b").await?, b);
+    for (i, c) in b.iter().enumerate() {
+        assert_eq!(read_chunk(&reader, "/b", c).await?, Some(chunk_bytes(i)));
+    }
+    Ok(())
+}
+
+/// Every chunk of a 2-d `int32` array written and read back through the Zarr store.
+#[tokio_test]
+async fn zarr_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
+    let store = Store::from_session(Arc::clone(&session)).await;
+    store.set("zarr.json", group_meta(&serde_json::json!({}))).await?;
+    let meta = serde_json::json!({
+        "zarr_format": 3, "node_type": "array", "shape": [60, 40], "data_type": "int32",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [20, 20]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "attributes": {},
+    });
+    store.set("x/zarr.json", Bytes::from(serde_json::to_vec(&meta)?)).await?;
+    let chunk = |i: u32, j: u32| -> Bytes {
+        (0..400i32).flat_map(|k| (k + (i * 2 + j) as i32 * 1000).to_le_bytes()).collect()
+    };
+    for (i, j) in (0..3).cartesian_product(0..2) {
+        store.set(&format!("x/c/{i}/{j}"), chunk(i, j)).await?;
+    }
+    session.write().await.commit("zarr").execute().await?;
+
+    let reader = Arc::new(RwLock::new(main_session(&repo).await?));
+    let store = Store::from_session(reader).await;
+    for (i, j) in (0..3).cartesian_product(0..2) {
+        let got = store.get(&format!("x/c/{i}/{j}"), &ByteRange::ALL).await?;
+        assert_eq!(got, chunk(i, j), "{i}/{j}");
+    }
+    let got = store.get("x/c/1/1", &ByteRange::bounded(8, 16)).await?;
+    assert_eq!(got, chunk(1, 1).slice(8..16));
+    assert!(store.get("x/c/3/0", &ByteRange::ALL).await.is_err());
+    Ok(())
+}
+
+/// A shrink then a grow of an in-tree array reads the fill value in the regrown
+/// region, as Icechunk 2 does.
+#[tokio_test]
+#[ignore = "FIXME(ic3): stale in-tree refs outside a shrunk grid come back when the array grows again"]
+async fn regrow_after_shrink() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/t", &[10, 10]).await?;
+    for (i, c) in random_coords(40, 10, 10).iter().enumerate() {
+        write_chunk(&mut session, "/t", c, chunk_bytes(i)).await?;
+    }
+    session.commit("written").execute().await?;
+    for lens in [[5, 10], [10, 10]] {
+        let mut session = repo.writable_session("main").await?;
+        let meta = array_meta(&lens, &serde_json::json!({}));
+        session.update_array(&path("/t"), shape(&lens), dims(), meta).await?;
+        session.commit("resized").execute().await?;
+    }
+    let reader = main_session(&repo).await?;
+    assert!(chunk_coords(&reader, "/t").await?.iter().all(|c| c[0] < 5));
     Ok(())
 }

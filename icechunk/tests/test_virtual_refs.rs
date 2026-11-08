@@ -47,6 +47,7 @@ use pretty_assertions::assert_eq;
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 fn minio_s3_config() -> (S3Options, S3Credentials) {
@@ -570,7 +571,8 @@ async fn test_repository_with_local_virtual_refs(
     let mut ds = repo.writable_session("main").await.unwrap();
 
     let shape = ArrayShape::new(vec![(1, 1), (1, 1), (2, 2)]).unwrap();
-    let user_data = Bytes::new();
+    // a JSON object, as spec version 3 requires
+    let user_data = Bytes::from_static(b"{}");
     let payload1 = ChunkPayload::Virtual(VirtualChunkRef {
         location: VirtualChunkLocation::from_url(&format!(
             // intentional extra '/'
@@ -667,7 +669,8 @@ async fn test_repository_with_minio_virtual_refs(
     let mut ds = repo.writable_session("main").await.unwrap();
 
     let shape = ArrayShape::new(vec![(1, 1), (1, 1), (2, 2)]).unwrap();
-    let user_data = Bytes::new();
+    // a JSON object, as spec version 3 requires
+    let user_data = Bytes::from_static(b"{}");
     let payload1 = ChunkPayload::Virtual(VirtualChunkRef {
         location: VirtualChunkLocation::from_url(&format!(
             "s3://testbucket{}",
