@@ -146,7 +146,8 @@ impl PySession {
 
     fn fork(&self, py: Python<'_>) -> PyResult<Self> {
         py.detach(move || {
-            let session = self.0.blocking_read();
+            // the fork's snapshot can give ids to this session's new nodes
+            let mut session = self.0.blocking_write();
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
                 let forked =
                     session.fork().await.map_err(PyIcechunkStoreError::SessionError)?;

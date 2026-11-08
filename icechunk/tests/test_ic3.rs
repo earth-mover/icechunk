@@ -16,18 +16,18 @@ use icechunk::{
         ByteRange, ChunkIndices, OVERWRITTEN_FILES_PATH, Path, SnapshotId,
         format_constants::SpecVersionBin,
         manifest::{ChunkPayload, VirtualChunkLocation, VirtualChunkRef},
-        repo_info::{RepoAvailability, RepoStatus},
+        repo_info::{RepoAvailability, RepoStatus, UpdateType},
         snapshot::{
             ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
         },
         v3::{
-            ids::{REPO_D_DIR, chunk_name, node_generation},
+            ids::{REPO_D_DIR, chunk_name, is_handle, node_generation},
             keys::node_key,
             record::{ArrayMeta, RecordBody, RecordRefs},
         },
     },
     ic3::read::existing_record,
-    new_in_memory_storage,
+    new_in_memory_storage, new_local_filesystem_storage,
     ops::{
         GCError,
         gc::{GCConfig, garbage_collect},
@@ -663,11 +663,9 @@ async fn invalid_metadata_and_forks() -> Result<(), Box<dyn std::error::Error>> 
     assert!(!session.status().await?.is_empty());
 
     // no changes: the fork starts from the session's snapshot
-    let clean = repo.writable_session("main").await?;
+    let mut clean = repo.writable_session("main").await?;
     let fork = clean.fork().await?;
     assert_eq!(fork.snapshot_id(), clean.snapshot_id());
-    let err = session.fork().await.expect_err("fork with changes");
-    assert_eq!(err.kind.to_string(), "fork with changes is not supported in ic3");
     Ok(())
 }
 
@@ -1267,5 +1265,196 @@ async fn dense_to_sparse() -> Result<(), Box<dyn std::error::Error>> {
         let want = (c != (1, 0)).then(|| chunk_bytes(i));
         assert_eq!(read_chunk(&reader, "/a", &[c.0, c.1]).await?, want, "{c:?}");
     }
+    Ok(())
+}
+
+/// The latest change in the repo info.
+async fn last_change(
+    repo: &Repository,
+) -> Result<UpdateType, Box<dyn std::error::Error>> {
+    let (ops, _, _) = repo.ops_log().await?;
+    let ops: Vec<_> = ops.try_collect().await?;
+    Ok(ops.into_iter().next().expect("a change").1)
+}
+
+/// A detached flush leaves the branch alone; an amend replaces the tip.
+#[tokio_test]
+async fn detached_flush_and_amend() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let initial = repo.lookup_branch("main").await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    add_array(&mut session, "/a", &[2, 2]).await?;
+    write_chunk(&mut session, "/a", &[0, 0], chunk_bytes(0)).await?;
+    let first = session.commit("first").execute().await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/g"), group_meta(&serde_json::json!({"flushed": 1}))).await?;
+    write_chunk(&mut session, "/a", &[1, 1], chunk_bytes(1)).await?;
+    let detached = session.commit("detached").anonymous().execute().await?;
+    assert!(session.read_only());
+    assert_eq!(repo.lookup_branch("main").await?, first);
+    assert_eq!(repo.lookup_snapshot(&detached).await?.parent_id, Some(first.clone()));
+    assert_eq!(
+        last_change(&repo).await?,
+        UpdateType::NewDetachedSnapshotUpdate { new_snap_id: detached.clone() }
+    );
+    let reader =
+        repo.readonly_session(&VersionInfo::SnapshotId(detached.clone())).await?;
+    assert_eq!(
+        json(&reader.get_node(&path("/g")).await?.user_data)["attributes"]["flushed"],
+        1
+    );
+    assert_eq!(read_chunk(&reader, "/a", &[0, 0]).await?, Some(chunk_bytes(0)));
+    assert_eq!(read_chunk(&reader, "/a", &[1, 1]).await?, Some(chunk_bytes(1)));
+    let tip = main_session(&repo).await?;
+    assert!(tip.get_node(&path("/g")).await.is_err());
+    assert_eq!(read_chunk(&tip, "/a", &[1, 1]).await?, None);
+
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/h"), group_meta(&serde_json::json!({}))).await?;
+    let second = session.commit("second").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/k"), group_meta(&serde_json::json!({}))).await?;
+    write_chunk(&mut session, "/a", &[0, 1], chunk_bytes(2)).await?;
+    let amended = session.commit("amended").amend().execute().await?;
+    assert_eq!(repo.lookup_branch("main").await?, amended);
+    let info = repo.lookup_snapshot(&amended).await?;
+    assert_eq!(info.parent_id, Some(first.clone()));
+    assert_eq!(info.message, "amended");
+    assert_eq!(
+        last_change(&repo).await?,
+        UpdateType::CommitAmendedUpdate {
+            branch: "main".to_string(),
+            previous_snap_id: second.clone(),
+            new_snap_id: amended.clone(),
+        }
+    );
+    assert_eq!(
+        snapshot_generation(&repo, &amended).await?,
+        snapshot_generation(&repo, &second).await? + 1
+    );
+    let ancestry: Vec<_> = repo
+        .ancestry(&VersionInfo::BranchTipRef("main".to_string()))
+        .await?
+        .map_ok(|info| info.id)
+        .try_collect()
+        .await?;
+    assert_eq!(ancestry, [amended, first, initial]);
+
+    // the amended snapshot's trees plus the new changes
+    let tip = main_session(&repo).await?;
+    assert_eq!(
+        paths_of(tip.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?),
+        sorted(["/", "/a", "/h", "/k"])
+    );
+    assert_eq!(read_chunk(&tip, "/a", &[0, 0]).await?, Some(chunk_bytes(0)));
+    assert_eq!(read_chunk(&tip, "/a", &[0, 1]).await?, Some(chunk_bytes(2)));
+    assert_eq!(read_chunk(&tip, "/a", &[1, 1]).await?, None);
+    Ok(())
+}
+
+/// Distributed writes: the fork gives ids to the parent's new nodes, three workers
+/// deserialized from bytes write disjoint thirds of `/x` (one also creates `/y`),
+/// and the parent merges them and commits.
+#[tokio_test]
+async fn fork_and_merge() -> Result<(), Box<dyn std::error::Error>> {
+    // deserialized sessions must reach the same storage
+    let dir = tempfile::tempdir()?;
+    let storage = new_local_filesystem_storage(dir.path()).await?;
+    let repo = create_v3(&storage).await?;
+    let base = repo.lookup_branch("main").await?;
+    let base_generation = snapshot_generation(&repo, &base).await?;
+
+    let mut parent = repo.writable_session("main").await?;
+    parent.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    add_array(&mut parent, "/x", &[10, 10]).await?;
+    parent.add_group(path("/g"), group_meta(&serde_json::json!({"g": 1}))).await?;
+    // overwritten by a worker
+    write_chunk(&mut parent, "/x", &[9, 9], chunk_bytes(500)).await?;
+    assert!(is_handle(&parent.get_node(&path("/x")).await?.id));
+
+    let fork = parent.fork().await?;
+    assert_ne!(fork.snapshot_id(), parent.snapshot_id());
+    assert_eq!(parent.snapshot_id(), &base);
+    // the fork snapshot is not registered
+    assert!(repo.lookup_snapshot(fork.snapshot_id()).await.is_err());
+    let mut assigned = BTreeMap::new();
+    for p in ["/", "/x", "/g"] {
+        let id = parent.get_node(&path(p)).await?.id;
+        assert!(!is_handle(&id), "{p}");
+        assert_eq!(node_generation(&id), base_generation, "{p}");
+        assert_eq!(fork.get_node(&path(p)).await?.id, id, "{p}");
+        assigned.insert(p, id);
+    }
+    assert_eq!(read_chunk(&fork, "/x", &[9, 9]).await?, Some(chunk_bytes(500)));
+    assert!(!fork.has_uncommitted_changes());
+
+    // the parent changes again and forks again: only the new handle gets an id
+    parent.add_group(path("/h"), group_meta(&serde_json::json!({}))).await?;
+    assert!(is_handle(&parent.get_node(&path("/h")).await?.id));
+    let second_fork = parent.fork().await?;
+    let h_id = parent.get_node(&path("/h")).await?.id;
+    assert!(!is_handle(&h_id));
+    assert_eq!(second_fork.get_node(&path("/h")).await?.id, h_id);
+    for (p, id) in &assigned {
+        assert_eq!(&parent.get_node(&path(p)).await?.id, id, "{p}");
+        assert_eq!(&second_fork.get_node(&path(p)).await?.id, id, "{p}");
+    }
+
+    let bytes = fork.as_bytes()?;
+    let mut returned = Vec::new();
+    for worker in 0..3usize {
+        let mut session = Session::from_bytes(&bytes)?;
+        for i in (0..100).filter(|i| i % 3 == worker) {
+            let c = [(i / 10) as u32, (i % 10) as u32];
+            write_chunk(&mut session, "/x", &c, chunk_bytes(i)).await?;
+        }
+        if worker == 1 {
+            add_array(&mut session, "/y", &[2, 2]).await?;
+            for (i, c) in (0..2).cartesian_product(0..2).enumerate() {
+                write_chunk(&mut session, "/y", &[c.0, c.1], chunk_bytes(1000 + i))
+                    .await?;
+            }
+        }
+        returned.push(session.as_bytes()?);
+    }
+    for bytes in returned {
+        parent.merge(Session::from_bytes(&bytes)?).await?;
+    }
+    let committed = parent.commit("distributed").execute().await?;
+    assert_eq!(repo.lookup_snapshot(&committed).await?.parent_id, Some(base));
+
+    let storage = new_local_filesystem_storage(dir.path()).await?;
+    let repo = Repository::open(storage).execute().await?;
+    let reader = main_session(&repo).await?;
+    for i in 0..100 {
+        let c = [(i / 10) as u32, (i % 10) as u32];
+        assert_eq!(read_chunk(&reader, "/x", &c).await?, Some(chunk_bytes(i)), "{c:?}");
+    }
+    assert_eq!(chunk_coords(&reader, "/x").await?.len(), 100);
+    for (i, c) in (0..2).cartesian_product(0..2).enumerate() {
+        assert_eq!(
+            read_chunk(&reader, "/y", &[c.0, c.1]).await?,
+            Some(chunk_bytes(1000 + i))
+        );
+    }
+    for (p, id) in &assigned {
+        assert_eq!(&reader.get_node(&path(p)).await?.id, id, "{p}");
+    }
+    assert_eq!(reader.get_node(&path("/h")).await?.id, h_id);
+    let y = reader.get_node(&path("/y")).await?.id;
+    assert!(!is_handle(&y));
+    assert_eq!(node_generation(&y), base_generation);
+    assert!(!assigned.values().any(|id| id == &y));
+    assert_eq!(
+        json(&reader.get_node(&path("/g")).await?.user_data)["attributes"]["g"],
+        1
+    );
+    assert_eq!(
+        paths_of(reader.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?),
+        sorted(["/", "/g", "/h", "/x", "/y"])
+    );
     Ok(())
 }

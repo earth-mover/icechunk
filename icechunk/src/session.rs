@@ -758,8 +758,12 @@ impl Session {
     /// [`Session`] using [`Session.as_bytes()`] and [`Session.from_bytes`] methods to distributed workers,
     /// do the necessary writes, communicate back the Sessions from each work, and merge them in to the
     /// base Session, which can then be committed.
+    ///
+    /// At spec version 3 the fork snapshot gives node ids to the new nodes of this
+    /// session, and this session's change set adopts them, so the forks' changes
+    /// refer to the same ids when they are merged back.
     #[instrument(skip(self))]
-    pub async fn fork(&self) -> SessionResult<Self> {
+    pub async fn fork(&mut self) -> SessionResult<Self> {
         if self.read_only() {
             return Err(SessionError::capture(
                 SessionErrorKind::CannotForkReadOnlySession,
@@ -767,12 +771,19 @@ impl Session {
         }
         let snap = if self.has_uncommitted_changes() {
             if self.spec_version() >= SpecVersionBin::V3 {
-                // FIXME(ic3): the parent must adopt the node ids the fork snapshot
-                // gives its new nodes (`ChangeSet::replace_node_ids`, Task 9).
-                return unsupported_in_ic3("fork with changes");
+                let max_concurrent_nodes = usize::from(
+                    self.config()
+                        .manifest()
+                        .max_concurrent_manifest_fetches_during_commit(),
+                );
+                let (snap, assigned, _) =
+                    self.write_flush_snapshot("fork", max_concurrent_nodes, None).await?;
+                self.change_set.replace_node_ids(&assigned);
+                snap.id()
+            } else {
+                // TODO: why do we allow Clone?
+                self.clone().commit("fork").unregistered_anonymous().execute().await?
             }
-            // TODO: why do we allow Clone?
-            self.clone().commit("fork").unregistered_anonymous().execute().await?
         } else {
             self.snapshot_id.clone()
         };
@@ -1949,16 +1960,15 @@ impl Session {
         }
     }
 
-    #[instrument(skip(self, properties))]
-    async fn do_flush(
-        &mut self,
+    /// Writes the snapshot of a flush without registering it, after checking the
+    /// feature flags it requires. Also returns the node ids given to handles and the
+    /// required flags.
+    async fn write_flush_snapshot(
+        &self,
         message: &str,
         max_concurrent_nodes: usize,
         properties: Option<SnapshotProperties>,
-        register: bool,
-    ) -> SessionResult<SnapshotId> {
-        info!(old_snapshot_id=%self.snapshot_id(), "Flush started");
-
+    ) -> SessionResult<(FlushedSnapshot, HashMap<NodeId, NodeId>, Vec<CommitFlag>)> {
         let properties = self.resolve_properties(properties);
 
         let required_flags = commit_required_flags(
@@ -1975,7 +1985,7 @@ impl Session {
         )
         .await?;
 
-        let new_snap = flush_snapshot(
+        let (new_snap, assigned) = flush_snapshot(
             &self.asset_manager,
             &self.config,
             &self.change_set,
@@ -1987,6 +1997,21 @@ impl Session {
             CommitMethod::NewCommit,
         )
         .await?;
+        Ok((new_snap, assigned, required_flags))
+    }
+
+    #[instrument(skip(self, properties))]
+    async fn do_flush(
+        &mut self,
+        message: &str,
+        max_concurrent_nodes: usize,
+        properties: Option<SnapshotProperties>,
+        register: bool,
+    ) -> SessionResult<SnapshotId> {
+        info!(old_snapshot_id=%self.snapshot_id(), "Flush started");
+
+        let (new_snap, _, required_flags) =
+            self.write_flush_snapshot(message, max_concurrent_nodes, properties).await?;
         let new_snap_id = new_snap.id();
 
         let res = match (new_snap, register) {
@@ -3480,7 +3505,8 @@ impl FlushedSnapshot {
     }
 }
 
-/// Writes the snapshot of `change_set` on top of `parent_id`.
+/// Writes the snapshot of `change_set` on top of `parent_id`. Also returns the node
+/// ids given to the change set's handles (spec version 3; empty before).
 #[expect(clippy::too_many_arguments)]
 async fn flush_snapshot(
     asset_manager: &Arc<AssetManager>,
@@ -3492,7 +3518,7 @@ async fn flush_snapshot(
     properties: SnapshotProperties,
     rewrite_manifests: bool,
     commit_method: CommitMethod,
-) -> SessionResult<FlushedSnapshot> {
+) -> SessionResult<(FlushedSnapshot, HashMap<NodeId, NodeId>)> {
     match asset_manager.spec_version() {
         SpecVersionBin::V3 => {
             if rewrite_manifests {
@@ -3508,7 +3534,7 @@ async fn flush_snapshot(
                 kind: V3SnapshotKind::Commit,
             })
             .await?;
-            Ok(FlushedSnapshot::Info(res.snapshot.info(None)))
+            Ok((FlushedSnapshot::Info(res.snapshot.info(None)), res.assigned))
         }
         spec_version @ (SpecVersionBin::V1 | SpecVersionBin::V2) => {
             let flush_data = FlushProcess::new(
@@ -3527,13 +3553,14 @@ async fn flush_snapshot(
                 config.manifest().splitting(),
             )
             .await?;
-            if spec_version == SpecVersionBin::V1 {
-                Ok(FlushedSnapshot::File(snap))
+            let flushed = if spec_version == SpecVersionBin::V1 {
+                FlushedSnapshot::File(snap)
             } else {
-                Ok(FlushedSnapshot::Info(
+                FlushedSnapshot::Info(
                     SnapshotInfo::from_snapshot_file(snap.as_ref()).inject()?,
-                ))
-            }
+                )
+            };
+            Ok((flushed, HashMap::new()))
         }
     }
 }
@@ -3921,7 +3948,7 @@ async fn do_commit(
         .await?;
 
     let properties = properties.unwrap_or_default();
-    let new_snapshot = flush_snapshot(
+    let (new_snapshot, _) = flush_snapshot(
         &asset_manager,
         config,
         change_set,

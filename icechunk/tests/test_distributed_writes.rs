@@ -26,6 +26,7 @@ use crate::common::Permission;
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 const SIZE: usize = 10;
@@ -199,7 +200,12 @@ where
     let shape =
         ArrayShape::new(vec![(SIZE as u64, SIZE as u32), (SIZE as u64, SIZE as u32)])
             .unwrap();
-    let user_data = Bytes::new();
+    // spec version 3 stores metadata as JSON
+    let user_data = if spec_version >= SpecVersionBin::V3 {
+        Bytes::from_static(b"{}")
+    } else {
+        Bytes::new()
+    };
 
     let new_array_path: Path = "/array".try_into().unwrap();
     ds1.add_array(new_array_path.clone(), shape, None, user_data).await?;
