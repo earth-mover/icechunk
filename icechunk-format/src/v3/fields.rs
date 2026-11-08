@@ -272,6 +272,11 @@ impl<'a> FieldsView<'a> {
         Ok(FieldsView { s })
     }
 
+    /// A view of `s` without the checks of [`Self::new`]; `s` must have passed them.
+    pub(crate) fn new_unchecked(s: FieldsSlices<'a>) -> Self {
+        FieldsView { s }
+    }
+
     pub fn records(&self) -> usize {
         self.s.record_ends.len()
     }

@@ -207,6 +207,12 @@ pub fn verify_buffer(
         FileTypeBin::TransactionLog => TransactionLog::verify_buffer(buffer),
         FileTypeBin::RepoInfo => RepoInfo::verify_buffer(buffer),
         FileTypeBin::Attributes | FileTypeBin::Chunk => Ok(()),
+        // Icechunk 3 pages are verified by `v3::page`; they never come through here.
+        FileTypeBin::V3NodeLeaf
+        | FileTypeBin::V3ChunkRefsLeaf
+        | FileTypeBin::V3IndexLeaf
+        | FileTypeBin::V3DeltaLeaf
+        | FileTypeBin::V3Internal => Ok(()),
     }
 }
 

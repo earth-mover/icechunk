@@ -251,9 +251,10 @@ wasm-proxy-test *args:
   cargo test --profile {{profile}} -p icechunk --no-default-features --lib "$@"
 
 [group('build')]
-[doc("Regenerate src/flatbuffers/all_generated.rs from the FlatBuffers schemas")]
+[doc("Regenerate src/flatbuffers/all_generated.rs and src/flatbuffers_v3/v3_generated.rs from the FlatBuffers schemas")]
 gen-flatbuffers:
   cd icechunk-format/flatbuffers && flatc --rust -o ../src/flatbuffers/ --gen-all all.fbs
+  cd icechunk-format/flatbuffers && flatc --rust -o ../src/flatbuffers_v3/ v3.fbs
   just format
 
 [group('python')]

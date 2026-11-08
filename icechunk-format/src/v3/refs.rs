@@ -307,6 +307,11 @@ impl<'a> PackedRefsView<'a> {
         Ok(v)
     }
 
+    /// A view of `s` without the checks of [`Self::new`]; `s` must have passed them.
+    pub(crate) fn new_unchecked(s: PackedRefsSlices<'a>) -> Self {
+        PackedRefsView { s, blocks: (s.block_pos.len() / COLS).saturating_sub(1) }
+    }
+
     pub fn blocks(&self) -> usize {
         self.blocks
     }

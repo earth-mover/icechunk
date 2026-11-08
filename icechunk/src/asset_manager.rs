@@ -2174,6 +2174,7 @@ mod test {
     }
 
     #[icechunk_macros::test]
+    #[ignore = "FIXME(ic3): file type 7 is now V3NodeLeaf"]
     fn checked_header_rejects_file_type_7() {
         let err = checked_header(&repo_info_header_with(7, 1), FileTypeBin::RepoInfo)
             .expect_err("7 is not a file type");

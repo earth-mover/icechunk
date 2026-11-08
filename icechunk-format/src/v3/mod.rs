@@ -5,6 +5,8 @@ pub mod fckey;
 pub mod fields;
 pub mod ids;
 pub mod keys;
+pub mod page;
+pub mod record;
 pub mod refs;
 pub mod values;
 pub mod varint;

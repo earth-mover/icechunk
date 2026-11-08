@@ -62,6 +62,11 @@ impl From<FileHeader> for FileHeaderInspect {
                 FileTypeBin::RepoInfo => ICECHUNK_FILE_TYPE_REPO_INFO,
                 FileTypeBin::Attributes => "attributes",
                 FileTypeBin::Chunk => "chunk",
+                FileTypeBin::V3NodeLeaf => "node-leaf",
+                FileTypeBin::V3ChunkRefsLeaf => "chunk-refs-leaf",
+                FileTypeBin::V3IndexLeaf => "index-leaf",
+                FileTypeBin::V3DeltaLeaf => "delta-leaf",
+                FileTypeBin::V3Internal => "internal-page",
             }
             .to_string(),
             compression: match value.compression {

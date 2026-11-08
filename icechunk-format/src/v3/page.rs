@@ -1,0 +1,1865 @@
+//! Objects (N§3.2), pages (N§4.2), tree roots (N§4.3) and the snapshot (N§7).
+//!
+//! An object is the Icechunk 2 binary header and one zstd frame holding a `FlatBuffers`
+//! payload. A [`Page`] is a decoded page payload whose `FlatBuffers` and sections were
+//! checked once, so its accessors read records without checking the page again.
+
+use std::{io::Write as _, ops::Range};
+
+use chrono::{DateTime, Utc};
+use flatbuffers::{
+    FLATBUFFERS_MAX_BUFFER_SIZE, FlatBufferBuilder, Follow, ForwardsUOffset,
+    UnionWIPOffset, Vector, Verifiable, VerifierOptions, WIPOffset,
+};
+use icechunk_types::ETag;
+
+use super::{
+    V3Error, V3Result,
+    fckey::{FcKeyWriter, FcKeys, RESTART_INTERVAL},
+    fields::{FieldsSection, FieldsSlices, FieldsView, FieldsWriter},
+    ids::{IndexId, WriterId},
+    record::{
+        ArrayMeta, MetaEntry, NodeRecord, Placement, RecordBody, RecordRefs, TYPE_ARRAY,
+        TYPE_GROUP, check_array_meta, get_array_meta, grid_len, put_array_meta,
+    },
+    refs::{
+        LocationEntry, PackedRefsSection, PackedRefsSlices, PackedRefsView,
+        PackedRefsWriter,
+    },
+    values::ValueType,
+};
+use crate::{
+    NodeId, SnapshotId,
+    envelope::binary_file_header,
+    flatbuffers_v3::ic_3 as fb,
+    format_constants::{
+        CompressionAlgorithmBin, FileTypeBin, ICECHUNK_FILE_HEADER_LEN, SpecVersionBin,
+        parse_file_header,
+    },
+    manifest::{Checksum, ChunkPayload, SecondsSinceEpoch},
+    serializers::MAX_APPARENT_SIZE_INFLATION,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectKind {
+    Snapshot,
+    NodeLeaf,
+    ChunkRefsLeaf,
+    IndexLeaf,
+    DeltaLeaf,
+    Internal,
+}
+
+impl ObjectKind {
+    pub fn file_type(self) -> FileTypeBin {
+        match self {
+            ObjectKind::Snapshot => FileTypeBin::Snapshot,
+            ObjectKind::NodeLeaf => FileTypeBin::V3NodeLeaf,
+            ObjectKind::ChunkRefsLeaf => FileTypeBin::V3ChunkRefsLeaf,
+            ObjectKind::IndexLeaf => FileTypeBin::V3IndexLeaf,
+            ObjectKind::DeltaLeaf => FileTypeBin::V3DeltaLeaf,
+            ObjectKind::Internal => FileTypeBin::V3Internal,
+        }
+    }
+}
+
+fn malformed(m: impl std::fmt::Display) -> V3Error {
+    V3Error::Malformed(m.to_string())
+}
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const ZSTD_CHECKSUM_FLAG: u8 = 0x04;
+
+/// IC2 header (spec version 3, file type from `kind`, zstd) + one zstd frame with
+/// content size and checksum.
+pub fn encode_object(
+    kind: ObjectKind,
+    payload: &[u8],
+    zstd_level: i32,
+) -> V3Result<Vec<u8>> {
+    let zstd_err = |e: std::io::Error| V3Error::Invalid(format!("zstd: {e}"));
+    let mut out = binary_file_header(
+        SpecVersionBin::V3,
+        kind.file_type(),
+        CompressionAlgorithmBin::Zstd,
+    );
+    let mut enc =
+        zstd::stream::write::Encoder::new(&mut out, zstd_level).map_err(zstd_err)?;
+    enc.include_checksum(true).map_err(zstd_err)?;
+    enc.include_contentsize(true).map_err(zstd_err)?;
+    enc.set_pledged_src_size(Some(payload.len() as u64)).map_err(zstd_err)?;
+    enc.write_all(payload).map_err(zstd_err)?;
+    enc.finish().map_err(zstd_err)?;
+    Ok(out)
+}
+
+/// Verifies header, kind, frame content size and checksum; returns the `FlatBuffers`
+/// payload. A frame declaring more than `decoded_cap` bytes is rejected before
+/// decompressing.
+pub fn decode_object(
+    expected: ObjectKind,
+    bytes: &[u8],
+    decoded_cap: usize,
+) -> V3Result<Vec<u8>> {
+    let header =
+        parse_file_header(bytes).map_err(|e| malformed(format!("header: {e}")))?;
+    if header.spec_version != SpecVersionBin::V3 {
+        return Err(malformed(format!("spec version {}", header.spec_version)));
+    }
+    if header.file_type != expected.file_type() {
+        return Err(malformed(format!(
+            "expected a {expected:?} object, found {:?}",
+            header.file_type
+        )));
+    }
+    let frame = &bytes[ICECHUNK_FILE_HEADER_LEN..];
+    if !frame.starts_with(&ZSTD_MAGIC) {
+        return Err(malformed("not a zstd frame"));
+    }
+    let size = zstd::zstd_safe::get_frame_content_size(frame)
+        .map_err(|e| malformed(format!("zstd frame header: {e:?}")))?
+        .ok_or_else(|| malformed("zstd frame without content size"))?;
+    if size > decoded_cap as u64 {
+        return Err(malformed(format!(
+            "object of {size} decoded bytes exceeds the cap of {decoded_cap}"
+        )));
+    }
+    if frame.get(4).is_none_or(|d| d & ZSTD_CHECKSUM_FLAG == 0) {
+        return Err(malformed("zstd frame without checksum"));
+    }
+    let framed = zstd::zstd_safe::find_frame_compressed_size(frame).map_err(|e| {
+        malformed(format!("zstd frame: {}", zstd::zstd_safe::get_error_name(e)))
+    })?;
+    if framed != frame.len() {
+        return Err(malformed(format!(
+            "{} bytes after the zstd frame",
+            frame.len().saturating_sub(framed)
+        )));
+    }
+    // `size <= decoded_cap`, a usize.
+    let out = zstd::bulk::decompress(frame, size as usize)
+        .map_err(|e| malformed(format!("zstd: {e}")))?;
+    if out.len() as u64 != size {
+        return Err(malformed(format!(
+            "zstd frame of {size} bytes decoded to {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Any 12-byte object id; random for pages.
+pub type PageId = SnapshotId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildRef {
+    pub first_key: Vec<u8>,
+    pub id: PageId,
+    pub entries: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LeafEntries {
+    Node(Vec<NodeRecord>),
+    ChunkRefs(Vec<(Vec<u8>, ChunkPayload)>),
+    Index(Vec<Vec<u8>>),
+    /// `true`: a put, `false`: a tombstone.
+    Delta(Vec<(Vec<u8>, bool)>),
+}
+
+impl LeafEntries {
+    pub fn kind(&self) -> ObjectKind {
+        match self {
+            LeafEntries::Node(_) => ObjectKind::NodeLeaf,
+            LeafEntries::ChunkRefs(_) => ObjectKind::ChunkRefsLeaf,
+            LeafEntries::Index(_) => ObjectKind::IndexLeaf,
+            LeafEntries::Delta(_) => ObjectKind::DeltaLeaf,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            LeafEntries::Node(v) => v.len(),
+            LeafEntries::ChunkRefs(v) => v.len(),
+            LeafEntries::Index(v) => v.len(),
+            LeafEntries::Delta(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// Building
+
+fn finished(fbb: &FlatBufferBuilder<'_>) -> Vec<u8> {
+    fbb.finished_data().to_vec()
+}
+
+fn write_keys<'a, 'k>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    keys: impl IntoIterator<Item = &'k [u8]>,
+) -> V3Result<WIPOffset<fb::Keys<'a>>> {
+    let mut w = FcKeyWriter::new();
+    for k in keys {
+        w.push(k)?;
+    }
+    let s = w.finish();
+    let entries = fbb.create_vector(&s.entries);
+    let restarts = fbb.create_vector(&s.restarts);
+    Ok(fb::Keys::create(
+        fbb,
+        &fb::KeysArgs {
+            entries: Some(entries),
+            restarts: Some(restarts),
+            count: s.count,
+            interval: RESTART_INTERVAL as u8,
+        },
+    ))
+}
+
+fn write_fields<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    s: &FieldsSection,
+) -> WIPOffset<fb::Fields<'a>> {
+    let args = fb::FieldsArgs {
+        scopes: Some(fbb.create_vector(&s.scopes)),
+        names: Some(fbb.create_vector(&s.names)),
+        name_ends: Some(fbb.create_vector(&s.name_ends)),
+        values: Some(fbb.create_vector(&s.values)),
+        value_ends: Some(fbb.create_vector(&s.value_ends)),
+        record_ids: Some(fbb.create_vector(&s.record_ids)),
+        record_ends: Some(fbb.create_vector(&s.record_ends)),
+    };
+    fb::Fields::create(fbb, &args)
+}
+
+type LocationsOffset<'a> = WIPOffset<Vector<'a, ForwardsUOffset<fb::Location<'a>>>>;
+
+struct RefsOffsets<'a> {
+    refs: WIPOffset<fb::PackedRefs<'a>>,
+    writers: WIPOffset<Vector<'a, fb::WriterId16>>,
+    locations: LocationsOffset<'a>,
+}
+
+fn write_refs<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    s: &PackedRefsSection,
+) -> RefsOffsets<'a> {
+    let args = fb::PackedRefsArgs {
+        block_pos: Some(fbb.create_vector(&s.block_pos)),
+        kinds: (!s.kinds.is_empty()).then(|| fbb.create_vector(&s.kinds)),
+        uniform_kind: s.uniform_kind,
+        writers: Some(fbb.create_vector(&s.writers_col)),
+        seqs: Some(fbb.create_vector(&s.seqs)),
+        locations: Some(fbb.create_vector(&s.locations_col)),
+        offsets: Some(fbb.create_vector(&s.offsets)),
+        lengths: Some(fbb.create_vector(&s.lengths)),
+        payload_ends: Some(fbb.create_vector(&s.payload_ends)),
+        payloads: Some(fbb.create_vector(&s.payloads)),
+    };
+    let refs = fb::PackedRefs::create(fbb, &args);
+    let writers: Vec<fb::WriterId16> =
+        s.writer_table.iter().map(|w| fb::WriterId16(w.0)).collect();
+    let writers = fbb.create_vector(&writers);
+    let locations: Vec<_> = s
+        .location_table
+        .iter()
+        .map(|l| {
+            let url = Some(fbb.create_string(&l.url));
+            let (etag, last_modified) = match &l.checksum {
+                None => (None, None),
+                Some(Checksum::ETag(e)) => (Some(fbb.create_string(&e.0)), None),
+                Some(Checksum::LastModified(s)) => (None, Some(s.0)),
+            };
+            fb::Location::create(fbb, &fb::LocationArgs { url, etag, last_modified })
+        })
+        .collect();
+    let locations = fbb.create_vector(&locations);
+    RefsOffsets { refs, writers, locations }
+}
+
+fn refs_of(refs: &[ChunkPayload]) -> Vec<&ChunkPayload> {
+    refs.iter().collect()
+}
+
+fn write_node_leaf<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    records: &[NodeRecord],
+) -> V3Result<WIPOffset<fb::NodeLeaf<'a>>> {
+    let mut fields = FieldsWriter::new();
+    let mut packed = PackedRefsWriter::new();
+    let mut node_ids = Vec::with_capacity(records.len());
+    let mut types = Vec::with_capacity(records.len());
+    let (mut meta, mut meta_ends) = (Vec::new(), Vec::new());
+    for r in records {
+        node_ids.push(fb::NodeId16(r.id.0));
+        fields.push_record(&r.doc);
+        let RecordBody::Array(m) = &r.body else {
+            types.push(TYPE_GROUP);
+            continue;
+        };
+        types.push(TYPE_ARRAY);
+        check_array_meta(m)?;
+        let block = match &m.refs {
+            RecordRefs::InTree => 0,
+            RecordRefs::Dense(refs) => packed.push_block(&refs_of(refs))?,
+            RecordRefs::Sparse(refs) => {
+                let refs: Vec<&ChunkPayload> = refs.iter().map(|(_, p)| p).collect();
+                packed.push_block(&refs)?
+            }
+        };
+        put_array_meta(&mut meta, m, block);
+        meta_ends.push(
+            u32::try_from(meta.len())
+                .map_err(|_| V3Error::Invalid("array meta exceeds 4 GiB".into()))?,
+        );
+    }
+    let keys = write_keys(fbb, records.iter().map(|r| r.key.as_slice()))?;
+    let node_ids = fbb.create_vector(&node_ids);
+    let types = fbb.create_vector(&types);
+    let fields = write_fields(fbb, &fields.finish());
+    let array_meta = fbb.create_vector(&meta);
+    let array_meta_ends = fbb.create_vector(&meta_ends);
+    let refs = write_refs(fbb, &packed.finish());
+    Ok(fb::NodeLeaf::create(
+        fbb,
+        &fb::NodeLeafArgs {
+            keys: Some(keys),
+            node_ids: Some(node_ids),
+            types: Some(types),
+            fields: Some(fields),
+            array_meta: Some(array_meta),
+            array_meta_ends: Some(array_meta_ends),
+            refs: Some(refs.refs),
+            writers: Some(refs.writers),
+            locations: Some(refs.locations),
+        },
+    ))
+}
+
+fn write_chunk_refs_leaf<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    entries: &[(Vec<u8>, ChunkPayload)],
+) -> V3Result<WIPOffset<fb::ChunkRefsLeaf<'a>>> {
+    let mut packed = PackedRefsWriter::new();
+    for block in entries.chunks(RESTART_INTERVAL) {
+        let refs: Vec<&ChunkPayload> = block.iter().map(|(_, p)| p).collect();
+        packed.push_block(&refs)?;
+    }
+    let keys = write_keys(fbb, entries.iter().map(|(k, _)| k.as_slice()))?;
+    let refs = write_refs(fbb, &packed.finish());
+    Ok(fb::ChunkRefsLeaf::create(
+        fbb,
+        &fb::ChunkRefsLeafArgs {
+            keys: Some(keys),
+            refs: Some(refs.refs),
+            writers: Some(refs.writers),
+            locations: Some(refs.locations),
+        },
+    ))
+}
+
+fn write_index_leaf<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    keys: &[Vec<u8>],
+) -> V3Result<WIPOffset<fb::IndexLeaf<'a>>> {
+    let keys = write_keys(fbb, keys.iter().map(Vec::as_slice))?;
+    Ok(fb::IndexLeaf::create(fbb, &fb::IndexLeafArgs { keys: Some(keys) }))
+}
+
+fn write_delta_leaf<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    entries: &[(Vec<u8>, bool)],
+) -> V3Result<WIPOffset<fb::DeltaLeaf<'a>>> {
+    let mut puts = vec![0u8; entries.len().div_ceil(8)];
+    for (i, _) in entries.iter().enumerate().filter(|(_, (_, put))| *put) {
+        puts[i / 8] |= 1 << (i % 8);
+    }
+    let keys = write_keys(fbb, entries.iter().map(|(k, _)| k.as_slice()))?;
+    let puts = fbb.create_vector(&puts);
+    Ok(fb::DeltaLeaf::create(
+        fbb,
+        &fb::DeltaLeafArgs { keys: Some(keys), puts: Some(puts) },
+    ))
+}
+
+fn write_internal<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    level: u8,
+    children: &[ChildRef],
+) -> V3Result<WIPOffset<fb::InternalPage<'a>>> {
+    if level == 0 || children.is_empty() {
+        return Err(V3Error::Invalid(format!(
+            "internal page of level {level} with {} children",
+            children.len()
+        )));
+    }
+    let keys = write_keys(fbb, children.iter().map(|c| c.first_key.as_slice()))?;
+    let ids: Vec<fb::ObjectId12> =
+        children.iter().map(|c| fb::ObjectId12(c.id.0)).collect();
+    let ids = fbb.create_vector(&ids);
+    let entries: Vec<u64> = children.iter().map(|c| c.entries).collect();
+    let entries = fbb.create_vector(&entries);
+    Ok(fb::InternalPage::create(
+        fbb,
+        &fb::InternalPageArgs {
+            level,
+            keys: Some(keys),
+            children: Some(ids),
+            child_entries: Some(entries),
+        },
+    ))
+}
+
+fn write_leaf(
+    fbb: &mut FlatBufferBuilder<'_>,
+    entries: &LeafEntries,
+) -> V3Result<(fb::Page, WIPOffset<UnionWIPOffset>)> {
+    Ok(match entries {
+        LeafEntries::Node(r) => {
+            (fb::Page::NodeLeaf, write_node_leaf(fbb, r)?.as_union_value())
+        }
+        LeafEntries::ChunkRefs(e) => {
+            (fb::Page::ChunkRefsLeaf, write_chunk_refs_leaf(fbb, e)?.as_union_value())
+        }
+        LeafEntries::Index(k) => {
+            (fb::Page::IndexLeaf, write_index_leaf(fbb, k)?.as_union_value())
+        }
+        LeafEntries::Delta(e) => {
+            (fb::Page::DeltaLeaf, write_delta_leaf(fbb, e)?.as_union_value())
+        }
+    })
+}
+
+/// `FlatBuffers` payload of one leaf.
+pub fn build_leaf(entries: &LeafEntries) -> V3Result<Vec<u8>> {
+    let mut fbb = FlatBufferBuilder::new();
+    let (_, leaf) = write_leaf(&mut fbb, entries)?;
+    fbb.finish(leaf, None);
+    Ok(finished(&fbb))
+}
+
+pub fn build_internal(level: u8, children: &[ChildRef]) -> V3Result<Vec<u8>> {
+    let mut fbb = FlatBufferBuilder::new();
+    let page = write_internal(&mut fbb, level, children)?;
+    fbb.finish(page, None);
+    Ok(finished(&fbb))
+}
+
+// Decoding
+
+static VERIFIER_OPTIONS: VerifierOptions = VerifierOptions {
+    max_depth: 64,
+    max_tables: 50_000_000,
+    // As for IC2 snapshots: any buffer the builder can produce is readable.
+    max_apparent_size: MAX_APPARENT_SIZE_INFLATION
+        .saturating_mul(FLATBUFFERS_MAX_BUFFER_SIZE),
+    ignore_missing_null_terminator: true,
+};
+
+fn root<'a, T: Follow<'a> + Verifiable + 'a>(buf: &'a [u8]) -> V3Result<T::Inner> {
+    flatbuffers::root_with_opts::<T>(&VERIFIER_OPTIONS, buf)
+        .map_err(|e| malformed(format!("flatbuffers: {e}")))
+}
+
+/// Byte range of `s` inside `base`; `s` comes from a verified buffer over `base`.
+fn span(base: &[u8], s: &[u8]) -> V3Result<Range<usize>> {
+    if s.is_empty() {
+        return Ok(0..0);
+    }
+    let start = s
+        .as_ptr()
+        .addr()
+        .checked_sub(base.as_ptr().addr())
+        .filter(|start| start.saturating_add(s.len()) <= base.len())
+        .ok_or_else(|| malformed("section outside its buffer"))?;
+    Ok(start..start + s.len())
+}
+
+fn bytes_of<'a>(v: Option<Vector<'a, u8>>) -> &'a [u8] {
+    v.map_or(&[], |v| v.bytes())
+}
+
+fn u32s(v: Option<Vector<'_, u32>>) -> Vec<u32> {
+    v.map(|v| v.iter().collect()).unwrap_or_default()
+}
+
+#[derive(Debug)]
+struct KeysCols {
+    entries: Range<usize>,
+    restarts: Vec<u32>,
+    count: u32,
+}
+
+#[derive(Debug)]
+struct FieldsCols {
+    scopes: Range<usize>,
+    names: Range<usize>,
+    name_ends: Vec<u32>,
+    values: Range<usize>,
+    value_ends: Vec<u32>,
+    record_ids: Range<usize>,
+    record_ends: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct RefsCols {
+    block_pos: Vec<u32>,
+    kinds: Range<usize>,
+    uniform_kind: u8,
+    writers_col: Range<usize>,
+    seqs: Range<usize>,
+    locations_col: Range<usize>,
+    offsets: Range<usize>,
+    lengths: Range<usize>,
+    payload_ends: Vec<u32>,
+    payloads: Range<usize>,
+    writer_table: Vec<WriterId>,
+    location_table: Vec<LocationEntry>,
+}
+
+#[derive(Debug)]
+struct NodeCols {
+    node_ids: Range<usize>,
+    types: Range<usize>,
+    fields: FieldsCols,
+    array_meta: Range<usize>,
+    array_meta_ends: Vec<u32>,
+    /// Per record: its index among the leaf's arrays (groups: unused).
+    array_of_record: Vec<u32>,
+    refs: RefsCols,
+}
+
+#[derive(Debug)]
+enum Body {
+    Internal { level: u8, children: Range<usize>, child_entries: Vec<u64> },
+    Node(Box<NodeCols>),
+    ChunkRefs(RefsCols),
+    Index,
+    Delta { puts: Range<usize> },
+}
+
+/// A checked page: its sections as ranges of the buffer it was parsed from.
+#[derive(Debug)]
+struct PageCols {
+    kind: ObjectKind,
+    keys: KeysCols,
+    body: Body,
+}
+
+/// A [`PageCols`] with the buffer it was parsed from.
+#[derive(Clone, Copy)]
+struct PageRef<'a> {
+    buf: &'a [u8],
+    cols: &'a PageCols,
+}
+
+fn parse_keys(base: &[u8], k: fb::Keys<'_>) -> V3Result<KeysCols> {
+    if k.interval() as usize != RESTART_INTERVAL {
+        return Err(malformed(format!("key restart interval {}", k.interval())));
+    }
+    let entries = bytes_of(k.entries());
+    let restarts = u32s(k.restarts());
+    FcKeys::new(entries, &restarts, k.count())?;
+    Ok(KeysCols { entries: span(base, entries)?, restarts, count: k.count() })
+}
+
+fn parse_fields(base: &[u8], f: fb::Fields<'_>) -> V3Result<FieldsCols> {
+    let (scopes, names, values, record_ids) = (
+        bytes_of(f.scopes()),
+        bytes_of(f.names()),
+        bytes_of(f.values()),
+        bytes_of(f.record_ids()),
+    );
+    let (name_ends, value_ends, record_ends) =
+        (u32s(f.name_ends()), u32s(f.value_ends()), u32s(f.record_ends()));
+    FieldsView::new(FieldsSlices {
+        scopes,
+        names,
+        name_ends: &name_ends,
+        values,
+        value_ends: &value_ends,
+        record_ids,
+        record_ends: &record_ends,
+    })?;
+    Ok(FieldsCols {
+        scopes: span(base, scopes)?,
+        names: span(base, names)?,
+        name_ends,
+        values: span(base, values)?,
+        value_ends,
+        record_ids: span(base, record_ids)?,
+        record_ends,
+    })
+}
+
+fn location(l: fb::Location<'_>) -> V3Result<LocationEntry> {
+    let checksum = match (l.etag(), l.last_modified()) {
+        (None, None) => None,
+        (Some(e), None) => Some(Checksum::ETag(ETag(e.to_string()))),
+        (None, Some(s)) => Some(Checksum::LastModified(SecondsSinceEpoch(s))),
+        (Some(_), Some(_)) => {
+            return Err(malformed(format!("location {} with two checksums", l.url())));
+        }
+    };
+    Ok(LocationEntry { url: l.url().to_string(), checksum })
+}
+
+fn parse_refs<'a>(
+    base: &'a [u8],
+    r: fb::PackedRefs<'a>,
+    writers: Option<Vector<'a, fb::WriterId16>>,
+    locations: Option<Vector<'a, ForwardsUOffset<fb::Location<'a>>>>,
+) -> V3Result<RefsCols> {
+    let block_pos = u32s(r.block_pos());
+    let payload_ends = u32s(r.payload_ends());
+    let writer_table: Vec<WriterId> =
+        writers.map(|w| w.iter().map(|w| WriterId(w.0)).collect()).unwrap_or_default();
+    let location_table = locations
+        .map(|l| l.iter().map(location).collect::<V3Result<Vec<_>>>())
+        .transpose()?
+        .unwrap_or_default();
+    let (kinds, writers_col, seqs, locations_col, offsets, lengths, payloads) = (
+        bytes_of(r.kinds()),
+        bytes_of(r.writers()),
+        bytes_of(r.seqs()),
+        bytes_of(r.locations()),
+        bytes_of(r.offsets()),
+        bytes_of(r.lengths()),
+        bytes_of(r.payloads()),
+    );
+    PackedRefsView::new(PackedRefsSlices {
+        block_pos: &block_pos,
+        kinds,
+        uniform_kind: r.uniform_kind(),
+        writers_col,
+        seqs,
+        locations_col,
+        offsets,
+        lengths,
+        payload_ends: &payload_ends,
+        payloads,
+        writer_table: &writer_table,
+        location_table: &location_table,
+    })?;
+    Ok(RefsCols {
+        block_pos,
+        kinds: span(base, kinds)?,
+        uniform_kind: r.uniform_kind(),
+        writers_col: span(base, writers_col)?,
+        seqs: span(base, seqs)?,
+        locations_col: span(base, locations_col)?,
+        offsets: span(base, offsets)?,
+        lengths: span(base, lengths)?,
+        payload_ends,
+        payloads: span(base, payloads)?,
+        writer_table,
+        location_table,
+    })
+}
+
+fn parse_node_leaf(base: &[u8], l: fb::NodeLeaf<'_>) -> V3Result<PageCols> {
+    let keys = parse_keys(base, l.keys())?;
+    let n = keys.count as usize;
+    let node_ids = l.node_ids().map_or(&[][..], |v| v.bytes());
+    let types = bytes_of(l.types());
+    let fields = parse_fields(base, l.fields())?;
+    let array_meta = bytes_of(l.array_meta());
+    let array_meta_ends = u32s(l.array_meta_ends());
+    let refs = parse_refs(base, l.refs(), l.writers(), l.locations())?;
+    let records = fields.record_ends.len();
+    if node_ids.len() != 16 * n || types.len() != n || records != n {
+        return Err(malformed(format!(
+            "node leaf of {n} keys, {} node id bytes, {} types, {records} documents",
+            node_ids.len(),
+            types.len()
+        )));
+    }
+    let mut arrays = 0u32;
+    let mut array_of_record = Vec::with_capacity(n);
+    for &t in types {
+        array_of_record.push(arrays);
+        match t {
+            TYPE_GROUP => {}
+            TYPE_ARRAY => arrays += 1,
+            t => return Err(malformed(format!("node type {t}"))),
+        }
+    }
+    let last = array_meta_ends.last().map_or(0, |&e| e as usize);
+    if array_meta_ends.len() != arrays as usize
+        || !array_meta_ends.is_sorted()
+        || last != array_meta.len()
+    {
+        return Err(malformed(format!(
+            "{arrays} arrays, {} array meta entries ending at {last} of {}",
+            array_meta_ends.len(),
+            array_meta.len()
+        )));
+    }
+    Ok(PageCols {
+        kind: ObjectKind::NodeLeaf,
+        keys,
+        body: Body::Node(Box::new(NodeCols {
+            node_ids: span(base, node_ids)?,
+            types: span(base, types)?,
+            fields,
+            array_meta: span(base, array_meta)?,
+            array_meta_ends,
+            array_of_record,
+            refs,
+        })),
+    })
+}
+
+fn parse_chunk_refs_leaf(base: &[u8], l: fb::ChunkRefsLeaf<'_>) -> V3Result<PageCols> {
+    let keys = parse_keys(base, l.keys())?;
+    let refs = parse_refs(base, l.refs(), l.writers(), l.locations())?;
+    let n = keys.count as usize;
+    let view = refs_view(base, &refs);
+    let blocks = n.div_ceil(RESTART_INTERVAL);
+    if view.blocks() != blocks {
+        return Err(malformed(format!("{} refs blocks for {n} keys", view.blocks())));
+    }
+    for b in 0..blocks {
+        let expected = (n - b * RESTART_INTERVAL).min(RESTART_INTERVAL);
+        let len = view.block_len(b as u32).map_err(|e| malformed(e.to_string()))?;
+        if len != expected {
+            return Err(malformed(format!(
+                "refs block {b} of {len} refs, expected {expected}"
+            )));
+        }
+    }
+    Ok(PageCols { kind: ObjectKind::ChunkRefsLeaf, keys, body: Body::ChunkRefs(refs) })
+}
+
+fn parse_index_leaf(base: &[u8], l: fb::IndexLeaf<'_>) -> V3Result<PageCols> {
+    Ok(PageCols {
+        kind: ObjectKind::IndexLeaf,
+        keys: parse_keys(base, l.keys())?,
+        body: Body::Index,
+    })
+}
+
+fn parse_delta_leaf(base: &[u8], l: fb::DeltaLeaf<'_>) -> V3Result<PageCols> {
+    let keys = parse_keys(base, l.keys())?;
+    let n = keys.count as usize;
+    let puts = bytes_of(l.puts());
+    let padding_clear =
+        puts.last().is_none_or(|&b| n.is_multiple_of(8) || b >> (n % 8) == 0);
+    if puts.len() != n.div_ceil(8) || !padding_clear {
+        return Err(malformed(format!("{} put bytes for {n} keys", puts.len())));
+    }
+    Ok(PageCols {
+        kind: ObjectKind::DeltaLeaf,
+        keys,
+        body: Body::Delta { puts: span(base, puts)? },
+    })
+}
+
+fn parse_internal(base: &[u8], p: fb::InternalPage<'_>) -> V3Result<PageCols> {
+    let keys = parse_keys(base, p.keys())?;
+    let n = keys.count as usize;
+    let children = p.children().map_or(&[][..], |v| v.bytes());
+    let child_entries: Vec<u64> =
+        p.child_entries().map(|v| v.iter().collect()).unwrap_or_default();
+    if p.level() == 0 || n == 0 || children.len() != 12 * n || child_entries.len() != n {
+        return Err(malformed(format!(
+            "internal page of level {} with {n} keys, {} child id bytes, {} entry counts",
+            p.level(),
+            children.len(),
+            child_entries.len()
+        )));
+    }
+    Ok(PageCols {
+        kind: ObjectKind::Internal,
+        keys,
+        body: Body::Internal {
+            level: p.level(),
+            children: span(base, children)?,
+            child_entries,
+        },
+    })
+}
+
+/// `r` must have been parsed from `buf`.
+fn refs_view<'a>(buf: &'a [u8], r: &'a RefsCols) -> PackedRefsView<'a> {
+    let b = |r: &Range<usize>| &buf[r.clone()];
+    PackedRefsView::new_unchecked(PackedRefsSlices {
+        block_pos: &r.block_pos,
+        kinds: b(&r.kinds),
+        uniform_kind: r.uniform_kind,
+        writers_col: b(&r.writers_col),
+        seqs: b(&r.seqs),
+        locations_col: b(&r.locations_col),
+        offsets: b(&r.offsets),
+        lengths: b(&r.lengths),
+        payload_ends: &r.payload_ends,
+        payloads: b(&r.payloads),
+        writer_table: &r.writer_table,
+        location_table: &r.location_table,
+    })
+}
+
+fn wrong_kind(kind: ObjectKind, what: &str) -> V3Error {
+    V3Error::Invalid(format!("{what} of a {kind:?} page"))
+}
+
+impl<'a> PageRef<'a> {
+    fn bytes(&self, r: &Range<usize>) -> &'a [u8] {
+        // Ranges come from `span` over this buffer.
+        &self.buf[r.clone()]
+    }
+
+    fn len(&self) -> usize {
+        self.cols.keys.count as usize
+    }
+
+    fn keys(&self) -> V3Result<FcKeys<'a>> {
+        let k = &self.cols.keys;
+        FcKeys::new(self.bytes(&k.entries), &k.restarts, k.count)
+    }
+
+    fn check_index(&self, i: usize) -> V3Result<()> {
+        if i >= self.len() {
+            return Err(V3Error::Invalid(format!("entry {i} of {}", self.len())));
+        }
+        Ok(())
+    }
+
+    fn refs_view(&self, r: &'a RefsCols) -> PackedRefsView<'a> {
+        refs_view(self.buf, r)
+    }
+
+    fn fields_view(&self, f: &'a FieldsCols) -> FieldsView<'a> {
+        FieldsView::new_unchecked(FieldsSlices {
+            scopes: self.bytes(&f.scopes),
+            names: self.bytes(&f.names),
+            name_ends: &f.name_ends,
+            values: self.bytes(&f.values),
+            value_ends: &f.value_ends,
+            record_ids: self.bytes(&f.record_ids),
+            record_ends: &f.record_ends,
+        })
+    }
+
+    fn level(&self) -> u8 {
+        match &self.cols.body {
+            Body::Internal { level, .. } => *level,
+            _ => 0,
+        }
+    }
+
+    fn child_with_key(&self, i: usize, first_key: Vec<u8>) -> V3Result<ChildRef> {
+        let Body::Internal { children, child_entries, .. } = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "child"));
+        };
+        self.check_index(i)?;
+        let mut id = [0u8; 12];
+        id.copy_from_slice(&self.bytes(children)[12 * i..12 * (i + 1)]);
+        Ok(ChildRef { first_key, id: PageId::new(id), entries: child_entries[i] })
+    }
+
+    fn child(&self, i: usize) -> V3Result<ChildRef> {
+        self.check_index(i)?;
+        self.child_with_key(i, self.keys()?.get(i)?)
+    }
+
+    fn children(&self) -> V3Result<Vec<ChildRef>> {
+        self.keys()?
+            .iter_from(0)
+            .enumerate()
+            .map(|(i, k)| self.child_with_key(i, k?))
+            .collect()
+    }
+
+    fn refs_block(&self, r: &'a RefsCols, block: u32) -> V3Result<Vec<ChunkPayload>> {
+        let view = self.refs_view(r);
+        if block as usize >= view.blocks() {
+            return Err(malformed(format!("refs block {block} of {}", view.blocks())));
+        }
+        view.block(block)
+    }
+
+    fn array_meta(&self, n: &'a NodeCols, e: MetaEntry) -> V3Result<ArrayMeta> {
+        let refs = match e.placement {
+            Placement::InTree => RecordRefs::InTree,
+            Placement::Dense { block } => {
+                let refs = self.refs_block(&n.refs, block)?;
+                let grid = grid_len(&e.shape);
+                if grid != Some(refs.len() as u64) {
+                    return Err(malformed(format!(
+                        "{} dense refs for a grid of {grid:?} chunks",
+                        refs.len()
+                    )));
+                }
+                RecordRefs::Dense(refs)
+            }
+            Placement::Sparse { block, coords } => {
+                let refs = self.refs_block(&n.refs, block)?;
+                if refs.len() != coords.len() {
+                    return Err(malformed(format!(
+                        "{} sparse refs for {} coordinates",
+                        refs.len(),
+                        coords.len()
+                    )));
+                }
+                RecordRefs::Sparse(coords.into_iter().zip(refs).collect())
+            }
+        };
+        Ok(ArrayMeta {
+            shape: e.shape,
+            dimension_names: e.dimension_names,
+            key_order: e.key_order,
+            refs_stamp: e.refs_stamp,
+            refs,
+        })
+    }
+
+    fn node_record_with_key(&self, i: usize, key: Vec<u8>) -> V3Result<NodeRecord> {
+        let Body::Node(n) = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "node record"));
+        };
+        self.check_index(i)?;
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&self.bytes(&n.node_ids)[16 * i..16 * (i + 1)]);
+        let doc = self.fields_view(&n.fields).doc(i)?;
+        let body = match self.bytes(&n.types)[i] {
+            TYPE_GROUP => RecordBody::Group,
+            TYPE_ARRAY => {
+                let a = n.array_of_record[i] as usize;
+                let start = if a == 0 { 0 } else { n.array_meta_ends[a - 1] as usize };
+                let meta =
+                    &self.bytes(&n.array_meta)[start..n.array_meta_ends[a] as usize];
+                RecordBody::Array(self.array_meta(n, get_array_meta(meta)?)?)
+            }
+            t => return Err(malformed(format!("node type {t}"))),
+        };
+        Ok(NodeRecord { key, id: NodeId::new(id), doc, body })
+    }
+
+    fn node_record(&self, i: usize) -> V3Result<NodeRecord> {
+        self.check_index(i)?;
+        self.node_record_with_key(i, self.keys()?.get(i)?)
+    }
+
+    fn chunk_ref(&self, i: usize) -> V3Result<ChunkPayload> {
+        let Body::ChunkRefs(r) = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "chunk ref"));
+        };
+        self.check_index(i)?;
+        let block = self.refs_block(r, (i / RESTART_INTERVAL) as u32)?;
+        // `parse_chunk_refs_leaf` checked every block length.
+        block
+            .into_iter()
+            .nth(i % RESTART_INTERVAL)
+            .ok_or_else(|| malformed(format!("chunk ref {i} past its block")))
+    }
+
+    fn delta_put(&self, i: usize) -> V3Result<bool> {
+        let Body::Delta { puts } = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "delta entry"));
+        };
+        self.check_index(i)?;
+        Ok(self.bytes(puts)[i / 8] >> (i % 8) & 1 == 1)
+    }
+
+    fn entries(&self) -> V3Result<LeafEntries> {
+        let keys = self.keys()?;
+        let mut keys = keys.iter_from(0);
+        Ok(match &self.cols.body {
+            Body::Internal { .. } => {
+                return Err(wrong_kind(self.cols.kind, "leaf entries"));
+            }
+            Body::Node(_) => LeafEntries::Node(
+                keys.enumerate()
+                    .map(|(i, k)| self.node_record_with_key(i, k?))
+                    .collect::<V3Result<_>>()?,
+            ),
+            Body::ChunkRefs(r) => {
+                let view = self.refs_view(r);
+                let mut out = Vec::with_capacity(self.len());
+                for b in 0..view.blocks() {
+                    for p in view.block(b as u32)? {
+                        let k = keys
+                            .next()
+                            .ok_or_else(|| malformed("more refs than keys"))??;
+                        out.push((k, p));
+                    }
+                }
+                LeafEntries::ChunkRefs(out)
+            }
+            Body::Index => LeafEntries::Index(keys.collect::<V3Result<_>>()?),
+            Body::Delta { .. } => LeafEntries::Delta(
+                keys.enumerate()
+                    .map(|(i, k)| Ok((k?, self.delta_put(i)?)))
+                    .collect::<V3Result<_>>()?,
+            ),
+        })
+    }
+}
+
+/// A decoded page: owns the verified payload; typed accessors.
+pub struct Page {
+    buf: Vec<u8>,
+    cols: PageCols,
+}
+
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page")
+            .field("kind", &self.cols.kind)
+            .field("len", &self.len())
+            .field("decoded_len", &self.buf.len())
+            .finish()
+    }
+}
+
+impl Page {
+    /// Verifies the `FlatBuffers` and the page's sections once.
+    pub fn decode(kind: ObjectKind, payload: Vec<u8>) -> V3Result<Self> {
+        let cols = match kind {
+            ObjectKind::Snapshot => {
+                return Err(V3Error::Invalid("a snapshot is not a page".into()));
+            }
+            ObjectKind::NodeLeaf => {
+                parse_node_leaf(&payload, root::<fb::NodeLeaf<'_>>(&payload)?)?
+            }
+            ObjectKind::ChunkRefsLeaf => {
+                parse_chunk_refs_leaf(&payload, root::<fb::ChunkRefsLeaf<'_>>(&payload)?)?
+            }
+            ObjectKind::IndexLeaf => {
+                parse_index_leaf(&payload, root::<fb::IndexLeaf<'_>>(&payload)?)?
+            }
+            ObjectKind::DeltaLeaf => {
+                parse_delta_leaf(&payload, root::<fb::DeltaLeaf<'_>>(&payload)?)?
+            }
+            ObjectKind::Internal => {
+                parse_internal(&payload, root::<fb::InternalPage<'_>>(&payload)?)?
+            }
+        };
+        Ok(Page { buf: payload, cols })
+    }
+
+    fn r(&self) -> PageRef<'_> {
+        PageRef { buf: &self.buf, cols: &self.cols }
+    }
+
+    pub fn kind(&self) -> ObjectKind {
+        self.cols.kind
+    }
+
+    /// Entries (leaf) or children (internal).
+    pub fn len(&self) -> usize {
+        self.r().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn keys(&self) -> V3Result<FcKeys<'_>> {
+        self.r().keys()
+    }
+
+    /// Bytes of the decoded payload.
+    pub fn decoded_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The internal page's level; 0 for leaves.
+    pub fn level(&self) -> u8 {
+        self.r().level()
+    }
+
+    pub fn child(&self, i: usize) -> V3Result<ChildRef> {
+        self.r().child(i)
+    }
+
+    pub fn node_record(&self, i: usize) -> V3Result<NodeRecord> {
+        self.r().node_record(i)
+    }
+
+    pub fn chunk_ref(&self, i: usize) -> V3Result<ChunkPayload> {
+        self.r().chunk_ref(i)
+    }
+
+    pub fn delta_put(&self, i: usize) -> V3Result<bool> {
+        self.r().delta_put(i)
+    }
+
+    /// The whole leaf, for copy-on-write.
+    pub fn entries(&self) -> V3Result<LeafEntries> {
+        self.r().entries()
+    }
+}
+
+// Snapshot
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeRootData {
+    pub height: u8,
+    pub root: LeafOrInternal,
+    pub entry_count: u64,
+    pub object_count: u64,
+    pub stored_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LeafOrInternal {
+    Leaf(LeafEntries),
+    Internal { level: u8, children: Vec<ChildRef> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Commit,
+    Maintenance,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexDefData {
+    pub id: IndexId,
+    pub name: String,
+    pub value_type: ValueType,
+    pub where_json: Vec<u8>,
+    pub pipeline_json: Vec<u8>,
+    pub strict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaPartData {
+    pub index: IndexId,
+    pub tree: TreeRootData,
+    pub min_key: Vec<u8>,
+    pub max_key: Vec<u8>,
+    pub puts: u64,
+    pub tombstones: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeltaData {
+    pub id: PageId,
+    pub tier: u8,
+    /// By index id.
+    pub parts: Vec<DeltaPartData>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotData {
+    pub id: SnapshotId,
+    /// Stored in µs.
+    pub flushed_at: DateTime<Utc>,
+    pub message: String,
+    /// Property names and their JSON-encoded values.
+    pub metadata: Vec<(String, Vec<u8>)>,
+    pub kind: SnapshotKind,
+    pub generation: u64,
+    pub nodes: TreeRootData,
+    pub chunk_refs: TreeRootData,
+    /// By index id.
+    pub indexes: Vec<(IndexDefData, TreeRootData)>,
+    /// Oldest first.
+    pub deltas: Vec<DeltaData>,
+}
+
+fn value_type_to_fb(v: ValueType) -> fb::ValueType {
+    match v {
+        ValueType::Int64 => fb::ValueType::Int64,
+        ValueType::Float64 => fb::ValueType::Float64,
+        ValueType::Timestamp => fb::ValueType::Timestamp,
+        ValueType::Bool => fb::ValueType::Bool,
+        ValueType::String => fb::ValueType::String,
+    }
+}
+
+fn value_type_from_fb(v: fb::ValueType) -> V3Result<ValueType> {
+    match v {
+        fb::ValueType::Int64 => Ok(ValueType::Int64),
+        fb::ValueType::Float64 => Ok(ValueType::Float64),
+        fb::ValueType::Timestamp => Ok(ValueType::Timestamp),
+        fb::ValueType::Bool => Ok(ValueType::Bool),
+        fb::ValueType::String => Ok(ValueType::String),
+        // FIXME(ic3): spatial (Cell) indexes are not implemented.
+        v => Err(malformed(format!("index value type {}", v.0))),
+    }
+}
+
+fn check_ascending<'a>(
+    ids: impl Iterator<Item = &'a IndexId>,
+    what: &str,
+    err: fn(String) -> V3Error,
+) -> V3Result<()> {
+    let ids: Vec<_> = ids.collect();
+    if let Some(w) = ids.windows(2).find(|w| w[0] >= w[1]) {
+        return Err(err(format!("{what}: index id {:?} after {:?}", w[1], w[0])));
+    }
+    Ok(())
+}
+
+fn write_tree_root<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    t: &TreeRootData,
+    leaf_kind: ObjectKind,
+) -> V3Result<WIPOffset<fb::TreeRoot<'a>>> {
+    let (root_type, root) = match &t.root {
+        LeafOrInternal::Leaf(entries) if t.height == 0 && entries.kind() == leaf_kind => {
+            write_leaf(fbb, entries)?
+        }
+        LeafOrInternal::Internal { level, children } if *level == t.height => (
+            fb::Page::InternalPage,
+            write_internal(fbb, *level, children)?.as_union_value(),
+        ),
+        _ => {
+            return Err(V3Error::Invalid(format!(
+                "tree root of height {} is not a {leaf_kind:?} tree root",
+                t.height
+            )));
+        }
+    };
+    Ok(fb::TreeRoot::create(
+        fbb,
+        &fb::TreeRootArgs {
+            height: t.height,
+            root_type,
+            root: Some(root),
+            entry_count: t.entry_count,
+            object_count: t.object_count,
+            stored_bytes: t.stored_bytes,
+        },
+    ))
+}
+
+fn read_tree_root(
+    base: &[u8],
+    t: fb::TreeRoot<'_>,
+    leaf_kind: ObjectKind,
+) -> V3Result<TreeRootData> {
+    let missing = || malformed("tree root without its page");
+    let cols = match t.root_type() {
+        fb::Page::NodeLeaf => {
+            parse_node_leaf(base, t.root_as_node_leaf().ok_or_else(missing)?)?
+        }
+        fb::Page::ChunkRefsLeaf => {
+            parse_chunk_refs_leaf(base, t.root_as_chunk_refs_leaf().ok_or_else(missing)?)?
+        }
+        fb::Page::IndexLeaf => {
+            parse_index_leaf(base, t.root_as_index_leaf().ok_or_else(missing)?)?
+        }
+        fb::Page::DeltaLeaf => {
+            parse_delta_leaf(base, t.root_as_delta_leaf().ok_or_else(missing)?)?
+        }
+        fb::Page::InternalPage => {
+            parse_internal(base, t.root_as_internal_page().ok_or_else(missing)?)?
+        }
+        p => return Err(malformed(format!("tree root page type {}", p.0))),
+    };
+    let page = PageRef { buf: base, cols: &cols };
+    let root = match cols.kind {
+        ObjectKind::Internal if page.level() == t.height() => {
+            LeafOrInternal::Internal { level: page.level(), children: page.children()? }
+        }
+        k if k == leaf_kind && t.height() == 0 => LeafOrInternal::Leaf(page.entries()?),
+        k => {
+            return Err(malformed(format!(
+                "{leaf_kind:?} tree root of height {} holds a {k:?} page",
+                t.height()
+            )));
+        }
+    };
+    Ok(TreeRootData {
+        height: t.height(),
+        root,
+        entry_count: t.entry_count(),
+        object_count: t.object_count(),
+        stored_bytes: t.stored_bytes(),
+    })
+}
+
+/// `FlatBuffers` payload of a snapshot.
+pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
+    check_ascending(s.indexes.iter().map(|(d, _)| &d.id), "indexes", V3Error::Invalid)?;
+    for d in &s.deltas {
+        check_ascending(
+            d.parts.iter().map(|p| &p.index),
+            "delta parts",
+            V3Error::Invalid,
+        )?;
+    }
+    let flushed_at = u64::try_from(s.flushed_at.timestamp_micros()).map_err(|_| {
+        V3Error::Invalid(format!("flushed_at {} before the epoch", s.flushed_at))
+    })?;
+
+    let mut fbb = FlatBufferBuilder::new();
+    let message = fbb.create_string(&s.message);
+    let metadata: Vec<_> = s
+        .metadata
+        .iter()
+        .map(|(name, value)| {
+            let args = fb::MetadataItemArgs {
+                name: Some(fbb.create_string(name)),
+                value: Some(fbb.create_vector(value)),
+            };
+            fb::MetadataItem::create(&mut fbb, &args)
+        })
+        .collect();
+    let metadata = fbb.create_vector(&metadata);
+    let nodes = write_tree_root(&mut fbb, &s.nodes, ObjectKind::NodeLeaf)?;
+    let chunk_refs = write_tree_root(&mut fbb, &s.chunk_refs, ObjectKind::ChunkRefsLeaf)?;
+
+    let indexes = s
+        .indexes
+        .iter()
+        .map(|(def, tree)| {
+            let args = fb::IndexDefArgs {
+                id: Some(&fb::IndexId16(def.id.0)),
+                name: Some(fbb.create_string(&def.name)),
+                value_type: value_type_to_fb(def.value_type),
+                where_: Some(fbb.create_vector(&def.where_json)),
+                pipeline: Some(fbb.create_vector(&def.pipeline_json)),
+                strict: def.strict,
+            };
+            let def = fb::IndexDef::create(&mut fbb, &args);
+            let tree = write_tree_root(&mut fbb, tree, ObjectKind::IndexLeaf)?;
+            Ok(fb::Index::create(
+                &mut fbb,
+                &fb::IndexArgs { def: Some(def), tree: Some(tree) },
+            ))
+        })
+        .collect::<V3Result<Vec<_>>>()?;
+    let indexes = fbb.create_vector(&indexes);
+
+    let deltas = s
+        .deltas
+        .iter()
+        .map(|d| {
+            let parts = d
+                .parts
+                .iter()
+                .map(|p| {
+                    let tree = write_tree_root(&mut fbb, &p.tree, ObjectKind::DeltaLeaf)?;
+                    let args = fb::DeltaPartArgs {
+                        index: Some(&fb::IndexId16(p.index.0)),
+                        tree: Some(tree),
+                        min_key: Some(fbb.create_vector(&p.min_key)),
+                        max_key: Some(fbb.create_vector(&p.max_key)),
+                        puts: p.puts,
+                        tombstones: p.tombstones,
+                    };
+                    Ok(fb::DeltaPart::create(&mut fbb, &args))
+                })
+                .collect::<V3Result<Vec<_>>>()?;
+            let parts = fbb.create_vector(&parts);
+            Ok(fb::Delta::create(
+                &mut fbb,
+                &fb::DeltaArgs {
+                    id: Some(&fb::ObjectId12(d.id.0)),
+                    tier: d.tier,
+                    parts: Some(parts),
+                },
+            ))
+        })
+        .collect::<V3Result<Vec<_>>>()?;
+    let deltas = fbb.create_vector(&deltas);
+
+    let snapshot = fb::Snapshot::create(
+        &mut fbb,
+        &fb::SnapshotArgs {
+            id: Some(&fb::ObjectId12(s.id.0)),
+            flushed_at,
+            message: Some(message),
+            metadata: Some(metadata),
+            kind: match s.kind {
+                SnapshotKind::Commit => fb::SnapshotKind::Commit,
+                SnapshotKind::Maintenance => fb::SnapshotKind::Maintenance,
+            },
+            generation: s.generation,
+            nodes: Some(nodes),
+            chunk_refs: Some(chunk_refs),
+            indexes: Some(indexes),
+            deltas: Some(deltas),
+        },
+    );
+    fbb.finish(snapshot, None);
+    Ok(finished(&fbb))
+}
+
+pub fn decode_snapshot(payload: &[u8]) -> V3Result<SnapshotData> {
+    let s = root::<fb::Snapshot<'_>>(payload)?;
+    let flushed_at = i64::try_from(s.flushed_at())
+        .ok()
+        .and_then(DateTime::from_timestamp_micros)
+        .ok_or_else(|| malformed(format!("flushed_at {}", s.flushed_at())))?;
+    let metadata = s
+        .metadata()
+        .map(|m| {
+            m.iter().map(|i| (i.name().to_string(), i.value().bytes().to_vec())).collect()
+        })
+        .unwrap_or_default();
+    let kind = match s.kind() {
+        fb::SnapshotKind::Commit => SnapshotKind::Commit,
+        fb::SnapshotKind::Maintenance => SnapshotKind::Maintenance,
+        k => return Err(malformed(format!("snapshot kind {}", k.0))),
+    };
+    let indexes = s
+        .indexes()
+        .map(|v| {
+            v.iter()
+                .map(|i| {
+                    let d = i.def();
+                    let def = IndexDefData {
+                        id: IndexId(d.id().0),
+                        name: d.name().to_string(),
+                        value_type: value_type_from_fb(d.value_type())?,
+                        where_json: bytes_of(d.where_()).to_vec(),
+                        pipeline_json: bytes_of(d.pipeline()).to_vec(),
+                        strict: d.strict(),
+                    };
+                    Ok((def, read_tree_root(payload, i.tree(), ObjectKind::IndexLeaf)?))
+                })
+                .collect::<V3Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    check_ascending(indexes.iter().map(|(d, _)| &d.id), "indexes", V3Error::Malformed)?;
+    let deltas = s
+        .deltas()
+        .map(|v| {
+            v.iter()
+                .map(|d| {
+                    let parts = d
+                        .parts()
+                        .map(|p| {
+                            p.iter()
+                                .map(|p| {
+                                    Ok(DeltaPartData {
+                                        index: IndexId(p.index().0),
+                                        tree: read_tree_root(
+                                            payload,
+                                            p.tree(),
+                                            ObjectKind::DeltaLeaf,
+                                        )?,
+                                        min_key: bytes_of(p.min_key()).to_vec(),
+                                        max_key: bytes_of(p.max_key()).to_vec(),
+                                        puts: p.puts(),
+                                        tombstones: p.tombstones(),
+                                    })
+                                })
+                                .collect::<V3Result<Vec<_>>>()
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    check_ascending(
+                        parts.iter().map(|p| &p.index),
+                        "delta parts",
+                        V3Error::Malformed,
+                    )?;
+                    Ok(DeltaData { id: PageId::new(d.id().0), tier: d.tier(), parts })
+                })
+                .collect::<V3Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(SnapshotData {
+        id: SnapshotId::new(s.id().0),
+        flushed_at,
+        message: s.message().to_string(),
+        metadata,
+        kind,
+        generation: s.generation(),
+        nodes: read_tree_root(payload, s.nodes(), ObjectKind::NodeLeaf)?,
+        chunk_refs: read_tree_root(payload, s.chunk_refs(), ObjectKind::ChunkRefsLeaf)?,
+        indexes,
+        deltas,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use icechunk_types::ETag;
+
+    use super::*;
+    use crate::{
+        Path,
+        manifest::{
+            NativeChunkRef, SecondsSinceEpoch, VirtualChunkLocation, VirtualChunkRef,
+        },
+        snapshot::{ArrayShape, DimensionName},
+        v3::{
+            fields::split_doc,
+            ids::CommitStamp,
+            keys::{chunk_refs_key, node_key},
+            record::ArrayMeta,
+        },
+    };
+
+    const CAP: usize = 1 << 30;
+
+    fn native(seq: u64) -> ChunkPayload {
+        ChunkPayload::Native(NativeChunkRef {
+            writer: WriterId([seq as u8 % 3; 16]),
+            seq,
+            offset: seq * 100,
+            length: 100,
+        })
+    }
+
+    fn virt(offset: u64, checksum: Option<Checksum>) -> ChunkPayload {
+        ChunkPayload::Virtual(VirtualChunkRef {
+            location: VirtualChunkLocation::from_url("s3://bucket/granule.nc").unwrap(),
+            offset,
+            length: 50,
+            checksum,
+        })
+    }
+
+    fn inline(b: &'static [u8]) -> ChunkPayload {
+        ChunkPayload::Inline(Bytes::from_static(b))
+    }
+
+    fn record(path: &str, id: u8, json: &str, body: RecordBody) -> NodeRecord {
+        NodeRecord {
+            key: node_key(&Path::new(path).unwrap()),
+            id: NodeId::new([id; 16]),
+            doc: split_doc(json.as_bytes()).unwrap(),
+            body,
+        }
+    }
+
+    fn array(shape: &[(u64, u32)], refs: RecordRefs) -> RecordBody {
+        RecordBody::Array(ArrayMeta {
+            shape: ArrayShape::new(shape.iter().copied()).unwrap(),
+            dimension_names: None,
+            key_order: None,
+            refs_stamp: Some(CommitStamp::new(3, 42).unwrap()),
+            refs,
+        })
+    }
+
+    const ARRAY_JSON: &str = r#"{"zarr_format":3,"node_type":"array","shape":[4],"attributes":{"band":"B01"}}"#;
+
+    /// A group, a dense 2-d array of inline, native and virtual refs, a sparse 3-d
+    /// array and an in-tree array with dimension names, sorted by key.
+    fn node_records() -> Vec<NodeRecord> {
+        let etag = Some(Checksum::ETag(ETag("abc".into())));
+        let modified = Some(Checksum::LastModified(SecondsSinceEpoch(1_700_000_000)));
+        let dense = RecordRefs::Dense(vec![
+            inline(b"x"),
+            native(1),
+            virt(0, etag),
+            virt(50, modified),
+            native(2),
+            virt(1000, None),
+        ]);
+        let sparse = RecordRefs::Sparse(vec![
+            (vec![0, 0, 1], native(5)),
+            (vec![0, 2, 0], inline(b"yz")),
+            (vec![3, 1, 1], native(6)),
+        ]);
+        let mut in_tree = array(&[(100, 10), (7, 1)], RecordRefs::InTree);
+        if let RecordBody::Array(m) = &mut in_tree {
+            m.dimension_names = Some(vec![
+                DimensionName::Name("time".into()),
+                DimensionName::NotSpecified,
+            ]);
+            m.refs_stamp = None;
+        }
+        let mut records = vec![
+            record("/", 1, r#"{"zarr_format":3,"node_type":"group"}"#, RecordBody::Group),
+            record("/dense", 2, ARRAY_JSON, array(&[(6, 2), (9, 3)], dense)),
+            record("/g/sparse", 3, ARRAY_JSON, array(&[(8, 4), (6, 3), (4, 2)], sparse)),
+            record("/in_tree", 4, ARRAY_JSON, in_tree),
+            record(
+                "/g",
+                5,
+                r#"{"zarr_format":3,"node_type":"group"}"#,
+                RecordBody::Group,
+            ),
+        ];
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        records
+    }
+
+    fn round_trip(entries: &LeafEntries) -> Page {
+        let payload = build_leaf(entries).unwrap();
+        let object = encode_object(entries.kind(), &payload, 3).unwrap();
+        let decoded = decode_object(entries.kind(), &object, CAP).unwrap();
+        assert_eq!(decoded, payload);
+        let page = Page::decode(entries.kind(), decoded).unwrap();
+        assert_eq!(page.kind(), entries.kind());
+        assert_eq!(page.len(), entries.len());
+        assert_eq!(page.decoded_len(), payload.len());
+        assert_eq!(page.level(), 0);
+        assert_eq!(&page.entries().unwrap(), entries);
+        page
+    }
+
+    #[test]
+    fn node_leaf_round_trip() {
+        let records = node_records();
+        let page = round_trip(&LeafEntries::Node(records.clone()));
+        let keys = page.keys().unwrap();
+        for (i, r) in records.iter().enumerate() {
+            assert_eq!(&page.node_record(i).unwrap(), r);
+            assert_eq!(keys.get(i).unwrap(), r.key);
+        }
+        assert!(page.node_record(records.len()).is_err());
+        assert!(page.chunk_ref(0).is_err());
+        assert!(page.child(0).is_err());
+
+        let at =
+            records.iter().position(|r| r.path().unwrap().to_string() == "/g/sparse");
+        let sparse = page.node_record(at.unwrap()).unwrap();
+        assert_eq!(sparse.path().unwrap(), Path::new("/g/sparse").unwrap());
+        assert_eq!(sparse.node_type(), crate::NodeType::Array);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&sparse.zarr_json()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(ARRAY_JSON).unwrap()
+        );
+    }
+
+    #[test]
+    fn node_leaf_rejects_bad_records() {
+        let mut records = node_records();
+        records.swap(0, 1);
+        assert!(build_leaf(&LeafEntries::Node(records)).is_err());
+        let wrong_grid = RecordRefs::Dense(vec![native(1)]);
+        let records = vec![record("/a", 1, ARRAY_JSON, array(&[(6, 2)], wrong_grid))];
+        assert!(build_leaf(&LeafEntries::Node(records)).is_err());
+    }
+
+    #[test]
+    fn empty_leaves_round_trip() {
+        round_trip(&LeafEntries::Node(vec![]));
+        round_trip(&LeafEntries::ChunkRefs(vec![]));
+        round_trip(&LeafEntries::Index(vec![]));
+        round_trip(&LeafEntries::Delta(vec![]));
+    }
+
+    fn chunk_refs(n: u32) -> Vec<(Vec<u8>, ChunkPayload)> {
+        let id = NodeId::new([7; 16]);
+        (0..n)
+            .map(|i| {
+                let payload = match i % 3 {
+                    0 => native(i.into()),
+                    1 => virt(u64::from(i) * 50, None),
+                    _ => inline(b"inline"),
+                };
+                (chunk_refs_key(&id, &[i / 8, i % 8], None).unwrap(), payload)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chunk_refs_leaf_round_trip() {
+        let entries = chunk_refs(40);
+        let page = round_trip(&LeafEntries::ChunkRefs(entries.clone()));
+        for (i, (k, p)) in entries.iter().enumerate() {
+            assert_eq!(&page.chunk_ref(i).unwrap(), p);
+            assert_eq!(&page.keys().unwrap().get(i).unwrap(), k);
+        }
+        assert!(page.chunk_ref(40).is_err());
+        assert!(page.node_record(0).is_err());
+    }
+
+    #[test]
+    fn index_and_delta_leaves_round_trip() {
+        let keys: Vec<Vec<u8>> = (0..37u32).map(|i| i.to_be_bytes().to_vec()).collect();
+        let page = round_trip(&LeafEntries::Index(keys.clone()));
+        assert_eq!(page.keys().unwrap().get(20).unwrap(), keys[20]);
+        assert!(page.delta_put(0).is_err());
+
+        let delta: Vec<(Vec<u8>, bool)> =
+            keys.into_iter().enumerate().map(|(i, k)| (k, i % 3 != 1)).collect();
+        let page = round_trip(&LeafEntries::Delta(delta.clone()));
+        for (i, (_, put)) in delta.iter().enumerate() {
+            assert_eq!(page.delta_put(i).unwrap(), *put);
+        }
+        assert!(page.delta_put(delta.len()).is_err());
+    }
+
+    fn children(n: u8) -> Vec<ChildRef> {
+        (0..n)
+            .map(|i| ChildRef {
+                first_key: vec![i, 0, i],
+                id: PageId::new([i; 12]),
+                entries: 1000 + u64::from(i),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn internal_page_round_trip() {
+        let children = children(20);
+        let payload = build_internal(2, &children).unwrap();
+        let object = encode_object(ObjectKind::Internal, &payload, 3).unwrap();
+        let page = Page::decode(
+            ObjectKind::Internal,
+            decode_object(ObjectKind::Internal, &object, CAP).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page.level(), 2);
+        assert_eq!(page.len(), 20);
+        for (i, c) in children.iter().enumerate() {
+            assert_eq!(&page.child(i).unwrap(), c);
+        }
+        assert!(page.child(20).is_err());
+        assert!(page.entries().is_err());
+        assert!(build_internal(0, &children).is_err());
+        assert!(build_internal(1, &[]).is_err());
+    }
+
+    #[test]
+    fn decode_object_rejects_bad_objects() {
+        let payload = build_leaf(&LeafEntries::ChunkRefs(chunk_refs(40))).unwrap();
+        let object = encode_object(ObjectKind::ChunkRefsLeaf, &payload, 3).unwrap();
+        decode_object(ObjectKind::ChunkRefsLeaf, &object, CAP).unwrap();
+
+        assert!(decode_object(ObjectKind::NodeLeaf, &object, CAP).is_err());
+        assert!(
+            decode_object(ObjectKind::ChunkRefsLeaf, &object, payload.len() - 1).is_err()
+        );
+        decode_object(ObjectKind::ChunkRefsLeaf, &object, payload.len()).unwrap();
+
+        // Inside the compressed blocks, and in the trailing content checksum.
+        for at in [
+            ICECHUNK_FILE_HEADER_LEN + (object.len() - ICECHUNK_FILE_HEADER_LEN) / 2,
+            object.len() - 1,
+        ] {
+            let mut flipped = object.clone();
+            flipped[at] ^= 0x10;
+            assert!(decode_object(ObjectKind::ChunkRefsLeaf, &flipped, CAP).is_err());
+        }
+
+        let mut trailing = object.clone();
+        trailing.push(0);
+        assert!(decode_object(ObjectKind::ChunkRefsLeaf, &trailing, CAP).is_err());
+        assert!(
+            decode_object(ObjectKind::ChunkRefsLeaf, &object[..object.len() - 1], CAP)
+                .is_err()
+        );
+
+        // An Icechunk 2 frame records no checksum.
+        let ic2 = crate::envelope::compress_with_header(
+            &payload,
+            SpecVersionBin::V3,
+            FileTypeBin::V3ChunkRefsLeaf,
+            3,
+        )
+        .unwrap();
+        assert!(decode_object(ObjectKind::ChunkRefsLeaf, &ic2, CAP).is_err());
+
+        let mut v2 = object.clone();
+        v2[crate::format_constants::ICECHUNK_SPEC_VERSION_OFFSET] =
+            SpecVersionBin::V2 as u8;
+        assert!(decode_object(ObjectKind::ChunkRefsLeaf, &v2, CAP).is_err());
+    }
+
+    #[test]
+    fn page_decode_rejects_another_kind() {
+        let payload = build_leaf(&LeafEntries::Index(vec![b"a".to_vec()])).unwrap();
+        assert!(Page::decode(ObjectKind::Snapshot, payload.clone()).is_err());
+        assert!(Page::decode(ObjectKind::Internal, payload).is_err());
+    }
+
+    fn tree(height: u8, root: LeafOrInternal) -> TreeRootData {
+        TreeRootData {
+            height,
+            root,
+            entry_count: 77,
+            object_count: 5,
+            stored_bytes: 9000,
+        }
+    }
+
+    fn snapshot() -> SnapshotData {
+        let stamp = CommitStamp::new(9, 1).unwrap();
+        let index_def = |counter: u32, name: &str, value_type| IndexDefData {
+            id: IndexId::new(&stamp, counter),
+            name: name.into(),
+            value_type,
+            where_json: br#"{"path_glob":"/**"}"#.to_vec(),
+            pipeline_json: br#"{"attribute":"datetime"}"#.to_vec(),
+            strict: counter == 0,
+        };
+        let delta_part = |counter: u32, root| DeltaPartData {
+            index: IndexId::new(&stamp, counter),
+            tree: tree(0, root),
+            min_key: b"a".to_vec(),
+            max_key: b"z".to_vec(),
+            puts: 3,
+            tombstones: 1,
+        };
+        SnapshotData {
+            id: SnapshotId::new([4; 12]),
+            flushed_at: DateTime::from_timestamp_micros(1_762_600_000_123_456).unwrap(),
+            message: "a commit".into(),
+            metadata: vec![
+                ("author".into(), br#""seba""#.to_vec()),
+                ("n".into(), b"42".to_vec()),
+            ],
+            kind: SnapshotKind::Maintenance,
+            generation: 9,
+            nodes: tree(0, LeafOrInternal::Leaf(LeafEntries::Node(node_records()))),
+            chunk_refs: tree(
+                1,
+                LeafOrInternal::Internal { level: 1, children: children(3) },
+            ),
+            indexes: vec![
+                (
+                    index_def(0, "datetime", ValueType::Timestamp),
+                    tree(
+                        0,
+                        LeafOrInternal::Leaf(LeafEntries::Index(vec![b"k".to_vec()])),
+                    ),
+                ),
+                (
+                    index_def(1, "cloud", ValueType::Float64),
+                    tree(2, LeafOrInternal::Internal { level: 2, children: children(2) }),
+                ),
+            ],
+            deltas: vec![DeltaData {
+                id: PageId::new([8; 12]),
+                tier: 1,
+                parts: vec![
+                    delta_part(
+                        0,
+                        LeafOrInternal::Leaf(LeafEntries::Delta(vec![
+                            (b"a".to_vec(), true),
+                            (b"z".to_vec(), false),
+                        ])),
+                    ),
+                    delta_part(1, LeafOrInternal::Leaf(LeafEntries::Delta(vec![]))),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn snapshot_round_trip() {
+        let s = snapshot();
+        let payload = encode_snapshot(&s).unwrap();
+        let object = encode_object(ObjectKind::Snapshot, &payload, 3).unwrap();
+        let decoded = decode_object(ObjectKind::Snapshot, &object, CAP).unwrap();
+        assert_eq!(decode_snapshot(&decoded).unwrap(), s);
+    }
+
+    #[test]
+    fn snapshot_rejects_inconsistent_roots() {
+        let mut s = snapshot();
+        s.nodes.height = 1;
+        assert!(encode_snapshot(&s).is_err());
+        let mut s = snapshot();
+        s.chunk_refs.root = LeafOrInternal::Leaf(LeafEntries::Index(vec![]));
+        s.chunk_refs.height = 0;
+        assert!(encode_snapshot(&s).is_err());
+        let mut s = snapshot();
+        s.indexes.swap(0, 1);
+        assert!(encode_snapshot(&s).is_err());
+        let mut s = snapshot();
+        s.deltas[0].parts.swap(0, 1);
+        assert!(encode_snapshot(&s).is_err());
+    }
+}
