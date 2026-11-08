@@ -1026,11 +1026,9 @@ mod tests {
 
     #[tokio::test]
     async fn try_create_sessions_without_commit_flag() {
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-        let repo = new_repo_v2().await;
+        let repo = new_repo().await;
 
         let _ = repo.writable_session("main").await.unwrap();
-        let _ = repo.rearrange_session("main").await.unwrap();
 
         repo.set_feature_flag("commit", Some(false)).await.unwrap();
         assert_flag_disabled_repo(
@@ -1038,6 +1036,19 @@ mod tests {
             "commit",
             "create writable session",
         );
+
+        repo.set_feature_flag("commit", None).await.unwrap();
+        let _ = repo.writable_session("main").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_create_rearrange_sessions_without_commit_flag() {
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        let repo = new_repo_v2().await;
+
+        let _ = repo.rearrange_session("main").await.unwrap();
+
+        repo.set_feature_flag("commit", Some(false)).await.unwrap();
         assert_flag_disabled_repo(
             repo.rearrange_session("main").await,
             "commit",
@@ -1045,7 +1056,6 @@ mod tests {
         );
 
         repo.set_feature_flag("commit", None).await.unwrap();
-        let _ = repo.writable_session("main").await.unwrap();
         let _ = repo.rearrange_session("main").await.unwrap();
     }
 

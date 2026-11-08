@@ -44,7 +44,7 @@ fn make_snapshot(num_nodes: usize) -> Arc<Snapshot> {
         Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "bench snapshot",
             None,
             vec![],
@@ -67,7 +67,7 @@ fn benchmark_write_new_snapshot(c: &mut Criterion) {
     let asset_manager = AssetManager::new_no_cache(
         storage,
         settings,
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         3, // compression level
         16,
     );
@@ -124,7 +124,7 @@ fn benchmark_write_new_manifest(c: &mut Criterion) {
     let settings =
         storage::Settings { unsafe_use_metadata: Some(false), ..Default::default() };
     let asset_manager =
-        AssetManager::new_no_cache(storage, settings, SpecVersionBin::current(), 3, 16);
+        AssetManager::new_no_cache(storage, settings, SpecVersionBin::V2, 3, 16);
 
     group.throughput(Throughput::Bytes(num_chunks as u64 * inline_size as u64));
     group.bench_function(BenchmarkId::new("inline", num_chunks), |b| {

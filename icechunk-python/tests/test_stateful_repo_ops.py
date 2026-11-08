@@ -1305,7 +1305,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         if ver == 1:
             return
         elif ver == 3:
-            # FIXME(ic3): inspect_repo_info is not supported in ic3
+            assert self.repo.get_metadata() == self.model.metadata
+            # FIXME(ic3): inspect_repo_info (deleted tags) is not supported in ic3
             return
         elif ver == 2:
             expected = "2.0"
@@ -1338,9 +1339,23 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         }
 
         if self.model.spec_version >= 3:
-            # FIXME(ic3): ic3 has no transaction logs, its snapshot keys fan out,
-            # and inspect is not supported
-            pass
+            # Spec version 3 snapshot keys fan out (`snapshots/xx/yy/<id>`) and
+            # there are no transaction logs.
+            snapshot_ids = {p.rsplit("/", 1)[-1] for p in snapshots}
+            refs = [("branch", b) for b in self.repo.list_branches()] + [
+                ("tag", t) for t in self.repo.list_tags()
+            ]
+            for kind, name in refs:
+                ancestry = (
+                    self.repo.ancestry(branch=name)
+                    if kind == "branch"
+                    else self.repo.ancestry(tag=name)
+                )
+                for snap in ancestry:
+                    assert snap.id in snapshot_ids, (
+                        f"ancestry snapshot {snap.id} ({kind} {name!r}) has no "
+                        f"snapshot file"
+                    )
         elif self.model.spec_version >= 2:
             # Reads depend on this invariant. Every snapshot in every
             # ref's ancestry must have its snapshot file and its own tx

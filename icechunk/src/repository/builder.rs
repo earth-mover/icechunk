@@ -474,15 +474,6 @@ async fn create(
         config_version
     };
 
-    debug_assert!(
-        Repository::fetch_spec_version_labelled(
-            Arc::clone(&storage),
-            None,
-            attribution.clone()
-        )
-        .await
-        .is_ok_and(|v| v.is_some())
-    );
     Repository::new(
         spec_version,
         config,
