@@ -234,8 +234,8 @@ pub async fn write_version(
         VersionedUpdateResult::NotOnLatestVersion => {
             match read_version_bytes(storage, ctx, n).await? {
                 Some(stored) if stored == bytes => None,
-                Some(_) => return Err(conflict()),
-                None => match backup_path {
+                // gone, or a slow writer created the tidied name again
+                _ => match backup_path {
                     Some(backup_path) => Some(
                         in_current_history(storage, ctx, decode, n, backup_path).await?
                             == Some(true),
@@ -302,7 +302,9 @@ async fn ops_log_contains(
     // the newest entry of an older file has no path: it is the file's own
     let mut file_path: Option<String> = None;
     loop {
+        let mut entries = 0;
         for entry in file.latest_updates().inject()? {
+            entries += 1;
             let (_, _, path) = entry.inject()?;
             if path.or(file_path.as_deref()) == Some(backup_path) {
                 return Ok(true);
@@ -311,6 +313,9 @@ async fn ops_log_contains(
             if depth == 0 {
                 return Ok(false);
             }
+        }
+        if entries == 0 {
+            return Err(malformed("a repo info file with an empty ops log"));
         }
         let Some(previous) = file.repo_before_updates().inject()?.map(String::from)
         else {
@@ -765,6 +770,8 @@ mod tests {
         base: Bytes,
         /// whether the intercepted create lands before the rival's changes
         lands: bool,
+        /// whether a slow writer creates 8 again after the rival tidied it
+        recreated: bool,
         fired: AtomicBool,
     }
 
@@ -823,6 +830,12 @@ mod tests {
                 )
                 .await?;
             backend.delete_batch(ctx, REPO_D_DIR, vec![("8".to_string(), 0)]).await?;
+            if self.recreated {
+                let slow = tagged(&self.base, &self.snap, "s", "s-backup");
+                backend
+                    .put_object_conditional(ctx, path, slow, None, vec![], condition)
+                    .await?;
+            }
             Ok(VersionedUpdateResult::NotOnLatestVersion)
         }
     }
@@ -830,7 +843,9 @@ mod tests {
     #[tokio_test]
     async fn a_lost_reply_after_tidy_checks_the_ops_log()
     -> Result<(), Box<dyn std::error::Error>> {
-        for lands in [true, false] {
+        for (lands, recreated) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
             let backend = new_in_memory_storage().await?;
             let snap = SnapshotId::random();
             let v7 = enc(&base_info(&snap));
@@ -840,6 +855,7 @@ mod tests {
                     snap: snap.clone(),
                     base: v7.clone(),
                     lands,
+                    recreated,
                     fired: AtomicBool::new(false),
                 }),
             );
@@ -858,6 +874,9 @@ mod tests {
             .await;
             let latest = fetch_latest(storage.as_ref(), &ctx, sem()).await?;
             assert_eq!(latest.n, 9);
+            let mut listed = list_versions(storage.as_ref(), &ctx).await?;
+            listed.sort();
+            assert_eq!(listed, if recreated { vec![7, 8, 9] } else { vec![7, 9] });
             if lands {
                 res?;
                 assert_eq!(tags(&latest), ["rival", "w"].map(String::from).into());
