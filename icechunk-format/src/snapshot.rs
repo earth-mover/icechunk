@@ -1202,7 +1202,7 @@ mod tests {
         let st = Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "",
             Default::default(),
             manifests,

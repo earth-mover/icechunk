@@ -789,6 +789,7 @@ mod tests {
     #[icechunk_macros::tokio_test]
     async fn test_inspect_repo_info_shows_writer_features_and_both_statuses()
     -> Result<(), Box<dyn std::error::Error>> {
+        // FIXME(ic3): pinned to spec version 2: inspect is not supported in ic3
         use crate::format::{
             repo_info::{RepoAvailability, RepoInfo, RepoStatus},
             snapshot::{Snapshot, SnapshotInfo},
@@ -799,13 +800,13 @@ mod tests {
         let manager = AssetManager::new_no_cache(
             storage,
             Default::default(),
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             1,
             100,
         );
-        let initial = Snapshot::initial(SpecVersionBin::current())?;
+        let initial = Snapshot::initial(SpecVersionBin::V2)?;
         let repo_info = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo::from_snapshot_file(&initial)?,
             100,
             None::<&()>,
@@ -813,7 +814,7 @@ mod tests {
             &[WriterFeature::FilesystemLayoutV1],
         )
         .set_status(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             &RepoStatus {
                 availability: RepoAvailability::ReadOnly,
                 set_at: Utc::now(),
@@ -845,6 +846,7 @@ mod tests {
     #[icechunk_macros::tokio_test]
     async fn test_inspect_repo_info_shows_the_raw_availability()
     -> Result<(), Box<dyn std::error::Error>> {
+        // FIXME(ic3): pinned to spec version 2: inspect is not supported in ic3
         use crate::format::{
             flatbuffers::generated,
             repo_info::{RepoAvailability, RepoInfo, StoredRepoStatus},
@@ -857,13 +859,13 @@ mod tests {
             let manager = AssetManager::new_no_cache(
                 storage,
                 Default::default(),
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 1,
                 100,
             );
-            let initial = Snapshot::initial(SpecVersionBin::current())?;
+            let initial = Snapshot::initial(SpecVersionBin::V2)?;
             let repo_info = RepoInfo::initial(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 SnapshotInfo::from_snapshot_file(&initial)?,
                 100,
                 None::<&()>,

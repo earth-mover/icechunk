@@ -312,7 +312,7 @@ mod tests {
         Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "a message",
             None,
             vec![],
@@ -363,7 +363,7 @@ mod tests {
         let branch_target = snapshots[0].id.clone();
         let updates: Vec<crate::repo_info::UpdateTuple<'_>> = vec![];
         RepoInfo::new(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             [],
             [("main", branch_target)],
             [],
@@ -431,7 +431,7 @@ mod tests {
 
     fn a_repo_info() -> RepoInfo {
         RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             crate::snapshot::SnapshotInfo {
                 id: SnapshotId::random(),
                 parent_id: None,
@@ -450,7 +450,7 @@ mod tests {
     #[icechunk_macros::test]
     fn verify_buffer_accepts_buffers_we_serialize()
     -> Result<(), Box<dyn std::error::Error>> {
-        let snapshot = Snapshot::initial(SpecVersionBin::current())?;
+        let snapshot = Snapshot::initial(SpecVersionBin::V2)?;
         verify_buffer(FileTypeBin::Snapshot, snapshot.bytes())?;
         verify_buffer(FileTypeBin::Manifest, a_manifest().bytes())?;
         verify_buffer(FileTypeBin::TransactionLog, a_transaction_log().bytes())?;

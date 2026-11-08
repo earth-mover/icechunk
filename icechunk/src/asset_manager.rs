@@ -2737,6 +2737,8 @@ pub async fn async_reader_to_bytes(
 }
 
 #[cfg(test)]
+// FIXME(ic3): pinned to spec version 2: these tests exercise spec 2 snapshots,
+// manifests and the `repo` object.
 mod test {
 
     use icechunk_macros::tokio_test;
@@ -2764,7 +2766,7 @@ mod test {
     /// A repo info file header with its file type and compression bytes replaced.
     fn repo_info_header_with(file_type: u8, compression: u8) -> Vec<u8> {
         let mut bytes = binary_file_header(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             FileTypeBin::RepoInfo,
             CompressionAlgorithmBin::Zstd,
         );
@@ -2822,7 +2824,7 @@ mod test {
     async fn compressed_objects_declare_their_decoded_size_and_still_stream()
     -> Result<(), Box<dyn std::error::Error>> {
         let manifest = one_chunk_manifest().await?;
-        let spec_version = SpecVersionBin::current();
+        let spec_version = SpecVersionBin::V2;
         let bytes = compress_with_header(
             manifest.bytes(),
             spec_version,
@@ -2860,7 +2862,7 @@ mod test {
     #[test]
     fn an_empty_frame_is_not_a_manifest() -> Result<(), Box<dyn std::error::Error>> {
         let mut bytes = binary_file_header(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             FileTypeBin::Manifest,
             CompressionAlgorithmBin::Zstd,
         );
@@ -2899,7 +2901,7 @@ mod test {
         let manager = AssetManager::new_no_cache(
             Arc::clone(&backend),
             settings.clone(),
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             1,
             100,
         );
@@ -2931,7 +2933,7 @@ mod test {
         let caching = AssetManager::new_with_config(
             Arc::clone(&logging_c),
             settings,
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             &CachingConfig::default(),
             1,
             100,
@@ -3015,7 +3017,7 @@ mod test {
         let manager = AssetManager::new_no_cache(
             Arc::clone(&backend),
             settings.clone(),
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             1,
             100,
         );
@@ -3068,7 +3070,7 @@ mod test {
         let caching = AssetManager::new_with_config(
             logging_c,
             settings,
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             // the cache can only fit 6 refs.
             &CachingConfig {
                 num_snapshot_nodes: Some(0),
@@ -3103,7 +3105,7 @@ mod test {
         let manager = Arc::new(AssetManager::new_no_cache(
             Arc::clone(&storage),
             settings.clone(),
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             1,
             100,
         ));
@@ -3130,7 +3132,7 @@ mod test {
         let manager = Arc::new(AssetManager::new_with_config(
             Arc::clone(&logging_c),
             settings,
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             &CachingConfig::default(),
             1,
             100,
@@ -3161,13 +3163,13 @@ mod test {
         let manager = AssetManager::new_no_cache(
             Arc::clone(&backend),
             settings.clone(),
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             1,
             100,
         );
-        let initial = Snapshot::initial(SpecVersionBin::current()).unwrap();
+        let initial = Snapshot::initial(SpecVersionBin::V2).unwrap();
         let repo_info = Arc::new(RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo::from_snapshot_file(&initial)?,
             100,
             None::<&()>,
@@ -3197,15 +3199,15 @@ mod test {
         let manager = AssetManager::new_with_config(
             Arc::clone(&backend),
             settings.clone(),
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             &CachingConfig::default(),
             1,
             100,
             8,
         );
-        let initial = Snapshot::initial(SpecVersionBin::current()).unwrap();
+        let initial = Snapshot::initial(SpecVersionBin::V2).unwrap();
         let repo_info = Arc::new(RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo::from_snapshot_file(&initial)?,
             100,
             None::<&()>,
@@ -3242,16 +3244,16 @@ mod test {
             AssetManager::new_no_cache(
                 Arc::clone(&backend),
                 storage::Settings::default(),
-                SpecVersionBin::default(),
+                SpecVersionBin::V2,
                 1,
                 100,
             )
         };
         let (manager, rival) = (new_manager(), new_manager());
-        let initial = Snapshot::initial(SpecVersionBin::current())?;
+        let initial = Snapshot::initial(SpecVersionBin::V2)?;
         manager
             .create_repo_info(Arc::new(RepoInfo::initial(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 SnapshotInfo::from_snapshot_file(&initial)?,
                 100,
                 None::<&()>,
@@ -3333,7 +3335,7 @@ mod test {
         assert_eq!(header.app_version.as_deref(), Some(ICECHUNK_LIB_VERSION));
         assert_eq!(header.impl_name, *ICECHUNK_CLIENT_NAME);
         assert_eq!(header.file_type, file_type);
-        assert_eq!(header.spec_version, SpecVersionBin::current());
+        assert_eq!(header.spec_version, SpecVersionBin::V2);
         assert_eq!(header.compression, CompressionAlgorithmBin::Zstd);
     }
 
@@ -3350,7 +3352,7 @@ mod test {
                 num_updates_per_repo_info_file: Some(1),
                 ..Default::default()
             })
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
@@ -3448,6 +3450,7 @@ mod test {
                 inline_chunk_threshold_bytes: Some(0),
                 ..Default::default()
             })
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
@@ -3574,24 +3577,19 @@ mod test {
         let cached = AssetManager::new_with_config(
             false_hits,
             settings.clone(),
-            SpecVersionBin::default(),
+            SpecVersionBin::V2,
             &CachingConfig::default(),
             1,
             100,
             8,
         );
-        let other = AssetManager::new_no_cache(
-            backend,
-            settings,
-            SpecVersionBin::default(),
-            1,
-            100,
-        );
-        let initial = Snapshot::initial(SpecVersionBin::current())?;
+        let other =
+            AssetManager::new_no_cache(backend, settings, SpecVersionBin::V2, 1, 100);
+        let initial = Snapshot::initial(SpecVersionBin::V2)?;
         let snap = initial.id().clone();
         cached
             .create_repo_info(Arc::new(RepoInfo::initial(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 SnapshotInfo::from_snapshot_file(&initial)?,
                 100,
                 None::<&()>,
@@ -3604,14 +3602,8 @@ mod test {
             let snap = snap.clone();
             move |info: Arc<RepoInfo>, backup_path: &str, _| {
                 Ok(Arc::new(
-                    info.add_tag(
-                        SpecVersionBin::current(),
-                        name,
-                        &snap,
-                        backup_path,
-                        100,
-                    )
-                    .inject()?,
+                    info.add_tag(SpecVersionBin::V2, name, &snap, backup_path, 100)
+                        .inject()?,
                 ))
             }
         };

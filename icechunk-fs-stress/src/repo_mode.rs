@@ -135,7 +135,9 @@ pub async fn open_repo(
 /// Creates the repository, with only `main` at the initial snapshot.
 pub async fn init(root: &RunRoot, config: &RunConfig) -> anyhow::Result<()> {
     let storage = storage_mode::storage(root, config, None).await?;
+    // FilesystemStorage holds spec version 2 repositories only
     Repository::create(storage)
+        .spec_version(icechunk::format::format_constants::SpecVersionBin::V2)
         .config(repository_config(config))
         .execute()
         .await

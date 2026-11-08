@@ -584,8 +584,8 @@ pub mod format_constants {
     )]
     pub enum SpecVersionBin {
         V1 = 1u8,
-        #[default]
         V2 = 2u8,
+        #[default]
         V3 = 3u8,
         // When adding new versions here, don't forget to update the
         // PySpecVersion enum in icechunk-python/src/repository.rs too!

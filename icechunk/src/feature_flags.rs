@@ -220,10 +220,20 @@ mod tests {
         Repository::create(storage).execute().await.unwrap()
     }
 
+    async fn new_repo_v2() -> Repository {
+        let storage: Arc<dyn Storage + Send + Sync> =
+            new_in_memory_storage().await.unwrap();
+        Repository::create(storage)
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await
+            .unwrap()
+    }
+
     /// Commits a root group and an array at `/array`. Returns the snapshot id.
     async fn commit_root_and_array(repo: &Repository) -> SnapshotId {
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
         session
             .add_array(
                 "/array".try_into().unwrap(),
@@ -369,7 +379,7 @@ mod tests {
 
     #[test]
     fn set_and_unset_flags_on_repo_info() {
-        let initial = Snapshot::initial(SpecVersionBin::current()).unwrap();
+        let initial = Snapshot::initial(SpecVersionBin::V2).unwrap();
         let ri = RepoInfo::initial(
             SpecVersionBin::current(),
             SnapshotInfo::from_snapshot_file(&initial).unwrap(),
@@ -552,7 +562,12 @@ mod tests {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
 
-        let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await
+            .unwrap();
 
         // rearrange session works by default
         let _session = repo.rearrange_session("main").await.unwrap();
@@ -583,13 +598,18 @@ mod tests {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
 
-        let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await
+            .unwrap();
 
         // create a group so we have something to move
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
         session
-            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await
             .unwrap();
         session.commit("add group").max_concurrent_nodes(8).execute().await.unwrap();
@@ -617,13 +637,18 @@ mod tests {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
 
-        let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await
+            .unwrap();
 
         // create a group so we have something to move
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
         session
-            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await
             .unwrap();
         session.commit("add group").max_concurrent_nodes(8).execute().await.unwrap();
@@ -656,7 +681,7 @@ mod tests {
         let repo = new_repo().await;
 
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
 
         // forking a session with changes flushes an unregistered snapshot
         repo.set_feature_flag("create_new_nodes", Some(false)).await.unwrap();
@@ -677,7 +702,7 @@ mod tests {
         let repo = new_repo().await;
 
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
 
         repo.set_feature_flag("commit", Some(false)).await.unwrap();
         let snapshots = count_snapshots(&repo).await;
@@ -697,7 +722,7 @@ mod tests {
         let repo = new_repo().await;
 
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
 
         repo.set_feature_flag("commit", Some(false)).await.unwrap();
         let snapshots = count_snapshots(&repo).await;
@@ -751,7 +776,7 @@ mod tests {
 
         let mut session = repo.writable_session("main").await.unwrap();
         session
-            .add_group("/g1".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/g1".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await
             .unwrap();
         session.commit("amend ok").amend().execute().await.unwrap();
@@ -759,7 +784,7 @@ mod tests {
         repo.set_feature_flag("amend", Some(false)).await.unwrap();
         let mut session = repo.writable_session("main").await.unwrap();
         session
-            .add_group("/g2".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/g2".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await
             .unwrap();
         assert_flag_disabled_session(
@@ -774,7 +799,8 @@ mod tests {
 
     #[tokio::test]
     async fn try_rewrite_manifests_without_feature_flag() {
-        let repo = new_repo().await;
+        // FIXME(ic3): pinned to spec version 2: rewrite_manifests is not supported in ic3
+        let repo = new_repo_v2().await;
         commit_root_and_array(&repo).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -801,7 +827,7 @@ mod tests {
         )]));
 
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
 
         assert_commit_gated(
             &repo,
@@ -817,7 +843,7 @@ mod tests {
         let repo = new_repo().await;
 
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
 
         assert_commit_gated(&repo, session, "create_new_nodes", "commit new nodes").await;
     }
@@ -889,7 +915,7 @@ mod tests {
         repo.set_feature_flag("update_chunks", Some(false)).await.unwrap();
 
         let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await.unwrap();
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
         session
             .add_array(
                 "/array".try_into().unwrap(),
@@ -1000,7 +1026,8 @@ mod tests {
 
     #[tokio::test]
     async fn try_create_sessions_without_commit_flag() {
-        let repo = new_repo().await;
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        let repo = new_repo_v2().await;
 
         let _ = repo.writable_session("main").await.unwrap();
         let _ = repo.rearrange_session("main").await.unwrap();
@@ -1026,18 +1053,19 @@ mod tests {
     async fn try_rebase_without_feature_flag() {
         use crate::conflicts::detector::ConflictDetector;
 
-        let repo = new_repo().await;
+        // FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
+        let repo = new_repo_v2().await;
         commit_root_and_array(&repo).await;
 
         // session B starts behind the commit session A makes
         let mut session_b = repo.writable_session("main").await.unwrap();
         session_b
-            .add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await
             .unwrap();
         let mut session_a = repo.writable_session("main").await.unwrap();
         session_a
-            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await
             .unwrap();
         session_a.commit("a").execute().await.unwrap();
@@ -1058,7 +1086,8 @@ mod tests {
     async fn try_rebase_on_deleted_branch_without_feature_flag() {
         use crate::conflicts::detector::ConflictDetector;
 
-        let repo = new_repo().await;
+        // FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
+        let repo = new_repo_v2().await;
         let snap = commit_root_and_array(&repo).await;
         repo.create_branch("other", &snap).await.unwrap();
 
@@ -1172,7 +1201,8 @@ mod tests {
 
         use crate::ops::gc::{ExpiredRefAction, GCConfig, expire, garbage_collect};
 
-        let repo = new_repo().await;
+        // FIXME(ic3): pinned to spec version 2: GC and expiration are not supported in ic3
+        let repo = new_repo_v2().await;
         commit_root_and_array(&repo).await;
 
         let gc_config = GCConfig::clean_all(
@@ -1227,7 +1257,8 @@ mod tests {
 
         use crate::ops::gc::{ExpiredRefAction, expire};
 
-        let repo = new_repo().await;
+        // FIXME(ic3): pinned to spec version 2: expiration is not supported in ic3
+        let repo = new_repo_v2().await;
         let snap = commit_root_and_array(&repo).await;
         repo.create_branch("expired", &snap).await.unwrap();
         repo.create_tag("expired", &snap).await.unwrap();

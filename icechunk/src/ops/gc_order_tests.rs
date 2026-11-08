@@ -3,6 +3,9 @@
 //! those calls and can report the filesystem layout's writer feature.
 //!
 //! Compiled only for tests, and not with the `shuttle` feature.
+//!
+//! FIXME(ic3): pinned to spec version 2: GC and the filesystem layout are not
+//! supported in ic3.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -21,6 +24,7 @@ use crate::{
     Repository, Storage,
     format::{
         CHUNKS_FILE_PATH, ChunkId, ChunkIndices, Path, REPO_INFO_FILE_PATH,
+        format_constants::SpecVersionBin,
         repo_info::{RepoAvailability, RepoStatus, UpdateType},
         snapshot::ArrayShape,
         writer_features::WriterFeature,
@@ -230,7 +234,10 @@ impl Intercept for GcTestStorage {
 /// after a reset that left a second commit, its manifest and four chunks
 /// unreachable.
 async fn repo_with_garbage(storage: Arc<GcTestStorage>) -> TestResult<Repository> {
-    let repo = Repository::create(storage.wrapped()).execute().await?;
+    let repo = Repository::create(storage.wrapped())
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let array: Path = "/arr".try_into()?;
     let mut keep = None;
     for commit in 0..2u8 {
@@ -363,7 +370,10 @@ async fn layout_gc_changes_then_hooks_then_sweeps_then_deletes() -> TestResult {
 async fn layout_gc_changes_even_when_it_drops_nothing() -> TestResult {
     for (chunks, metadata) in [(true, false), (false, false), (true, true)] {
         let storage = GcTestStorage::new(new_in_memory_storage().await?, true);
-        let repo = Repository::create(storage.wrapped()).execute().await?;
+        let repo = Repository::create(storage.wrapped())
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await?;
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), Bytes::new()).await?;
         session.commit("first").execute().await?;

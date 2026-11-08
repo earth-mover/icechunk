@@ -4967,12 +4967,13 @@ mod tests {
 
     #[tokio_test]
     async fn test_repository_with_updates() -> Result<(), Box<dyn Error>> {
+        // FIXME(ic3): pinned to spec version 2: builds spec 2 snapshots and manifests by hand
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
         let storage_settings = storage.default_settings().await?;
         let asset_manager = AssetManager::new_no_cache(
             Arc::clone(&storage),
             storage_settings.clone(),
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             1,
             100,
         );
@@ -5038,12 +5039,12 @@ mod tests {
             },
         ];
 
-        let initial = Snapshot::initial(SpecVersionBin::current()).unwrap();
+        let initial = Snapshot::initial(SpecVersionBin::V2).unwrap();
         let manifests = vec![ManifestFileInfo::new(manifest.as_ref(), manifest_size)];
         let snapshot = Arc::new(Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "message",
             None,
             manifests,
@@ -5068,7 +5069,7 @@ mod tests {
         )
         .await?;
         let repo_info = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo::from_snapshot_file(&initial)?,
             100,
             None::<&()>,
@@ -5076,7 +5077,7 @@ mod tests {
             &[],
         )
         .add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo::from_snapshot_file(snapshot.as_ref())?,
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -6127,7 +6128,7 @@ mod tests {
         let repo = create_memory_store_repository(SpecVersionBin::current()).await;
 
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         let amend_result = session
             .commit("cannot amend initial commit")
             .max_concurrent_nodes(8)
@@ -6150,15 +6151,19 @@ mod tests {
 
         // Now make a proper first commit
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         let snap1 = session.commit("make root").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.writable_session("main").await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
         let before_amend1 =
             session.commit("will be amended").max_concurrent_nodes(8).execute().await?;
         let mut session = repo.writable_session("main").await?;
-        session.add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session
+            .add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
         let before_amend2 = session
             .commit("first amend")
             .max_concurrent_nodes(8)
@@ -6190,7 +6195,7 @@ mod tests {
 
         let mut session = repo.writable_session("main").await?;
         session
-            .add_group("/error".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/error".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let after_amend2 = session
             .commit("second amend")
@@ -6257,7 +6262,8 @@ mod tests {
 
     #[tokio_test]
     async fn implicit_group_creation_in_move() -> Result<(), Box<dyn Error>> {
-        let repo = create_memory_store_repository(SpecVersionBin::current()).await;
+        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
 
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
@@ -6282,7 +6288,8 @@ mod tests {
 
     #[tokio_test]
     async fn move_into_self_or_descendant_is_rejected() -> Result<(), Box<dyn Error>> {
-        let repo = create_memory_store_repository(SpecVersionBin::current()).await;
+        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
 
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
@@ -6336,7 +6343,8 @@ mod tests {
 
     #[tokio_test]
     async fn test_session_amending_with_move() -> Result<(), Box<dyn Error>> {
-        let repo = create_memory_store_repository(SpecVersionBin::current()).await;
+        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
 
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
@@ -6661,8 +6669,9 @@ mod tests {
         let in_mem_storage = new_in_memory_storage().await?;
         let storage = Arc::clone(&in_mem_storage);
         let storage: Arc<dyn Storage + Send + Sync> = storage;
+        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
@@ -6751,7 +6760,8 @@ mod tests {
             Path::new(s).unwrap()
         }
 
-        let repo = create_memory_store_repository(SpecVersionBin::current()).await;
+        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
         let mut session = repo.writable_session("main").await?;
         let shape = ArrayShape::new(vec![(2, 2)]).unwrap();
         session.add_group(Path::root(), Bytes::new()).await?;
@@ -6781,8 +6791,9 @@ mod tests {
         let in_mem_storage = new_in_memory_storage().await?;
         let storage = Arc::clone(&in_mem_storage);
         let storage: Arc<dyn Storage + Send + Sync> = storage;
+        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
@@ -7159,7 +7170,8 @@ mod tests {
     /// Group: /foo/bar
     /// Array: /foo/bar/some-array
     async fn get_repo_for_conflict() -> Result<Repository, Box<dyn Error>> {
-        let repository = create_memory_store_repository(SpecVersionBin::current()).await;
+        // FIXME(ic3): pinned to spec version 2: rebase and conflict detection are not supported in ic3
+        let repository = create_memory_store_repository(SpecVersionBin::V2).await;
         let mut ds = repository.writable_session("main").await?;
 
         ds.add_group("/foo/bar".try_into().unwrap(), Bytes::new()).await?;
@@ -8295,6 +8307,12 @@ mod tests {
             DeleteGroup(Option<Path>),
         }
 
+        /// Spec version 3 stores metadata as a JSON object (`zarr.json`).
+        fn user_data() -> impl Strategy<Value = Bytes> {
+            proptest::collection::btree_map("[a-z]{1,8}", any::<i64>(), 0..5)
+                .prop_map(|fields| Bytes::from(serde_json::to_vec(&fields).unwrap()))
+        }
+
         /// An empty type used for the `ReferenceStateMachine` implementation.
         struct RepositoryStateMachine;
 
@@ -8341,38 +8359,29 @@ mod tests {
                 };
 
                 prop_oneof![
-                    (
-                        node_paths(),
-                        shapes_and_dims(None, None),
-                        proptest::collection::vec(any::<u8>(), 0..=100)
-                    )
-                        .prop_map(|(a, shape, user_data)| {
+                    (node_paths(), shapes_and_dims(None, None), user_data()).prop_map(
+                        |(a, shape, user_data)| {
                             RepositoryTransition::AddArray(
                                 a,
                                 shape.shape,
                                 shape.dimension_names,
-                                Bytes::copy_from_slice(user_data.as_slice()),
+                                user_data,
                             )
-                        }),
-                    (
-                        node_paths(),
-                        shapes_and_dims(None, None),
-                        proptest::collection::vec(any::<u8>(), 0..=100)
-                    )
-                        .prop_map(|(a, shape, user_data)| {
+                        }
+                    ),
+                    (node_paths(), shapes_and_dims(None, None), user_data()).prop_map(
+                        |(a, shape, user_data)| {
                             RepositoryTransition::UpdateArray(
                                 a,
                                 shape.shape,
                                 shape.dimension_names,
-                                Bytes::copy_from_slice(user_data.as_slice()),
+                                user_data,
                             )
-                        }),
+                        }
+                    ),
                     delete_arrays,
-                    (node_paths(), proptest::collection::vec(any::<u8>(), 0..=100))
-                        .prop_map(|(p, ud)| RepositoryTransition::AddGroup(
-                            p,
-                            Bytes::copy_from_slice(ud.as_slice())
-                        )),
+                    (node_paths(), user_data())
+                        .prop_map(|(p, ud)| RepositoryTransition::AddGroup(p, ud)),
                     delete_groups,
                 ]
                 .boxed()

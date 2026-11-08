@@ -156,7 +156,7 @@ fn is_initial(info: &RepoInfo) -> anyhow::Result<bool> {
 
 /// The initial repo info, listing `writer_features`, as icechunk creates it.
 pub fn initial_repo_info(writer_features: &[WriterFeature]) -> anyhow::Result<Bytes> {
-    let spec_version = SpecVersionBin::current();
+    let spec_version = SpecVersionBin::V2;
     let snapshot = Snapshot::initial(spec_version)
         .map_err(format_error("building the initial snapshot"))?;
     let snapshot = SnapshotInfo::from_snapshot_file(&snapshot)

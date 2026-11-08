@@ -10,6 +10,7 @@ use icechunk::{
     asset_manager::force_write_repo_info,
     format::{
         CHUNKS_FILE_PATH, ChunkId, Path, SnapshotId,
+        format_constants::SpecVersionBin,
         repo_info::{RepoAvailability, RepoStatus},
         repo_info_file,
         writer_features::WriterFeature,
@@ -106,7 +107,10 @@ struct Template {
 
 async fn template() -> TestResult<Template> {
     let dir = tempfile::tempdir()?;
+    // FIXME(ic3): pinned to spec version 2: the guard protects the spec 2 `repo`
+    // object from the filesystem layout's `repo.d/`
     let repo = Repository::create(new_local_filesystem_storage(dir.path()).await?)
+        .spec_version(SpecVersionBin::V2)
         .execute()
         .await?;
     let mut session = repo.writable_session("main").await?;
@@ -273,7 +277,10 @@ async fn run(
                 }
             }
             Op::CreateWithoutCleanRootCheck => {
+                // FIXME(ic3): pinned to spec version 2: the guard covers the `repo`
+                // object; an ic3 creation writes its first version into `repo.d/`
                 Repository::create(new_local_filesystem_storage(root).await?)
+                    .spec_version(SpecVersionBin::V2)
                     .check_clean_root(false)
                     .execute()
                     .await?;

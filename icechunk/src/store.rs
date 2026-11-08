@@ -3114,9 +3114,10 @@ mod tests {
         let store2: Store = Store::from_bytes(&store_bytes).unwrap();
 
         let zarr_json = store2.get("zarr.json", &ByteRange::ALL).await.unwrap();
+        // spec version 3 stores normalized JSON, the parsed documents are equal
         assert_eq!(
-            zarr_json,
-            Bytes::copy_from_slice(br#"{"zarr_format":3,"node_type":"group"}"#)
+            serde_json::from_slice::<serde_json::Value>(&zarr_json).unwrap(),
+            serde_json::json!({"zarr_format":3,"node_type":"group"})
         );
     }
 }

@@ -676,7 +676,9 @@ fn create_root(root: &ScenarioRoot, config: &ScenarioConfig) -> anyhow::Result<(
 
 async fn create_object_store(phase: &RunRoot) -> anyhow::Result<()> {
     let storage = new_local_filesystem_storage(&phase.storage()).await?;
+    // converted to the filesystem layout, which holds spec version 2 only
     Repository::create(storage)
+        .spec_version(icechunk::format::format_constants::SpecVersionBin::V2)
         .execute()
         .await
         .map_err(|err| anyhow::anyhow!("creating the repository: {}", err.kind()))?;

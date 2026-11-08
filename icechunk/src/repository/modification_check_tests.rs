@@ -227,16 +227,19 @@ struct Fixture {
 }
 
 async fn fixture(storage: Arc<dyn Storage + Send + Sync>) -> TestResult<Fixture> {
-    let repo = Repository::create(storage).execute().await?;
+    // FIXME(ic3): pinned to spec version 2: the test storage intercepts writes of
+    // the spec 2 `repo` object, and the op table includes GC and expiration
+    let repo =
+        Repository::create(storage).spec_version(SpecVersionBin::V2).execute().await?;
     let mut session = repo.writable_session("main").await?;
-    session.add_group(Path::root(), Bytes::new()).await?;
+    session.add_group(Path::root(), Bytes::from_static(b"{}")).await?;
     let first = session.commit("first").execute().await?;
     repo.create_branch("dev", &first).await?;
     repo.create_tag("t1", &first).await?;
     let mut commit_session = repo.writable_session("main").await?;
-    commit_session.add_group(Path::from_trusted("/a"), Bytes::new()).await?;
+    commit_session.add_group(Path::from_trusted("/a"), Bytes::from_static(b"{}")).await?;
     let mut amend_session = repo.writable_session("dev").await?;
-    amend_session.add_group(Path::from_trusted("/b"), Bytes::new()).await?;
+    amend_session.add_group(Path::from_trusted("/b"), Bytes::from_static(b"{}")).await?;
     Ok(Fixture { repo, commit_session, amend_session, first })
 }
 
@@ -555,7 +558,11 @@ async fn durable_update_that_found_a_fork_is_not_retried() -> TestResult {
 #[tokio_test]
 async fn creation_lists_the_required_features() -> TestResult {
     let storage = in_memory_test_storage(true).await?;
-    let repo = Repository::create(storage.wrapped()).execute().await?;
+    // FIXME(ic3): pinned to spec version 2: the filesystem layout is not supported in ic3
+    let repo = Repository::create(storage.wrapped())
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let (info, _) = repo.asset_manager().fetch_repo_info().await?;
     assert_eq!(info.raw_writer_features()?, [FeatureName::from(LAYOUT)]);
     info.check_writable_shape(WritableShapeMode::AnyChange)?;

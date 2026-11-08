@@ -17,7 +17,10 @@ use chrono::{DateTime, Utc};
 use futures::{Stream, TryStreamExt as _, stream::BoxStream};
 use icechunk::{
     Repository, Storage,
-    format::{REPO_INFO_FILE_PATH, SNAPSHOTS_FILE_PATH, snapshot::Snapshot},
+    format::{
+        REPO_INFO_FILE_PATH, SNAPSHOTS_FILE_PATH, format_constants::SpecVersionBin,
+        snapshot::Snapshot,
+    },
     repository::VersionInfo as RepoVersionInfo,
     storage::{
         DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
@@ -284,8 +287,14 @@ pub(crate) async fn race_creators(
 
     let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(
-            Repository::create(Arc::clone(&creator_a) as _).execute(),
-            Repository::create(Arc::clone(&creator_b) as _).execute(),
+            // FIXME(ic3): pinned to spec version 2: the creators intercept the spec 2
+            // `repo` object; ic3 creation races are covered in test_ic3
+            Repository::create(Arc::clone(&creator_a) as _)
+                .spec_version(SpecVersionBin::V2)
+                .execute(),
+            Repository::create(Arc::clone(&creator_b) as _)
+                .spec_version(SpecVersionBin::V2)
+                .execute(),
         )
     })
     .await?;

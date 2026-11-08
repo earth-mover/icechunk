@@ -349,9 +349,29 @@ impl Repository {
             None => storage.default_settings().await.inject()?,
         };
 
-        // for the `repo.d/` probe below
-        let (v3_storage, v3_settings, v3_attribution) =
-            (Arc::clone(&storage), settings.clone(), attribution.clone());
+        // A version in `repo.d/` means spec version 3. It is looked for first;
+        // an older repository costs one extra LIST.
+        if !refuses_ic3(storage.as_ref()).await? {
+            let v3_am = AssetManager::new_no_cache(
+                Arc::clone(&storage),
+                settings.clone(),
+                SpecVersionBin::V3,
+                1, // we are only reading, compression doesn't matter
+                DEFAULT_MAX_CONCURRENT_REQUESTS,
+            )
+            .with_attribution(attribution.clone());
+            match v3_am.fetch_repo_info().await {
+                Ok((repo_info, _)) => {
+                    let version = repo_info.spec_version().inject()?;
+                    return Ok(Some(DetectedSpecVersion::V2Plus { version, repo_info }));
+                }
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::RepositoryDoesntExist,
+                    ..
+                }) => {}
+                Err(err) => return Err(err),
+            }
+        }
 
         let storage_c = Arc::clone(&storage);
         let settings_c = settings.clone();
@@ -376,7 +396,7 @@ impl Repository {
                 AssetManager::new_no_cache(
                     Arc::clone(&storage),
                     settings,
-                    SpecVersionBin::current(),
+                    SpecVersionBin::V2,
                     1, // we are only reading, compression doesn't matter
                     DEFAULT_MAX_CONCURRENT_REQUESTS,
                 )
@@ -392,35 +412,7 @@ impl Repository {
         .in_current_span();
 
         let (is_v1, after_v1) = try_join!(is_v1, after_v1).inject()?;
-        if let Some(older) = Self::detected_older(is_v1, after_v1)? {
-            return Ok(Some(older));
-        }
-        // A version in `repo.d/` means spec version 3. It is looked for only
-        // when there is no older repository, so opening one makes the same
-        // requests as before.
-        // FIXME(ic3): look in `repo.d/` first once spec version 3 is the default.
-        if refuses_ic3(v3_storage.as_ref()).await? {
-            return Ok(None);
-        }
-        let v3_am = AssetManager::new_no_cache(
-            v3_storage,
-            v3_settings,
-            SpecVersionBin::V3,
-            1, // we are only reading, compression doesn't matter
-            DEFAULT_MAX_CONCURRENT_REQUESTS,
-        )
-        .with_attribution(v3_attribution);
-        match v3_am.fetch_repo_info().await {
-            Ok((repo_info, _)) => {
-                let version = repo_info.spec_version().inject()?;
-                Ok(Some(DetectedSpecVersion::V2Plus { version, repo_info }))
-            }
-            Err(RepositoryError {
-                kind: RepositoryErrorKind::RepositoryDoesntExist,
-                ..
-            }) => Ok(None),
-            Err(err) => Err(err),
-        }
+        Self::detected_older(is_v1, after_v1)
     }
 
     fn detected_older(
@@ -790,7 +782,7 @@ impl Repository {
         let am = AssetManager::new_no_cache(
             storage,
             settings,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             1, // we are only reading, compression doesn't matter
             DEFAULT_MAX_CONCURRENT_REQUESTS,
         )
@@ -3893,7 +3885,11 @@ mod tests {
 
         let ops =
             Vec::from_iter(logging.fetch_operations().into_iter().filter(|(_, key)| {
-                key != "repo" && key != "config.yaml" && !key.contains("ref.json")
+                // the `repo.d/` listing: opening looks for spec version 3 first
+                key != "repo"
+                    && key != "repo.d/"
+                    && key != "config.yaml"
+                    && !key.contains("ref.json")
             }));
         assert!(ops.is_empty());
 
@@ -4266,8 +4262,9 @@ mod tests {
     #[tokio_test]
     async fn test_rewrite_manifests_after_rearrange() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions and rewrite_manifests are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
@@ -4332,7 +4329,7 @@ mod tests {
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         let array_path: Path = "/array".to_string().try_into().unwrap();
         let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
         session
@@ -4460,8 +4457,9 @@ mod tests {
     #[tokio_test]
     async fn rearrange_session_amend_on_top_of_amend() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
@@ -4588,8 +4586,9 @@ mod tests {
     #[tokio_test]
     async fn rearrange_session_amend_identity_moves() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
@@ -4671,8 +4670,9 @@ mod tests {
     #[tokio_test]
     async fn rearrange_session_amend_reuse_path() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
@@ -4769,8 +4769,9 @@ mod tests {
     #[tokio_test]
     async fn rearrange_session_amend_children() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 

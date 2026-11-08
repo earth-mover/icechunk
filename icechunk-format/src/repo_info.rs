@@ -3789,7 +3789,7 @@ mod tests {
 
     #[test]
     fn repo_info_spec_version_is_2_or_3() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(plain_repo().spec_version()?, SpecVersionBin::V2);
+        assert_eq!(plain_repo().spec_version()?, SpecVersionBin::current());
         let v1 = RepoInfo::initial(
             SpecVersionBin::V1,
             a_snapshot_info("1"),

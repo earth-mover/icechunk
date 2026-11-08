@@ -523,7 +523,7 @@ async fn open(
     let temp_am = AssetManager::new_no_cache(
         Arc::clone(&storage),
         settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     )

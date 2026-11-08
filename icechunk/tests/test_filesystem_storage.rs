@@ -1,3 +1,6 @@
+// FIXME(ic3): pinned to spec version 2: filesystem storage and its conversions
+// are not supported in ic3.
+
 use std::{
     collections::{BTreeSet, HashSet},
     error::Error,
@@ -58,8 +61,10 @@ async fn test_concurrent_commits_from_independent_repositories()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().to_path_buf();
-    let created =
-        Repository::create(new_filesystem_storage(&root).await?).execute().await?;
+    let created = Repository::create(new_filesystem_storage(&root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let (first, _) = repo_version(&created).await?;
     let initial = created.lookup_branch("main").await?;
 
@@ -179,7 +184,10 @@ async fn make_commits(
 async fn gc_sweeps_root_leftovers() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().to_path_buf();
-    let repo = Repository::create(new_filesystem_storage(&root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(&root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let path: Path = "/array".try_into()?;
     for commit in 0..2 {
         let mut session = repo.writable_session("main").await?;
@@ -248,7 +256,10 @@ async fn a_crashed_attempt_blocks_nobody() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().to_path_buf();
     let metered = Arc::new(MeteringStorage::new(new_filesystem_storage(&root).await?));
-    let repo = Repository::create(Arc::clone(&metered) as _).execute().await?;
+    let repo = Repository::create(Arc::clone(&metered) as _)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     commit_group(&repo, "/before").await?;
     let (n, _) = repo_version(&repo).await?;
 
@@ -277,8 +288,10 @@ async fn a_crashed_attempt_blocks_nobody() -> Result<(), Box<dyn Error>> {
 #[tokio_test]
 async fn other_backends_read_the_mirror_and_cannot_write() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let repo =
-        Repository::create(new_filesystem_storage(dir.path()).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(dir.path()).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     commit_group(&repo, "/group").await?;
     FilesystemStorage::new(dir.path())?.publish_mirror().await?;
     let ancestry = main_ancestry(&repo).await?;
@@ -384,7 +397,7 @@ fn rewrite_repo(
 ) -> Result<(), Box<dyn Error>> {
     let path = root.join("repo");
     let info = f(&repo_info_file::decode(&std::fs::read(&path)?)?)?;
-    std::fs::write(&path, repo_info_file::encode(&info, SpecVersionBin::current(), 3)?)?;
+    std::fs::write(&path, repo_info_file::encode(&info, SpecVersionBin::V2, 3)?)?;
     Ok(())
 }
 
@@ -401,10 +414,13 @@ fn sorted_files(root: &std::path::Path) -> Result<Files, Box<dyn Error>> {
 async fn conversion_refuses_unimplemented_features_and_malformed_repo_infos()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    Repository::create(new_local_filesystem_storage(dir.path()).await?).execute().await?;
+    Repository::create(new_local_filesystem_storage(dir.path()).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     rewrite_repo(dir.path(), |info| {
         Ok(info.with_writer_features_for_tests(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             &[FeatureName::new("test-feature-v1")],
             &[],
             "test-backup",
@@ -428,7 +444,10 @@ async fn conversion_refuses_unimplemented_features_and_malformed_repo_infos()
     assert_eq!(sorted_files(dir.path())?, before);
 
     let dir = tempfile::tempdir()?;
-    Repository::create(new_local_filesystem_storage(dir.path()).await?).execute().await?;
+    Repository::create(new_local_filesystem_storage(dir.path()).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let set_at = Utc::now();
     // A gate without features.
     rewrite_repo(dir.path(), |info| {
@@ -486,6 +505,7 @@ async fn commits_before_the_rerun_of_an_interrupted_conversion()
             ..Default::default()
         };
         Repository::create(new_local_filesystem_storage(dir.path()).await?)
+            .spec_version(SpecVersionBin::V2)
             .config(config)
             .execute()
             .await?;
@@ -731,7 +751,10 @@ async fn the_mirror_is_the_current_version_after_every_change()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     assert_eq!(mirror(root)?, current_bytes(&repo, root).await?);
     commit_group(&repo, "/a").await?;
     assert_eq!(mirror(root)?, current_bytes(&repo, root).await?);
@@ -763,7 +786,10 @@ async fn a_fork_makes_commits_durable_errors_and_gc_delete_nothing()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     commit_group(&repo, "/a").await?;
     make_garbage(&repo).await?;
     let fork = layout_v1::convert(
@@ -810,7 +836,10 @@ async fn a_fork_makes_a_flush_a_durable_error_with_its_snapshot()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let tip = commit_group(&repo, "/a").await?;
     let fork = layout_v1::convert(
         &mirror(root)?,
@@ -857,7 +886,10 @@ async fn an_unreadable_mirror_is_left_alone_and_refuses_gc() -> Result<(), Box<d
 {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     make_garbage(&repo).await?;
     std::fs::write(root.join("repo"), b"")?;
 
@@ -884,7 +916,10 @@ async fn a_featureless_current_version_refuses_every_change() -> Result<(), Box<
 {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let first = commit_group(&repo, "/a").await?;
     repo.create_tag("t1", &first).await?;
     repo.create_branch("dev", &first).await?;
@@ -973,7 +1008,10 @@ async fn conversion_to_the_object_store_layout_keeps_the_repository()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let first = commit_group(&repo, "/a").await?;
     repo.create_tag("t1", &first).await?;
     repo.create_branch("dev", &first).await?;
@@ -1021,7 +1059,10 @@ async fn conversion_to_the_object_store_layout_persists_offline_as_read_only()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let set_at = Utc::now();
     let features = vec![FeatureName::new(layout_v1::FEATURE)];
     let gate = StoredRepoStatus::for_tests(
@@ -1037,7 +1078,7 @@ async fn conversion_to_the_object_store_layout_persists_offline_as_read_only()
     );
     let offline = repo_info_file::decode(&current_bytes(&repo, root).await?)?
         .with_raw_header_for_tests(features, gate)?;
-    let offline = repo_info_file::encode(&offline, SpecVersionBin::current(), 3)?;
+    let offline = repo_info_file::encode(&offline, SpecVersionBin::V2, 3)?;
     plant_current_version(&repo, root, &offline).await?;
     let read_as = repo_info_file::decode(&offline)?.status()?;
     assert_eq!(read_as.availability, RepoAvailability::ReadOnly);
@@ -1068,17 +1109,20 @@ async fn conversion_to_the_object_store_layout_refuses_unimplemented_features()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let with_test_feature = repo_info_file::decode(&current_bytes(&repo, root).await?)?
         .with_writer_features_for_tests(
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         &[FeatureName::new("test-feature-v1")],
         &[],
         "test-backup",
         Utc::now(),
         100,
     )?;
-    let bytes = repo_info_file::encode(&with_test_feature, SpecVersionBin::current(), 3)?;
+    let bytes = repo_info_file::encode(&with_test_feature, SpecVersionBin::V2, 3)?;
     plant_current_version(&repo, root, &bytes).await?;
     std::fs::write(root.join("repo"), &bytes)?;
     let before = sorted_files(root)?;
@@ -1106,7 +1150,10 @@ async fn conversion_to_the_object_store_layout_refuses_a_malformed_repo_info()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let feature = FeatureName::new(layout_v1::FEATURE);
     // Duplicate features and no gate.
     let malformed = repo_info_file::decode(&current_bytes(&repo, root).await?)?
@@ -1119,7 +1166,7 @@ async fn conversion_to_the_object_store_layout_refuses_a_malformed_repo_info()
                 None,
             ),
         )?;
-    let bytes = repo_info_file::encode(&malformed, SpecVersionBin::current(), 3)?;
+    let bytes = repo_info_file::encode(&malformed, SpecVersionBin::V2, 3)?;
     plant_current_version(&repo, root, &bytes).await?;
     std::fs::write(root.join("repo"), &bytes)?;
     let before = sorted_files(root)?;
@@ -1150,7 +1197,10 @@ async fn an_interrupted_conversion_to_the_object_store_layout_refuses_changes_un
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let repo = Repository::create(new_filesystem_storage(root).await?).execute().await?;
+    let repo = Repository::create(new_filesystem_storage(root).await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let first = commit_group(&repo, "/a").await?;
     make_garbage(&repo).await?;
     let mut session = repo.writable_session("main").await?;

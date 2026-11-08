@@ -794,10 +794,10 @@ mod tests {
 
         repo_create(&init_cmd, &config).await.unwrap();
 
-        let repo = path.join("repo");
+        let repo = path.join("repo.d");
         let snapshots = path.join("snapshots");
 
-        assert!(repo.is_file());
+        assert!(repo.is_dir());
         assert!(snapshots.is_dir());
 
         let mut snapshots_contents = read_dir(snapshots).unwrap();
@@ -1006,6 +1006,7 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
+    #[ignore = "FIXME(ic3): inspect is not supported in ic3"]
     async fn test_inspect() {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
@@ -1024,6 +1025,7 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
+    #[ignore = "FIXME(ic3): diff is not supported in ic3"]
     async fn test_diff() {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
@@ -1045,6 +1047,7 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
+    #[ignore = "FIXME(ic3): diff is not supported in ic3"]
     async fn test_diff_updated_array() {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();

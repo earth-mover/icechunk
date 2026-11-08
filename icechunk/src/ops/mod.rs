@@ -442,7 +442,11 @@ mod tests {
     async fn test_pointed_snapshots_duplicate() -> Result<(), Box<dyn std::error::Error>>
     {
         let storage = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        // FIXME(ic3): pinned to spec version 2: GC's snapshot walk is not supported in ic3
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await?;
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), Bytes::new()).await?;
         let snap = session.commit("commit").max_concurrent_nodes(8).execute().await?;

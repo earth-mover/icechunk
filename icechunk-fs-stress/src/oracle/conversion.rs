@@ -417,7 +417,11 @@ mod tests {
     /// `main`.
     async fn object_store_repo(root: &Path) {
         let storage = new_local_filesystem_storage(root).await.unwrap();
-        let repo = Repository::create(storage).execute().await.unwrap();
+        let repo = Repository::create(storage)
+            .spec_version(icechunk::format::format_constants::SpecVersionBin::V2)
+            .execute()
+            .await
+            .unwrap();
         let mut session = repo.writable_session("main").await.unwrap();
         session
             .add_group(icechunk::format::Path::root(), bytes::Bytes::new())

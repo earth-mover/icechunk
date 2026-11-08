@@ -709,19 +709,25 @@ impl S3Storage {
         key_prefix: String,
         id_root: String,
     ) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
-        let mut req = self
-            .get_client(ctx.settings)
-            .await
-            .list_objects_v2()
-            .bucket(self.bucket.clone())
-            .prefix(key_prefix);
+        // The SDK paginator drops per-request config, so the attribution
+        // fragment goes into the config of a client for this listing.
+        let client = self.get_client(ctx.settings).await;
+        let client = Client::from_conf(
+            client
+                .config()
+                .to_builder()
+                .interceptor(AttributionInterceptor {
+                    fragment: ctx.attribution.user_agent_fragment(),
+                })
+                .build(),
+        );
+        let mut req =
+            client.list_objects_v2().bucket(self.bucket.clone()).prefix(key_prefix);
 
         if self.config.requester_pays {
             req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
         }
 
-        // FIXME: The SDK paginator drops per-request config, so listings carry no
-        // attribution fragment.
         req.into_paginator()
             .send()
             .into_stream_03x()

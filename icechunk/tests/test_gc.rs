@@ -1,3 +1,6 @@
+// FIXME(ic3): pinned to spec version 2: GC, expiration, diff, rebase and inspect
+// are not supported in ic3.
+
 use std::{
     num::{NonZeroU16, NonZeroUsize},
     sync::Arc,
@@ -103,10 +106,7 @@ async fn do_test_gc(
         manifest: Some(man_config),
         ..Default::default()
     });
-    let builder = match spec_version {
-        Some(v) => builder.spec_version(v),
-        None => builder,
-    };
+    let builder = builder.spec_version(spec_version.unwrap_or(SpecVersionBin::V2));
     let repo = builder.execute().await?;
 
     let mut ds = repo.writable_session("main").await?;
@@ -268,7 +268,10 @@ async fn test_gc_cutoff_inside_listed_second_in_tigris()
 -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("test_cutoff_{}", Utc::now().timestamp_millis());
     let storage = common::make_tigris_integration_storage(prefix)?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let mut session = repo.writable_session("main").await?;
     session.add_group(Path::root(), Bytes::new()).await?;
     session.commit("base").execute().await?;
@@ -472,14 +475,17 @@ async fn do_test_expire_and_garbage_collect(
     storage: Arc<dyn Storage + Send + Sync>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let storage_settings = storage.default_settings().await?;
-    let mut repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let mut repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let expire_older_than = make_design_doc_repo(&mut repo).await?;
 
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -544,7 +550,7 @@ async fn do_test_expire_and_garbage_collect(
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -590,14 +596,17 @@ async fn test_expire_and_garbage_collect_deleting_expired_refs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let mut repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let mut repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let expire_older_than = make_design_doc_repo(&mut repo).await?;
 
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -653,7 +662,10 @@ async fn test_diff_complete_after_expire_and_gc() -> Result<(), Box<dyn std::err
 {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     // The initial (root) snapshot, which survives expiration and becomes the
     // new parent of the boundary commit.
@@ -684,7 +696,7 @@ async fn test_diff_complete_after_expire_and_gc() -> Result<(), Box<dyn std::err
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -757,7 +769,10 @@ async fn test_gc_deletes_only_unreferenced_expired_tx_logs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     commit_group(&repo, "main", "/").await?;
     let a = commit_group(&repo, "main", "/a").await?;
@@ -775,7 +790,7 @@ async fn test_gc_deletes_only_unreferenced_expired_tx_logs()
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -839,7 +854,10 @@ async fn test_gc_retains_snapshot_between_flushed_and_created_at()
     // land in.
     let storage: Arc<dyn Storage + Send + Sync> =
         Arc::new(LatencyStorage::new(inner, 20, 0));
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let a = commit_group(&repo, "main", "/a").await?;
@@ -920,7 +938,10 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
     // cutoff can then land between /b's tx log and /c's files.
     let storage: Arc<dyn Storage + Send + Sync> =
         Arc::new(LatencyStorage::new(inner, 20, 0));
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let a = commit_group(&repo, "main", "/a").await?;
@@ -1112,7 +1133,10 @@ fn clean_all_now() -> GCConfig {
 async fn test_repeated_expiration_accumulates_pruned_logs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     // Run expiration/GC on the repo's own asset manager so its caches stay
     // coherent and we can keep committing without reopening.
     let am = Arc::clone(repo.asset_manager());
@@ -1195,7 +1219,10 @@ async fn test_repeated_expiration_accumulates_pruned_logs()
 async fn test_reparent_accumulates_existing_pruned_logs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let initial_id = repo
@@ -1274,7 +1301,10 @@ async fn test_reparent_accumulates_existing_pruned_logs()
 #[tokio_test]
 async fn test_amend_preserves_pruned_logs() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let initial_id = repo
@@ -1344,7 +1374,10 @@ async fn test_rebase_detects_conflict_in_pruned_ancestor()
     use icechunk::session::{SessionError, SessionErrorKind};
 
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let conflict_path: Path = "/conflict".try_into().unwrap();
@@ -1414,7 +1447,10 @@ async fn test_rebase_errors_on_missing_pruned_ancestor_log()
     use icechunk::session::{SessionError, SessionErrorKind};
 
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let conflict_path: Path = "/conflict".try_into().unwrap();
@@ -1474,7 +1510,10 @@ async fn test_rebase_errors_on_missing_pruned_ancestor_log()
 #[tokio_test]
 async fn test_diff_skips_missing_pruned_log() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let initial_id = repo
@@ -1533,7 +1572,10 @@ async fn test_diff_skips_missing_pruned_log() -> Result<(), Box<dyn std::error::
 async fn test_inspect_shows_synthetic_composite() -> Result<(), Box<dyn std::error::Error>>
 {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let g0 = commit_group(&repo, "main", "/").await?;
@@ -1622,11 +1664,14 @@ async fn test_gc_reset_branch() -> Result<(), Box<dyn std::error::Error>> {
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings,
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let mut session = repo.writable_session("main").await?;
     let array_path: Path = "/array".to_string().try_into().unwrap();
@@ -1729,7 +1774,10 @@ async fn test_expire_deletes_branch_sharing_tip_with_main()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let mut session = repo.writable_session("main").await?;
     let user_data = Bytes::new();
@@ -1747,7 +1795,7 @@ async fn test_expire_deletes_branch_sharing_tip_with_main()
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -1785,6 +1833,7 @@ async fn test_gc_completes_with_one_decode_slot() -> Result<(), Box<dyn std::err
             inline_chunk_threshold_bytes: Some(0),
             ..Default::default()
         })
+        .spec_version(SpecVersionBin::V2)
         .execute()
         .await?;
     let arrays: Vec<Path> =

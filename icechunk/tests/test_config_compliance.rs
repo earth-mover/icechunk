@@ -66,7 +66,7 @@ async fn repo_with_later_configuration(
             path.clone(),
             ArrayShape::new(vec![(2, 2)]).ok_or("bad shape")?,
             None,
-            Bytes::new(),
+            Bytes::from_static(b"{}"),
         )
         .await?;
     for (index, location) in

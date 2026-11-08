@@ -419,12 +419,24 @@ async fn test_create_existing_tag(
 
 #[tokio_test]
 async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |_, storage| async move {
-        let _repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    with_storage(Permission::Modify, |name, storage| async move {
+        // FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
+        let spec_version = if name == "filesystem" {
+            SpecVersionBin::V2
+        } else {
+            SpecVersionBin::current()
+        };
+        let _repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
 
         // creating repo with check_clean_repo = true
         // should fail because we wrote data above
-        let res = Repository::create(Arc::clone(&storage)).execute().await;
+        let res = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await;
         assert!(res.is_err());
         assert!(matches!(
             res,
@@ -433,7 +445,11 @@ async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
 
         // creating repo with check_clean_repo = false
         // fails because it tries to overwrite a repo info that is not up to date
-        let res = Repository::create(storage).check_clean_root(false).execute().await;
+        let res = Repository::create(storage)
+            .spec_version(spec_version)
+            .check_clean_root(false)
+            .execute()
+            .await;
         assert!(res.is_err());
         assert!(matches!(
             res,

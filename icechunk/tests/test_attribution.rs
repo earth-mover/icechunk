@@ -10,6 +10,7 @@ use icechunk::{
     },
     format::{
         ByteRange, ChunkIndices, Path,
+        format_constants::SpecVersionBin,
         manifest::{ChunkPayload, VirtualChunkLocation, VirtualChunkRef},
         snapshot::ArrayShape,
     },
@@ -242,11 +243,12 @@ fn assert_attributed(requests: &[CapturedRequest]) {
     }
 }
 
-async fn attributed_repo(store: &FakeStore) -> Repository {
+async fn attributed_repo(store: &FakeStore, spec_version: SpecVersionBin) -> Repository {
     let config =
         RepositoryConfig { inline_chunk_threshold_bytes: Some(0), ..Default::default() };
     Repository::create(native_s3(store))
         .config(config)
+        .spec_version(spec_version)
         .check_clean_root(false)
         .attribution(attribution())
         .execute()
@@ -257,7 +259,7 @@ async fn attributed_repo(store: &FakeStore) -> Repository {
 #[tokio_test]
 async fn repository_keeps_attribution_across_serialization() {
     let store = FakeStore::start().await;
-    let repo = attributed_repo(&store).await;
+    let repo = attributed_repo(&store, SpecVersionBin::current()).await;
     assert_eq!(repo.attribution(), &attribution());
     let repo = Repository::from_bytes(&repo.as_bytes().unwrap()).unwrap();
     assert_eq!(repo.attribution(), &attribution());
@@ -274,7 +276,9 @@ async fn repository_keeps_attribution_across_serialization() {
 #[tokio_test]
 async fn repository_requests_carry_labels_array_and_chunk() {
     let store = FakeStore::start().await;
-    let repo = attributed_repo(&store).await;
+    // FIXME(ic3): pinned to spec version 2: asserts the spec 2 `chunks/` and
+    // `manifests/` requests
+    let repo = attributed_repo(&store, SpecVersionBin::V2).await;
     assert_attributed(&store.requests());
     let array = Path::new("/g/temp").unwrap();
     let coords = ChunkIndices(vec![0, 1]);
@@ -376,10 +380,13 @@ async fn read_virtual_chunk(
     let array = Path::new("/g/temp").unwrap();
     let coords = ChunkIndices(vec![0, 1]);
     let mut session = repo.writable_session("main").await.unwrap();
-    session.add_group(Path::root(), Bytes::new()).await.unwrap();
-    session.add_group(Path::new("/g").unwrap(), Bytes::new()).await.unwrap();
+    session.add_group(Path::root(), Bytes::from_static(b"{}")).await.unwrap();
+    session.add_group(Path::new("/g").unwrap(), Bytes::from_static(b"{}")).await.unwrap();
     let shape = ArrayShape::new(vec![(4, 2), (4, 2)]).unwrap();
-    session.add_array(array.clone(), shape, None, Bytes::new()).await.unwrap();
+    session
+        .add_array(array.clone(), shape, None, Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
     let vref = VirtualChunkRef {
         location: VirtualChunkLocation::from_url(location).unwrap(),
         offset: 0,

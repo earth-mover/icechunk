@@ -463,6 +463,8 @@ async fn conditional_put_repro(
     toxic_removal_delay_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 300 bytes: snapshot/transaction PUT responses fit, repo_info doesn't.
+    // FIXME(ic3): pinned to spec version 2: the toxic budget is sized for the
+    // spec 2 objects; ic3 creation (repo.d/ version, then a LIST) isn't covered
     with_lost_response_harness(
         backend,
         proxy_label,
@@ -476,7 +478,7 @@ async fn conditional_put_repro(
                     storage: Some(settings),
                     ..Default::default()
                 })
-                .spec_version(SpecVersionBin::default())
+                .spec_version(SpecVersionBin::V2)
                 .check_clean_root(false)
                 .execute()
                 .await;
