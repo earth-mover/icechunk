@@ -328,17 +328,9 @@ impl Repository {
             None => storage.default_settings().await.inject()?,
         };
 
-        // A version in `repo.d/` means spec version 3. It is looked for only
-        // when there is no older repository, so opening one makes the same
-        // requests as before.
-        let v3_am = AssetManager::new_no_cache(
-            Arc::clone(&storage),
-            settings.clone(),
-            SpecVersionBin::V3,
-            1, // we are only reading, compression doesn't matter
-            DEFAULT_MAX_CONCURRENT_REQUESTS,
-        )
-        .with_attribution(attribution.clone());
+        // for the `repo.d/` probe below
+        let (v3_storage, v3_settings, v3_attribution) =
+            (Arc::clone(&storage), settings.clone(), attribution.clone());
 
         let storage_c = Arc::clone(&storage);
         let settings_c = settings.clone();
@@ -382,10 +374,21 @@ impl Repository {
         if let Some(older) = Self::detected_older(is_v1, after_v1)? {
             return Ok(Some(older));
         }
+        // A version in `repo.d/` means spec version 3. It is looked for only
+        // when there is no older repository, so opening one makes the same
+        // requests as before.
         // FIXME(ic3): look in `repo.d/` first once spec version 3 is the default.
-        if refuses_ic3(v3_am.storage().as_ref()).await? {
+        if refuses_ic3(v3_storage.as_ref()).await? {
             return Ok(None);
         }
+        let v3_am = AssetManager::new_no_cache(
+            v3_storage,
+            v3_settings,
+            SpecVersionBin::V3,
+            1, // we are only reading, compression doesn't matter
+            DEFAULT_MAX_CONCURRENT_REQUESTS,
+        )
+        .with_attribution(v3_attribution);
         match v3_am.fetch_repo_info().await {
             Ok((repo_info, _)) => {
                 let version = repo_info.spec_version().inject()?;

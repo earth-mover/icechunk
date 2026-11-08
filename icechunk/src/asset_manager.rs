@@ -78,7 +78,9 @@ use crate::{
         snapshot::SnapshotV3,
     },
     private,
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, unsupported_in_ic3,
+    },
     storage::{
         self, Attribution, AttributionLabels, ListInfo, PutCondition, RequestAttribution,
         StorageContext, StorageErrorKind, StorageWriterFeatures, VersionInfo,
@@ -983,34 +985,9 @@ impl AssetManager {
         if self.spec_version >= SpecVersionBin::V3 {
             return match condition {
                 PutCondition::Create => self.create_repo_d(info).await,
-                PutCondition::IfVersion(version) => {
-                    let n = repo_d::version_number(version).ok_or_else(|| {
-                        invalid(format!("{version} is not a repo.d version"))
-                    })?;
-                    let cached = self.cached_repo_d()?.filter(|cached| cached.n == n);
-                    let base = match cached {
-                        Some(base) => base,
-                        None => repo_d::fetch_version(
-                            self.storage.as_ref(),
-                            &self.storage_context(),
-                            n,
-                            &self.decode_semaphore,
-                        )
-                        .await?
-                        .ok_or_else(|| {
-                            RepositoryError::capture(RepositoryErrorKind::RepoInfoUpdated)
-                        })?,
-                    };
-                    let written =
-                        self.write_repo_d_after(&base, info, backup_path).await?;
-                    repo_d::tidy(
-                        self.storage.as_ref(),
-                        &self.storage_context(),
-                        base.n + 1,
-                        &[base.n],
-                    )
-                    .await;
-                    Ok(written)
+                // FIXME(ic3): no caller writes a V3 repo info by version yet
+                PutCondition::IfVersion(_) => {
+                    unsupported_in_ic3("writing repo info by version")
                 }
             };
         }
@@ -1277,17 +1254,17 @@ impl AssetManager {
             self.storage.as_ref(),
         )
         .await?;
-        let storage = self.storage.as_ref();
-        let ctx = self.storage_context();
-        // FIXME(ic3): concurrent creators can both find repo.d/ empty and write
-        // different first versions; the higher one wins.
-        if !repo_d::list_versions(storage, &ctx).await?.is_empty() {
-            return Err(RepositoryError::capture(RepositoryErrorKind::RepoInfoUpdated));
-        }
         let n = u64::try_from(Utc::now().timestamp_millis())
             .map_err(|_| invalid("the clock is before 1970"))?;
         let raw = Bytes::from(buffer);
-        repo_d::write_version(storage, &ctx, n, raw.clone(), None).await?;
+        repo_d::create_first(
+            self.storage.as_ref(),
+            &self.storage_context(),
+            n,
+            raw.clone(),
+            &self.decode_semaphore,
+        )
+        .await?;
         self.set_repo_d_cache(Some(RepoDVersion { n, info, raw }))?;
         Ok(repo_d::version_info(n))
     }
@@ -1298,7 +1275,7 @@ impl AssetManager {
         &self,
         base: &RepoDVersion,
         info: Arc<RepoInfo>,
-        backup_path: Option<&str>,
+        backup_path: &str,
     ) -> RepositoryResult<VersionInfo> {
         let (buffer, _) = prepare_repo_info(
             Arc::clone(&info),
@@ -1317,7 +1294,8 @@ impl AssetManager {
             &self.storage_context(),
             n,
             raw.clone(),
-            backup_path.map(|path| (path, base.raw.clone())),
+            Some((backup_path, base.raw.clone())),
+            &self.decode_semaphore,
         )
         .await?;
         self.set_repo_d_cache(Some(RepoDVersion { n, info, raw }))?;
@@ -1344,7 +1322,7 @@ impl AssetManager {
             backup_path.as_str(),
             repo_d::version_info(base.n),
         )?;
-        match self.write_repo_d_after(&base, new_repo, Some(backup_path.as_str())).await {
+        match self.write_repo_d_after(&base, new_repo, backup_path.as_str()).await {
             Ok(new_version) => {
                 repo_d::tidy(
                     self.storage.as_ref(),

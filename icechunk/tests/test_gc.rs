@@ -1548,9 +1548,12 @@ async fn test_inspect_shows_synthetic_composite() -> Result<(), Box<dyn std::err
     // pruned-ancestor logs (a, b); /c in c's own log.
     let tip =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?;
-    let a_node = tip.get_node(&Path::try_from("/a").unwrap()).await?.id.to_string();
-    let b_node = tip.get_node(&Path::try_from("/b").unwrap()).await?.id.to_string();
-    let c_node = tip.get_node(&Path::try_from("/c").unwrap()).await?.id.to_string();
+    let a_node =
+        tip.get_node(&Path::try_from("/a").unwrap()).await?.id.to_display_string();
+    let b_node =
+        tip.get_node(&Path::try_from("/b").unwrap()).await?.id.to_display_string();
+    let c_node =
+        tip.get_node(&Path::try_from("/c").unwrap()).await?.id.to_display_string();
 
     let r = expire(
         Arc::clone(&am),

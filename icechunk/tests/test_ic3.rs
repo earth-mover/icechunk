@@ -10,8 +10,11 @@ use futures::TryStreamExt as _;
 use icechunk::{
     Repository, RepositoryConfig, Storage,
     format::{
-        OVERWRITTEN_FILES_PATH, format_constants::SpecVersionBin,
-        snapshot::SnapshotProperties, v3::ids::REPO_D_DIR,
+        OVERWRITTEN_FILES_PATH,
+        format_constants::SpecVersionBin,
+        repo_info::{RepoAvailability, RepoStatus},
+        snapshot::SnapshotProperties,
+        v3::ids::REPO_D_DIR,
     },
     new_in_memory_storage,
     ops::{
@@ -140,10 +143,33 @@ async fn repo_info_changes() -> Result<(), Box<dyn std::error::Error>> {
     reopened.set_feature_flag("create_tag", None).await?;
     reopened.create_tag("t", &main).await?;
 
+    reopened
+        .set_status(&RepoStatus {
+            availability: RepoAvailability::ReadOnly,
+            set_at: chrono::Utc::now(),
+            limited_availability_reason: Some("maintenance".to_string()),
+        })
+        .await?;
+    let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
+    let status = reopened.get_status().await?;
+    assert_eq!(status.availability, RepoAvailability::ReadOnly);
+    assert_eq!(status.limited_availability_reason.as_deref(), Some("maintenance"));
+    let err = reopened.create_tag("u", &main).await.expect_err("read-only");
+    assert!(matches!(err.kind, RepositoryErrorKind::ReadonlyRepository(_)), "{err}");
+    reopened
+        .set_status(&RepoStatus {
+            availability: RepoAvailability::Online,
+            set_at: chrono::Utc::now(),
+            limited_availability_reason: None,
+        })
+        .await?;
+    let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
+    assert_eq!(reopened.get_status().await?.availability, RepoAvailability::Online);
+
     let (ops, _, _) = reopened.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
-    // initialization, metadata, config, flag, flag, tag
-    assert_eq!(ops.len(), 6);
+    // initialization, metadata, config, flag, flag, tag, status, status
+    assert_eq!(ops.len(), 8);
     assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 1);
     Ok(())
 }
