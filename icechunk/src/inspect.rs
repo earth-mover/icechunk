@@ -587,16 +587,16 @@ fn inspect_transaction_log(
 ) -> RepositoryResult<TransactionLogInspect> {
     Ok(TransactionLogInspect {
         header,
-        new_groups: tx.new_groups().map(|id| id.to_string()).collect(),
-        new_arrays: tx.new_arrays().map(|id| id.to_string()).collect(),
-        deleted_groups: tx.deleted_groups().map(|id| id.to_string()).collect(),
-        deleted_arrays: tx.deleted_arrays().map(|id| id.to_string()).collect(),
-        updated_groups: tx.updated_groups().map(|id| id.to_string()).collect(),
-        updated_arrays: tx.updated_arrays().map(|id| id.to_string()).collect(),
+        new_groups: tx.new_groups().map(|id| id.to_display_string()).collect(),
+        new_arrays: tx.new_arrays().map(|id| id.to_display_string()).collect(),
+        deleted_groups: tx.deleted_groups().map(|id| id.to_display_string()).collect(),
+        deleted_arrays: tx.deleted_arrays().map(|id| id.to_display_string()).collect(),
+        updated_groups: tx.updated_groups().map(|id| id.to_display_string()).collect(),
+        updated_arrays: tx.updated_arrays().map(|id| id.to_display_string()).collect(),
         updated_chunks: tx
             .updated_chunks()
             .map(|(node_id, chunks)| UpdatedChunksInspect {
-                node_id: node_id.to_string(),
+                node_id: node_id.to_display_string(),
                 chunks: chunks.map(|c| c.0.clone()).collect(),
             })
             .collect(),
