@@ -9,6 +9,7 @@ use futures::{TryStreamExt as _, future::BoxFuture, future::try_join_all};
 use icechunk_types::error::ICResultCtxExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::debug;
 
 use super::{
     V3ResultExt as _,
@@ -68,7 +69,7 @@ pub enum QueryOutput {
     Records,
 }
 
-/// Results in node-key order. `Count` is capped by the limit like the others.
+/// Results in node-key order. `limit` applies to paths and records, never to `Count`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryResult {
     Count(u64),
@@ -111,6 +112,8 @@ struct Leaf {
     hi: Option<Vec<u8>>,
     /// The encoded values a probe looks up, ascending; `None`: not enumerable.
     values: Option<Vec<Vec<u8>>>,
+    /// An `Eq`: each node has at most one entry in the range.
+    eq: bool,
 }
 
 #[derive(Debug)]
@@ -149,30 +152,38 @@ pub async fn run_query_with(
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
     let pred = compile(reader.snap, expr)?;
+    // Entry counts are node counts only where a node has at most one entry in range:
+    // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
+    // single-valued flag would allow `Range` too.
     if let (QueryOutput::Count, Pred::Leaf(l)) = (output, &pred)
+        && l.eq
         && parts(reader, l).is_empty()
     {
+        debug!(index = l.pos, "query plan: count from entry counts");
         let n =
             reader.count(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).await.inject()?;
-        return Ok(QueryResult::Count(limit.map_or(n, |limit| n.min(limit))));
+        return Ok(QueryResult::Count(n));
     }
-    let mut keys = match (&pred, strategy) {
+    let keys = match (&pred, strategy) {
         (Pred::And(children), QueryStrategy::Auto | QueryStrategy::Probe { .. }) => {
             evaluate_and(reader, children, strategy).await?
         }
-        _ => scan(reader, &pred).await?,
+        _ => {
+            debug!("query plan: scan");
+            scan(reader, &pred).await?
+        }
     };
-    if let Some(limit) = limit {
-        keys.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    }
+    let first = limit
+        .map_or(keys.len(), |l| keys.len().min(usize::try_from(l).unwrap_or(usize::MAX)));
+    let first = &keys[..first];
     match output {
         QueryOutput::Count => Ok(QueryResult::Count(keys.len() as u64)),
-        QueryOutput::Paths => keys
+        QueryOutput::Paths => first
             .iter()
             .map(|k| path_from_node_key(k).or_repo().inject())
             .collect::<SessionResult<_>>()
             .map(QueryResult::Paths),
-        QueryOutput::Records => records(reader, &keys).await.map(QueryResult::Records),
+        QueryOutput::Records => records(reader, first).await.map(QueryResult::Records),
     }
 }
 
@@ -203,6 +214,7 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
                 hi: prefix_successor(&enc),
                 lo: enc.clone(),
                 values: Some(vec![enc]),
+                eq: true,
             }))
         }
         QueryExpr::Range { index: name, lo, hi } => {
@@ -241,6 +253,7 @@ fn range_leaf(
         lo: Vec::new(),
         hi: Some(Vec::new()),
         values: Some(Vec::new()),
+        eq: false,
     };
     let is_nan =
         |v: Option<&IndexValue>| matches!(v, Some(IndexValue::Float64(f)) if f.is_nan());
@@ -273,7 +286,7 @@ fn range_leaf(
         ),
         _ => None,
     };
-    Leaf { pos, id, vt, lo: lo_enc, hi: hi_enc, values }
+    Leaf { pos, id, vt, lo: lo_enc, hi: hi_enc, values, eq: false }
 }
 
 /// The delta parts overlapping the predicate's range, oldest first.
@@ -281,7 +294,20 @@ fn parts(reader: &TreeReader<'_>, l: &Leaf) -> Vec<TreeSel> {
     overlapping_parts(&reader.snap.data.deltas, &l.id, &l.lo, l.hi.as_deref())
 }
 
-/// From the embedded root and the overlapping parts' put counts, without reads.
+/// Without reads: a leaf's from its embedded root and its overlapping parts' put
+/// counts, an `Or`'s the sum of its children's, an `And`'s their least.
+fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
+    match p {
+        Pred::Leaf(l) => estimate(reader, l),
+        Pred::Or(children) => children
+            .iter()
+            .try_fold(0u64, |acc, c| Ok(acc.saturating_add(estimate_pred(reader, c)?))),
+        Pred::And(children) => children
+            .iter()
+            .try_fold(u64::MAX, |acc, c| Ok(acc.min(estimate_pred(reader, c)?))),
+    }
+}
+
 fn estimate(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<u64> {
     let base =
         reader.root_estimate(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).inject()?;
@@ -344,8 +370,9 @@ async fn scan_leaf(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Keys> {
         let (_, node_key) = split_index_key(l.vt, &key).or_repo().inject()?;
         out.push(node_key.to_vec());
     }
-    // within one value the node keys ascend
-    if !out.is_sorted() {
+    // within one value the node keys ascend; a node with several values in range
+    // repeats
+    if !out.is_sorted_by(|a, b| a < b) {
         out.sort_unstable();
         out.dedup();
     }
@@ -370,36 +397,19 @@ fn intersect_all(mut lists: Vec<Keys>) -> Keys {
     lists.fold(first, |acc, l| intersect(acc, &l))
 }
 
-/// A child of a top-level `And`: a leaf predicate, or a compound one already scanned.
-enum Child<'p> {
-    Leaf(&'p Leaf),
-    Done(Keys),
-}
-
-/// A top-level `And`: compound children are scanned, and their sizes are their
-/// estimates. With a driver (by `strategy`, or one with at most 1/8 of the next
-/// smallest estimate), the driver's node keys are the candidates that each other
-/// child narrows, by probe where its values are enumerable; otherwise every child is
-/// scanned and the lists intersect.
+/// A top-level `And`, planned from estimates without reads. With a driver (by
+/// `strategy`, or one with at most 1/8 of the next smallest estimate), the driver's
+/// node keys are the candidates that each other child narrows, by probe where its
+/// values are enumerable; the children that can't be probed are scanned together with
+/// the driver. Without a driver every child is scanned and the lists intersect.
 async fn evaluate_and(
     reader: &TreeReader<'_>,
     children: &[Pred],
     strategy: QueryStrategy,
 ) -> SessionResult<Keys> {
-    let mut children: Vec<Child<'_>> =
-        try_join_all(children.iter().map(|c| async move {
-            match c {
-                Pred::Leaf(l) => Ok(Child::Leaf(l)),
-                _ => scan(reader, c).await.map(Child::Done),
-            }
-        }))
-        .await?;
     let estimates = children
         .iter()
-        .map(|c| match c {
-            Child::Leaf(l) => estimate(reader, l),
-            Child::Done(keys) => Ok(keys.len() as u64),
-        })
+        .map(|c| estimate_pred(reader, c))
         .collect::<SessionResult<Vec<_>>>()?;
     let mut order: Vec<usize> = (0..children.len()).collect();
     order.sort_by_key(|&i| (estimates[i], i));
@@ -424,38 +434,31 @@ async fn evaluate_and(
         },
         QueryStrategy::Scan => false,
     };
-    if !probe {
-        let lists = try_join_all(children.into_iter().map(|c| async move {
-            match c {
-                Child::Leaf(l) => scan_leaf(reader, l).await,
-                Child::Done(keys) => Ok(keys),
-            }
-        }))
-        .await?;
+    let Some((&driver, rest)) = order.split_first().filter(|_| probe) else {
+        debug!(?estimates, "query plan: scan every child of the and");
+        let lists = try_join_all(children.iter().map(|c| scan(reader, c))).await?;
         return Ok(intersect_all(lists));
+    };
+    debug!(?estimates, driver, ?order, "query plan: probe");
+    let probed = |i: usize| matches!(&children[i], Pred::Leaf(l) if l.values.is_some());
+    let scanned: Vec<usize> = rest.iter().copied().filter(|&i| !probed(i)).collect();
+    let (mut candidates, lists) = futures::try_join!(
+        scan(reader, &children[driver]),
+        try_join_all(scanned.iter().map(|&i| scan(reader, &children[i]))),
+    )?;
+    for keys in &lists {
+        candidates = intersect(candidates, keys);
     }
-    let Some((&driver, rest)) = order.split_first() else {
-        return invalid_query("an empty and");
-    };
-    let mut candidates = match &mut children[driver] {
-        Child::Leaf(l) => scan_leaf(reader, l).await?,
-        Child::Done(keys) => std::mem::take(keys),
-    };
     for &i in rest {
         if candidates.is_empty() {
             break;
         }
-        candidates = match &children[i] {
-            Child::Done(keys) => intersect(candidates, keys),
-            Child::Leaf(l) => match &l.values {
-                Some(values)
-                    if values.len().saturating_mul(candidates.len())
-                        <= MAX_PROBE_KEYS =>
-                {
-                    probe_leaf(reader, l, values, candidates).await?
-                }
-                _ => intersect(candidates, &scan_leaf(reader, l).await?),
-            },
+        let Pred::Leaf(l) = &children[i] else { continue };
+        let Some(values) = &l.values else { continue };
+        candidates = if values.len().saturating_mul(candidates.len()) <= MAX_PROBE_KEYS {
+            probe_leaf(reader, l, values, candidates).await?
+        } else {
+            intersect(candidates, &scan_leaf(reader, l).await?)
         };
     }
     Ok(candidates)

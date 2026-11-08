@@ -2070,12 +2070,12 @@ fn brute_force_query(
         .collect()
 }
 
+/// Paths and records by every strategy, and the count, equal `expected`.
 async fn check_query(
     session: &Session,
-    live: &BTreeMap<u32, u32>,
     e: &QueryExpr,
+    expected: &[(Path, serde_json::Value)],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let expected = brute_force_query(live, e);
     let paths: Vec<Path> = expected.iter().map(|(p, _)| p.clone()).collect();
     let mut strategies = vec![QueryStrategy::Auto];
     if let QueryExpr::And(children) = e {
@@ -2125,7 +2125,7 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
         assert!(!snap.data.deltas.is_empty());
         for q in &queries {
-            check_query(&session, &history.live, q).await?;
+            check_query(&session, q, &brute_force_query(&history.live, q)).await?;
         }
 
         let all = cloud(None, None);
@@ -2137,8 +2137,9 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         }
         let got = send(session.query(&all, QueryOutput::Paths, Some(7))).await?;
         assert_eq!(got, QueryResult::Paths(expected[..7].to_vec()));
+        // a limit doesn't apply to counts
         let got = session.query(&all, QueryOutput::Count, Some(7)).await?;
-        assert_eq!(got, QueryResult::Count(7));
+        assert_eq!(got, QueryResult::Count(history.live.len() as u64));
         let probed = QueryExpr::And(vec![tile(5), cloud(Some(0), Some(101))]);
         let expected: Vec<Path> = brute_force_query(&history.live, &probed)
             .into_iter()
@@ -2169,5 +2170,178 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         let err = session.query(&QueryExpr::And(vec![]), QueryOutput::Count, None).await;
         assert!(err.is_err());
     }
+    Ok(())
+}
+
+fn band_kind(i: u32) -> &'static str {
+    if i.is_multiple_of(3) { "a" } else { "b" }
+}
+
+fn bands_attrs(bands: &[i64], i: u32) -> serde_json::Value {
+    serde_json::json!({"bands": bands, "kind": band_kind(i)})
+}
+
+/// `bands` of node `i`: one to three distinct values below 20.
+fn bands_of(i: u32, salt: u32) -> Vec<i64> {
+    let n = 1 + (i + salt) % 3;
+    (0..n).map(|j| i64::from((i * 7 + j * 5 + salt) % 20)).collect()
+}
+
+fn multi_valued_matches(e: &QueryExpr, bands: &[i64], kind: &str) -> bool {
+    match e {
+        QueryExpr::Eq { index, value } if index == "kind" => value.as_str() == Some(kind),
+        QueryExpr::Eq { value, .. } => bands.contains(&value.as_i64().expect("an int")),
+        QueryExpr::Range { lo, hi, .. } => bands.iter().any(|b| {
+            lo.as_ref().is_none_or(|lo| lo.as_i64().expect("an int") <= *b)
+                && hi.as_ref().is_none_or(|hi| *b < hi.as_i64().expect("an int"))
+        }),
+        QueryExpr::And(children) => {
+            children.iter().all(|c| multi_valued_matches(c, bands, kind))
+        }
+        QueryExpr::Or(children) => {
+            children.iter().any(|c| multi_valued_matches(c, bands, kind))
+        }
+    }
+}
+
+/// A multi-valued index (an int64 list): a node with several values in a range is
+/// one result; counts from entry counts (an `Eq` over an index without deltas); a key
+/// tombstoned by one delta and put again by a later one is visible.
+#[tokio_test]
+async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(
+        &storage,
+        Ic3Config {
+            index_leaf_target_bytes: Some(1 << 10),
+            internal_target_bytes: Some(1 << 10),
+            root_budget_bytes: Some(2 << 10),
+            delta_root_budget_bytes: Some(256),
+            ..Ic3Config::default()
+        },
+    )
+    .await?;
+    let node = |i: u32| path(&format!("/m/N{i:03}"));
+    // node → (bands, attrs)
+    let mut live: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    session.add_group(path("/m"), group_meta(&serde_json::json!({}))).await?;
+    for i in 0..300 {
+        let bands = bands_of(i, 0);
+        session.add_group(node(i), group_meta(&bands_attrs(&bands, i))).await?;
+        live.insert(i, bands);
+    }
+    // alone in their ranges, their node keys come out as [k, k] and [a, a, b]
+    for (i, bands) in [(900, vec![40, 41]), (901, vec![50, 51]), (902, vec![51])] {
+        session.add_group(node(i), group_meta(&bands_attrs(&bands, i))).await?;
+        live.insert(i, bands);
+    }
+    session.commit("nodes").execute().await?;
+
+    let queries = || {
+        let r = |lo: Option<i64>, hi: Option<i64>| {
+            range("bands", lo.map(Into::into), hi.map(Into::into))
+        };
+        let kind = |k: &str| eq("kind", k.into());
+        vec![
+            eq("bands", 4.into()),
+            eq("bands", 7.into()),
+            kind("a"),
+            r(Some(3), Some(9)),
+            r(None, Some(10)),
+            r(Some(12), None),
+            r(None, None),
+            r(Some(0), Some(5000)),
+            r(Some(40), Some(42)),
+            r(Some(50), Some(52)),
+            QueryExpr::And(vec![kind("a"), r(Some(40), Some(60))]),
+            QueryExpr::And(vec![kind("a"), r(Some(2), Some(9))]),
+            QueryExpr::And(vec![r(Some(0), Some(6)), r(Some(4), Some(12))]),
+            QueryExpr::And(vec![eq("bands", 7.into()), r(Some(5), Some(15))]),
+            QueryExpr::Or(vec![eq("bands", 1.into()), r(Some(15), None)]),
+        ]
+    };
+    let check = |session: Session, live: BTreeMap<u32, Vec<i64>>| async move {
+        for q in queries() {
+            let expected: Vec<(Path, serde_json::Value)> = live
+                .iter()
+                .filter(|(i, bands)| multi_valued_matches(&q, bands, band_kind(**i)))
+                .map(|(&i, bands)| (node(i), json(&group_meta(&bands_attrs(bands, i)))))
+                .sorted_by_key(|(p, _)| node_key(p))
+                .collect();
+            check_query(&session, &q, &expected).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+
+    // the index built from the base nodes, no delta: counts from entry counts
+    let mut session = repo.writable_session("main").await?;
+    let def = |name: &str, value_type: &str, pointer: &str| -> IndexDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": value_type,
+            "pipeline": {"selector": {"attr": pointer}},
+        }))
+        .expect("index definition")
+    };
+    session.create_index(def("bands", "int64", "/bands")).await?;
+    session.create_index(def("kind", "string", "/kind")).await?;
+    let id = session.commit("indexes").execute().await?;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert!(snap.data.deltas.is_empty());
+    assert!(snap.data.indexes.iter().any(|(_, t)| t.height > 0));
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let fours = live.values().filter(|b| b.contains(&4)).count() as u64;
+    assert!(fours > 0);
+    let got = session.query(&eq("bands", 4.into()), QueryOutput::Count, None).await?;
+    assert_eq!(got, QueryResult::Count(fours));
+    // some node has two values in [3, 9)
+    assert!(live.values().any(|b| b.iter().filter(|v| (3..9).contains(*v)).count() > 1));
+    check(session, live.clone()).await?;
+
+    // node 0 loses value `original[0]`, then gets it back in a later delta
+    let original = live[&0].clone();
+    let probe_back = eq("bands", original[0].into());
+    let mut session = repo.writable_session("main").await?;
+    session.update_group(&node(0), group_meta(&bands_attrs(&[19], 0))).await?;
+    live.insert(0, vec![19]);
+    for i in (1..300).step_by(7) {
+        let bands = bands_of(i, 1);
+        session.update_group(&node(i), group_meta(&bands_attrs(&bands, i))).await?;
+        live.insert(i, bands);
+    }
+    for i in (3..300).step_by(11) {
+        session.delete_group(node(i)).await?;
+        live.remove(&i);
+    }
+    for i in 300..350 {
+        let bands = bands_of(i, 0);
+        session.add_group(node(i), group_meta(&bands_attrs(&bands, i))).await?;
+        live.insert(i, bands);
+    }
+    let id = session.commit("updates").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let QueryResult::Paths(paths) =
+        session.query(&probe_back, QueryOutput::Paths, None).await?
+    else {
+        panic!("paths expected");
+    };
+    assert!(!paths.contains(&node(0)));
+    check(session, live.clone()).await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.update_group(&node(0), group_meta(&bands_attrs(&original, 0))).await?;
+    live.insert(0, original);
+    let id = session.commit("back").execute().await?;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert_eq!(snap.data.deltas.len(), 2);
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let QueryResult::Paths(paths) =
+        session.query(&probe_back, QueryOutput::Paths, None).await?
+    else {
+        panic!("paths expected");
+    };
+    assert!(paths.contains(&node(0)));
+    check(session, live).await?;
     Ok(())
 }
