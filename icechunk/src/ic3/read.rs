@@ -133,6 +133,71 @@ pub async fn existing_chunk_ref(
     }
 }
 
+/// [`existing_chunk_ref`] for many coordinates, with one `find_many` per tree level
+/// for in-tree refs.
+pub async fn existing_chunk_refs(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    rec: &NodeRecord,
+    coords: &[&ChunkIndices],
+) -> SessionResult<Vec<Option<ChunkPayload>>> {
+    let meta = array_meta(rec)?;
+    let order = meta.key_order.as_deref();
+    let mut out = vec![None; coords.len()];
+    match &meta.refs {
+        RecordRefs::Dense(refs) => {
+            for (o, c) in out.iter_mut().zip(coords) {
+                if in_grid(&meta.shape, &c.0) {
+                    *o =
+                        dense_position(meta, &c.0).and_then(|pos| refs.get(pos)).cloned();
+                }
+            }
+        }
+        RecordRefs::Sparse(refs) => {
+            for (o, c) in out.iter_mut().zip(coords) {
+                if in_grid(&meta.shape, &c.0) {
+                    let target = key_order_coords(&c.0, order);
+                    *o = refs
+                        .binary_search_by(|(rc, _)| {
+                            key_order_coords(rc, order).cmp(&target)
+                        })
+                        .ok()
+                        .map(|i| refs[i].1.clone());
+                }
+            }
+        }
+        RecordRefs::InTree => {
+            let mut keyed = Vec::with_capacity(coords.len());
+            for (i, c) in coords.iter().enumerate() {
+                if in_grid(&meta.shape, &c.0) {
+                    let key = chunk_refs_key(&rec.id, &c.0, order).or_repo().inject()?;
+                    keyed.push((key, i));
+                }
+            }
+            keyed.sort_unstable();
+            let mut keys: Vec<Vec<u8>> = keyed.iter().map(|(k, _)| k.clone()).collect();
+            keys.dedup();
+            let reader = TreeReader::new(Arc::clone(am), snap);
+            let found = reader.find_many(TreeSel::ChunkRefs, &keys).await.inject()?;
+            let mut payloads = Vec::with_capacity(found.len());
+            for f in found {
+                payloads.push(match f {
+                    Some((leaf, i)) => Some(leaf.chunk_ref(i).inject()?),
+                    None => None,
+                });
+            }
+            let mut k = 0;
+            for (key, i) in keyed {
+                while keys[k] != key {
+                    k += 1;
+                }
+                out[i] = payloads[k].clone();
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Every ref of an existing array in key order, inside the record's grid only.
 pub fn existing_chunks<'a>(
     am: &'a Arc<AssetManager>,

@@ -1436,6 +1436,102 @@ impl Session {
         }
     }
 
+    /// [`Session::get_chunk_ref`] for many chunks of one array. At spec version 3 the
+    /// base snapshot's refs are found in one batched tree lookup.
+    #[instrument(skip(self, coords))]
+    pub async fn get_chunk_refs(
+        &self,
+        path: &Path,
+        coords: &[ChunkIndices],
+    ) -> SessionResult<Vec<Option<ChunkPayload>>> {
+        if self.spec_version() < SpecVersionBin::V3 {
+            let mut out = Vec::with_capacity(coords.len());
+            for c in coords {
+                out.push(self.get_chunk_ref(path, c).await?);
+            }
+            return Ok(out);
+        }
+        let change_set = self.change_set();
+        let (node, existing) = match change_set.get_new_node(path) {
+            Some(node) => (node, None),
+            None => {
+                let (node, snap, rec) = existing_node_v3(
+                    &self.asset_manager,
+                    change_set,
+                    &self.snapshot_id,
+                    path,
+                )
+                .await?;
+                if change_set.is_deleted(path, &node.id) {
+                    return Err(SessionError::capture(SessionErrorKind::NodeNotFound {
+                        path: path.clone(),
+                        message: "getting node".to_string(),
+                    }));
+                }
+                (node, Some((snap, rec)))
+            }
+        };
+        let NodeData::Array { shape, .. } = &node.node_data else {
+            return Err(SessionError::capture(SessionErrorKind::NotAnArray {
+                node: Box::new(node),
+                message: "getting chunk references".to_string(),
+            }));
+        };
+        let mut out = vec![None; coords.len()];
+        let mut pending = Vec::new();
+        for (i, c) in coords.iter().enumerate() {
+            if !shape.valid_chunk_coord(c) {
+                continue;
+            }
+            match change_set.get_chunk_ref(&node.id, c) {
+                Some(payload) => out[i] = payload.clone(),
+                None => pending.push(i),
+            }
+        }
+        if let Some((snap, rec)) = existing
+            && !pending.is_empty()
+        {
+            let wanted: Vec<&ChunkIndices> =
+                pending.iter().map(|&i| &coords[i]).collect();
+            let found =
+                ic3::read::existing_chunk_refs(&self.asset_manager, &snap, &rec, &wanted)
+                    .await?;
+            for (i, payload) in pending.into_iter().zip(found) {
+                out[i] = payload;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records native chunk refs (spec version 3) without checking that the chunks
+    /// exist. Prototype-only: for building repositories with fake chunks.
+    #[instrument(skip(self, refs))]
+    pub async fn set_native_refs_unchecked(
+        &mut self,
+        path: &Path,
+        refs: impl IntoIterator<Item = (ChunkIndices, NativeChunkRef)>,
+    ) -> SessionResult<()> {
+        if self.spec_version() < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "set_native_refs_unchecked on a spec version {} repository",
+                self.spec_version() as u8
+            ));
+        }
+        let node = self.get_array(path).await?;
+        for (coord, r) in refs {
+            self.set_node_chunk_ref(&node, coord, Some(ChunkPayload::Native(r))).await?;
+        }
+        Ok(())
+    }
+
+    /// The base snapshot (spec version 3), with its trees' roots, index definitions
+    /// and deltas.
+    #[instrument(skip(self))]
+    pub async fn snapshot_v3(&self) -> SessionResult<Arc<ic3::snapshot::SnapshotV3>> {
+        self.require_indexes("snapshot_v3")?;
+        self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()
+    }
+
     /// The change set first, then the base snapshot's ref by the record's placement.
     async fn get_chunk_ref_v3(
         &self,

@@ -4,7 +4,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from icechunk._icechunk_python import AsyncCloseableIterator, PyStore, VirtualChunkSpec
+from icechunk._icechunk_python import (
+    AsyncCloseableIterator,
+    NativeChunkSpec,
+    PyStore,
+    VirtualChunkSpec,
+)
 
 __all__ = [
     "IcechunkStore",
@@ -297,7 +302,9 @@ class IcechunkStore(Store, SyncMixin):
             coords:   np.ndarray[uint32, (n, ndim)]  chunk grid coordinates
             kinds:    np.ndarray[uint8]              values of icechunk.ChunkType
                                                       (native=1, virtual=2, inline=3)
-            paths:    list[str]                      URL (virtual) | chunk_id (native) | "" (inline)
+            paths:    list[str]                      URL (virtual) | chunk_id (native) | "" (inline);
+                                                      the computed chunk name for native
+                                                      chunks of spec version 3
             offsets:  np.ndarray[uint64]             byte offset within the source
                                                       URL (virtual) or chunk file
                                                       (native); 0 for inline
@@ -313,7 +320,8 @@ class IcechunkStore(Store, SyncMixin):
         the only structural difference is that ``paths[i]`` holds a bare
         ``chunk_id`` for native rows vs a fully-resolved URL for virtual rows.
         Consumers can therefore treat both uniformly as virtual references
-        after prepending a URL prefix to the chunk_id.
+        after prepending a URL prefix to the chunk_id. (Spec version 3 stores a
+        native chunk under a fan-out path derived from its name.)
 
         Virtual locations are passed through the session's resolver before
         yielding — relative ``vcc://name/path`` forms expand to absolute URLs;
@@ -387,6 +395,29 @@ class IcechunkStore(Store, SyncMixin):
             If there were validation errors, it returns the chunk indices of all failed references.
         """
         return self._store.set_virtual_refs(array_path, chunks, validate_containers)
+
+    def set_native_refs_unchecked(
+        self, array_path: str, chunks: list[NativeChunkSpec]
+    ) -> None:
+        """Set native chunk refs of one array without checking that the chunks exist.
+
+        Prototype-only (spec version 3 repositories): builds repositories that point
+        at chunk objects nobody uploaded, for benchmarks. Reading such a chunk fails.
+
+        Parameters
+        ----------
+        array_path : str
+            The path to the array inside the Zarr store. Example: "/groupA/groupB/outputs/my-array"
+        chunks : list[NativeChunkSpec]
+            The refs to set.
+        """
+        self._store.set_native_refs_unchecked(array_path, chunks)
+
+    async def set_native_refs_unchecked_async(
+        self, array_path: str, chunks: list[NativeChunkSpec]
+    ) -> None:
+        """Set native chunk refs without checks (async version of `set_native_refs_unchecked`)."""
+        await self._store.set_native_refs_unchecked_async(array_path, chunks)
 
     async def set_virtual_refs_async(
         self,

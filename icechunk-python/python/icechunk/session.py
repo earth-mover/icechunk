@@ -1,9 +1,17 @@
+import json
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, Literal, cast, overload
 
 from icechunk._icechunk_python import ChunkType, PySession, SessionMode
 from icechunk.config import RepositoryConfig
 from icechunk.conflicts import ConflictSolver
+from icechunk.query import (
+    IndexDefinition,
+    Query,
+    ValueType,
+    definition_from_json,
+    definition_json,
+)
 from icechunk.snapshots import Diff
 from icechunk.store import IcechunkStore
 
@@ -12,6 +20,15 @@ __all__ = [
     "Session",
     "SessionMode",
 ]
+
+
+def query_output(
+    output: str, res: int | list[str] | list[tuple[str, bytes]]
+) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
+    if output == "records":
+        records = cast(list[tuple[str, bytes]], res)
+        return [(path, json.loads(doc)) for path, doc in records]
+    return cast(int | list[str], res)
 
 
 class Session:
@@ -701,6 +718,203 @@ class Session:
             When a conflict is detected and the solver fails to resolve it.
         """
         await self._session.rebase_async(solver)
+
+    def create_index(
+        self,
+        name: str,
+        value_type: ValueType,
+        selector: str | dict[str, str],
+        *,
+        where: dict[str, Any] | None = None,
+        transforms: list[dict[str, Any]] | None = None,
+        strict: bool = False,
+    ) -> None:
+        """
+        Create an index (spec version 3 repositories only), built by the next commit.
+
+        Parameters
+        ----------
+        name : str
+            The index name, unique in the repository.
+        value_type : "int64" | "float64" | "timestamp" | "bool" | "string"
+            The type of the indexed values.
+        selector : str | dict
+            An attribute JSON Pointer such as ``"/proj/epsg"``, or ``{"meta": "dtype"}``,
+            ``{"meta": "shape"}``, ``{"meta": "dimension_names"}`` for array metadata.
+        where : dict, optional
+            A predicate selecting the indexed nodes, for example
+            ``{"and": [{"node_type": "group"}, {"path_glob": "/*/*"}]}``.
+        transforms : list[dict], optional
+            Value transforms, for example ``[{"round": "floor"}]`` or
+            ``[{"parse_timestamp": "%Y%jT%H%M%S"}, {"assume_tz": "UTC"}]``.
+        strict : bool
+            Fail the commit on values that don't convert, instead of skipping them.
+        """
+        definition = definition_json(
+            name, value_type, selector, where, transforms, strict
+        )
+        self._session.create_index(json.dumps(definition))
+
+    async def create_index_async(
+        self,
+        name: str,
+        value_type: ValueType,
+        selector: str | dict[str, str],
+        *,
+        where: dict[str, Any] | None = None,
+        transforms: list[dict[str, Any]] | None = None,
+        strict: bool = False,
+    ) -> None:
+        """Create an index (async version of `create_index`)."""
+        definition = definition_json(
+            name, value_type, selector, where, transforms, strict
+        )
+        await self._session.create_index_async(json.dumps(definition))
+
+    def drop_index(self, name: str) -> None:
+        """Drop an index (spec version 3 repositories only) at the next commit."""
+        self._session.drop_index(name)
+
+    async def drop_index_async(self, name: str) -> None:
+        """Drop an index (async version of `drop_index`)."""
+        await self._session.drop_index_async(name)
+
+    def rename_index(self, old: str, new: str) -> None:
+        """Rename an index (spec version 3 repositories only) at the next commit."""
+        self._session.rename_index(old, new)
+
+    async def rename_index_async(self, old: str, new: str) -> None:
+        """Rename an index (async version of `rename_index`)."""
+        await self._session.rename_index_async(old, new)
+
+    def list_indexes(self) -> list[IndexDefinition]:
+        """The index definitions of the session's base snapshot (spec version 3)."""
+        return [
+            definition_from_json(index_id, json.loads(d))
+            for index_id, d in self._session.list_indexes()
+        ]
+
+    async def list_indexes_async(self) -> list[IndexDefinition]:
+        """The index definitions (async version of `list_indexes`)."""
+        return [
+            definition_from_json(index_id, json.loads(d))
+            for index_id, d in await self._session.list_indexes_async()
+        ]
+
+    @overload
+    def query(
+        self, q: Query, output: Literal["paths"] = "paths", limit: int | None = None
+    ) -> list[str]: ...
+    @overload
+    def query(
+        self, q: Query, output: Literal["count"], limit: int | None = None
+    ) -> int: ...
+    @overload
+    def query(
+        self, q: Query, output: Literal["records"], limit: int | None = None
+    ) -> list[tuple[str, dict[str, Any]]]: ...
+    def query(
+        self,
+        q: Query,
+        output: Literal["paths", "count", "records"] = "paths",
+        limit: int | None = None,
+    ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
+        """
+        Query the indexes (spec version 3 repositories only).
+
+        The query runs against the session's base snapshot: uncommitted changes are
+        not reflected.
+
+        Parameters
+        ----------
+        q : Query
+            ``Eq``, ``Range``, ``And`` or ``Or`` over index names; combine them with
+            ``&`` and ``|``.
+        output : "paths" | "count" | "records"
+            Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
+        limit : int, optional
+            Keep the first ``limit`` paths or records; the count ignores it.
+
+        Returns
+        -------
+        Paths and records come in node-key order (path segment by segment).
+        """
+        res = self._session.query(json.dumps(q.to_json()), output, limit)
+        return query_output(output, res)
+
+    @overload
+    async def query_async(
+        self, q: Query, output: Literal["paths"] = "paths", limit: int | None = None
+    ) -> list[str]: ...
+    @overload
+    async def query_async(
+        self, q: Query, output: Literal["count"], limit: int | None = None
+    ) -> int: ...
+    @overload
+    async def query_async(
+        self, q: Query, output: Literal["records"], limit: int | None = None
+    ) -> list[tuple[str, dict[str, Any]]]: ...
+    async def query_async(
+        self,
+        q: Query,
+        output: Literal["paths", "count", "records"] = "paths",
+        limit: int | None = None,
+    ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
+        """Query the indexes (async version of `query`)."""
+        res = await self._session.query_async(json.dumps(q.to_json()), output, limit)
+        return query_output(output, res)
+
+    def index_stats(self) -> dict[str, Any]:
+        """
+        Statistics of the base snapshot's indexes (spec version 3 repositories only).
+
+        Returns
+        -------
+        dict
+            ``{"indexes": [...], "deltas": [...]}``. Each index has ``name``, ``id``,
+            ``value_type`` and its index tree's ``entries``, ``height``, ``objects``,
+            ``stored_bytes``. Deltas are oldest first; each has ``id``, ``tier`` and
+            ``parts``, one per index with ``index`` (name, ``None`` if dropped),
+            ``index_id``, ``puts``, ``tombstones`` and the part tree's statistics.
+        """
+        return self._session.index_stats()
+
+    async def index_stats_async(self) -> dict[str, Any]:
+        """Index statistics (async version of `index_stats`)."""
+        return await self._session.index_stats_async()
+
+    def resolve_chunk_refs(
+        self, array_path: str, coords: Sequence[Sequence[int]]
+    ) -> list[dict[str, Any] | None]:
+        """
+        The chunk refs at many coordinates of one array, without fetching chunk data.
+
+        Parameters
+        ----------
+        array_path : str
+            The path to the array.
+        coords : Sequence[Sequence[int]]
+            Chunk coordinates.
+
+        Returns
+        -------
+        list[dict | None]
+            One entry per coordinate: ``None`` if there is no chunk, else a dict with
+            ``kind`` and its fields: ``"native"`` with ``writer`` (hex), ``seq``,
+            ``chunk_name``, ``offset``, ``length`` (Icechunk 2 native refs have
+            ``chunk_id`` instead of ``writer``, ``seq`` and ``chunk_name``);
+            ``"virtual"`` with ``url``, ``offset``, ``length``; ``"inline"`` with
+            ``length``.
+        """
+        return self._session.resolve_chunk_refs(array_path, [list(c) for c in coords])
+
+    async def resolve_chunk_refs_async(
+        self, array_path: str, coords: Sequence[Sequence[int]]
+    ) -> list[dict[str, Any] | None]:
+        """Batched chunk refs (async version of `resolve_chunk_refs`)."""
+        return await self._session.resolve_chunk_refs_async(
+            array_path, [list(c) for c in coords]
+        )
 
     def fork(self) -> "ForkSession":
         """

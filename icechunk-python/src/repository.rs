@@ -2414,6 +2414,43 @@ impl PyRepository {
         })
     }
 
+    pub(crate) fn compact_indexes(
+        &self,
+        py: Python<'_>,
+        branch: &str,
+    ) -> PyResult<Option<String>> {
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let id = self
+                    .0
+                    .read()
+                    .await
+                    .compact_indexes(branch)
+                    .await
+                    .map_err(PyIcechunkStoreError::RepositoryError)?;
+                Ok(id.map(|id| id.to_string()))
+            })
+        })
+    }
+
+    fn compact_indexes_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        branch: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let branch = branch.to_owned();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let id = repository
+                .read()
+                .await
+                .compact_indexes(&branch)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(id.map(|id| id.to_string()))
+        })
+    }
+
     pub(crate) fn delete_tag(&self, py: Python<'_>, tag: &str) -> PyResult<()> {
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {

@@ -52,7 +52,7 @@ use repository::{
 };
 use session::{ChunkType, PySession, PySessionMode};
 use stats::PyChunkStorageStats;
-use store::{PyStore, VirtualChunkSpec};
+use store::{NativeChunkSpec, PyStore, VirtualChunkSpec};
 
 #[cfg(feature = "cli")]
 use clap::Parser as _;
@@ -262,6 +262,7 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyUpdate>()?;
     m.add_class::<PyFeatureFlag>()?;
     m.add_class::<VirtualChunkSpec>()?;
+    m.add_class::<NativeChunkSpec>()?;
     m.add_function(wrap_pyfunction!(initialize_logs, m)?)?;
     m.add_function(wrap_pyfunction!(set_logs_filter, m)?)?;
     m.add_function(wrap_pyfunction!(python_logs::set_logs_destination, m)?)?;

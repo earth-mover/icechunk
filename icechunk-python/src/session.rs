@@ -4,7 +4,20 @@ use async_stream::try_stream;
 use futures::{StreamExt as _, TryStreamExt as _};
 use icechunk::{
     Store,
-    format::{ChunkIndices, Path, manifest::ChunkPayload},
+    format::{
+        ChunkIndices, IcechunkFormatErrorKind, Path,
+        manifest::{ChunkPayload, ChunkRef, NativeChunkRef, VirtualChunkRef},
+        v3::{
+            V3Error,
+            ids::{IndexId, chunk_name},
+            page::TreeRootData,
+        },
+    },
+    ic3::{
+        index::IndexDefinition,
+        query::{QueryExpr, QueryOutput, QueryResult},
+        snapshot::SnapshotV3,
+    },
     session::{
         ReindexMapping, ReindexOperationResult, Session, SessionError, SessionErrorKind,
         SessionMode,
@@ -12,8 +25,9 @@ use icechunk::{
     store::{StoreError, StoreErrorKind},
 };
 use pyo3::{
+    IntoPyObjectExt as _,
     prelude::*,
-    types::{PyFunction, PyType},
+    types::{PyBytes, PyDict, PyFunction, PyList, PyType},
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -23,7 +37,7 @@ use crate::{
     display::{PyRepr, ReprMode, py_bool},
     errors::{PyIcechunkStoreError, PyIcechunkStoreResult},
     repository::{PyDiff, PySnapshotProperties},
-    store::PyStore,
+    store::{PyStore, parse_array_path},
     streams::PyAsyncCloseableIterator,
 };
 
@@ -740,9 +754,413 @@ impl PySession {
             Ok(())
         })
     }
+
+    pub fn create_index(&self, py: Python<'_>, definition_json: String) -> PyResult<()> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::create_index_inner(session, definition_json))
+        })
+    }
+
+    pub fn create_index_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        definition_json: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            Self::create_index_inner(session, definition_json),
+        )
+    }
+
+    pub fn drop_index(&self, py: Python<'_>, name: String) -> PyResult<()> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::drop_index_inner(session, name))
+        })
+    }
+
+    pub fn drop_index_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            Self::drop_index_inner(session, name),
+        )
+    }
+
+    pub fn rename_index(&self, py: Python<'_>, old: String, new: String) -> PyResult<()> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::rename_index_inner(session, old, new))
+        })
+    }
+
+    pub fn rename_index_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        old: String,
+        new: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            Self::rename_index_inner(session, old, new),
+        )
+    }
+
+    pub fn list_indexes(&self, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::list_indexes_inner(session))
+        })
+    }
+
+    pub fn list_indexes_async<'py>(
+        &'py self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, Self::list_indexes_inner(session))
+    }
+
+    #[pyo3(signature = (query_json, output, limit=None))]
+    pub fn query(
+        &self,
+        py: Python<'_>,
+        query_json: String,
+        output: &str,
+        limit: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let output = parse_query_output(output)?;
+        let session = Arc::clone(&self.0);
+        let res = py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::query_inner(session, query_json, output, limit))
+        })?;
+        query_result_to_py(py, res)
+    }
+
+    #[pyo3(signature = (query_json, output, limit=None))]
+    pub fn query_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        query_json: String,
+        output: &str,
+        limit: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let output = parse_query_output(output)?;
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let res = Self::query_inner(session, query_json, output, limit).await?;
+            Python::attach(|py| query_result_to_py(py, res))
+        })
+    }
+
+    pub fn index_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let session = Arc::clone(&self.0);
+        let snap = py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::snapshot_v3_inner(session))
+        })?;
+        index_stats_to_py(py, &snap)
+    }
+
+    pub fn index_stats_async<'py>(
+        &'py self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let snap = Self::snapshot_v3_inner(session).await?;
+            Python::attach(|py| index_stats_to_py(py, &snap))
+        })
+    }
+
+    pub fn resolve_chunk_refs(
+        &self,
+        py: Python<'_>,
+        array_path: String,
+        coords: Vec<Vec<u32>>,
+    ) -> PyResult<Py<PyAny>> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::resolve_chunk_refs_inner(session, array_path, coords))
+        })
+    }
+
+    pub fn resolve_chunk_refs_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        array_path: String,
+        coords: Vec<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            Self::resolve_chunk_refs_inner(session, array_path, coords),
+        )
+    }
+}
+
+fn invalid_json(what: &str, e: serde_json::Error) -> PyIcechunkStoreError {
+    PyIcechunkStoreError::SessionError(SessionError::capture(
+        SessionErrorKind::FormatError(IcechunkFormatErrorKind::V3(V3Error::Invalid(
+            format!("{what}: {e}"),
+        ))),
+    ))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn query_result_to_py(py: Python<'_>, res: QueryResult) -> PyResult<Py<PyAny>> {
+    match res {
+        QueryResult::Count(n) => n.into_py_any(py),
+        QueryResult::Paths(paths) => {
+            paths.into_iter().map(|p| p.to_string()).collect::<Vec<_>>().into_py_any(py)
+        }
+        QueryResult::Records(records) => {
+            let list = PyList::empty(py);
+            for (path, doc) in records {
+                list.append((path.to_string(), PyBytes::new(py, &doc)))?;
+            }
+            Ok(list.into_any().unbind())
+        }
+    }
+}
+
+fn tree_stats<'py>(py: Python<'py>, t: &TreeRootData) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("entries", t.entry_count)?;
+    d.set_item("height", t.height)?;
+    d.set_item("objects", t.object_count)?;
+    d.set_item("stored_bytes", t.stored_bytes)?;
+    Ok(d)
+}
+
+fn index_stats_to_py(py: Python<'_>, snap: &SnapshotV3) -> PyResult<Py<PyAny>> {
+    let data = &snap.data;
+    let name_of = |id: &IndexId| {
+        data.indexes.iter().find(|(d, _)| d.id == *id).map(|(d, _)| d.name.clone())
+    };
+    let indexes = PyList::empty(py);
+    for (def, tree) in &data.indexes {
+        let d = tree_stats(py, tree)?;
+        d.set_item("name", &def.name)?;
+        d.set_item("id", hex(&def.id.0))?;
+        let vt = serde_json::to_value(def.value_type)
+            .map_err(|e| invalid_json("value type", e))?;
+        d.set_item("value_type", vt.as_str().unwrap_or_default())?;
+        indexes.append(d)?;
+    }
+    let deltas = PyList::empty(py);
+    for delta in &data.deltas {
+        let parts = PyList::empty(py);
+        for part in &delta.parts {
+            let p = tree_stats(py, &part.tree)?;
+            p.set_item("index", name_of(&part.index))?;
+            p.set_item("index_id", hex(&part.index.0))?;
+            p.set_item("puts", part.puts)?;
+            p.set_item("tombstones", part.tombstones)?;
+            parts.append(p)?;
+        }
+        let d = PyDict::new(py);
+        d.set_item("id", delta.id.to_string())?;
+        d.set_item("tier", delta.tier)?;
+        d.set_item("parts", parts)?;
+        deltas.append(d)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("indexes", indexes)?;
+    out.set_item("deltas", deltas)?;
+    Ok(out.into_any().unbind())
+}
+
+/// One dict per ref, `None` for a missing chunk; virtual locations go through the
+/// session's resolver.
+fn chunk_refs_to_py(
+    py: Python<'_>,
+    session: &Session,
+    refs: Vec<Option<ChunkPayload>>,
+) -> PyResult<Py<PyAny>> {
+    let list = PyList::empty(py);
+    for r in refs {
+        let Some(payload) = r else {
+            list.append(py.None())?;
+            continue;
+        };
+        let d = PyDict::new(py);
+        match payload {
+            ChunkPayload::Native(NativeChunkRef { writer, seq, offset, length }) => {
+                d.set_item("kind", "native")?;
+                d.set_item("writer", hex(&writer.0))?;
+                d.set_item("seq", seq)?;
+                d.set_item("chunk_name", chunk_name(&writer, seq))?;
+                d.set_item("offset", offset)?;
+                d.set_item("length", length)?;
+            }
+            ChunkPayload::Ref(ChunkRef { id, offset, length }) => {
+                d.set_item("kind", "native")?;
+                d.set_item("chunk_id", id.to_string())?;
+                d.set_item("offset", offset)?;
+                d.set_item("length", length)?;
+            }
+            ChunkPayload::Virtual(VirtualChunkRef {
+                location, offset, length, ..
+            }) => {
+                let url = session.resolve_virtual_location(&location).map_err(|e| {
+                    PyIcechunkStoreError::SessionError(SessionError::capture(
+                        SessionErrorKind::VirtualReferenceError(e.kind),
+                    ))
+                })?;
+                d.set_item("kind", "virtual")?;
+                d.set_item("url", url)?;
+                d.set_item("offset", offset)?;
+                d.set_item("length", length)?;
+            }
+            ChunkPayload::Inline(bytes) => {
+                d.set_item("kind", "inline")?;
+                d.set_item("length", bytes.len())?;
+            }
+            other => {
+                return Err(PyIcechunkStoreError::PyValueError(format!(
+                    "unsupported chunk payload: {other:?}"
+                ))
+                .into());
+            }
+        }
+        list.append(d)?;
+    }
+    Ok(list.into_any().unbind())
+}
+
+fn parse_query_output(output: &str) -> PyResult<QueryOutput> {
+    match output {
+        "count" => Ok(QueryOutput::Count),
+        "paths" => Ok(QueryOutput::Paths),
+        "records" => Ok(QueryOutput::Records),
+        other => Err(PyIcechunkStoreError::PyValueError(format!(
+            "output must be \"paths\", \"count\" or \"records\", not {other:?}"
+        ))
+        .into()),
+    }
 }
 
 impl PySession {
+    async fn create_index_inner(
+        session: Arc<RwLock<Session>>,
+        definition_json: String,
+    ) -> PyResult<()> {
+        let def: IndexDefinition = serde_json::from_str(&definition_json)
+            .map_err(|e| invalid_json("index definition", e))?;
+        session
+            .write()
+            .await
+            .create_index(def)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Ok(())
+    }
+
+    async fn drop_index_inner(
+        session: Arc<RwLock<Session>>,
+        name: String,
+    ) -> PyResult<()> {
+        session
+            .write()
+            .await
+            .drop_index(&name)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Ok(())
+    }
+
+    async fn rename_index_inner(
+        session: Arc<RwLock<Session>>,
+        old: String,
+        new: String,
+    ) -> PyResult<()> {
+        session
+            .write()
+            .await
+            .rename_index(&old, &new)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Ok(())
+    }
+
+    /// `(id as hex, definition JSON)` per index, in id order.
+    async fn list_indexes_inner(
+        session: Arc<RwLock<Session>>,
+    ) -> PyResult<Vec<(String, String)>> {
+        let defs = session
+            .read()
+            .await
+            .list_indexes()
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        defs.into_iter()
+            .map(|(id, def)| {
+                let json = serde_json::to_string(&def)
+                    .map_err(|e| invalid_json("index definition", e))?;
+                Ok((hex(&id.0), json))
+            })
+            .collect()
+    }
+
+    async fn query_inner(
+        session: Arc<RwLock<Session>>,
+        query_json: String,
+        output: QueryOutput,
+        limit: Option<u64>,
+    ) -> PyResult<QueryResult> {
+        let expr: QueryExpr =
+            serde_json::from_str(&query_json).map_err(|e| invalid_json("query", e))?;
+        Ok(session
+            .read()
+            .await
+            .query(&expr, output, limit)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?)
+    }
+
+    async fn snapshot_v3_inner(
+        session: Arc<RwLock<Session>>,
+    ) -> PyResult<Arc<SnapshotV3>> {
+        Ok(session
+            .read()
+            .await
+            .snapshot_v3()
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?)
+    }
+
+    async fn resolve_chunk_refs_inner(
+        session: Arc<RwLock<Session>>,
+        array_path: String,
+        coords: Vec<Vec<u32>>,
+    ) -> PyResult<Py<PyAny>> {
+        let path = parse_array_path(array_path)?;
+        let coords: Vec<ChunkIndices> = coords.into_iter().map(ChunkIndices).collect();
+        let session = session.read().await;
+        let refs = session
+            .get_chunk_refs(&path, &coords)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Python::attach(|py| chunk_refs_to_py(py, &session, refs))
+    }
+
     async fn chunk_type_inner(
         session: Arc<RwLock<Session>>,
         array_path: String,

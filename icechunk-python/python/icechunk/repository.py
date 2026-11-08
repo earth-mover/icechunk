@@ -1402,6 +1402,30 @@ class Repository:
         """
         await self._repository.delete_branch_async(branch)
 
+    def compact_indexes(self, branch: str) -> str | None:
+        """
+        Fold the top-tier index delta of a branch's tip into the index trees
+        (spec version 3 repositories only).
+
+        The result is a maintenance snapshot on the branch with the same nodes and
+        chunks as the tip.
+
+        Parameters
+        ----------
+        branch : str
+            The branch to compact.
+
+        Returns
+        -------
+        str | None
+            The new snapshot id, or None when the tip has no top-tier delta.
+        """
+        return self._repository.compact_indexes(branch)
+
+    async def compact_indexes_async(self, branch: str) -> str | None:
+        """Compact a branch's indexes (async version of `compact_indexes`)."""
+        return await self._repository.compact_indexes_async(branch)
+
     def delete_tag(self, tag: str) -> None:
         """
         Delete a tag.

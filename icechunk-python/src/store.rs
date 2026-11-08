@@ -9,9 +9,10 @@ use icechunk::{
     format::{
         ChunkIndices, ChunkLength, ChunkOffset, Path,
         manifest::{
-            Checksum, ChunkPayload, ChunkRef, SecondsSinceEpoch, VirtualChunkLocation,
-            VirtualChunkRef,
+            Checksum, ChunkPayload, ChunkRef, NativeChunkRef, SecondsSinceEpoch,
+            VirtualChunkLocation, VirtualChunkRef,
         },
+        v3::ids::{WriterId, chunk_name},
     },
     session::{SessionError, SessionErrorKind},
     storage::ETag,
@@ -115,6 +116,77 @@ impl VirtualChunkSpec {
 }
 
 impl_pickle!(VirtualChunkSpec);
+
+/// A native chunk ref (spec version 3) for `set_native_refs_unchecked`.
+#[pyclass(from_py_object)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NativeChunkSpec {
+    #[pyo3(get)]
+    index: Vec<u32>,
+    writer: [u8; 16],
+    #[pyo3(get)]
+    seq: u64,
+    #[pyo3(get)]
+    offset: ChunkOffset,
+    #[pyo3(get)]
+    length: ChunkLength,
+}
+
+#[pymethods]
+impl NativeChunkSpec {
+    #[new]
+    fn new(
+        index: Vec<u32>,
+        writer: Vec<u8>,
+        seq: u64,
+        offset: ChunkOffset,
+        length: ChunkLength,
+    ) -> PyResult<Self> {
+        let writer = writer.try_into().map_err(|w: Vec<u8>| {
+            PyValueError::new_err(format!("writer must be 16 bytes, got {}", w.len()))
+        })?;
+        Ok(Self { index, writer, seq, offset, length })
+    }
+
+    #[getter]
+    fn writer<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytesType> {
+        PyBytesType::new(py, &self.writer)
+    }
+}
+
+impl_pickle!(NativeChunkSpec);
+
+fn native_refs(chunks: Vec<NativeChunkSpec>) -> Vec<(ChunkIndices, NativeChunkRef)> {
+    chunks
+        .into_iter()
+        .map(|c| {
+            let r = NativeChunkRef {
+                writer: WriterId(c.writer),
+                seq: c.seq,
+                offset: c.offset,
+                length: c.length,
+            };
+            (ChunkIndices(c.index), r)
+        })
+        .collect()
+}
+
+async fn set_native_refs_unchecked(
+    store: Arc<Store>,
+    array_path: String,
+    chunks: Vec<NativeChunkSpec>,
+) -> PyResult<()> {
+    let path = parse_array_path(array_path)?;
+    let refs = native_refs(chunks);
+    store
+        .session()
+        .write()
+        .await
+        .set_native_refs_unchecked(&path, refs)
+        .await
+        .map_err(PyIcechunkStoreError::SessionError)?;
+    Ok(())
+}
 
 #[pyclass(name = "PyStore")]
 #[derive(Clone, Debug)]
@@ -522,6 +594,32 @@ impl PyStore {
         )
     }
 
+    fn set_native_refs_unchecked(
+        &self,
+        py: Python<'_>,
+        array_path: String,
+        chunks: Vec<NativeChunkSpec>,
+    ) -> PyResult<()> {
+        let store = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(set_native_refs_unchecked(store, array_path, chunks))
+        })
+    }
+
+    fn set_native_refs_unchecked_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        array_path: String,
+        chunks: Vec<NativeChunkSpec>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let store = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            set_native_refs_unchecked(store, array_path, chunks),
+        )
+    }
+
     /// Set virtual references from columnar data (list of locations + numpy arrays).
     ///
     /// More efficient than `set_virtual_refs` as it avoids creating per-chunk
@@ -616,7 +714,7 @@ impl PyStore {
     ///   coords   : np.ndarray[uint32, (n, ndim)]  chunk grid coordinates
     ///   kinds    : np.ndarray[uint8]              values of icechunk.ChunkType
     ///                                              (native=1, virtual=2, inline=3)
-    ///   paths    : list[str]                      URL (virtual) | chunk_id (native) | "" (inline)
+    ///   paths    : list[str]                      URL (virtual) | chunk_id (IC2 native) | chunk name (IC3 native) | "" (inline)
     ///   offsets  : np.ndarray[uint64]             byte offset within the source
     ///                                              URL (virtual) or chunk file
     ///                                              (native); 0 for inline
@@ -699,7 +797,11 @@ impl PyStore {
                             lengths.push(bytes.len() as u64);
                             inlined.push((i, bytes));
                         }
-                        // FIXME(ic3): native refs
+                        ChunkPayload::Native(NativeChunkRef { writer, seq, offset, length }) => {
+                            paths.push(chunk_name(&writer, seq));
+                            offsets.push(offset);
+                            lengths.push(length);
+                        }
                         other => {
                             Err(PyIcechunkStoreError::PyValueError(format!(
                                 "array_chunk_iterator encountered an unsupported ChunkPayload variant: {other:?}"

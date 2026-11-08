@@ -94,6 +94,7 @@ from icechunk.credentials import (
     s3_static_credentials,
 )
 from icechunk.ops import GCSummary, Update, UpdateType
+from icechunk.query import And, Eq, IndexDefinition, Or, Query, Range
 from icechunk.repository import Repository
 from icechunk.session import ForkSession, Session
 from icechunk.snapshots import (
@@ -132,6 +133,7 @@ from icechunk.storage import (
 from icechunk.store import IcechunkStore
 from icechunk.types import CommitMethod
 from icechunk.virtual import (
+    NativeChunkSpec,
     VirtualChunkContainer,
     VirtualChunkSpec,
 )
@@ -139,6 +141,7 @@ from icechunk.virtual import (
 __all__ = [
     "AlreadyExistsError",
     "AncestryGraph",
+    "And",
     "AnyAzureCredential",
     "AnyAzureStaticCredential",
     "AnyCredential",
@@ -165,6 +168,7 @@ __all__ = [
     "ConflictType",
     "Credentials",
     "Diff",
+    "Eq",
     "ErrorKind",
     "FeatureFlag",
     "FilesystemStorage",
@@ -176,6 +180,7 @@ __all__ = [
     "GcsStaticCredentials",
     "IcechunkError",
     "IcechunkStore",
+    "IndexDefinition",
     "InternalError",
     "InvalidInputError",
     "ManifestConfig",
@@ -186,10 +191,14 @@ __all__ = [
     "ManifestSplitDimCondition",
     "ManifestSplittingConfig",
     "ManifestVirtualChunkLocationCompressionConfig",
+    "NativeChunkSpec",
     "NodeNotFoundError",
     "NotFoundError",
     "ObjectStoreConfig",
+    "Or",
     "PublishOutcome",
+    "Query",
+    "Range",
     "ReadOnlyError",
     "RebaseFailedError",
     "RefNotFoundError",
