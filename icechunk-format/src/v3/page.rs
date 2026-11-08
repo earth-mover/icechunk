@@ -189,6 +189,16 @@ impl LeafEntries {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Key of entry `i`.
+    pub fn key(&self, i: usize) -> Option<&[u8]> {
+        match self {
+            LeafEntries::Node(v) => v.get(i).map(|r| r.key.as_slice()),
+            LeafEntries::ChunkRefs(v) => v.get(i).map(|(k, _)| k.as_slice()),
+            LeafEntries::Index(v) => v.get(i).map(Vec::as_slice),
+            LeafEntries::Delta(v) => v.get(i).map(|(k, _)| k.as_slice()),
+        }
+    }
 }
 
 // Building
@@ -417,26 +427,47 @@ fn write_leaf(
     fbb: &mut FlatBufferBuilder<'_>,
     entries: &LeafEntries,
 ) -> V3Result<(fb::Page, WIPOffset<UnionWIPOffset>)> {
+    write_leaf_range(fbb, entries, 0..entries.len())
+}
+
+fn write_leaf_range(
+    fbb: &mut FlatBufferBuilder<'_>,
+    entries: &LeafEntries,
+    range: Range<usize>,
+) -> V3Result<(fb::Page, WIPOffset<UnionWIPOffset>)> {
+    fn part<T>(v: &[T], r: Range<usize>) -> V3Result<&[T]> {
+        let n = v.len();
+        v.get(r.clone())
+            .ok_or_else(|| V3Error::Invalid(format!("leaf entries {r:?} of {n}")))
+    }
     Ok(match entries {
         LeafEntries::Node(r) => {
-            (fb::Page::NodeLeaf, write_node_leaf(fbb, r)?.as_union_value())
+            (fb::Page::NodeLeaf, write_node_leaf(fbb, part(r, range)?)?.as_union_value())
         }
-        LeafEntries::ChunkRefs(e) => {
-            (fb::Page::ChunkRefsLeaf, write_chunk_refs_leaf(fbb, e)?.as_union_value())
-        }
-        LeafEntries::Index(k) => {
-            (fb::Page::IndexLeaf, write_index_leaf(fbb, k)?.as_union_value())
-        }
-        LeafEntries::Delta(e) => {
-            (fb::Page::DeltaLeaf, write_delta_leaf(fbb, e)?.as_union_value())
-        }
+        LeafEntries::ChunkRefs(e) => (
+            fb::Page::ChunkRefsLeaf,
+            write_chunk_refs_leaf(fbb, part(e, range)?)?.as_union_value(),
+        ),
+        LeafEntries::Index(k) => (
+            fb::Page::IndexLeaf,
+            write_index_leaf(fbb, part(k, range)?)?.as_union_value(),
+        ),
+        LeafEntries::Delta(e) => (
+            fb::Page::DeltaLeaf,
+            write_delta_leaf(fbb, part(e, range)?)?.as_union_value(),
+        ),
     })
 }
 
 /// `FlatBuffers` payload of one leaf.
 pub fn build_leaf(entries: &LeafEntries) -> V3Result<Vec<u8>> {
+    build_leaf_range(entries, 0..entries.len())
+}
+
+/// `FlatBuffers` payload of the leaf holding `entries[range]`.
+pub fn build_leaf_range(entries: &LeafEntries, range: Range<usize>) -> V3Result<Vec<u8>> {
     let mut fbb = FlatBufferBuilder::new();
-    let (_, leaf) = write_leaf(&mut fbb, entries)?;
+    let (_, leaf) = write_leaf_range(&mut fbb, entries, range)?;
     fbb.finish(leaf, None);
     Ok(finished(&fbb))
 }
@@ -1076,6 +1107,14 @@ impl Page {
 
     pub fn child(&self, i: usize) -> V3Result<ChildRef> {
         self.r().child(i)
+    }
+
+    /// Entry count under each child of an internal page.
+    pub fn child_entries(&self) -> V3Result<&[u64]> {
+        match &self.cols.body {
+            Body::Internal { child_entries, .. } => Ok(child_entries),
+            _ => Err(wrong_kind(self.cols.kind, "child entries")),
+        }
     }
 
     pub fn node_record(&self, i: usize) -> V3Result<NodeRecord> {

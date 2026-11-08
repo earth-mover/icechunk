@@ -46,6 +46,7 @@ pub mod diff;
 pub mod display;
 pub mod error;
 pub mod feature_flags;
+pub mod ic3;
 pub use icechunk_format as format;
 pub mod inspect;
 pub mod migrations;

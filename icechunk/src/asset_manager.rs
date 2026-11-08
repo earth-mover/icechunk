@@ -43,7 +43,7 @@ use crate::format::repo_info::RepoAvailability;
 use crate::storage::GetModifiedResult;
 use crate::{
     RepositoryConfig, Storage, StorageError,
-    config::{CachingConfig, RepoUpdateRetryConfig},
+    config::{CachingConfig, Ic3Config, RepoUpdateRetryConfig},
     format::{
         CHUNKS_FILE_PATH, CONFIG_FILE_PATH, ChunkId, ChunkOffset, IcechunkFormatError,
         IcechunkFormatErrorKind, MANIFESTS_FILE_PATH, ManifestId, OVERWRITTEN_FILES_PATH,
@@ -61,7 +61,20 @@ use crate::{
         },
         snapshot::{Snapshot, SnapshotInfo},
         transaction_log::TransactionLog,
+        v3::{
+            V3Error,
+            ids::{SNAPSHOTS_DIR, fanout_path},
+            page::{
+                ObjectKind, Page, PageId, SnapshotData, decode_object, decode_snapshot,
+                encode_object, encode_snapshot,
+            },
+        },
         writer_features::{FeatureName, min_version, missing_features},
+    },
+    ic3::{
+        V3ResultExt as _,
+        pages::{Decoded, PageCache, PageDir, StoredPage},
+        snapshot::SnapshotV3,
     },
     private,
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
@@ -119,6 +132,12 @@ pub struct AssetManager {
     /// Rendered from `attribution` at construction.
     #[serde(skip)]
     attribution_labels: AttributionLabels,
+
+    #[serde(default)]
+    ic3_config: Ic3Config,
+    /// Sized from `ic3_config`.
+    #[serde(skip)]
+    ic3_pages: PageCache,
 }
 
 const fn _default_true() -> bool {
@@ -144,6 +163,8 @@ struct AssetManagerSerializer {
     use_repo_info_cache: bool,
     #[serde(default)]
     attribution: Attribution,
+    #[serde(default)]
+    ic3_config: Ic3Config,
 }
 
 impl From<AssetManagerSerializer> for AssetManager {
@@ -163,6 +184,7 @@ impl From<AssetManagerSerializer> for AssetManager {
             value.use_repo_info_cache,
         )
         .with_attribution(value.attribution)
+        .with_ic3_config(value.ic3_config)
     }
 }
 
@@ -210,7 +232,20 @@ impl AssetManager {
             use_repo_info_cache,
             attribution: Attribution::default(),
             attribution_labels: AttributionLabels::default(),
+            ic3_pages: ic3_page_cache(&Ic3Config::default()),
+            ic3_config: Ic3Config::default(),
         }
+    }
+
+    /// Icechunk 3 writer parameters; also sizes the page cache.
+    pub fn with_ic3_config(mut self, config: Ic3Config) -> Self {
+        self.ic3_pages = ic3_page_cache(&config);
+        self.ic3_config = config;
+        self
+    }
+
+    pub fn ic3_config(&self) -> &Ic3Config {
+        &self.ic3_config
     }
 
     pub fn with_attribution(mut self, attribution: Attribution) -> Self {
@@ -248,6 +283,11 @@ impl AssetManager {
             crate::config::default_max_concurrent_decodes(),
             false,
         )
+        .with_ic3_config(Ic3Config {
+            page_cache_compressed_bytes: Some(0),
+            page_cache_decoded_bytes: Some(0),
+            ..Ic3Config::default()
+        })
     }
 
     pub fn new_with_config(
@@ -291,6 +331,7 @@ impl AssetManager {
             true,
         )
         .with_attribution(self.attribution.clone())
+        .with_ic3_config(self.ic3_config)
     }
 
     pub fn spec_version(&self) -> SpecVersionBin {
@@ -1400,6 +1441,241 @@ impl AssetManager {
             }
         };
         Ok(stream)
+    }
+}
+
+fn ic3_page_cache(config: &Ic3Config) -> PageCache {
+    PageCache::new(
+        config.page_cache_compressed_bytes(),
+        config.page_cache_decoded_bytes(),
+    )
+}
+
+/// Any `FlatBuffers` buffer is below 2 GiB.
+const SNAPSHOT_V3_DECODED_CAP: usize = (1 << 31) - 1;
+
+fn ic3_object_metadata() -> Vec<(String, String)> {
+    use format_constants::*;
+    vec![
+        (
+            LATEST_ICECHUNK_FORMAT_VERSION_METADATA_KEY.to_string(),
+            (SpecVersionBin::V3 as u8).to_string(),
+        ),
+        (ICECHUNK_CLIENT_NAME_METADATA_KEY.to_string(), ICECHUNK_CLIENT_NAME.to_string()),
+        (
+            ICECHUNK_COMPRESSION_METADATA_KEY.to_string(),
+            ICECHUNK_COMPRESSION_ZSTD.to_string(),
+        ),
+    ]
+}
+
+/// Icechunk 3 objects: pages through the two-tier page cache, and snapshots.
+impl AssetManager {
+    fn ic3_decoded_cap(&self) -> usize {
+        usize::try_from(self.ic3_config.decoded_cap_bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Runs CPU-bound `f` on a blocking thread under the decode semaphore (P8).
+    pub(crate) async fn run_blocking<T, F>(&self, f: F) -> RepositoryResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> RepositoryResult<T> + Send + 'static,
+    {
+        decode_blocking(Arc::clone(&self.decode_semaphore), f).await
+    }
+
+    async fn get_ic3_object(&self, path: &str) -> RepositoryResult<Bytes> {
+        let _permit = self.request_semaphore.acquire().await.capture()?;
+        let read = self
+            .storage
+            .get_object(&self.storage_context(), path, None)
+            .await
+            .inject()?;
+        Ok(read_all(read, DEFAULT_PREALLOC_HINT as u64).await?.into())
+    }
+
+    fn ic3_put_settings(&self) -> storage::Settings {
+        storage::Settings {
+            storage_class: self.storage_settings.metadata_storage_class().cloned(),
+            ..self.storage_settings.clone()
+        }
+    }
+
+    /// Decoded tier, then compressed tier, then storage. Decoding runs on a blocking
+    /// thread.
+    #[instrument(skip(self))]
+    pub async fn fetch_ic3_page(
+        &self,
+        dir: PageDir,
+        kind: ObjectKind,
+        id: &PageId,
+    ) -> RepositoryResult<Arc<Page>> {
+        let guard = match self.ic3_pages.decoded.get_value_or_guard_async(id).await {
+            Ok(Decoded::Page(page)) if page.kind() == kind => return Ok(page),
+            Ok(Decoded::Page(page)) => {
+                return Err(V3Error::Malformed(format!(
+                    "page {id} is a {:?}, not a {kind:?}",
+                    page.kind()
+                )))
+                .or_repo();
+            }
+            Ok(Decoded::Snapshot(..)) => {
+                return Err(V3Error::Malformed(format!(
+                    "{id} is a snapshot, not a page"
+                )))
+                .or_repo();
+            }
+            Err(guard) => guard,
+        };
+        let stored = match self.ic3_pages.compressed.get(id) {
+            Some(stored) => stored,
+            None => {
+                let stored = self.get_ic3_object(&dir.path(id)).await?;
+                self.ic3_pages.compressed.insert(id.clone(), stored.clone());
+                stored
+            }
+        };
+        let cap = self.ic3_decoded_cap();
+        let page = self
+            .run_blocking(move || {
+                let payload = decode_object(kind, &stored, cap).or_repo()?;
+                Page::decode(kind, payload).or_repo()
+            })
+            .await?;
+        let page = Arc::new(page);
+        let _fail_is_ok = guard.insert(Decoded::Page(Arc::clone(&page)));
+        Ok(page)
+    }
+
+    /// Compresses `payload` and uploads it under a random id.
+    pub async fn write_ic3_page(
+        &self,
+        dir: PageDir,
+        kind: ObjectKind,
+        payload: Vec<u8>,
+    ) -> RepositoryResult<StoredPage> {
+        let level = self.ic3_config.zstd_level();
+        let stored = self
+            .run_blocking(move || encode_object(kind, &payload, level).or_repo())
+            .await?;
+        self.write_ic3_encoded_page(dir, stored).await
+    }
+
+    /// Uploads an object that `encode_object` produced, under a random id.
+    pub async fn write_ic3_encoded_page(
+        &self,
+        dir: PageDir,
+        stored: Vec<u8>,
+    ) -> RepositoryResult<StoredPage> {
+        let id = PageId::random();
+        let stored = Bytes::from(stored);
+        let stored_len = stored.len() as u64;
+        let settings = self.ic3_put_settings();
+        let ctx = StorageContext::new(&settings, self.storage_context().attribution);
+        {
+            let _permit = self.request_semaphore.acquire().await.capture()?;
+            self.storage
+                .put_object(
+                    &ctx,
+                    &dir.path(&id),
+                    stored.clone(),
+                    None,
+                    ic3_object_metadata(),
+                    WriteHint::NewObject,
+                )
+                .await
+                .inject()?;
+        }
+        self.ic3_pages.compressed.insert(id.clone(), stored);
+        Ok(StoredPage { id, stored_len })
+    }
+
+    #[instrument(skip(self))]
+    pub async fn fetch_snapshot_v3(
+        &self,
+        id: &SnapshotId,
+    ) -> RepositoryResult<Arc<SnapshotV3>> {
+        let guard = match self.ic3_pages.decoded.get_value_or_guard_async(id).await {
+            Ok(Decoded::Snapshot(snap, _)) => return Ok(snap),
+            Ok(Decoded::Page(_)) => {
+                return Err(V3Error::Malformed(format!(
+                    "{id} is a page, not a snapshot"
+                )))
+                .or_repo();
+            }
+            Err(guard) => guard,
+        };
+        let stored =
+            self.get_ic3_object(&fanout_path(SNAPSHOTS_DIR, &id.to_string())).await?;
+        let (snap, len) = self
+            .run_blocking(move || {
+                let payload =
+                    decode_object(ObjectKind::Snapshot, &stored, SNAPSHOT_V3_DECODED_CAP)
+                        .or_repo()?;
+                let snap =
+                    SnapshotV3::new(decode_snapshot(&payload).or_repo()?).or_repo()?;
+                Ok((snap, payload.len() as u64))
+            })
+            .await?;
+        if snap.id() != id {
+            return Err(V3Error::Malformed(format!(
+                "snapshot {id} holds the id {}",
+                snap.id()
+            )))
+            .or_repo();
+        }
+        let snap = Arc::new(snap);
+        let _fail_is_ok = guard.insert(Decoded::Snapshot(Arc::clone(&snap), len));
+        Ok(snap)
+    }
+
+    /// Writes the snapshot unless an object with its id exists. Snapshot ids are
+    /// random (or the well-known initial id), so an existing object is this write,
+    /// retried.
+    #[instrument(skip_all, fields(id = %snap.id))]
+    pub async fn write_snapshot_v3(&self, snap: &SnapshotData) -> RepositoryResult<()> {
+        if !self.storage.can_write().await.inject()? {
+            return Err(RepositoryErrorKind::ReadonlyStorage(
+                "Cannot write snapshot".to_string(),
+            ))
+            .capture();
+        }
+        let level = self.ic3_config.zstd_level();
+        let data = snap.clone();
+        let (snap, stored, len) = self
+            .run_blocking(move || {
+                // Checked first, so that what is written can be read back.
+                let snap = SnapshotV3::new(data).or_repo()?;
+                let payload = encode_snapshot(&snap.data).or_repo()?;
+                let stored =
+                    encode_object(ObjectKind::Snapshot, &payload, level).or_repo()?;
+                Ok((snap, stored, payload.len() as u64))
+            })
+            .await?;
+        let path = fanout_path(SNAPSHOTS_DIR, &snap.id().to_string());
+        let settings = self.ic3_put_settings();
+        let ctx = StorageContext::new(&settings, self.storage_context().attribution);
+        let outcome = {
+            let _permit = self.request_semaphore.acquire().await.capture()?;
+            put_metadata_file(
+                self.storage.as_ref(),
+                &ctx,
+                &path,
+                stored,
+                ic3_object_metadata(),
+                PutMode::Create,
+            )
+            .await?
+        };
+        if outcome == PutOutcome::Written {
+            let id = snap.id().clone();
+            self.ic3_pages.decoded.insert(id, Decoded::Snapshot(Arc::new(snap), len));
+        }
+        Ok(())
+    }
+
+    pub fn clear_ic3_page_cache(&self) {
+        self.ic3_pages.clear();
     }
 }
 

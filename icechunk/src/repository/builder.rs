@@ -336,7 +336,8 @@ async fn create(
             config.max_concurrent_requests(),
             config.max_concurrent_decodes(),
         )
-        .with_attribution(attribution.clone()),
+        .with_attribution(attribution.clone())
+        .with_ic3_config(*config.ic3()),
     );
 
     if check_clean_root
@@ -589,7 +590,8 @@ async fn open(
             final_config.max_concurrent_requests(),
             final_config.max_concurrent_decodes(),
         )
-        .with_attribution(attribution),
+        .with_attribution(attribution)
+        .with_ic3_config(*final_config.ic3()),
     );
 
     Repository::new(

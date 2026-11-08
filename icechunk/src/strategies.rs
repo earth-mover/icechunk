@@ -4,7 +4,7 @@
 #[cfg(feature = "object-store-azure")]
 use crate::config::{AzureCredentials, AzureStaticCredentials};
 use crate::config::{
-    CachingConfig, CompressionAlgorithm, CompressionConfig, ManifestConfig,
+    CachingConfig, CompressionAlgorithm, CompressionConfig, Ic3Config, ManifestConfig,
     ManifestPreloadCondition, ManifestPreloadConfig, ManifestSplitCondition,
     ManifestSplitDim, ManifestSplitDimCondition, ManifestSplittingConfig,
     RepoUpdateRetryConfig, S3Options, S3StaticCredentials,
@@ -478,8 +478,9 @@ prop_compose! {
         storage in option::of(storage_settings()),
         previous_file in option::of(any::<PathBuf>().prop_map(|path| path.to_string_lossy().to_string())),
         repo_update_retries in option::of(repo_update_retry_config()),
-        max_concurrent_decodes in option::of(any::<u16>()),
-        num_updates_per_repo_info_file in option::of(any::<u16>()),
+        (max_concurrent_decodes, num_updates_per_repo_info_file) in
+            (option::of(any::<u16>()), option::of(any::<u16>())),
+        ic3 in option::of(ic3_config()),
         )
     -> RepositoryConfig {
         RepositoryConfig{
@@ -495,6 +496,34 @@ prop_compose! {
             previous_file,
             repo_update_retries,
             num_updates_per_repo_info_file,
+            ic3,
+        }
+    }
+}
+
+prop_compose! {
+    pub fn ic3_config()
+        ((node_leaf_target_bytes, chunk_refs_leaf_target_bytes, index_leaf_target_bytes, internal_target_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+        (decoded_cap_bytes, root_budget_bytes, delta_root_budget_bytes, in_record_refs_max_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+        (delta_fanout, delta_tiers, zstd_level) in (option::of(any::<u8>()), option::of(any::<u8>()), option::of(any::<i32>())),
+        (page_cache_compressed_bytes, page_cache_decoded_bytes) in (option::of(any::<u64>()), option::of(any::<u64>())),
+    ) -> Ic3Config {
+        Ic3Config {
+            node_leaf_target_bytes,
+            chunk_refs_leaf_target_bytes,
+            index_leaf_target_bytes,
+            internal_target_bytes,
+            decoded_cap_bytes,
+            root_budget_bytes,
+            delta_root_budget_bytes,
+            in_record_refs_max_bytes,
+            delta_fanout,
+            delta_tiers,
+            zstd_level,
+            page_cache_compressed_bytes,
+            page_cache_decoded_bytes,
         }
     }
 }

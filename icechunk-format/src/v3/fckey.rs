@@ -184,8 +184,14 @@ impl<'a> FcKeys<'a> {
 
     /// The first index whose key is `>= key`, else `len()`.
     pub fn lower_bound(&self, key: &[u8]) -> V3Result<usize> {
+        self.partition_point(|k| k < key)
+    }
+
+    /// The first index whose key `pred` rejects, else `len()`; `pred` must hold on a
+    /// prefix of the keys.
+    pub fn partition_point(&self, pred: impl FnMut(&[u8]) -> bool) -> V3Result<usize> {
         let mut c = self.cursor(0)?;
-        c.seek_while(|k| k < key)?;
+        c.seek_while(pred)?;
         Ok(c.i)
     }
 

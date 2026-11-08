@@ -2571,6 +2571,8 @@ impl TryFrom<&PyRepositoryConfig> for RepositoryConfig {
                     .as_ref()
                     .map(|r| (&*r.borrow(py)).into()),
                 num_updates_per_repo_info_file: value.num_updates_per_repo_info_file,
+                // FIXME(ic3): not exposed to Python yet.
+                ic3: None,
             })
         })
     }

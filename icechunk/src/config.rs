@@ -171,6 +171,118 @@ impl CachingConfig {
     }
 }
 
+/// Icechunk 3 writer parameters and page cache sizes (format design §15). Readers
+/// accept pages of any size up to the decoded cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Ic3Config {
+    #[serde(default)]
+    pub node_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub chunk_refs_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub index_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub internal_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub decoded_cap_bytes: Option<u64>,
+    #[serde(default)]
+    pub root_budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub delta_root_budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub in_record_refs_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub delta_fanout: Option<u8>,
+    #[serde(default)]
+    pub delta_tiers: Option<u8>,
+    #[serde(default)]
+    pub zstd_level: Option<i32>,
+    #[serde(default)]
+    pub page_cache_compressed_bytes: Option<u64>,
+    #[serde(default)]
+    pub page_cache_decoded_bytes: Option<u64>,
+}
+
+impl Ic3Config {
+    /// Stored size at which a node leaf closes.
+    pub fn node_leaf_target_bytes(&self) -> u64 {
+        self.node_leaf_target_bytes.unwrap_or(750_000)
+    }
+    pub fn chunk_refs_leaf_target_bytes(&self) -> u64 {
+        self.chunk_refs_leaf_target_bytes.unwrap_or(750_000)
+    }
+    pub fn index_leaf_target_bytes(&self) -> u64 {
+        self.index_leaf_target_bytes.unwrap_or(1_200_000)
+    }
+    pub fn internal_target_bytes(&self) -> u64 {
+        self.internal_target_bytes.unwrap_or(400_000)
+    }
+    /// Largest decoded payload a page may have, for writers and readers.
+    pub fn decoded_cap_bytes(&self) -> u64 {
+        self.decoded_cap_bytes.unwrap_or(16 << 20)
+    }
+    /// Decoded size up to which a tree's top level is embedded in the snapshot.
+    pub fn root_budget_bytes(&self) -> u64 {
+        self.root_budget_bytes.unwrap_or(1 << 20)
+    }
+    pub fn delta_root_budget_bytes(&self) -> u64 {
+        self.delta_root_budget_bytes.unwrap_or(16 << 10)
+    }
+    /// Packed size of an array's refs up to which they stay in its node record.
+    pub fn in_record_refs_max_bytes(&self) -> u64 {
+        self.in_record_refs_max_bytes.unwrap_or(1024)
+    }
+    pub fn delta_fanout(&self) -> u8 {
+        self.delta_fanout.unwrap_or(10)
+    }
+    pub fn delta_tiers(&self) -> u8 {
+        self.delta_tiers.unwrap_or(3)
+    }
+    pub fn zstd_level(&self) -> i32 {
+        self.zstd_level.unwrap_or(3)
+    }
+    pub fn page_cache_compressed_bytes(&self) -> u64 {
+        self.page_cache_compressed_bytes.unwrap_or(512 << 20)
+    }
+    pub fn page_cache_decoded_bytes(&self) -> u64 {
+        self.page_cache_decoded_bytes.unwrap_or(256 << 20)
+    }
+
+    pub fn merge(&self, other: Self) -> Self {
+        Self {
+            node_leaf_target_bytes: other
+                .node_leaf_target_bytes
+                .or(self.node_leaf_target_bytes),
+            chunk_refs_leaf_target_bytes: other
+                .chunk_refs_leaf_target_bytes
+                .or(self.chunk_refs_leaf_target_bytes),
+            index_leaf_target_bytes: other
+                .index_leaf_target_bytes
+                .or(self.index_leaf_target_bytes),
+            internal_target_bytes: other
+                .internal_target_bytes
+                .or(self.internal_target_bytes),
+            decoded_cap_bytes: other.decoded_cap_bytes.or(self.decoded_cap_bytes),
+            root_budget_bytes: other.root_budget_bytes.or(self.root_budget_bytes),
+            delta_root_budget_bytes: other
+                .delta_root_budget_bytes
+                .or(self.delta_root_budget_bytes),
+            in_record_refs_max_bytes: other
+                .in_record_refs_max_bytes
+                .or(self.in_record_refs_max_bytes),
+            delta_fanout: other.delta_fanout.or(self.delta_fanout),
+            delta_tiers: other.delta_tiers.or(self.delta_tiers),
+            zstd_level: other.zstd_level.or(self.zstd_level),
+            page_cache_compressed_bytes: other
+                .page_cache_compressed_bytes
+                .or(self.page_cache_compressed_bytes),
+            page_cache_decoded_bytes: other
+                .page_cache_decoded_bytes
+                .or(self.page_cache_decoded_bytes),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Hash, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum ManifestSplitCondition {
@@ -572,6 +684,10 @@ pub struct RepositoryConfig {
 
     #[serde(default)]
     pub num_updates_per_repo_info_file: Option<u16>,
+
+    /// Icechunk 3 writer parameters and page cache sizes.
+    #[serde(default)]
+    pub ic3: Option<Ic3Config>,
 }
 
 /// What a library couldn't decode in a stored repository configuration.
@@ -640,6 +756,7 @@ static DEFAULT_CACHING: OnceLock<CachingConfig> = OnceLock::new();
 static DEFAULT_MANIFEST_CONFIG: OnceLock<ManifestConfig> = OnceLock::new();
 static DEFAULT_REPO_UPDATE_RETRY_CONFIG: OnceLock<RepoUpdateRetryConfig> =
     OnceLock::new();
+static DEFAULT_IC3_CONFIG: OnceLock<Ic3Config> = OnceLock::new();
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: u16 = 256;
 
 /// One decode per core, so decompression cannot oversubscribe the machine.
@@ -694,6 +811,12 @@ impl RepositoryConfig {
     pub fn num_updates_per_repo_info_file(&self) -> u16 {
         self.num_updates_per_repo_info_file
             .unwrap_or(DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE)
+    }
+
+    pub fn ic3(&self) -> &Ic3Config {
+        self.ic3
+            .as_ref()
+            .unwrap_or_else(|| DEFAULT_IC3_CONFIG.get_or_init(Ic3Config::default))
     }
 
     pub fn merge(&self, other: Self) -> Self {
@@ -780,6 +903,12 @@ impl RepositoryConfig {
                 (None, Some(c)) => Some(c),
                 (Some(c), None) => Some(*c),
                 (Some(_), Some(theirs)) => Some(theirs),
+            },
+            ic3: match (&self.ic3, other.ic3) {
+                (None, None) => None,
+                (None, Some(c)) => Some(c),
+                (Some(c), None) => Some(*c),
+                (Some(mine), Some(theirs)) => Some(mine.merge(theirs)),
             },
         }
     }
@@ -1004,6 +1133,7 @@ fn decode_stored(bytes: &[u8]) -> DecodedStoredConfig {
         previous_file: decoder.key("previous_file"),
         repo_update_retries: decoder.key("repo_update_retries"),
         num_updates_per_repo_info_file: decoder.key("num_updates_per_repo_info_file"),
+        ic3: decoder.key("ic3"),
     };
     DecodedStoredConfig {
         config,
@@ -1157,6 +1287,81 @@ mod tests {
 
     #[cfg(feature = "object-store-azure")]
     use crate::strategies::azure_static_credentials;
+
+    #[icechunk_macros::test]
+    fn ic3_config_defaults_round_trip_and_merge() {
+        use crate::config::Ic3Config;
+
+        let d = RepositoryConfig::default();
+        assert_eq!(d.ic3, None);
+        let c = d.ic3();
+        assert_eq!(c.node_leaf_target_bytes(), 750_000);
+        assert_eq!(c.chunk_refs_leaf_target_bytes(), 750_000);
+        assert_eq!(c.index_leaf_target_bytes(), 1_200_000);
+        assert_eq!(c.internal_target_bytes(), 400_000);
+        assert_eq!(c.decoded_cap_bytes(), 16 << 20);
+        assert_eq!(c.root_budget_bytes(), 1 << 20);
+        assert_eq!(c.delta_root_budget_bytes(), 16 << 10);
+        assert_eq!(c.in_record_refs_max_bytes(), 1024);
+        assert_eq!(c.delta_fanout(), 10);
+        assert_eq!(c.delta_tiers(), 3);
+        assert_eq!(c.zstd_level(), 3);
+        assert_eq!(c.page_cache_compressed_bytes(), 512 << 20);
+        assert_eq!(c.page_cache_decoded_bytes(), 256 << 20);
+
+        let set = Ic3Config {
+            node_leaf_target_bytes: Some(2048),
+            zstd_level: Some(-1),
+            delta_fanout: Some(4),
+            ..Ic3Config::default()
+        };
+        let with = RepositoryConfig { ic3: Some(set), ..RepositoryConfig::default() };
+        assert_eq!(with.ic3().node_leaf_target_bytes(), 2048);
+        assert_eq!(with.ic3().zstd_level(), -1);
+        assert_eq!(with.ic3().internal_target_bytes(), 400_000);
+
+        for config in [d.clone(), with.clone()] {
+            let json = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<RepositoryConfig>(&json).unwrap(), config);
+            let yaml = serde_yaml_ng::to_string(&config).unwrap();
+            assert_eq!(
+                serde_yaml_ng::from_str::<RepositoryConfig>(&yaml).unwrap(),
+                config
+            );
+            let rmp = rmp_serde::to_vec(&config).unwrap();
+            assert_eq!(rmp_serde::from_slice::<RepositoryConfig>(&rmp).unwrap(), config);
+            let stored = flexbuffers::to_vec(
+                config.to_stored(&UndecodableConfig::default(), None).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                RepositoryConfig::from_stored(&stored),
+                (config.clone(), UndecodableConfig::default())
+            );
+        }
+        // A configuration written without the key reads as unset.
+        let old: RepositoryConfig =
+            serde_json::from_str(r#"{"inline_chunk_threshold_bytes": 7}"#).unwrap();
+        assert_eq!(old.ic3, None);
+
+        let other = Ic3Config {
+            zstd_level: Some(5),
+            root_budget_bytes: Some(4096),
+            ..Ic3Config::default()
+        };
+        let merged = with
+            .merge(RepositoryConfig { ic3: Some(other), ..RepositoryConfig::default() });
+        let expected = Ic3Config {
+            node_leaf_target_bytes: Some(2048),
+            zstd_level: Some(5),
+            delta_fanout: Some(4),
+            root_budget_bytes: Some(4096),
+            ..Ic3Config::default()
+        };
+        assert_eq!(merged.ic3, Some(expected));
+        assert_eq!(with.merge(RepositoryConfig::default()).ic3, Some(set));
+        assert_eq!(d.merge(with).ic3, Some(set));
+    }
 
     #[icechunk_macros::test]
     fn test_max_concurrent_manifest_fetches_during_commit_default_and_merge() {
