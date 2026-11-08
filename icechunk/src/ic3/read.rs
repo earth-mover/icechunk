@@ -16,7 +16,7 @@ use super::{
 use crate::{
     asset_manager::AssetManager,
     format::{
-        ChunkIndices, Path,
+        ChunkIndices, NodeId, Path,
         manifest::ChunkPayload,
         snapshot::{ArrayShape, NodeData, NodeSnapshot},
         v3::{
@@ -178,6 +178,37 @@ pub fn existing_chunks<'a>(
             }
         }
     }
+}
+
+/// The chunk-refs keys of array `id` outside `shape`'s grid, keys of another
+/// number of dimensions included: the refs a shrink leaves behind. Scans the
+/// array's whole range.
+pub(crate) async fn out_of_grid_keys(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    id: &NodeId,
+    key_order: Option<&[u8]>,
+    shape: &ArrayShape,
+) -> SessionResult<Vec<Vec<u8>>> {
+    let ndim = shape.len();
+    let key_len = id.0.len() + 4 * ndim;
+    let (lo, hi) = chunk_refs_range(id);
+    let reader = TreeReader::new(Arc::clone(am), snap);
+    let mut leaves = std::pin::pin!(reader.scan(TreeSel::ChunkRefs, lo, Some(hi)));
+    let mut out = Vec::new();
+    while let Some((leaf, range)) = leaves.try_next().await.inject()? {
+        for key in leaf.keys_in(range).inject()? {
+            let outside = key.len() != key_len || {
+                let (_, coords) =
+                    split_chunk_refs_key(&key, ndim, key_order).or_repo().inject()?;
+                !in_grid(shape, &coords)
+            };
+            if outside {
+                out.push(key);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub async fn existing_record(

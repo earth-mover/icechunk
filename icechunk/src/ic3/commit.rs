@@ -4,11 +4,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use chrono::{SubsecRound as _, Utc};
-use futures::try_join;
+use futures::{future::try_join_all, try_join};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{
@@ -16,20 +16,18 @@ use super::{
     cow::{self, Mutation, UpdateFn},
     invalid,
     pack::TreePolicy,
-    read::{in_grid, key_order_coords, record_refs},
+    read::{self, in_grid, key_order_coords, record_refs},
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
 };
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
-    change_set::{ChangeSet, ChunkTable},
+    change_set::{ArrayData, ChangeSet, ChunkTable},
     format::{
         NodeId, Path, SnapshotId,
         manifest::ChunkPayload,
-        snapshot::{
-            ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
-        },
+        snapshot::{ArrayShape, NodeData, NodeSnapshot, SnapshotProperties},
         v3::{
             fields::{Doc, split_doc},
             ids::{CommitStamp, is_handle, node_id},
@@ -83,14 +81,24 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
         .inject()?;
 
     let max_bytes = config.ic3().in_record_refs_max_bytes();
-    let NodeMutations { muts, assigned, mut tree_refs, sink } =
-        node_mutations(change_set, &stamp, max_bytes)?;
+    let mut refs_muts = Vec::new();
+    let (mut muts, assigned) =
+        node_mutations(change_set, &stamp, max_bytes, &mut refs_muts)?;
+    existing_array_mutations(
+        am,
+        &base,
+        change_set,
+        &stamp,
+        max_bytes,
+        &mut muts,
+        &mut refs_muts,
+    )
+    .await?;
     let reader = TreeReader::new(Arc::clone(am), &base);
-    let captured = cow::capture(&reader, TreeSel::Nodes, muts).await?;
-    tree_refs.extend(std::mem::take(
-        &mut *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
-    ));
-    let refs_muts = chunk_refs_mutations(change_set, captured.old(), tree_refs)?;
+    let captured =
+        cow::capture(&reader, TreeSel::Nodes, muts.into_values().collect()).await?;
+    refs_muts.extend(deleted_array_ranges(change_set, captured.old()));
+    let refs_muts = in_key_order(refs_muts)?;
 
     let node_policy = TreePolicy::for_tree(config.ic3(), TreeSel::Nodes);
     let refs_policy = TreePolicy::for_tree(config.ic3(), TreeSel::ChunkRefs);
@@ -141,36 +149,18 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     Ok(CommitResult { snapshot, assigned })
 }
 
-/// Chunk refs bound for the chunk-refs tree: `Some` puts, `None` deletes.
-#[derive(Debug)]
-struct TreeRefs {
-    id: NodeId,
-    key_order: Option<Vec<u8>>,
-    refs: Vec<(Vec<u32>, Option<ChunkPayload>)>,
-}
+type NodeMuts = BTreeMap<Vec<u8>, Mutation<NodeRecord>>;
 
-/// Filled by the update closures, which see the old records during the capture.
-type TreeRefsSink = Arc<Mutex<Vec<TreeRefs>>>;
-
-struct NodeMutations {
-    /// In key order.
-    muts: Vec<Mutation<NodeRecord>>,
-    /// Handle → node id.
-    assigned: HashMap<NodeId, NodeId>,
-    /// Of new arrays placed in the tree.
-    tree_refs: Vec<TreeRefs>,
-    /// Of updated arrays with refs in the tree, or moving there.
-    sink: TreeRefsSink,
-}
-
-/// Node-tree mutations in key order, and the ids given to handles: `node_id(stamp, i)`
-/// with `i` counting the handles in node-key order.
+/// Node-tree mutations of deleted nodes, new nodes and updated groups, by key, and
+/// the ids given to handles: `node_id(stamp, i)` with `i` counting the handles in
+/// node-key order. New arrays placed in the tree add their refs to `refs_muts`.
 fn node_mutations(
     change_set: &ChangeSet,
     stamp: &CommitStamp,
     max_bytes: u64,
-) -> SessionResult<NodeMutations> {
-    let mut muts: BTreeMap<Vec<u8>, Mutation<NodeRecord>> = BTreeMap::new();
+    refs_muts: &mut Vec<Mutation<ChunkPayload>>,
+) -> SessionResult<(NodeMuts, HashMap<NodeId, NodeId>)> {
+    let mut muts = NodeMuts::new();
     for (path, _) in change_set.deleted_groups().chain(change_set.deleted_arrays()) {
         let key = node_key(path);
         muts.insert(key.clone(), Mutation::Delete(key));
@@ -180,7 +170,6 @@ fn node_mutations(
         change_set.new_nodes_iterator().map(|n| (node_key(&n.path), n)).collect();
     new_nodes.sort_by(|a, b| a.0.cmp(&b.0));
     let mut assigned = HashMap::new();
-    let mut tree_refs = Vec::new();
     let mut handles = 0u32;
     for (key, node) in new_nodes {
         let id = if is_handle(&node.id) {
@@ -202,20 +191,16 @@ fn node_mutations(
                     .array_manifest(&node.id)
                     .into_iter()
                     .flatten()
+                    .filter(|(coords, _)| in_grid(&shape, &coords.0))
                     .filter_map(|(coords, payload)| {
                         Some((coords.0.clone(), payload.clone()?))
-                            .filter(|(c, _)| in_grid(&shape, c))
                     })
                     .collect();
                 let refs_stamp = (!written.is_empty()).then_some(*stamp);
                 let refs = match place(written, &shape, None, max_bytes)? {
                     Placed::InRecord(refs) => refs,
                     Placed::InTree(refs) => {
-                        tree_refs.push(TreeRefs {
-                            id: id.clone(),
-                            key_order: None,
-                            refs: refs.into_iter().map(|(c, p)| (c, Some(p))).collect(),
-                        });
+                        tree_puts(&id, None, refs, refs_muts)?;
                         RecordRefs::InTree
                     }
                 };
@@ -233,44 +218,6 @@ fn node_mutations(
         muts.insert(key.clone(), Mutation::Put(key, rec));
     }
 
-    let sink = TreeRefsSink::default();
-    let new_ids: HashSet<&NodeId> =
-        change_set.new_arrays().map(|(_, id, _)| id).collect();
-    let updated: HashSet<&NodeId> = change_set
-        .updated_arrays()
-        .chain(change_set.arrays_with_chunk_changes().filter(|id| !new_ids.contains(id)))
-        .collect();
-    for id in updated {
-        let path = change_set
-            .updated_path(id)
-            .ok_or_else(|| invalid(format!("updated array {id} has no path")))
-            .inject()?;
-        let metadata = change_set
-            .get_updated_array(id)
-            .map(|data| {
-                let doc = parse_doc(path, &data.user_data)?;
-                Ok::<_, SessionError>((
-                    doc,
-                    data.shape.clone(),
-                    data.dimension_names.clone(),
-                ))
-            })
-            .transpose()?;
-        let chunks = change_set.array_manifest(id).filter(|t| !t.is_empty()).cloned();
-        if metadata.is_none() && chunks.is_none() {
-            continue;
-        }
-        let change = ArrayChange {
-            id: id.clone(),
-            metadata,
-            chunks,
-            stamp: *stamp,
-            max_bytes,
-            sink: Arc::clone(&sink),
-        };
-        let update = existing_update(path, id, move |old| change.apply(old));
-        insert_update(&mut muts, path, update)?;
-    }
     for id in change_set.updated_groups() {
         let (path, definition) = change_set
             .updated_path(id)
@@ -279,77 +226,175 @@ fn node_mutations(
             .inject()?;
         let doc = parse_doc(path, definition)?;
         let update = existing_update(path, id, move |old| match old.body {
-            RecordBody::Group => Ok(Some(NodeRecord { doc, ..old })),
-            RecordBody::Array(_) => Ok(None),
+            RecordBody::Group => Some(NodeRecord { doc, ..old }),
+            RecordBody::Array(_) => None,
         });
-        insert_update(&mut muts, path, update)?;
+        insert_new_key(&mut muts, path, Mutation::Update(node_key(path), update))?;
     }
-    Ok(NodeMutations { muts: muts.into_values().collect(), assigned, tree_refs, sink })
+    Ok((muts, assigned))
 }
 
-/// The changes of an existing array, applied to its old record.
-struct ArrayChange {
-    id: NodeId,
-    metadata: Option<(Doc, ArrayShape, Option<Vec<DimensionName>>)>,
-    chunks: Option<ChunkTable>,
-    stamp: CommitStamp,
+/// An existing array with new metadata, chunk changes or both.
+struct ArrayChange<'a> {
+    id: &'a NodeId,
+    path: &'a Path,
+    metadata: Option<&'a ArrayData>,
+    chunks: Option<&'a ChunkTable>,
+}
+
+/// Puts of the existing arrays' new records, and their chunk-refs mutations. The old
+/// records are read first, in one descent: the change set's chunk tables are then
+/// merged without copying them into the update closures of a capture.
+async fn existing_array_mutations(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    change_set: &ChangeSet,
+    stamp: &CommitStamp,
     max_bytes: u64,
-    sink: TreeRefsSink,
+    muts: &mut NodeMuts,
+    refs_muts: &mut Vec<Mutation<ChunkPayload>>,
+) -> SessionResult<()> {
+    let new_ids: HashSet<&NodeId> =
+        change_set.new_arrays().map(|(_, id, _)| id).collect();
+    let ids: HashSet<&NodeId> = change_set
+        .updated_arrays()
+        .chain(change_set.arrays_with_chunk_changes().filter(|id| !new_ids.contains(id)))
+        .collect();
+    let mut changes = Vec::new();
+    for id in ids {
+        let metadata = change_set.get_updated_array(id);
+        let chunks = change_set.array_manifest(id).filter(|t| !t.is_empty());
+        if metadata.is_none() && chunks.is_none() {
+            continue;
+        }
+        let path = change_set
+            .updated_path(id)
+            .ok_or_else(|| invalid(format!("updated array {id} has no path")))
+            .inject()?;
+        changes.push(ArrayChange { id, path, metadata, chunks });
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+
+    let paths: Vec<Path> = changes.iter().map(|c| c.path.clone()).collect();
+    let olds = read::existing_records(am, snap, &paths).await?;
+    let olds: Vec<NodeRecord> = olds
+        .into_iter()
+        .zip(&changes)
+        .map(|(old, c)| match old {
+            Some(old @ NodeRecord { body: RecordBody::Array(_), .. })
+                if old.id == *c.id =>
+            {
+                Ok(old)
+            }
+            _ => Err(invalid(format!(
+                "the base snapshot has no array {} at {}",
+                c.id, c.path
+            ))),
+        })
+        .collect::<Result<_, _>>()
+        .inject()?;
+
+    // R19: a shrink deletes the in-tree refs outside the new grid
+    let stale = try_join_all(changes.iter().zip(&olds).map(|(c, old)| async move {
+        let RecordBody::Array(meta) = &old.body else { return Ok(Vec::new()) };
+        let shape = c.metadata.map_or(&meta.shape, |d| &d.shape);
+        if matches!(meta.refs, RecordRefs::InTree) && shrinks(&meta.shape, shape) {
+            read::out_of_grid_keys(am, snap, &old.id, meta.key_order.as_deref(), shape)
+                .await
+        } else {
+            Ok(Vec::new())
+        }
+    }))
+    .await?;
+
+    for ((change, old), stale) in changes.into_iter().zip(olds).zip(stale) {
+        let path = change.path;
+        let rec = change.apply(old, stale, stamp, max_bytes, refs_muts)?;
+        insert_new_key(muts, path, Mutation::Put(rec.key.clone(), rec))?;
+    }
+    Ok(())
 }
 
-impl ArrayChange {
-    /// `None` when the old record is not an array.
-    fn apply(self, old: NodeRecord) -> SessionResult<Option<NodeRecord>> {
-        let ArrayChange { id, metadata, chunks, stamp, max_bytes, sink } = self;
+/// Whether some chunk coordinates of `old` are outside `new`'s grid.
+fn shrinks(old: &ArrayShape, new: &ArrayShape) -> bool {
+    old.len() != new.len() || old.num_chunks().zip(new.num_chunks()).any(|(o, n)| n < o)
+}
+
+impl ArrayChange<'_> {
+    /// The new record of the array, from its old one. `stale` are the keys of its
+    /// in-tree refs outside the new grid.
+    fn apply(
+        self,
+        old: NodeRecord,
+        stale: Vec<Vec<u8>>,
+        stamp: &CommitStamp,
+        max_bytes: u64,
+        refs_muts: &mut Vec<Mutation<ChunkPayload>>,
+    ) -> SessionResult<NodeRecord> {
         let RecordBody::Array(meta) = old.body else {
-            return Ok(None);
+            return Err(invalid(format!("{} is not an array", self.path))).inject();
         };
-        let (doc, shape, dimension_names) = match metadata {
-            Some(m) => m,
+        let (doc, shape, dimension_names) = match self.metadata {
+            Some(data) => (
+                parse_doc(self.path, &data.user_data)?,
+                data.shape.clone(),
+                data.dimension_names.clone(),
+            ),
             None => (old.doc, meta.shape.clone(), meta.dimension_names.clone()),
         };
-        let to_tree = |key_order: Option<Vec<u8>>, refs| {
-            let tree_refs = TreeRefs { id, key_order, refs };
-            sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(tree_refs);
-        };
-        let (refs, refs_stamp) = match (&meta.refs, chunks) {
-            (RecordRefs::InTree, None) => (RecordRefs::InTree, meta.refs_stamp),
-            // In-tree placement is sticky. FIXME(ic3): refs outside a shrunk grid stay
-            // in the tree; reads filter them by the current shape, but a later grow
-            // exposes them again (test_ic3::regrow_after_shrink).
-            (RecordRefs::InTree, Some(table)) => {
-                let refs = table
-                    .into_iter()
-                    .map(|(coords, payload)| {
-                        let payload = payload.filter(|_| in_grid(&shape, &coords.0));
-                        (coords.0, payload)
-                    })
-                    .collect();
-                to_tree(meta.key_order.clone(), refs);
-                (RecordRefs::InTree, Some(stamp))
+        // FIXME(ic3): a `key_order` (no API sets one yet) must be rewritten when ndim
+        // changes; `chunk_refs_key` and `check_array_meta` reject it otherwise.
+        let order = meta.key_order.as_deref();
+        let (refs, refs_stamp) = match &meta.refs {
+            // In-tree placement is sticky, even if the refs would fit the record again.
+            RecordRefs::InTree => {
+                let mut deleted_outside = HashSet::new();
+                for (coords, payload) in self.chunks.into_iter().flatten() {
+                    let key =
+                        chunk_refs_key(&old.id, &coords.0, order).or_repo().inject()?;
+                    let inside = in_grid(&shape, &coords.0);
+                    match payload.as_ref().filter(|_| inside) {
+                        Some(p) => refs_muts.push(Mutation::Put(key, p.clone())),
+                        None => {
+                            if !inside && !stale.is_empty() {
+                                deleted_outside.insert(key.clone());
+                            }
+                            refs_muts.push(Mutation::Delete(key));
+                        }
+                    }
+                }
+                let changed = self.chunks.is_some() || !stale.is_empty();
+                refs_muts.extend(
+                    stale
+                        .into_iter()
+                        .filter(|key| !deleted_outside.contains(key))
+                        .map(Mutation::Delete),
+                );
+                let refs_stamp = if changed { Some(*stamp) } else { meta.refs_stamp };
+                (RecordRefs::InTree, refs_stamp)
             }
-            (_, None) if shape == meta.shape => (meta.refs.clone(), meta.refs_stamp),
-            (_, chunks) => {
+            _ if self.chunks.is_none() && shape == meta.shape => {
+                (meta.refs.clone(), meta.refs_stamp)
+            }
+            _ => {
                 let mut refs: BTreeMap<Vec<u32>, ChunkPayload> =
                     record_refs(&meta).into_iter().collect();
-                let has_chunks = chunks.is_some();
-                for (coords, payload) in chunks.into_iter().flatten() {
+                for (coords, payload) in self.chunks.into_iter().flatten() {
                     match payload {
-                        Some(p) => refs.insert(coords.0, p),
+                        Some(p) => refs.insert(coords.0.clone(), p.clone()),
                         None => refs.remove(&coords.0),
                     };
                 }
                 let before = refs.len();
                 refs.retain(|coords, _| in_grid(&shape, coords));
-                let refs_stamp = match has_chunks || refs.len() != before {
-                    true => Some(stamp),
-                    false => meta.refs_stamp,
-                };
-                match place(refs, &shape, meta.key_order.as_deref(), max_bytes)? {
+                let changed = self.chunks.is_some() || refs.len() != before;
+                let refs_stamp = if changed { Some(*stamp) } else { meta.refs_stamp };
+                match place(refs, &shape, order, max_bytes)? {
                     Placed::InRecord(refs) => (refs, refs_stamp),
                     Placed::InTree(refs) => {
-                        let refs = refs.into_iter().map(|(c, p)| (c, Some(p))).collect();
-                        to_tree(meta.key_order.clone(), refs);
+                        tree_puts(&old.id, order, refs, refs_muts)?;
                         (RecordRefs::InTree, refs_stamp)
                     }
                 }
@@ -362,7 +407,7 @@ impl ArrayChange {
             refs_stamp,
             refs,
         };
-        Ok(Some(NodeRecord { doc, body: RecordBody::Array(meta), ..old }))
+        Ok(NodeRecord { key: old.key, id: old.id, doc, body: RecordBody::Array(meta) })
     }
 }
 
@@ -405,42 +450,55 @@ fn place(
     }
 }
 
-/// Chunk-refs mutations in key order: the refs of `tree_refs`, and the delete-range
-/// of every deleted array whose old record (from the node-tree capture) has its refs
-/// in the tree.
-fn chunk_refs_mutations(
+/// Puts of an array's refs under its node id.
+fn tree_puts(
+    id: &NodeId,
+    key_order: Option<&[u8]>,
+    refs: Vec<(Vec<u32>, ChunkPayload)>,
+    refs_muts: &mut Vec<Mutation<ChunkPayload>>,
+) -> SessionResult<()> {
+    refs_muts.reserve(refs.len());
+    for (coords, payload) in refs {
+        let key = chunk_refs_key(id, &coords, key_order).or_repo().inject()?;
+        refs_muts.push(Mutation::Put(key, payload));
+    }
+    Ok(())
+}
+
+/// The delete-range of every deleted array whose old record (from the node-tree
+/// capture) has its refs in the tree.
+fn deleted_array_ranges(
     change_set: &ChangeSet,
     old_records: &[(Vec<u8>, NodeRecord)],
-    tree_refs: Vec<TreeRefs>,
-) -> SessionResult<Vec<Mutation<ChunkPayload>>> {
-    let mut muts: BTreeMap<Vec<u8>, Mutation<ChunkPayload>> = BTreeMap::new();
-    let mut insert = |key: Vec<u8>, m: Mutation<ChunkPayload>| match muts.insert(key, m) {
-        None => Ok(()),
-        Some(m) => Err(invalid(format!("two chunk-refs mutations of {:?}", m.key()))),
-    };
+) -> Vec<Mutation<ChunkPayload>> {
     let deleted: HashSet<&NodeId> =
         change_set.deleted_arrays().map(|(_, id)| id).collect();
-    for (_, old) in old_records {
-        if deleted.contains(&old.id)
-            && let RecordBody::Array(ArrayMeta { refs: RecordRefs::InTree, .. }) =
-                &old.body
-        {
+    old_records
+        .iter()
+        .filter(|(_, old)| {
+            deleted.contains(&old.id)
+                && matches!(
+                    &old.body,
+                    RecordBody::Array(ArrayMeta { refs: RecordRefs::InTree, .. })
+                )
+        })
+        .map(|(_, old)| {
             let (lo, hi) = chunk_refs_range(&old.id);
-            insert(lo.clone(), Mutation::DeleteRange(lo, hi)).inject()?;
-        }
+            Mutation::DeleteRange(lo, hi)
+        })
+        .collect()
+}
+
+/// Sorted by key, sorted in place; two mutations of one key are an error.
+fn in_key_order(
+    mut muts: Vec<Mutation<ChunkPayload>>,
+) -> SessionResult<Vec<Mutation<ChunkPayload>>> {
+    muts.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+    if let Some(w) = muts.windows(2).find(|w| w[0].key() == w[1].key()) {
+        return Err(invalid(format!("two chunk-refs mutations of {:?}", w[0].key())))
+            .inject();
     }
-    for TreeRefs { id, key_order, refs } in tree_refs {
-        for (coords, payload) in refs {
-            let key =
-                chunk_refs_key(&id, &coords, key_order.as_deref()).or_repo().inject()?;
-            let m = match payload {
-                Some(p) => Mutation::Put(key.clone(), p),
-                None => Mutation::Delete(key.clone()),
-            };
-            insert(key, m).inject()?;
-        }
-    }
-    Ok(muts.into_values().collect())
+    Ok(muts)
 }
 
 fn parse_doc(path: &Path, user_data: &[u8]) -> SessionResult<Doc> {
@@ -452,7 +510,7 @@ fn parse_doc(path: &Path, user_data: &[u8]) -> SessionResult<Doc> {
 fn existing_update(
     path: &Path,
     id: &NodeId,
-    replace: impl FnOnce(NodeRecord) -> SessionResult<Option<NodeRecord>> + Send + 'static,
+    replace: impl FnOnce(NodeRecord) -> Option<NodeRecord> + Send + 'static,
 ) -> UpdateFn<NodeRecord> {
     let (path, id) = (path.clone(), id.clone());
     Box::new(move |old| {
@@ -460,22 +518,23 @@ fn existing_update(
             invalid(format!("the base snapshot has no node {id} of this type at {path}"))
         };
         match old {
-            Some(old) if old.id == id => replace(old)?.map(Some).ok_or_else(mismatch),
+            Some(old) if old.id == id => replace(old).map(Some).ok_or_else(mismatch),
             _ => Err(mismatch()),
         }
         .inject()
     })
 }
 
-fn insert_update(
-    muts: &mut BTreeMap<Vec<u8>, Mutation<NodeRecord>>,
+/// Adds the mutation of an existing node, whose key must carry no other mutation.
+fn insert_new_key(
+    muts: &mut NodeMuts,
     path: &Path,
-    update: UpdateFn<NodeRecord>,
+    mutation: Mutation<NodeRecord>,
 ) -> SessionResult<()> {
-    let key = node_key(path);
+    let key = mutation.key().to_vec();
     if muts.contains_key(&key) {
         return Err(invalid(format!("{path} is both updated and replaced"))).inject();
     }
-    muts.insert(key.clone(), Mutation::Update(key, update));
+    muts.insert(key, mutation);
     Ok(())
 }

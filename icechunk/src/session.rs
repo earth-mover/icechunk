@@ -1151,7 +1151,12 @@ impl Session {
             }
         }
         drop(original_chunks);
-        self.change_set_mut()?.merge(change_set)?;
+        let track_path = self.spec_version() >= SpecVersionBin::V3;
+        let change_set_mut = self.change_set_mut()?;
+        change_set_mut.merge(change_set)?;
+        if track_path {
+            change_set_mut.track_updated_path(&node.id, &node.path)?;
+        }
 
         Ok(())
     }
@@ -2509,6 +2514,8 @@ async fn updated_chunk_iterator<'a>(
 ) -> SessionResult<impl Stream<Item = SessionResult<(Path, ChunkInfo)>> + use<'a>> {
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
         let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
+        // FIXME(ic3): collects every descendant record (with in-record refs) before
+        // the first chunk; stream them instead (P5).
         let records =
             ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
         let arrays: Vec<(NodeSnapshot, NodeRecord)> = records

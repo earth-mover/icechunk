@@ -137,6 +137,20 @@ impl LeafRef<'_> {
         }
     }
 
+    /// The keys of the entries in `range`, decoded in one pass.
+    pub fn keys_in(&self, range: Range<usize>) -> RepositoryResult<Vec<Vec<u8>>> {
+        match self {
+            LeafRef::Embedded(_) => range.map(|i| self.key(i)).collect(),
+            LeafRef::Page(p) => {
+                let keys = p.keys().or_repo()?;
+                keys.iter_from(range.start)
+                    .take(range.len())
+                    .map(|k| k.or_repo())
+                    .collect()
+            }
+        }
+    }
+
     /// The whole leaf.
     pub fn entries(&self) -> RepositoryResult<LeafEntries> {
         match self {

@@ -1025,8 +1025,9 @@ async fn delete_chunks_and_shrink() -> Result<(), Box<dyn std::error::Error>> {
         session.update_array(&path(p), shape(&lens), dims(), meta).await?;
     }
     let second = session.commit("deleted and shrunk").execute().await?;
-    // stale refs outside the grid stay in the tree
-    assert_eq!(chunk_refs_entries(&repo, &second).await?, 30);
+    // the shrink deletes the refs outside the grid (R19)
+    let in_grid = written.iter().filter(|c| c[0] < 5 && !deleted.contains(c)).count();
+    assert_eq!(chunk_refs_entries(&repo, &second).await?, in_grid as u64);
     let meta = record_at(&repo, &second, "/r").await?;
     assert!(matches!(&meta.refs, RecordRefs::Dense(refs) if refs.len() == 2), "{meta:?}");
     assert_ne!(meta.refs_stamp, record_at(&repo, &first, "/r").await?.refs_stamp);
@@ -1116,25 +1117,155 @@ async fn zarr_round_trip() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// A shrink then a grow of an in-tree array reads the fill value in the regrown
-/// region, as Icechunk 2 does.
+/// region, as Icechunk 2 does: the shrink deletes the refs outside the grid (R19),
+/// also when the number of dimensions changes.
 #[tokio_test]
-#[ignore = "FIXME(ic3): stale in-tree refs outside a shrunk grid come back when the array grows again"]
 async fn regrow_after_shrink() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(&storage, small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/t", &[10, 10]).await?;
-    for (i, c) in random_coords(40, 10, 10).iter().enumerate() {
+    let written = random_coords(40, 10, 10).into_iter().collect_vec();
+    for (i, c) in written.iter().enumerate() {
         write_chunk(&mut session, "/t", c, chunk_bytes(i)).await?;
     }
-    session.commit("written").execute().await?;
-    for lens in [[5, 10], [10, 10]] {
-        let mut session = repo.writable_session("main").await?;
-        let meta = array_meta(&lens, &serde_json::json!({}));
-        session.update_array(&path("/t"), shape(&lens), dims(), meta).await?;
-        session.commit("resized").execute().await?;
-    }
+    let first = session.commit("written").execute().await?;
+    let kept = written.iter().filter(|c| c[0] < 5).cloned().collect_vec();
+    assert!(!kept.is_empty() && kept.len() < written.len());
+
+    let resize = |lens: Vec<u64>| {
+        let repo = &repo;
+        async move {
+            let mut session = repo.writable_session("main").await?;
+            let meta = array_meta(&lens, &serde_json::json!({}));
+            let dims = (lens.len() == 2).then(dims).flatten();
+            session.update_array(&path("/t"), shape(&lens), dims, meta).await?;
+            Ok::<_, Box<dyn std::error::Error>>(session)
+        }
+    };
+    let shrunk = resize(vec![5, 10]).await?.commit("shrunk").execute().await?;
+    assert_eq!(chunk_refs_entries(&repo, &shrunk).await?, kept.len() as u64);
+    assert_ne!(
+        record_at(&repo, &shrunk, "/t").await?.refs_stamp,
+        record_at(&repo, &first, "/t").await?.refs_stamp
+    );
+    resize(vec![10, 10]).await?.commit("regrown").execute().await?;
     let reader = main_session(&repo).await?;
-    assert!(chunk_coords(&reader, "/t").await?.iter().all(|c| c[0] < 5));
+    assert_eq!(chunk_coords(&reader, "/t").await?, kept);
+    for (i, c) in written.iter().enumerate() {
+        let want = (c[0] < 5).then(|| chunk_bytes(i));
+        assert_eq!(read_chunk(&reader, "/t", c).await?, want, "{c:?}");
+    }
+
+    // a change of ndim deletes every old ref; the new-ndim writes of the same
+    // commit stay
+    let mut session = resize(vec![10, 10, 1]).await?;
+    write_chunk(&mut session, "/t", &[0, 0, 0], chunk_bytes(7)).await?;
+    let three = session.commit("3-d").execute().await?;
+    assert!(matches!(record_at(&repo, &three, "/t").await?.refs, RecordRefs::InTree));
+    assert_eq!(chunk_refs_entries(&repo, &three).await?, 1);
+    let reader = main_session(&repo).await?;
+    assert_eq!(chunk_coords(&reader, "/t").await?, vec![vec![0, 0, 0]]);
+    assert_eq!(read_chunk(&reader, "/t", &[0, 0, 0]).await?, Some(chunk_bytes(7)));
+    let back = resize(vec![10, 10]).await?.commit("2-d").execute().await?;
+    assert_eq!(chunk_refs_entries(&repo, &back).await?, 0);
+    let reader = main_session(&repo).await?;
+    assert!(chunk_coords(&reader, "/t").await?.is_empty());
+    Ok(())
+}
+
+/// A shift of a committed array writes chunk changes that commit.
+#[tokio_test]
+async fn shift_a_committed_array() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[4, 1]).await?;
+    for row in 0..4u32 {
+        write_chunk(&mut session, "/a", &[row, 0], chunk_bytes(row as usize)).await?;
+    }
+    session.commit("written").execute().await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.shift_array(&path("/a"), &[1, 0]).await?;
+    session.commit("shifted").execute().await?;
+    let reader = main_session(&repo).await?;
+    assert_eq!(read_chunk(&reader, "/a", &[0, 0]).await?, None);
+    for row in 1..4u32 {
+        let want = Some(chunk_bytes(row as usize - 1));
+        assert_eq!(read_chunk(&reader, "/a", &[row, 0]).await?, want, "{row}");
+    }
+    Ok(())
+}
+
+/// An in-tree array deleted and created again at the same path in one commit: the
+/// new array has none of the old refs.
+#[tokio_test]
+async fn recreate_an_in_tree_array() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[10, 10]).await?;
+    let old = random_coords(40, 10, 10).into_iter().collect_vec();
+    for (i, c) in old.iter().enumerate() {
+        write_chunk(&mut session, "/a", c, chunk_bytes(i)).await?;
+    }
+    let first = session.commit("old").execute().await?;
+    let old_id = repo.asset_manager().fetch_snapshot_v3(&first).await?;
+    let old_id = existing_record(repo.asset_manager(), &old_id, &path("/a")).await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.delete_array(path("/a")).await?;
+    add_array(&mut session, "/a", &[10, 10]).await?;
+    let new = random_coords(80, 10, 10).into_iter().filter(|c| c[1] >= 5).collect_vec();
+    for (i, c) in new.iter().enumerate() {
+        write_chunk(&mut session, "/a", c, chunk_bytes(100 + i)).await?;
+    }
+    let second = session.commit("new").execute().await?;
+    let meta = record_at(&repo, &second, "/a").await?;
+    assert!(matches!(meta.refs, RecordRefs::InTree));
+    assert_eq!(chunk_refs_entries(&repo, &second).await?, new.len() as u64);
+    let snap = repo.asset_manager().fetch_snapshot_v3(&second).await?;
+    let rec =
+        existing_record(repo.asset_manager(), &snap, &path("/a")).await?.expect("/a");
+    assert_ne!(Some(rec.id), old_id.map(|r| r.id));
+
+    let reader = main_session(&repo).await?;
+    assert_eq!(chunk_coords(&reader, "/a").await?, new);
+    for (i, c) in new.iter().enumerate() {
+        assert_eq!(read_chunk(&reader, "/a", c).await?, Some(chunk_bytes(100 + i)));
+    }
+    for c in old.iter().filter(|c| !new.contains(c)) {
+        assert_eq!(read_chunk(&reader, "/a", c).await?, None, "{c:?}");
+    }
+    Ok(())
+}
+
+/// A dense record becomes sparse when a chunk is deleted.
+#[tokio_test]
+async fn dense_to_sparse() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    add_array(&mut session, "/a", &[3, 2]).await?;
+    for (i, c) in (0..3).cartesian_product(0..2).enumerate() {
+        write_chunk(&mut session, "/a", &[c.0, c.1], chunk_bytes(i)).await?;
+    }
+    let first = session.commit("dense").execute().await?;
+    assert!(matches!(record_at(&repo, &first, "/a").await?.refs, RecordRefs::Dense(_)));
+
+    let mut session = repo.writable_session("main").await?;
+    session.delete_chunks(&path("/a"), [coords(&[1, 0])]).await?;
+    let second = session.commit("sparse").execute().await?;
+    let meta = record_at(&repo, &second, "/a").await?;
+    assert!(
+        matches!(&meta.refs, RecordRefs::Sparse(refs) if refs.len() == 5),
+        "{meta:?}"
+    );
+    let reader = main_session(&repo).await?;
+    for (i, c) in (0..3).cartesian_product(0..2).enumerate() {
+        let want = (c != (1, 0)).then(|| chunk_bytes(i));
+        assert_eq!(read_chunk(&reader, "/a", &[c.0, c.1]).await?, want, "{c:?}");
+    }
     Ok(())
 }

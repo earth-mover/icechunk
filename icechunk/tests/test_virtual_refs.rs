@@ -571,8 +571,11 @@ async fn test_repository_with_local_virtual_refs(
     let mut ds = repo.writable_session("main").await.unwrap();
 
     let shape = ArrayShape::new(vec![(1, 1), (1, 1), (2, 2)]).unwrap();
-    // a JSON object, as spec version 3 requires
-    let user_data = Bytes::from_static(b"{}");
+    // spec version 3 requires a JSON object
+    let user_data = match spec_version {
+        SpecVersionBin::V3 => Bytes::from_static(b"{}"),
+        _ => Bytes::new(),
+    };
     let payload1 = ChunkPayload::Virtual(VirtualChunkRef {
         location: VirtualChunkLocation::from_url(&format!(
             // intentional extra '/'
@@ -669,8 +672,11 @@ async fn test_repository_with_minio_virtual_refs(
     let mut ds = repo.writable_session("main").await.unwrap();
 
     let shape = ArrayShape::new(vec![(1, 1), (1, 1), (2, 2)]).unwrap();
-    // a JSON object, as spec version 3 requires
-    let user_data = Bytes::from_static(b"{}");
+    // spec version 3 requires a JSON object
+    let user_data = match spec_version {
+        SpecVersionBin::V3 => Bytes::from_static(b"{}"),
+        _ => Bytes::new(),
+    };
     let payload1 = ChunkPayload::Virtual(VirtualChunkRef {
         location: VirtualChunkLocation::from_url(&format!(
             "s3://testbucket{}",
