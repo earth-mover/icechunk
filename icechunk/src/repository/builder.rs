@@ -24,6 +24,7 @@ use crate::{
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
+    ic3::snapshot::SnapshotV3,
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -32,7 +33,7 @@ use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
 use super::{
     DetectedSpecVersion, Repository, RepositoryError, RepositoryErrorKind,
-    RepositoryResult, raise_if_cant_write, unsupported_in_ic3,
+    RepositoryResult, raise_if_cant_write, refuses_ic3, unsupported_in_ic3,
 };
 
 /// Marker for [`Repository::open`].
@@ -297,9 +298,8 @@ async fn create(
     debug!("Creating Repository");
     raise_if_cant_write(storage.as_ref(), "Cannot create repository").await?;
     let spec_version = spec_version.unwrap_or_default();
-    if spec_version == SpecVersionBin::V3 {
-        // FIXME(ic3): create V3 repositories.
-        return unsupported_in_ic3("creating repositories");
+    if spec_version >= SpecVersionBin::V3 && refuses_ic3(storage.as_ref()).await? {
+        return unsupported_in_ic3("filesystem storage");
     }
     raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
     if storage.can_create_repository().await.inject()?
@@ -363,6 +363,28 @@ async fn create(
         Vec::new()
     };
     let create_repo_info = async move {
+        if spec_version >= SpecVersionBin::V3 {
+            // Concurrent creators write the same well-known id: the repo info
+            // copies the snapshot that stays.
+            let stored =
+                asset_manager_c.write_snapshot_v3(&SnapshotV3::initial()).await?;
+            let config_to_store = if has_overriden_config {
+                Some(config_ref.to_stored(&UndecodableConfig::default(), None).inject()?)
+            } else {
+                None
+            };
+            let repo_info = Arc::new(RepoInfo::initial(
+                spec_version,
+                stored.info(None),
+                num_updates,
+                config_to_store.as_ref(),
+                None,
+                &required_features,
+            ));
+            asset_manager_c.create_repo_info(repo_info).await?;
+            return Ok(());
+        }
+
         // On create we need to create the default branch
         let new_snapshot = Arc::new(Snapshot::initial(spec_version).inject()?);
 

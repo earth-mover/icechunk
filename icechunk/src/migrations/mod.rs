@@ -73,6 +73,11 @@ pub type MigrationError = ICError<MigrationErrorKind>;
 pub type MigrationResult<A> = Result<A, MigrationError>;
 
 async fn validate_start(repo: &Repository) -> MigrationResult<()> {
+    if repo.spec_version() >= SpecVersionBin::V3 {
+        return Err(MigrationError::capture(MigrationErrorKind::RepositoryError(
+            RepositoryErrorKind::Unsupported("migrations".to_string()),
+        )));
+    }
     if repo.spec_version() != SpecVersionBin::V1 {
         error!("Target repository must be a 1.X Icechunk repository");
         return Err(MigrationErrorKind::InvalidRepositoryMigration {

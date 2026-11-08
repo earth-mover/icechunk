@@ -15,6 +15,7 @@ mod test_distributed_writes;
 mod test_filesystem_storage;
 mod test_flaky_connections;
 mod test_gc;
+mod test_ic3;
 mod test_key_layout;
 #[cfg(feature = "object-store-fs")]
 mod test_local_filesystem_guard;

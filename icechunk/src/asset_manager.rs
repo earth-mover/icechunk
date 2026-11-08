@@ -72,8 +72,9 @@ use crate::{
         writer_features::{FeatureName, min_version, missing_features},
     },
     ic3::{
-        V3ResultExt as _,
+        V3ResultExt as _, invalid,
         pages::{Decoded, PageCache, PageDir, StoredPage},
+        repo_d::{self, RepoDVersion},
         snapshot::SnapshotV3,
     },
     private,
@@ -126,6 +127,9 @@ pub struct AssetManager {
 
     #[serde(skip)]
     repo_cache: RwLock<Option<(Arc<RepoInfo>, VersionInfo)>>,
+    /// The repo info cache of spec version 3, with the raw bytes for backups.
+    #[serde(skip)]
+    repo_d_cache: RwLock<Option<RepoDVersion>>,
 
     #[serde(default)]
     attribution: Attribution,
@@ -229,6 +233,7 @@ impl AssetManager {
             request_semaphore: Semaphore::new(max_concurrent_requests as usize),
             decode_semaphore: Arc::new(Semaphore::new(max_concurrent_decodes as usize)),
             repo_cache: RwLock::new(None),
+            repo_d_cache: RwLock::new(None),
             use_repo_info_cache,
             attribution: Attribution::default(),
             attribution_labels: AttributionLabels::default(),
@@ -710,6 +715,10 @@ impl AssetManager {
         &self,
     ) -> RepositoryResult<(Arc<RepoInfo>, VersionInfo)> {
         self.fail_unless_spec_at_least(SpecVersionBin::V2)?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            let (latest, _) = self.fetch_repo_d_latest().await?;
+            return Ok((latest.info, repo_d::version_info(latest.n)));
+        }
 
         let repo_cache = if self.use_repo_info_cache {
             // Cloning here so lock is immediately released
@@ -971,6 +980,40 @@ impl AssetManager {
         condition: PutCondition<'_>,
         backup_path: Option<&str>,
     ) -> RepositoryResult<VersionInfo> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return match condition {
+                PutCondition::Create => self.create_repo_d(info).await,
+                PutCondition::IfVersion(version) => {
+                    let n = repo_d::version_number(version).ok_or_else(|| {
+                        invalid(format!("{version} is not a repo.d version"))
+                    })?;
+                    let cached = self.cached_repo_d()?.filter(|cached| cached.n == n);
+                    let base = match cached {
+                        Some(base) => base,
+                        None => repo_d::fetch_version(
+                            self.storage.as_ref(),
+                            &self.storage_context(),
+                            n,
+                            &self.decode_semaphore,
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            RepositoryError::capture(RepositoryErrorKind::RepoInfoUpdated)
+                        })?,
+                    };
+                    let written =
+                        self.write_repo_d_after(&base, info, backup_path).await?;
+                    repo_d::tidy(
+                        self.storage.as_ref(),
+                        &self.storage_context(),
+                        base.n + 1,
+                        &[base.n],
+                    )
+                    .await;
+                    Ok(written)
+                }
+            };
+        }
         let new_version = write_repo_info(
             Arc::clone(&info),
             self.spec_version(),
@@ -1089,6 +1132,26 @@ impl AssetManager {
 
         let mut attempts: u64 = 1;
         loop {
+            if self.spec_version >= SpecVersionBin::V3 {
+                trace!(attempts, "Attempting to write the next repo.d version");
+                if let Some(new_version) = self
+                    .try_repo_d_update(&storage_features, modification, &mut update)
+                    .await?
+                {
+                    debug!(attempts, "Repo info object updated successfully");
+                    return Ok(new_version);
+                }
+                let delay = backoff
+                    .next()
+                    .ok_or(RepositoryErrorKind::RepoUpdateAttemptsLimit(
+                        max_attempts as u64,
+                    ))
+                    .capture()?;
+                debug!(attempts, ?delay, "Repo info updated concurrently, retrying...");
+                tokio::time::sleep(delay).await;
+                attempts += 1;
+                continue;
+            }
             let (repo_info, repo_version) = self.fetch_repo_info().await?;
             check_modifiable(&repo_info, &storage_features, modification, None)?;
             let backup_path = self.backup_path_for_repo_info();
@@ -1164,6 +1227,141 @@ impl AssetManager {
                     return Err(err);
                 }
             }
+        }
+    }
+
+    fn cached_repo_d(&self) -> RepositoryResult<Option<RepoDVersion>> {
+        if !self.use_repo_info_cache {
+            return Ok(None);
+        }
+        Ok(self
+            .repo_d_cache
+            .read()
+            .map_err(|_| RepositoryErrorKind::PoisonLock)
+            .capture()?
+            .clone())
+    }
+
+    fn set_repo_d_cache(&self, version: Option<RepoDVersion>) -> RepositoryResult<()> {
+        if self.use_repo_info_cache {
+            *self
+                .repo_d_cache
+                .write()
+                .map_err(|_| RepositoryErrorKind::PoisonLock)
+                .capture()? = version;
+        }
+        Ok(())
+    }
+
+    /// The latest `repo.d/` version and the listing it came from.
+    async fn fetch_repo_d_latest(&self) -> RepositoryResult<(RepoDVersion, Vec<u64>)> {
+        let cached = self.cached_repo_d()?;
+        let (latest, listed) = repo_d::fetch_latest_listed(
+            self.storage.as_ref(),
+            &self.storage_context(),
+            &self.decode_semaphore,
+            cached.as_ref(),
+        )
+        .await?;
+        self.set_repo_d_cache(Some(latest.clone()))?;
+        Ok((latest, listed))
+    }
+
+    /// The first `repo.d/` version, numbered with the creation time in
+    /// milliseconds; fails if `repo.d/` holds a version.
+    async fn create_repo_d(&self, info: Arc<RepoInfo>) -> RepositoryResult<VersionInfo> {
+        let (buffer, _) = prepare_repo_info(
+            Arc::clone(&info),
+            self.spec_version,
+            self.compression_level,
+            self.storage.as_ref(),
+        )
+        .await?;
+        let storage = self.storage.as_ref();
+        let ctx = self.storage_context();
+        // FIXME(ic3): concurrent creators can both find repo.d/ empty and write
+        // different first versions; the higher one wins.
+        if !repo_d::list_versions(storage, &ctx).await?.is_empty() {
+            return Err(RepositoryError::capture(RepositoryErrorKind::RepoInfoUpdated));
+        }
+        let n = u64::try_from(Utc::now().timestamp_millis())
+            .map_err(|_| invalid("the clock is before 1970"))?;
+        let raw = Bytes::from(buffer);
+        repo_d::write_version(storage, &ctx, n, raw.clone(), None).await?;
+        self.set_repo_d_cache(Some(RepoDVersion { n, info, raw }))?;
+        Ok(repo_d::version_info(n))
+    }
+
+    /// Writes `info` as the version after `base`, backing `base` up to
+    /// `overwritten/<backup_path>` first.
+    async fn write_repo_d_after(
+        &self,
+        base: &RepoDVersion,
+        info: Arc<RepoInfo>,
+        backup_path: Option<&str>,
+    ) -> RepositoryResult<VersionInfo> {
+        let (buffer, _) = prepare_repo_info(
+            Arc::clone(&info),
+            self.spec_version,
+            self.compression_level,
+            self.storage.as_ref(),
+        )
+        .await?;
+        let n = base
+            .n
+            .checked_add(1)
+            .ok_or_else(|| invalid("repo.d/ version numbers are exhausted"))?;
+        let raw = Bytes::from(buffer);
+        repo_d::write_version(
+            self.storage.as_ref(),
+            &self.storage_context(),
+            n,
+            raw.clone(),
+            backup_path.map(|path| (path, base.raw.clone())),
+        )
+        .await?;
+        self.set_repo_d_cache(Some(RepoDVersion { n, info, raw }))?;
+        Ok(repo_d::version_info(n))
+    }
+
+    /// One attempt of the update loop on `repo.d/`: `None` if another change
+    /// wrote the next version first.
+    async fn try_repo_d_update(
+        &self,
+        storage_features: &StorageWriterFeatures,
+        modification: Modification,
+        update: &mut impl FnMut(
+            Arc<RepoInfo>,
+            &str,
+            VersionInfo,
+        ) -> RepositoryResult<Arc<RepoInfo>>,
+    ) -> RepositoryResult<Option<VersionInfo>> {
+        let (base, listed) = self.fetch_repo_d_latest().await?;
+        check_modifiable(&base.info, storage_features, modification, None)?;
+        let backup_path = self.backup_path_for_repo_info();
+        let new_repo = update(
+            Arc::clone(&base.info),
+            backup_path.as_str(),
+            repo_d::version_info(base.n),
+        )?;
+        match self.write_repo_d_after(&base, new_repo, Some(backup_path.as_str())).await {
+            Ok(new_version) => {
+                repo_d::tidy(
+                    self.storage.as_ref(),
+                    &self.storage_context(),
+                    base.n + 1,
+                    &listed,
+                )
+                .await;
+                Ok(Some(new_version))
+            }
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::RepoInfoUpdated, ..
+            }) => {
+                self.set_repo_d_cache(None)?;
+                Ok(None)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -1870,7 +2068,7 @@ async fn fetch_manifest(
 }
 
 /// Read a whole object into memory, preallocating `size_hint` bytes.
-async fn read_all(
+pub(crate) async fn read_all(
     mut read: Pin<Box<dyn AsyncBufRead + Send>>,
     size_hint: u64,
 ) -> RepositoryResult<Vec<u8>> {
@@ -1881,7 +2079,7 @@ async fn read_all(
 
 /// Parse the icechunk file header and check that it announces `file_type`.
 /// Parsing rejects every compression but Zstd.
-fn checked_header(
+pub(crate) fn checked_header(
     compressed: &[u8],
     file_type: FileTypeBin,
 ) -> RepositoryResult<FileHeader> {
@@ -1950,7 +2148,7 @@ where
 }
 
 /// Run the CPU bound `decode` on a blocking thread, gated by `decode_semaphore`.
-async fn decode_blocking<T, F>(
+pub(crate) async fn decode_blocking<T, F>(
     #[cfg_attr(feature = "shuttle", expect(unused))] decode_semaphore: Arc<Semaphore>,
     decode: F,
 ) -> RepositoryResult<T>
@@ -2202,7 +2400,7 @@ async fn fetch_transaction_log(
     .await
 }
 
-async fn prepare_repo_info(
+pub(crate) async fn prepare_repo_info(
     info: Arc<RepoInfo>,
     spec_version: SpecVersionBin,
     compression_level: u8,
@@ -2214,8 +2412,16 @@ async fn prepare_repo_info(
         ))
         .capture();
     }
+    let buffer =
+        repo_info_file::encode(&info, spec_version, compression_level).inject()?;
+
+    Ok((buffer, repo_info_metadata(spec_version)))
+}
+
+/// The object metadata of a repo info file.
+pub(crate) fn repo_info_metadata(spec_version: SpecVersionBin) -> Vec<(String, String)> {
     use format_constants::*;
-    let metadata = vec![
+    vec![
         (
             LATEST_ICECHUNK_FORMAT_VERSION_METADATA_KEY.to_string(),
             (spec_version as u8).to_string(),
@@ -2229,12 +2435,7 @@ async fn prepare_repo_info(
             ICECHUNK_COMPRESSION_METADATA_KEY.to_string(),
             ICECHUNK_COMPRESSION_ZSTD.to_string(),
         ),
-    ];
-
-    let buffer =
-        repo_info_file::encode(&info, spec_version, compression_level).inject()?;
-
-    Ok((buffer, metadata))
+    ]
 }
 
 /// What a modification changes, for the checks before it.

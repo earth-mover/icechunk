@@ -36,7 +36,9 @@ use crate::{
         walker::{ManifestConsumer, WalkLimits, walk_manifests},
         warn_on_low_fd_limit,
     },
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, ic3_unsupported_error,
+    },
     storage::{self, DeleteObjectsResult, GcPhase, ListInfo, VersionInfo},
 };
 use icechunk_types::error::ICResultCtxExt as _;
@@ -402,6 +404,9 @@ pub async fn garbage_collect(
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<GCSummary> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return Err(GCError::Repository(ic3_unsupported_error("garbage collection")));
+    }
     ensure_repo_writable(
         asset_manager.as_ref(),
         "garbage collect",

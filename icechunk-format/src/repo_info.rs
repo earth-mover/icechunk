@@ -1867,12 +1867,13 @@ impl RepoInfo {
         Ok(SnapshotId::new(snap.id().0))
     }
 
-    /// The spec version in the `Repo` table: only 2 is valid (spec 1
-    /// repositories have no repo info).
+    /// The spec version in the `Repo` table: 2 or 3 (spec 1 repositories
+    /// have no repo info).
     pub fn spec_version(&self) -> IcechunkResult<SpecVersionBin> {
         let raw = self.root()?.spec_version();
         match raw {
             n if n == SpecVersionBin::V2 as u8 => Ok(SpecVersionBin::V2),
+            n if n == SpecVersionBin::V3 as u8 => Ok(SpecVersionBin::V3),
             n if n < SpecVersionBin::V2 as u8 => {
                 Err(IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: n })
                     .capture()
@@ -3787,7 +3788,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_info_spec_version_must_be_2() -> Result<(), Box<dyn std::error::Error>> {
+    fn repo_info_spec_version_is_2_or_3() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(plain_repo().spec_version()?, SpecVersionBin::V2);
         let v1 = RepoInfo::initial(
             SpecVersionBin::V1,
@@ -3805,6 +3806,16 @@ mod tests {
                 ..
             })
         ));
+        let v3 = RepoInfo::initial(
+            SpecVersionBin::V3,
+            a_snapshot_info("1"),
+            100,
+            None::<&()>,
+            None,
+            &[],
+        );
+        let v3 = RepoInfo::from_buffer(v3.bytes().to_vec())?;
+        assert_eq!(v3.spec_version()?, SpecVersionBin::V3);
         Ok(())
     }
 

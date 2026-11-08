@@ -4,6 +4,7 @@
 pub mod cow;
 pub mod pack;
 pub mod pages;
+pub mod repo_d;
 pub mod snapshot;
 pub mod tree;
 

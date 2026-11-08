@@ -25,7 +25,9 @@ use crate::{
         },
         transaction_log::TransactionLog,
     },
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, unsupported_in_ic3,
+    },
     storage::StorageErrorKind,
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
@@ -192,6 +194,9 @@ pub(crate) async fn inspect_snapshot(
     asset_manager: &AssetManager,
     id: &SnapshotId,
 ) -> RepositoryResult<SnapshotInfoInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting snapshots");
+    }
     let snap = asset_manager.fetch_snapshot(id).await?;
     let header = asset_manager.fetch_snapshot_header(id).await?;
     let res = SnapshotInfoInspect {
@@ -364,6 +369,9 @@ struct RepoInfoInspect {
 async fn inspect_repo_info(
     asset_manager: &AssetManager,
 ) -> RepositoryResult<RepoInfoInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting the repo info");
+    }
     let (info, _) = asset_manager.fetch_repo_info().await?;
     let header = asset_manager.fetch_repo_info_header().await?;
 
@@ -478,6 +486,9 @@ async fn inspect_manifest(
     asset_manager: &AssetManager,
     manifest_id: &ManifestId,
 ) -> RepositoryResult<ManifestInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting manifests");
+    }
     let manifest = asset_manager.fetch_manifest_without_node(manifest_id).await?;
     let header = asset_manager.fetch_manifest_header(manifest_id).await?;
     let node_ids: Vec<_> = manifest.arrays().collect();
@@ -642,6 +653,9 @@ async fn inspect_snapshot_tx_logs(
     asset_manager: &AssetManager,
     id: &SnapshotId,
 ) -> RepositoryResult<TransactionLogInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting transaction logs");
+    }
     let own = asset_manager.fetch_transaction_log(id).await?;
     let header: FileHeaderInspect =
         asset_manager.fetch_transaction_log_header(id).await?.into();

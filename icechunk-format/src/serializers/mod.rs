@@ -96,12 +96,12 @@ pub fn serialize_repo_info(
     write: &mut impl Write,
 ) -> Result<(), std::io::Error> {
     match version {
-        SpecVersionBin::V2 => write.write_all(info.bytes()),
+        // spec version 3 keeps the Icechunk 2 repo info content
+        SpecVersionBin::V2 | SpecVersionBin::V3 => write.write_all(info.bytes()),
         SpecVersionBin::V1 => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Trying to write to an old Icechunk format version. Aborting.",
         )),
-        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -140,14 +140,13 @@ pub fn deserialize_repo_info(
     buffer: Vec<u8>,
 ) -> Result<RepoInfo, IcechunkFormatError> {
     match version {
-        SpecVersionBin::V2 => RepoInfo::from_buffer(buffer),
+        SpecVersionBin::V2 | SpecVersionBin::V3 => RepoInfo::from_buffer(buffer),
         SpecVersionBin::V1 => {
             Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
                 version: SpecVersionBin::V1 as u8,
             })
             .capture()
         }
-        SpecVersionBin::V3 => unsupported(version),
     }
 }
 

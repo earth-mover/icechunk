@@ -53,6 +53,7 @@ use crate::{
             ManifestFileInfo, NodeData, NodeType, Snapshot, SnapshotInfo,
             SnapshotProperties,
         },
+        writer_features::WriterFeature,
     },
     refs::{self, Ref, RefError, RefErrorKind},
     session::{Session, SessionError, SessionErrorKind, SessionResult},
@@ -204,6 +205,16 @@ pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
     Err(ic3_unsupported_error(operation))
 }
 
+/// Storage that uses the filesystem layout can't hold spec version 3
+/// repositories. FIXME(ic3): the filesystem column of `repo.d/` (N§10.1).
+pub(crate) async fn refuses_ic3(storage: &dyn Storage) -> RepositoryResult<bool> {
+    Ok(storage
+        .writer_features()
+        .await
+        .inject()?
+        .contains(&WriterFeature::FilesystemLayoutV1))
+}
+
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
 
 /// Handle to a versioned Icechunk data store.
@@ -317,6 +328,18 @@ impl Repository {
             None => storage.default_settings().await.inject()?,
         };
 
+        // A version in `repo.d/` means spec version 3. It is looked for only
+        // when there is no older repository, so opening one makes the same
+        // requests as before.
+        let v3_am = AssetManager::new_no_cache(
+            Arc::clone(&storage),
+            settings.clone(),
+            SpecVersionBin::V3,
+            1, // we are only reading, compression doesn't matter
+            DEFAULT_MAX_CONCURRENT_REQUESTS,
+        )
+        .with_attribution(attribution.clone());
+
         let storage_c = Arc::clone(&storage);
         let settings_c = settings.clone();
         let labels_c = AttributionLabels::from(&attribution);
@@ -356,6 +379,30 @@ impl Repository {
         .in_current_span();
 
         let (is_v1, after_v1) = try_join!(is_v1, after_v1).inject()?;
+        if let Some(older) = Self::detected_older(is_v1, after_v1)? {
+            return Ok(Some(older));
+        }
+        // FIXME(ic3): look in `repo.d/` first once spec version 3 is the default.
+        if refuses_ic3(v3_am.storage().as_ref()).await? {
+            return Ok(None);
+        }
+        match v3_am.fetch_repo_info().await {
+            Ok((repo_info, _)) => {
+                let version = repo_info.spec_version().inject()?;
+                Ok(Some(DetectedSpecVersion::V2Plus { version, repo_info }))
+            }
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::RepositoryDoesntExist,
+                ..
+            }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn detected_older(
+        is_v1: bool,
+        after_v1: RepositoryResult<(SpecVersionBin, Arc<RepoInfo>)>,
+    ) -> RepositoryResult<Option<DetectedSpecVersion>> {
         match after_v1 {
             // if we have both configuration, this is an unfinished migration
             // but still a V2+ repo
@@ -876,7 +923,7 @@ impl Repository {
     {
         match self.spec_version {
             SpecVersionBin::V1 => Ok(self.ancestry_v1(version).await?.left_stream()),
-            SpecVersionBin::V2 => {
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
                 let ri = match repo_info {
                     Some(ri) => ri,
                     None => self.get_repo_info().await?.0,
@@ -885,7 +932,6 @@ impl Repository {
                 let iter = AncestryIteratorV2::new(ri, &snapshot_id)?;
                 Ok(stream::iter(iter).right_stream())
             }
-            SpecVersionBin::V3 => unsupported_in_ic3("ancestry"),
         }
     }
 
@@ -974,8 +1020,9 @@ impl Repository {
         self.raise_if_cant_write("Cannot create branch").await?;
         match self.spec_version() {
             SpecVersionBin::V1 => self.create_branch_v1(branch_name, snapshot_id).await,
-            SpecVersionBin::V2 => self.create_branch_v2(branch_name, snapshot_id).await,
-            SpecVersionBin::V3 => unsupported_in_ic3("creating branches"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                self.create_branch_v2(branch_name, snapshot_id).await
+            }
         }
     }
 
@@ -1063,8 +1110,7 @@ impl Repository {
     pub async fn list_branches(&self) -> RepositoryResult<BTreeSet<String>> {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_branches_v1().await,
-            SpecVersionBin::V2 => self.list_branches_v2().await,
-            SpecVersionBin::V3 => unsupported_in_ic3("listing branches"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => self.list_branches_v2().await,
         }
     }
 
@@ -1115,8 +1161,9 @@ impl Repository {
     pub async fn lookup_branch(&self, branch: &str) -> RepositoryResult<SnapshotId> {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_branch_v1(branch).await,
-            SpecVersionBin::V2 => self.lookup_branch_v2(branch, None).await,
-            SpecVersionBin::V3 => unsupported_in_ic3("looking up branches"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                self.lookup_branch_v2(branch, None).await
+            }
         }
     }
 
@@ -1144,8 +1191,9 @@ impl Repository {
     ) -> RepositoryResult<SnapshotInfo> {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_snapshot_v1(snapshot_id).await,
-            SpecVersionBin::V2 => self.lookup_snapshot_v2(snapshot_id).await,
-            SpecVersionBin::V3 => unsupported_in_ic3("looking up snapshots"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                self.lookup_snapshot_v2(snapshot_id).await
+            }
         }
     }
 
@@ -1154,6 +1202,9 @@ impl Repository {
         &self,
         snapshot_id: &SnapshotId,
     ) -> RepositoryResult<impl Iterator<Item = ManifestFileInfo>> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return unsupported_in_ic3("looking up manifest files");
+        }
         let snap = self.asset_manager.fetch_snapshot(snapshot_id).await?;
         let files: Vec<_> = snap.manifest_files().try_collect().inject()?;
         Ok(files.into_iter())
@@ -1171,10 +1222,9 @@ impl Repository {
             SpecVersionBin::V1 => {
                 self.reset_branch_v1(branch, to_snapshot_id, from_snapshot_id).await
             }
-            SpecVersionBin::V2 => {
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
                 self.reset_branch_v2(branch, to_snapshot_id, from_snapshot_id).await
             }
-            SpecVersionBin::V3 => unsupported_in_ic3("resetting branches"),
         }
     }
 
@@ -1270,8 +1320,9 @@ impl Repository {
         } else {
             match self.spec_version {
                 SpecVersionBin::V1 => self.delete_branch_v1(branch).await,
-                SpecVersionBin::V2 => self.delete_branch_v2(branch).await,
-                SpecVersionBin::V3 => unsupported_in_ic3("deleting branches"),
+                SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                    self.delete_branch_v2(branch).await
+                }
             }
         }
     }
@@ -1326,8 +1377,7 @@ impl Repository {
         self.raise_if_cant_write("Cannot delete tag").await?;
         match self.spec_version {
             SpecVersionBin::V1 => self.delete_tag_v1(tag).await,
-            SpecVersionBin::V2 => self.delete_tag_v2(tag).await,
-            SpecVersionBin::V3 => unsupported_in_ic3("deleting tags"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => self.delete_tag_v2(tag).await,
         }
     }
 
@@ -1383,8 +1433,9 @@ impl Repository {
 
         match self.spec_version {
             SpecVersionBin::V1 => self.create_tag_v1(tag_name, snapshot_id).await,
-            SpecVersionBin::V2 => self.create_tag_v2(tag_name, snapshot_id).await,
-            SpecVersionBin::V3 => unsupported_in_ic3("creating tags"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                self.create_tag_v2(tag_name, snapshot_id).await
+            }
         }
     }
 
@@ -1471,8 +1522,7 @@ impl Repository {
     pub async fn list_tags(&self) -> RepositoryResult<BTreeSet<String>> {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_tags_v1().await,
-            SpecVersionBin::V2 => self.list_tags_v2().await,
-            SpecVersionBin::V3 => unsupported_in_ic3("listing tags"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => self.list_tags_v2().await,
         }
     }
 
@@ -1518,8 +1568,9 @@ impl Repository {
     pub async fn lookup_tag(&self, tag: &str) -> RepositoryResult<SnapshotId> {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_tag_v1(tag).await,
-            SpecVersionBin::V2 => self.lookup_tag_v2(tag, None).await,
-            SpecVersionBin::V3 => unsupported_in_ic3("looking up tags"),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                self.lookup_tag_v2(tag, None).await
+            }
         }
     }
 
@@ -1587,7 +1638,7 @@ impl Repository {
     ) -> RepositoryResult<SnapshotId> {
         match self.spec_version {
             SpecVersionBin::V1 => self.resolve_version_v1(version).await,
-            SpecVersionBin::V2 => {
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
                 let fetched;
                 let ri = match repo_info {
                     Some(ri) => ri,
@@ -1598,7 +1649,6 @@ impl Repository {
                 };
                 self.resolve_version_v2(ri, version).await
             }
-            SpecVersionBin::V3 => unsupported_in_ic3("resolving versions"),
         }
     }
 
@@ -1873,6 +1923,9 @@ impl Repository {
 
         // this feature is only available in IC2
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return unsupported_in_ic3("rearrange sessions");
+        }
 
         self.fail_unless_modifiable("Cannot create rearrange session").await?;
 
@@ -1911,6 +1964,11 @@ impl Repository {
 
     #[instrument(skip(self))]
     fn preload_manifests(&self, snapshot_id: SnapshotId) {
+        if self.spec_version >= SpecVersionBin::V3 {
+            // FIXME(ic3): preload pages instead
+            debug!("No manifest preload in ic3");
+            return;
+        }
         debug!("Preloading manifests");
         let asset_manager = Arc::clone(self.asset_manager());
         let preload_config = self.config().manifest().preload().clone();
