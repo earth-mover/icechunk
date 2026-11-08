@@ -101,6 +101,7 @@ fn key_order_cmp(a: &[u32], b: &[u32], order: Option<&[u8]>) -> Ordering {
 
 /// Checks `meta`'s columns and refs so that [`put_array_meta`] cannot write an entry
 /// [`get_array_meta`] rejects.
+// FIXME(ic3): sparse coordinates are not checked against the grid.
 pub(crate) fn check_array_meta(meta: &ArrayMeta) -> V3Result<()> {
     let ndim = meta.shape.len();
     if let Some(order) = &meta.key_order
@@ -259,6 +260,7 @@ impl<'a> Reader<'a> {
 }
 
 /// Decodes one whole meta entry.
+// FIXME(ic3): sparse coordinates are not checked against the grid.
 pub(crate) fn get_array_meta(buf: &[u8]) -> V3Result<MetaEntry> {
     let mut r = Reader { buf, pos: 0 };
     let ndim = r.usize()?;

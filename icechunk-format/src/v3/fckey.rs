@@ -129,6 +129,15 @@ impl<'a> FcKeys<'a> {
         Ok(FcKeys { entries, restarts, len })
     }
 
+    /// A section without the checks of [`Self::new`]; it must have passed them.
+    pub(crate) fn new_unchecked(
+        entries: &'a [u8],
+        restarts: &'a [u32],
+        count: u32,
+    ) -> Self {
+        FcKeys { entries, restarts, len: count as usize }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

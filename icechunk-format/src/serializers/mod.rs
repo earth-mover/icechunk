@@ -207,12 +207,17 @@ pub fn verify_buffer(
         FileTypeBin::TransactionLog => TransactionLog::verify_buffer(buffer),
         FileTypeBin::RepoInfo => RepoInfo::verify_buffer(buffer),
         FileTypeBin::Attributes | FileTypeBin::Chunk => Ok(()),
-        // Icechunk 3 pages are verified by `v3::page`; they never come through here.
+        // Icechunk 3 pages are verified by `v3::page::Page::decode`.
         FileTypeBin::V3NodeLeaf
         | FileTypeBin::V3ChunkRefsLeaf
         | FileTypeBin::V3IndexLeaf
         | FileTypeBin::V3DeltaLeaf
-        | FileTypeBin::V3Internal => Ok(()),
+        | FileTypeBin::V3Internal => {
+            Err(IcechunkFormatErrorKind::V3(crate::v3::V3Error::Invalid(format!(
+                "{file_type:?} is not an Icechunk 2 file type"
+            ))))
+            .capture()
+        }
     }
 }
 

@@ -818,7 +818,8 @@ impl<'a> PageRef<'a> {
 
     fn keys(&self) -> V3Result<FcKeys<'a>> {
         let k = &self.cols.keys;
-        FcKeys::new(self.bytes(&k.entries), &k.restarts, k.count)
+        // `parse_keys` checked the section.
+        Ok(FcKeys::new_unchecked(self.bytes(&k.entries), &k.restarts, k.count))
     }
 
     fn check_index(&self, i: usize) -> V3Result<()> {
@@ -1149,7 +1150,7 @@ pub struct DeltaData {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotData {
     pub id: SnapshotId,
-    /// Stored in µs.
+    /// Stored in µs; `encode_snapshot` rejects sub-µs precision.
     pub flushed_at: DateTime<Utc>,
     pub message: String,
     /// Property names and their JSON-encoded values.
@@ -1286,6 +1287,12 @@ pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
             "delta parts",
             V3Error::Invalid,
         )?;
+    }
+    if !s.flushed_at.timestamp_subsec_nanos().is_multiple_of(1000) {
+        return Err(V3Error::Invalid(format!(
+            "flushed_at {} is not a whole number of µs",
+            s.flushed_at
+        )));
     }
     let flushed_at = u64::try_from(s.flushed_at.timestamp_micros()).map_err(|_| {
         V3Error::Invalid(format!("flushed_at {} before the epoch", s.flushed_at))
@@ -1844,6 +1851,16 @@ mod tests {
         let object = encode_object(ObjectKind::Snapshot, &payload, 3).unwrap();
         let decoded = decode_object(ObjectKind::Snapshot, &object, CAP).unwrap();
         assert_eq!(decode_snapshot(&decoded).unwrap(), s);
+    }
+
+    #[test]
+    fn snapshot_flushed_at_is_whole_microseconds() {
+        let mut s = snapshot();
+        s.flushed_at = DateTime::from_timestamp(1_762_600_000, 123_456_789).unwrap();
+        assert!(encode_snapshot(&s).is_err());
+        s.flushed_at =
+            DateTime::from_timestamp_micros(s.flushed_at.timestamp_micros()).unwrap();
+        assert_eq!(decode_snapshot(&encode_snapshot(&s).unwrap()).unwrap(), s);
     }
 
     #[test]

@@ -13,7 +13,6 @@ struct NodeId16 { bytes: [ubyte:16]; }
 struct IndexId16 { bytes: [ubyte:16]; }
 struct WriterId16 { bytes: [ubyte:16]; }
 
-enum NodeType : ubyte { Group = 0, Array = 1 }
 enum SnapshotKind : ubyte { Commit = 0, Maintenance = 1 }
 enum ValueType : ubyte { Int64 = 0, Float64 = 1, Timestamp = 2, Bool = 3, String = 4, Cell = 5 }
 
@@ -68,7 +67,7 @@ table Location { url: string (required); etag: string; last_modified: uint = nul
 table NodeLeaf {
   keys: Keys (required);     // (parent, name) node keys
   node_ids: [NodeId16];      // per record
-  types: [ubyte];            // per record: NodeType
+  types: [ubyte];            // per record: 0 group, 1 array
   fields: Fields (required); // per record: zarr.json
   // Per array record, in record order, varints unless noted: ndim; per dimension
   // dim_length and num_chunks; dimension names (presence byte, count, per name 0 for

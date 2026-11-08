@@ -535,11 +535,12 @@ pub mod format_constants {
         TransactionLog = 4,
         Chunk = 5,
         RepoInfo = 6,
-        V3NodeLeaf = 7,
-        V3ChunkRefsLeaf = 8,
-        V3IndexLeaf = 9,
-        V3DeltaLeaf = 10,
-        V3Internal = 11,
+        // 7 was FilesystemStub on the fs-storage branch; it stays retired.
+        V3NodeLeaf = 8,
+        V3ChunkRefsLeaf = 9,
+        V3IndexLeaf = 10,
+        V3DeltaLeaf = 11,
+        V3Internal = 12,
     }
 
     impl TryFrom<u8> for FileTypeBin {
@@ -1040,7 +1041,6 @@ mod tests {
     }
 
     #[icechunk_macros::test]
-    #[ignore = "FIXME(ic3): file type 7 is now V3NodeLeaf"]
     fn test_file_type_7_is_unknown() {
         use format_constants::*;
         assert!(FileTypeBin::try_from(7).is_err());
@@ -1079,13 +1079,13 @@ mod tests {
         let buf = make_header(
             "ic-1.0.0",
             SpecVersionBin::V2 as u8,
-            12,
+            13,
             CompressionAlgorithmBin::Zstd as u8,
         );
         let err = parse_file_header(&buf).unwrap_err();
         assert!(matches!(
             err.kind(),
-            IcechunkFormatErrorKind::UnknownFileType { got: 12 }
+            IcechunkFormatErrorKind::UnknownFileType { got: 13 }
         ));
     }
 
