@@ -32,6 +32,7 @@ use crate::{
         format_constants::SpecVersionBin,
         manifest::{ChunkPayload, VirtualChunkRef, VirtualReferenceErrorKind},
         snapshot::{ArrayShape, DimensionName, NodeData, NodeSnapshot, NodeType},
+        v3::fields::split_doc,
     },
     refs::RefErrorKind,
     repository::RepositoryErrorKind,
@@ -880,6 +881,19 @@ impl Store {
     }
 }
 
+/// Spec version 3 stores `zarr.json` normalized, so documents that differ only in
+/// member order are the same; earlier versions compare bytes.
+fn same_metadata(session: &Session, stored: &[u8], new: &[u8]) -> bool {
+    if session.spec_version() >= SpecVersionBin::V3 {
+        match (split_doc(stored), split_doc(new)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    } else {
+        stored == new
+    }
+}
+
 async fn set_array_meta(
     path: Path,
     user_data: Bytes,
@@ -897,7 +911,7 @@ async fn set_array_meta(
     let shape = array_meta.shape()?;
     if let Ok(node) = session.get_array(&path).await {
         if let NodeData::Array { .. } = node.node_data
-            && node.user_data != user_data
+            && !same_metadata(session, &node.user_data, &user_data)
         {
             session
                 .update_array(&path, shape, array_meta.dimension_names(), user_data)
@@ -921,7 +935,7 @@ async fn set_group_meta(
 ) -> StoreResult<()> {
     if let Ok(node) = session.get_group(&path).await {
         if let NodeData::Group = node.node_data
-            && node.user_data != user_data
+            && !same_metadata(session, &node.user_data, &user_data)
         {
             session.update_group(&path, user_data).await.inject()?;
         }
@@ -2995,6 +3009,51 @@ mod tests {
 
         assert!(!store.exists("b/zarr.json").await?);
         assert!(store.exists("a/zarr.json").await?);
+        Ok(())
+    }
+
+    /// Spec version 3 reads metadata back normalized: setting the same document again,
+    /// with its members in another order, changes nothing.
+    #[tokio::test]
+    async fn test_reset_same_metadata_v3() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(SpecVersionBin::V3).await;
+        let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
+        let store = Store::from_session(Arc::clone(&session)).await;
+        let group = br#"{"zarr_format":3,"node_type":"group","attributes":{"b":1,"a":{"y":2,"x":1}}}"#;
+        let array = br#"{"zarr_format":3,"node_type":"array","attributes":{"foo":42},"shape":[2,2],"data_type":"int32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["x","y"]}"#;
+        store.set("zarr.json", Bytes::from_static(group)).await?;
+        store.set("array/zarr.json", Bytes::from_static(array)).await?;
+        session.write().await.commit("metadata").execute().await?;
+
+        let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
+        let store = Store::from_session(Arc::clone(&session)).await;
+        // the stored documents are normalized, the originals are not
+        assert_ne!(
+            store.get("zarr.json", &ByteRange::ALL).await?,
+            Bytes::from_static(group)
+        );
+        assert_ne!(
+            store.get("array/zarr.json", &ByteRange::ALL).await?,
+            Bytes::from_static(array)
+        );
+        store.set("zarr.json", Bytes::from_static(group)).await?;
+        store.set("array/zarr.json", Bytes::from_static(array)).await?;
+        assert!(session.read().await.status().await?.is_empty());
+        assert!(!session.read().await.has_uncommitted_changes());
+        let err = session.write().await.commit("nothing").execute().await.unwrap_err();
+        assert!(matches!(err.kind, SessionErrorKind::NoChangesToCommit), "{err}");
+
+        // a real change is still recorded
+        store
+            .set(
+                "zarr.json",
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await?;
+        assert_eq!(
+            session.read().await.status().await?.updated_groups,
+            [Path::root()].into()
+        );
         Ok(())
     }
 

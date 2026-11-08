@@ -84,6 +84,8 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     let policy = TreePolicy::for_tree(config.ic3(), TreeSel::Nodes);
     let nodes = cow::apply(&reader, am, TreeSel::Nodes, muts, &policy).await?;
 
+    // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
+    // store's clock) not implemented.
     let flushed_at = Utc::now().trunc_subsecs(6);
     if flushed_at <= base.data.flushed_at {
         return Err(SessionError::capture(

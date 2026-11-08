@@ -34,6 +34,7 @@ use icechunk::{
     storage::{Settings, StorageContext, latency::LatencyStorage},
 };
 use icechunk_macros::tokio_test;
+use itertools::Itertools as _;
 use pretty_assertions::assert_eq;
 
 async fn create_v3(
@@ -318,8 +319,13 @@ async fn main_session(repo: &Repository) -> Result<Session, Box<dyn std::error::
     Ok(repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?)
 }
 
-fn paths_of(nodes: Vec<NodeSnapshot>) -> BTreeSet<String> {
-    nodes.into_iter().map(|n| n.path.to_string()).collect()
+/// Sorted, with duplicates kept.
+fn paths_of(nodes: Vec<NodeSnapshot>) -> Vec<String> {
+    nodes.into_iter().map(|n| n.path.to_string()).sorted().collect()
+}
+
+fn sorted<const N: usize>(paths: [&str; N]) -> Vec<String> {
+    paths.into_iter().map(String::from).sorted().collect()
 }
 
 /// Every node of `expected` reads back from `session` with equal metadata.
@@ -408,11 +414,11 @@ async fn metadata_commits() -> Result<(), Box<dyn std::error::Error>> {
     assert_nodes(&reader, &committed).await?;
     assert_eq!(
         paths_of(reader.list_nodes(&path("/a")).await?.collect::<Result<_, _>>()?),
-        ["/a", "/a/b", "/a/x", "/a/b/y"].map(String::from).into()
+        sorted(["/a", "/a/b", "/a/x", "/a/b/y"])
     );
     assert_eq!(
         paths_of(reader.list_children(&path("/a")).await?),
-        ["/a/b", "/a/x"].map(String::from).into()
+        sorted(["/a/b", "/a/x"])
     );
 
     // nothing to commit, unless allowed
@@ -475,7 +481,7 @@ async fn metadata_commits() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(json(&b.user_data)["attributes"]["again"], true);
     assert_eq!(
         paths_of(reader.list_children(&path("/a")).await?),
-        ["/a/b", "/a/x", "/a/z"].map(String::from).into()
+        sorted(["/a/b", "/a/x", "/a/z"])
     );
     // untouched and updated nodes keep their ids
     for n in expected.iter().filter(|n| n.path != path("/a/b")) {
@@ -584,5 +590,78 @@ async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::
     let reader = main_session(&repo).await?;
     reader.get_node(&path("/a")).await?;
     assert!(reader.get_node(&path("/b")).await.is_err());
+    Ok(())
+}
+
+/// Deleting a group with committed descendants deletes the subtree only.
+#[tokio_test]
+async fn delete_a_committed_subtree() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    for p in ["/", "/a", "/a/b", "/ab", "/s"] {
+        session.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+    }
+    for p in ["/a/b/c", "/a/x", "/ab/c", "/s/t"] {
+        let meta = array_meta(&[2, 2], &serde_json::json!({}));
+        session.add_array(path(p), shape(&[2, 2]), dims(), meta).await?;
+    }
+    session.commit("tree").execute().await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.delete_group(path("/a")).await?;
+    let status = session.status().await?;
+    assert_eq!(status.deleted_groups, ["/a", "/a/b"].map(path).into());
+    assert_eq!(status.deleted_arrays, ["/a/b/c", "/a/x"].map(path).into());
+    session.commit("delete /a").execute().await?;
+
+    let reader = main_session(&repo).await?;
+    let all: Vec<_> =
+        reader.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?;
+    assert_eq!(paths_of(all), sorted(["/", "/ab", "/ab/c", "/s", "/s/t"]));
+    for gone in ["/a", "/a/b", "/a/b/c", "/a/x"] {
+        let err = reader.get_node(&path(gone)).await.expect_err(gone);
+        assert!(matches!(err.kind, SessionErrorKind::NodeNotFound { .. }), "{err}");
+    }
+    assert_eq!(
+        paths_of(reader.list_children(&Path::root()).await?),
+        sorted(["/ab", "/s"])
+    );
+    assert!(reader.list_nodes(&path("/a")).await?.next().is_none());
+    Ok(())
+}
+
+/// Metadata is checked when it is set; a fork with changes waits for id adoption.
+#[tokio_test]
+async fn invalid_metadata_and_forks() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    for bad in [&b"not json"[..], b"[1, 2]", b""] {
+        let err = session
+            .add_group(path("/g"), Bytes::copy_from_slice(bad))
+            .await
+            .expect_err("not a JSON object");
+        assert!(err.to_string().contains("metadata of /g"), "{err}");
+        let err = session
+            .add_array(path("/x"), shape(&[2]), None, Bytes::copy_from_slice(bad))
+            .await
+            .expect_err("not a JSON object");
+        assert!(err.to_string().contains("metadata of /x"), "{err}");
+    }
+    session.add_group(path("/g"), group_meta(&serde_json::json!({}))).await?;
+    let err = session
+        .update_group(&path("/g"), Bytes::from_static(b"{"))
+        .await
+        .expect_err("not JSON");
+    assert!(err.to_string().contains("metadata of /g"), "{err}");
+    assert!(!session.status().await?.is_empty());
+
+    // no changes: the fork starts from the session's snapshot
+    let clean = repo.writable_session("main").await?;
+    let fork = clean.fork().await?;
+    assert_eq!(fork.snapshot_id(), clean.snapshot_id());
+    let err = session.fork().await.expect_err("fork with changes");
+    assert_eq!(err.kind.to_string(), "fork with changes is not supported in ic3");
     Ok(())
 }

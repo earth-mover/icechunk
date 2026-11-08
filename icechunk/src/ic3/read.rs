@@ -119,7 +119,9 @@ async fn scan_records(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::HashMap;
+
+    use itertools::Itertools as _;
 
     use super::*;
     use crate::{
@@ -171,8 +173,13 @@ mod tests {
         }
     }
 
-    fn paths<'a>(nodes: impl IntoIterator<Item = &'a NodeSnapshot>) -> BTreeSet<String> {
-        nodes.into_iter().map(|n| n.path.to_string()).collect()
+    /// Sorted, with duplicates kept.
+    fn paths<'a>(nodes: impl IntoIterator<Item = &'a NodeSnapshot>) -> Vec<String> {
+        nodes.into_iter().map(|n| n.path.to_string()).sorted().collect()
+    }
+
+    fn sorted<const N: usize>(paths: [&str; N]) -> Vec<String> {
+        paths.into_iter().map(String::from).sorted().collect()
     }
 
     /// Session reads over a hand-built node tree, embedded and paged.
@@ -240,20 +247,17 @@ mod tests {
             let a = Path::new("/a")?;
             let listed: Vec<_> =
                 session.list_nodes(&a).await?.collect::<Result<_, _>>()?;
-            assert_eq!(
-                paths(&listed),
-                ["/a", "/a/b", "/a/x", "/a/b/y"].map(String::from).into()
-            );
+            assert_eq!(paths(&listed), sorted(["/a", "/a/b", "/a/x", "/a/b/y"]));
             let all: Vec<_> =
                 session.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?;
             assert_eq!(all.len(), records.len());
             assert_eq!(
                 paths(&session.list_children(&a).await?),
-                ["/a/b", "/a/x"].map(String::from).into()
+                sorted(["/a/b", "/a/x"])
             );
             assert_eq!(
                 paths(&session.list_children(&Path::root()).await?),
-                ["/a"].map(String::from).into()
+                sorted(["/a"])
             );
             assert!(session.list_children(&Path::new("/a/x")?).await?.is_empty());
 

@@ -64,6 +64,7 @@ use crate::{
         },
         transaction_log::TransactionLog,
         v3::{
+            fields::split_doc,
             page::SnapshotKind as V3SnapshotKind,
             record::{NodeRecord, RecordBody},
         },
@@ -737,8 +738,11 @@ impl Session {
             ));
         }
         let snap = if self.has_uncommitted_changes() {
-            // FIXME(ic3): the parent must adopt the node ids the fork snapshot gives
-            // its new nodes (`ChangeSet::replace_node_ids`, Task 9).
+            if self.spec_version() >= SpecVersionBin::V3 {
+                // FIXME(ic3): the parent must adopt the node ids the fork snapshot
+                // gives its new nodes (`ChangeSet::replace_node_ids`, Task 9).
+                return unsupported_in_ic3("fork with changes");
+            }
             // TODO: why do we allow Clone?
             self.clone().commit("fork").unregistered_anonymous().execute().await?
         } else {
@@ -787,6 +791,16 @@ impl Session {
         builder.to_diff(&from_session, self).await
     }
 
+    /// Spec version 3 stores metadata as fields of a JSON object (`zarr.json`).
+    fn check_metadata(&self, path: &Path, user_data: &[u8]) -> SessionResult<()> {
+        if self.spec_version() >= SpecVersionBin::V3 {
+            split_doc(user_data)
+                .map_err(|e| ic3::invalid(format!("metadata of {path}: {e}")))
+                .inject()?;
+        }
+        Ok(())
+    }
+
     /// Add a group to the store.
     ///
     /// Calling this only records the operation in memory, doesn't have any consequence on the storage
@@ -796,6 +810,7 @@ impl Session {
         path: Path,
         definition: Bytes,
     ) -> SessionResult<()> {
+        self.check_metadata(&path, &definition)?;
         match self.get_node(&path).await {
             Err(SessionError { kind: SessionErrorKind::NodeNotFound { .. }, .. }) => {
                 let id = new_node_id(self.spec_version());
@@ -862,6 +877,7 @@ impl Session {
         dimension_names: Option<Vec<DimensionName>>,
         user_data: Bytes,
     ) -> SessionResult<()> {
+        self.check_metadata(&path, &user_data)?;
         match self.get_node(&path).await {
             Err(SessionError { kind: SessionErrorKind::NodeNotFound { .. }, .. }) => {
                 let id = new_node_id(self.spec_version());
@@ -891,6 +907,7 @@ impl Session {
         dimension_names: Option<Vec<DimensionName>>,
         user_data: Bytes,
     ) -> SessionResult<()> {
+        self.check_metadata(path, &user_data)?;
         match self.get_array(path).await {
             Ok(node) => {
                 {
@@ -927,6 +944,7 @@ impl Session {
         path: &Path,
         definition: Bytes,
     ) -> SessionResult<()> {
+        self.check_metadata(path, &definition)?;
         let node = self.get_group(path).await?;
         let track_path = self.spec_version() >= SpecVersionBin::V3;
         let change_set = self.change_set_mut()?;
