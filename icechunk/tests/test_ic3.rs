@@ -28,6 +28,7 @@ use icechunk::{
     },
     ic3::{
         index::{IndexDefinition, delta::visible_entries, maintain::record_entries},
+        query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
         read::{existing_descendants, existing_record},
         snapshot::SnapshotV3,
         tree::TreeReader,
@@ -1490,10 +1491,18 @@ fn granule_path(i: u32) -> Path {
     path(&format!("/2025/07/{:02}/G{i:04}", 1 + i % 28))
 }
 
+fn granule_datetime(i: u32) -> String {
+    format!("2025-07-{:02}T{:02}:{:02}:00Z", 1 + i % 28, i % 24, (i * 7) % 60)
+}
+
+fn granule_tile(i: u32) -> String {
+    format!("T{:02}", i % 20)
+}
+
 fn granule_attrs(i: u32, cloud: u32) -> serde_json::Value {
     serde_json::json!({
-        "datetime": format!("2025-07-{:02}T{:02}:{:02}:00Z", 1 + i % 28, i % 24, (i * 7) % 60),
-        "tile": format!("T{:02}", i % 20),
+        "datetime": granule_datetime(i),
+        "tile": granule_tile(i),
         "cloud": cloud,
     })
 }
@@ -1556,34 +1565,53 @@ async fn brute_force(
         .collect())
 }
 
-/// Indexes created after 10 commits of granules, then 15 commits of new, updated and
-/// deleted granules: after every commit each index's tree merged with its deltas
-/// equals the entries of the current records, and the delta list stays within the
-/// N§8.4 bound while deltas merge up the tiers.
-#[tokio_test]
-async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Error>> {
-    let (fanout, tiers) = (3u8, 3u8);
-    let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(
-        &storage,
-        Ic3Config {
-            node_leaf_target_bytes: Some(4 << 10),
-            index_leaf_target_bytes: Some(1 << 10),
-            internal_target_bytes: Some(1 << 10),
-            root_budget_bytes: Some(2 << 10),
-            delta_root_budget_bytes: Some(256),
-            delta_fanout: Some(fanout),
-            delta_tiers: Some(tiers),
-            ..Ic3Config::default()
-        },
-    )
-    .await?;
-    let mut live: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut rng = Lcg(7);
-    let (mut updated, mut deleted) = (0, 0);
-    let (mut max_tier, mut paged_parts, mut paged_trees) = (0u8, false, false);
-    for commit in 1..=25u32 {
-        let mut session = repo.writable_session("main").await?;
+const GRANULE_FANOUT: u8 = 3;
+const GRANULE_TIERS: u8 = 3;
+
+/// 25 commits of 80 new granules each; the indexes are created in commit 11. Commits
+/// 12–25 update `cloud` on 200 random granules, commits 14–25 delete 100.
+struct GranuleHistory {
+    repo: Repository,
+    /// Live granule → its cloud.
+    live: BTreeMap<u32, u32>,
+    rng: Lcg,
+    updated: u32,
+    deleted: u32,
+}
+
+impl GranuleHistory {
+    async fn new(
+        storage: &Arc<dyn Storage + Send + Sync>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let repo = create_v3_with(
+            storage,
+            Ic3Config {
+                node_leaf_target_bytes: Some(4 << 10),
+                index_leaf_target_bytes: Some(1 << 10),
+                internal_target_bytes: Some(1 << 10),
+                root_budget_bytes: Some(2 << 10),
+                delta_root_budget_bytes: Some(256),
+                delta_fanout: Some(GRANULE_FANOUT),
+                delta_tiers: Some(GRANULE_TIERS),
+                ..Ic3Config::default()
+            },
+        )
+        .await?;
+        Ok(GranuleHistory {
+            repo,
+            live: BTreeMap::new(),
+            rng: Lcg(7),
+            updated: 0,
+            deleted: 0,
+        })
+    }
+
+    async fn commit(
+        &mut self,
+        commit: u32,
+    ) -> Result<SnapshotId, Box<dyn std::error::Error>> {
+        let (live, rng) = (&mut self.live, &mut self.rng);
+        let mut session = self.repo.writable_session("main").await?;
         if commit == 1 {
             session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
             session.add_group(path("/2025"), group_meta(&serde_json::json!({}))).await?;
@@ -1601,7 +1629,7 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
             }
         }
         if commit >= 12 {
-            let n = if commit == 25 { 200 - updated } else { 15 };
+            let n = if commit == 25 { 200 - self.updated } else { 15 };
             let mut touched = BTreeSet::new();
             for _ in 0..n {
                 let i = *live.keys().nth(rng.below(live.len())).expect("a granule");
@@ -1611,10 +1639,10 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
                     .await?;
                 live.insert(i, cloud);
                 touched.insert(i);
-                updated += 1;
+                self.updated += 1;
             }
             if commit >= 14 {
-                let n = if commit == 25 { 100 - deleted } else { 8 };
+                let n = if commit == 25 { 100 - self.deleted } else { 8 };
                 for _ in 0..n {
                     let candidates: Vec<u32> =
                         live.keys().copied().filter(|i| !touched.contains(i)).collect();
@@ -1622,7 +1650,7 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
                     session.delete_group(granule_path(i)).await?;
                     live.remove(&i);
                     touched.insert(i);
-                    deleted += 1;
+                    self.deleted += 1;
                 }
             }
         }
@@ -1633,18 +1661,33 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
                 .await?;
             live.insert(i, cloud);
         }
-        let id = session.commit(format!("commit {commit}")).execute().await?;
+        Ok(session.commit(format!("commit {commit}")).execute().await?)
+    }
+}
 
+/// Indexes created after 10 commits of granules, then 15 commits of new, updated and
+/// deleted granules: after every commit each index's tree merged with its deltas
+/// equals the entries of the current records, and the delta list stays within the
+/// N§8.4 bound while deltas merge up the tiers.
+#[tokio_test]
+async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Error>> {
+    let (fanout, tiers) = (GRANULE_FANOUT, GRANULE_TIERS);
+    let storage = new_in_memory_storage().await?;
+    let mut history = GranuleHistory::new(&storage).await?;
+    let (mut max_tier, mut paged_parts, mut paged_trees) = (0u8, false, false);
+    for commit in 1..=25u32 {
+        let id = history.commit(commit).await?;
+        let repo = &history.repo;
         let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
         if commit <= 10 {
             assert!(snap.data.indexes.is_empty() && snap.data.deltas.is_empty());
             continue;
         }
-        let got = visible(&repo, &snap).await?;
+        let got = visible(repo, &snap).await?;
         assert_eq!(got.keys().collect::<Vec<_>>(), ["cloud", "datetime", "tile"]);
-        assert_eq!(got, brute_force(&repo, &snap).await?, "commit {commit}");
+        assert_eq!(got, brute_force(repo, &snap).await?, "commit {commit}");
         for (name, (_, entries)) in &got {
-            assert_eq!(entries.len(), live.len(), "{name} after commit {commit}");
+            assert_eq!(entries.len(), history.live.len(), "{name} after commit {commit}");
         }
         let below_top = snap.data.deltas.iter().filter(|d| d.tier < tiers - 1).count();
         assert!(below_top <= usize::from(tiers - 1) * usize::from(fanout - 1));
@@ -1655,11 +1698,11 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
             snap.data.deltas.iter().flat_map(|d| &d.parts).any(|p| p.tree.height > 0);
         paged_trees |= snap.data.indexes.iter().any(|(_, t)| t.height > 0);
     }
-    assert_eq!((updated, deleted), (200, 100));
-    assert_eq!(live.len(), 1900);
+    assert_eq!((history.updated, history.deleted), (200, 100));
+    assert_eq!(history.live.len(), 1900);
     assert_eq!(max_tier, tiers - 1);
     assert!(paged_parts && paged_trees);
-    let session = main_session(&repo).await?;
+    let session = main_session(&history.repo).await?;
     let listed: Vec<String> =
         session.list_indexes().await?.into_iter().map(|(_, d)| d.name).collect();
     assert_eq!(
@@ -1869,15 +1912,262 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
         .execute()
         .await?;
     let mut session = v2.writable_session("main").await?;
+    let tile_eq = QueryExpr::Eq { index: "tile".to_string(), value: "T01".into() };
     for result in [
         session.create_index(tile).await,
         session.drop_index("tile").await,
         session.list_indexes().await.map(|_| ()),
+        session.query(&tile_eq, QueryOutput::Count, None).await.map(|_| ()),
     ] {
         assert!(matches!(
             result.map_err(|e| e.kind),
             Err(SessionErrorKind::Unsupported(_))
         ));
+    }
+    Ok(())
+}
+
+fn eq(index: &str, value: serde_json::Value) -> QueryExpr {
+    QueryExpr::Eq { index: index.to_string(), value }
+}
+
+fn range(
+    index: &str,
+    lo: Option<serde_json::Value>,
+    hi: Option<serde_json::Value>,
+) -> QueryExpr {
+    QueryExpr::Range { index: index.to_string(), lo, hi }
+}
+
+fn tile(t: u32) -> QueryExpr {
+    eq("tile", serde_json::json!(format!("T{t:02}")))
+}
+
+fn cloud(lo: Option<i64>, hi: Option<i64>) -> QueryExpr {
+    range("cloud", lo.map(Into::into), hi.map(Into::into))
+}
+
+fn datetime(lo: Option<&str>, hi: Option<&str>) -> QueryExpr {
+    range("datetime", lo.map(Into::into), hi.map(Into::into))
+}
+
+/// Eq, Range with open and closed bounds, And, Or, an And with an empty side, nesting.
+fn granule_queries() -> Vec<QueryExpr> {
+    use QueryExpr::{And, Or};
+    let s = |v: &'static str| Some(v);
+    vec![
+        tile(0),
+        tile(7),
+        tile(19),
+        tile(10),
+        tile(99),
+        eq("cloud", 0.into()),
+        eq("cloud", 37.into()),
+        eq("cloud", 100.into()),
+        eq("datetime", granule_datetime(123).into()),
+        eq("datetime", "2024-01-01T00:00:00Z".into()),
+        cloud(Some(10), Some(20)),
+        cloud(None, Some(5)),
+        cloud(Some(95), None),
+        cloud(None, None),
+        cloud(Some(50), Some(50)),
+        cloud(Some(60), Some(40)),
+        cloud(Some(0), Some(2000)),
+        datetime(s("2025-07-03T00:00:00Z"), s("2025-07-05T12:00:00Z")),
+        datetime(None, s("2025-07-02T00:00:00Z")),
+        datetime(s("2025-07-27T06:00:00Z"), None),
+        datetime(None, None),
+        // date-only bounds are midnight UTC
+        datetime(s("2025-07-10"), s("2025-07-11")),
+        range("tile", Some("T05".into()), Some("T08".into())),
+        And(vec![
+            tile(3),
+            datetime(s("2025-07-04T00:00:00Z"), s("2025-07-20T00:00:00Z")),
+        ]),
+        And(vec![datetime(None, s("2025-07-15T00:00:00Z")), tile(12)]),
+        And(vec![tile(18), datetime(s("2025-07-01T00:00:00Z"), None)]),
+        And(vec![tile(5), cloud(Some(0), Some(101))]),
+        And(vec![cloud(Some(20), Some(40)), tile(6)]),
+        And(vec![eq("cloud", 74.into()), tile(2)]),
+        Or(vec![tile(1), tile(2)]),
+        Or(vec![tile(11), tile(99)]),
+        Or(vec![tile(4), cloud(Some(90), None)]),
+        And(vec![tile(3), cloud(Some(200), Some(300))]),
+        And(vec![tile(99), datetime(None, None)]),
+        And(vec![cloud(Some(50), Some(50)), tile(1)]),
+        And(vec![Or(vec![tile(1), tile(2)]), cloud(Some(0), Some(30))]),
+        Or(vec![
+            And(vec![tile(1), cloud(None, Some(50))]),
+            And(vec![tile(2), cloud(Some(50), None)]),
+        ]),
+        And(vec![
+            tile(4),
+            datetime(s("2025-07-05T00:00:00Z"), s("2025-07-25T00:00:00Z")),
+            cloud(Some(10), Some(80)),
+        ]),
+        And(vec![cloud(Some(0), Some(10)), cloud(Some(5), Some(15))]),
+        Or(vec![eq("cloud", 1.into()), cloud(Some(99), None)]),
+    ]
+}
+
+/// A granule's value of an index, and a query value, in comparable form.
+#[derive(Debug, PartialEq, PartialOrd)]
+enum GranuleValue {
+    Str(String),
+    Int(i64),
+    Time(chrono::DateTime<chrono::Utc>),
+}
+
+fn granule_value(index: &str, i: u32, cloud: u32) -> GranuleValue {
+    match index {
+        "tile" => GranuleValue::Str(granule_tile(i)),
+        "cloud" => GranuleValue::Int(i64::from(cloud)),
+        _ => query_value(index, &granule_datetime(i).into()),
+    }
+}
+
+fn query_value(index: &str, v: &serde_json::Value) -> GranuleValue {
+    match index {
+        "tile" => GranuleValue::Str(v.as_str().expect("a tile").to_string()),
+        "cloud" => GranuleValue::Int(v.as_i64().expect("a cloud")),
+        _ => {
+            let s = v.as_str().expect("a datetime");
+            let date = format!("{s}T00:00:00Z");
+            let s = if s.len() == 10 { &date } else { s };
+            GranuleValue::Time(
+                chrono::DateTime::parse_from_rfc3339(s).expect("RFC 3339").to_utc(),
+            )
+        }
+    }
+}
+
+fn granule_matches(e: &QueryExpr, i: u32, cloud: u32) -> bool {
+    match e {
+        QueryExpr::Eq { index, value } => {
+            granule_value(index, i, cloud) == query_value(index, value)
+        }
+        QueryExpr::Range { index, lo, hi } => {
+            let v = granule_value(index, i, cloud);
+            lo.as_ref().is_none_or(|lo| query_value(index, lo) <= v)
+                && hi.as_ref().is_none_or(|hi| v < query_value(index, hi))
+        }
+        QueryExpr::And(children) => children.iter().all(|c| granule_matches(c, i, cloud)),
+        QueryExpr::Or(children) => children.iter().any(|c| granule_matches(c, i, cloud)),
+    }
+}
+
+/// The matching live granules in node-key order, with their `zarr.json`.
+fn brute_force_query(
+    live: &BTreeMap<u32, u32>,
+    e: &QueryExpr,
+) -> Vec<(Path, serde_json::Value)> {
+    live.iter()
+        .filter(|&(&i, &cloud)| granule_matches(e, i, cloud))
+        .map(|(&i, &cloud)| {
+            (granule_path(i), json(&group_meta(&granule_attrs(i, cloud))))
+        })
+        .sorted_by_key(|(p, _)| node_key(p))
+        .collect()
+}
+
+async fn check_query(
+    session: &Session,
+    live: &BTreeMap<u32, u32>,
+    e: &QueryExpr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected = brute_force_query(live, e);
+    let paths: Vec<Path> = expected.iter().map(|(p, _)| p.clone()).collect();
+    let mut strategies = vec![QueryStrategy::Auto];
+    if let QueryExpr::And(children) = e {
+        strategies.extend([QueryStrategy::Scan, QueryStrategy::Probe { driver: None }]);
+        strategies.extend(
+            (0..children.len()).map(|d| QueryStrategy::Probe { driver: Some(d) }),
+        );
+    }
+    for strategy in strategies {
+        let got = session.query_with(e, QueryOutput::Paths, None, strategy).await?;
+        assert_eq!(got, QueryResult::Paths(paths.clone()), "{e:?} {strategy:?}");
+    }
+    let count = session.query(e, QueryOutput::Count, None).await?;
+    assert_eq!(count, QueryResult::Count(expected.len() as u64), "{e:?}");
+    let QueryResult::Records(records) =
+        session.query(e, QueryOutput::Records, None).await?
+    else {
+        panic!("records expected");
+    };
+    let records: Vec<(Path, serde_json::Value)> =
+        records.into_iter().map(|(p, zarr_json)| (p, json(&zarr_json))).collect();
+    assert_eq!(records, expected, "{e:?}");
+    Ok(())
+}
+
+/// Queries on the granule history before the indexes exist, mid-way with deltas and
+/// after all commits give exactly the brute-force answers, by scan and by probe.
+#[tokio_test]
+async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let mut history = GranuleHistory::new(&storage).await?;
+    let queries = granule_queries();
+    assert_eq!(queries.len(), 40);
+    for commit in 1..=25u32 {
+        let id = history.commit(commit).await?;
+        if ![5, 18, 25].contains(&commit) {
+            continue;
+        }
+        let repo = &history.repo;
+        let session = repo.readonly_session(&VersionInfo::SnapshotId(id.clone())).await?;
+        if commit == 5 {
+            let err =
+                session.query(&tile(3), QueryOutput::Paths, None).await.unwrap_err();
+            assert!(err.to_string().contains(r#"unknown index "tile""#), "{err}");
+            continue;
+        }
+        let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+        assert!(!snap.data.deltas.is_empty());
+        for q in &queries {
+            check_query(&session, &history.live, q).await?;
+        }
+
+        let all = cloud(None, None);
+        let expected: Vec<Path> =
+            brute_force_query(&history.live, &all).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(expected.len(), history.live.len());
+        fn send<F: Send>(f: F) -> F {
+            f
+        }
+        let got = send(session.query(&all, QueryOutput::Paths, Some(7))).await?;
+        assert_eq!(got, QueryResult::Paths(expected[..7].to_vec()));
+        let got = session.query(&all, QueryOutput::Count, Some(7)).await?;
+        assert_eq!(got, QueryResult::Count(7));
+        let probed = QueryExpr::And(vec![tile(5), cloud(Some(0), Some(101))]);
+        let expected: Vec<Path> = brute_force_query(&history.live, &probed)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        let got = session
+            .query_with(
+                &probed,
+                QueryOutput::Paths,
+                Some(3),
+                QueryStrategy::Probe { driver: Some(0) },
+            )
+            .await?;
+        assert_eq!(got, QueryResult::Paths(expected[..3].to_vec()));
+        let QueryResult::Records(records) =
+            session.query(&probed, QueryOutput::Records, Some(3)).await?
+        else {
+            panic!("records expected");
+        };
+        assert_eq!(
+            records.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            expected[..3]
+        );
+
+        let bad = eq("cloud", "cloudy".into());
+        let err = session.query(&bad, QueryOutput::Count, None).await.unwrap_err();
+        assert!(err.to_string().contains("doesn't convert"), "{err}");
+        let err = session.query(&QueryExpr::And(vec![]), QueryOutput::Count, None).await;
+        assert!(err.is_err());
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ pub mod cow;
 pub mod index;
 pub mod pack;
 pub mod pages;
+pub mod query;
 pub mod read;
 pub mod repo_d;
 pub mod snapshot;

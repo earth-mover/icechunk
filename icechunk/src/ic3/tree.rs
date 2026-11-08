@@ -484,6 +484,33 @@ impl<'a> TreeReader<'a> {
         })
     }
 
+    /// An estimate of the keys in `[lo, hi)` from the embedded root alone, without
+    /// reads: exact for a leaf root, else the entries under the root's children that
+    /// meet the range.
+    pub(crate) fn root_estimate(
+        &self,
+        tree: TreeSel,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+    ) -> RepositoryResult<u64> {
+        if hi.is_some_and(|hi| hi <= lo) {
+            return Ok(0);
+        }
+        match self.root(tree)? {
+            Visit::Leaf(leaf) => {
+                let end = match hi {
+                    Some(hi) => leaf.lower_bound(hi)?,
+                    None => leaf.len(),
+                };
+                Ok(end.saturating_sub(leaf.lower_bound(lo)?) as u64)
+            }
+            Visit::Inner(root) => root.overlapping(lo, hi)?.try_fold(0u64, |acc, i| {
+                acc.checked_add(root.child(i)?.entries)
+                    .ok_or_else(|| malformed("child entry counts overflow"))
+            }),
+        }
+    }
+
     /// The number of keys below `key`; all keys for `None`.
     async fn rank(&self, tree: TreeSel, key: Option<&[u8]>) -> RepositoryResult<u64> {
         let mut visit = self.root(tree)?;

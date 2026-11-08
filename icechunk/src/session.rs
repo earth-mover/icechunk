@@ -76,6 +76,8 @@ use crate::{
     ic3::{
         self,
         index::{IndexDefinition, IndexOp},
+        query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
+        tree::TreeReader,
     },
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
@@ -1773,6 +1775,36 @@ impl Session {
             .iter()
             .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
             .collect()
+    }
+
+    /// Runs an index query (spec version 3) against the base snapshot; results come in
+    /// node-key order and `limit` keeps the first ones.
+    #[instrument(skip(self))]
+    pub async fn query(
+        &self,
+        expr: &QueryExpr,
+        output: QueryOutput,
+        limit: Option<u64>,
+    ) -> SessionResult<QueryResult> {
+        self.query_with(expr, output, limit, QueryStrategy::Auto).await
+    }
+
+    /// [`Session::query`] with a strategy for a top-level `And`.
+    #[doc(hidden)]
+    #[instrument(skip(self))]
+    pub async fn query_with(
+        &self,
+        expr: &QueryExpr,
+        output: QueryOutput,
+        limit: Option<u64>,
+        strategy: QueryStrategy,
+    ) -> SessionResult<QueryResult> {
+        self.require_indexes("query")?;
+        // FIXME(ic3): uncommitted changes of a writable session are not reflected
+        let snap =
+            self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+        let reader = TreeReader::new(Arc::clone(&self.asset_manager), &snap);
+        ic3::query::run_query_with(&reader, expr, output, limit, strategy).await
     }
 
     fn require_indexes(&self, operation: &str) -> SessionResult<()> {
