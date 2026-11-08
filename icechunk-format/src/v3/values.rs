@@ -12,6 +12,7 @@ const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 const STRING_END: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ValueType {
     Int64,
     Float64,
