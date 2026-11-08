@@ -417,6 +417,16 @@ mod tests {
         assert!(matches!(split_doc(b"{"), Err(V3Error::Invalid(_))));
     }
 
+    /// Shortest-form doubles survive split and reassembly unchanged (needs
+    /// `serde_json`'s correctly rounded `float_roundtrip` parser).
+    #[test]
+    fn floats_round_trip_exactly() {
+        let text = br#"{"attributes":{"lat":38.936333999245676,"x":[0.1,5e-324,1.7976931348623157e+308]}}"#;
+        let fields = split_doc(text).unwrap();
+        assert_eq!(reassemble(&fields), text);
+        assert_eq!(attribute(&fields, "lat"), Some(&b"38.936333999245676"[..]));
+    }
+
     #[test]
     fn malformed_sections() {
         let attr = |n: &str| Field {

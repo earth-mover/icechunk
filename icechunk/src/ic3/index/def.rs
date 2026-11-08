@@ -21,6 +21,7 @@ pub struct IndexDefinition {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IndexOp {
     Create(IndexDefinition),
     Drop { name: String },
@@ -138,6 +139,10 @@ mod tests {
             IndexOp::Drop { name: "a".into() },
             IndexOp::Rename { from: "a".into(), to: "b".into() },
         ];
+        assert_eq!(
+            serde_json::to_value(&ops[1..]).unwrap(),
+            json!([{"drop": {"name": "a"}}, {"rename": {"from": "a", "to": "b"}}])
+        );
         let back: Vec<IndexOp> =
             serde_json::from_slice(&serde_json::to_vec(&ops).unwrap()).unwrap();
         assert_eq!(back, ops);
@@ -158,6 +163,9 @@ mod tests {
         assert!(with("name", json!("")).validate().is_err());
         assert!(with("value_type", json!("float64")).validate().is_err());
         assert!(with("where", json!({"path_glob": "*"})).validate().is_err());
+        assert!(
+            with("pipeline", json!({"selector": {"meta": "dtype"}})).validate().is_err()
+        );
         let mut typo = base.clone();
         typo["wher"] = json!({"node_type": "group"});
         assert!(serde_json::from_value::<IndexDefinition>(typo).is_err());

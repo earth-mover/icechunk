@@ -2,7 +2,7 @@
 
 use chrono::{
     DateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset as _, TimeZone, Utc,
-    format::{Item, Parsed, StrftimeItems},
+    format::{Fixed, Item, Parsed, StrftimeItems},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
@@ -50,7 +50,8 @@ pub enum MetaField {
 pub enum Transform {
     /// `"UTC"` or `±HH:MM`; the zone of naive timestamps.
     AssumeTz(String),
-    /// A chrono `strftime` format, tried before the default formats.
+    /// A chrono `strftime` format, replacing the default string formats for
+    /// record values; query values may also be RFC 3339.
     ParseTimestamp(String),
     /// Float to int64.
     Round(RoundMode),
@@ -65,12 +66,13 @@ pub enum RoundMode {
     Nearest,
 }
 
+/// The values of one record. List elements convert on their own: the
+/// unconvertible ones are counted in `skipped` (a strict index fails on any).
 #[derive(Clone, Debug, PartialEq)]
-pub enum Extracted {
+pub struct Extracted {
     /// Sorted by encoding and distinct.
-    Values(Vec<IndexValue>),
-    /// A value, or a list element, could not be converted.
-    Skipped,
+    pub values: Vec<IndexValue>,
+    pub skipped: usize,
 }
 
 struct Steps<'a> {
@@ -115,8 +117,18 @@ fn parse_tz(tz: &str) -> Option<FixedOffset> {
 
 impl Pipeline {
     pub fn validate(&self, vt: ValueType) -> SessionResult<()> {
-        if let Selector::Attr(pointer) = &self.selector {
-            check_pointer(pointer)?;
+        match (&self.selector, vt) {
+            (Selector::Attr(pointer), _) => check_pointer(pointer)?,
+            (
+                Selector::Meta(MetaField::Dtype | MetaField::DimensionNames),
+                ValueType::String,
+            )
+            | (Selector::Meta(MetaField::Shape), ValueType::Int64) => {}
+            (Selector::Meta(field), _) => {
+                return invalid_def(format!(
+                    "meta selector {field:?} never gives a {vt:?} value"
+                ));
+            }
         }
         self.steps(vt).map(|_| ())
     }
@@ -136,7 +148,9 @@ impl Pipeline {
                     (tz.replace(offset).is_some(), ValueType::Timestamp)
                 }
                 Transform::ParseTimestamp(f) => {
-                    if StrftimeItems::new(f).any(|i| matches!(i, Item::Error)) {
+                    if StrftimeItems::new(f).any(|i| {
+                        matches!(i, Item::Error | Item::Fixed(Fixed::TimezoneName))
+                    }) {
                         return invalid_def(format!("parse_timestamp format {f:?}"));
                     }
                     (format.replace(f.as_str()).is_some(), ValueType::Timestamp)
@@ -182,32 +196,42 @@ impl Pipeline {
             }
         };
         let items = match &value {
-            None | Some(Value::Null) => return Ok(Extracted::Values(Vec::new())),
+            None | Some(Value::Null) => &[][..],
             Some(Value::Array(items)) => items.as_slice(),
             Some(v) => std::slice::from_ref(v),
         };
         let mut keyed = Vec::with_capacity(items.len());
+        let mut skipped = 0;
         for item in items.iter().filter(|v| !v.is_null()) {
-            let Some(v) = convert_scalar(vt, item, &steps) else {
-                return Ok(Extracted::Skipped);
-            };
-            let mut enc = Vec::new();
-            v.encode(&mut enc);
-            keyed.push((enc, v));
+            match convert_scalar(vt, item, &steps, false) {
+                Some(v) => {
+                    let mut enc = Vec::new();
+                    v.encode(&mut enc);
+                    keyed.push((enc, v));
+                }
+                None => skipped += 1,
+            }
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         keyed.dedup_by(|a, b| a.0 == b.0);
-        Ok(Extracted::Values(keyed.into_iter().map(|(_, v)| v).collect()))
+        Ok(Extracted { values: keyed.into_iter().map(|(_, v)| v).collect(), skipped })
     }
 
-    /// Converts a query value with the same transforms and defaults.
+    /// Converts a query value with the same transforms and defaults; with
+    /// `parse_timestamp`, RFC 3339 is accepted too, so clients can pass typed
+    /// datetimes.
     pub fn convert(&self, vt: ValueType, v: &Value) -> SessionResult<Option<IndexValue>> {
         let steps = self.steps(vt)?;
-        Ok(convert_scalar(vt, v, &steps))
+        Ok(convert_scalar(vt, v, &steps, true))
     }
 }
 
-fn convert_scalar(vt: ValueType, v: &Value, steps: &Steps<'_>) -> Option<IndexValue> {
+fn convert_scalar(
+    vt: ValueType,
+    v: &Value,
+    steps: &Steps<'_>,
+    query: bool,
+) -> Option<IndexValue> {
     match (vt, v) {
         (ValueType::Int64, Value::Number(n)) => {
             to_i64(n, steps.round).map(IndexValue::Int64)
@@ -219,10 +243,15 @@ fn convert_scalar(vt: ValueType, v: &Value, steps: &Steps<'_>) -> Option<IndexVa
         (ValueType::Float64, Value::String(s)) => {
             s.parse::<f64>().ok().filter(|f| f.is_finite()).map(IndexValue::Float64)
         }
-        (ValueType::Timestamp, Value::String(s)) => steps
-            .format
-            .and_then(|f| parse_with_format(s, f, steps.tz))
-            .or_else(|| default_timestamp(s, steps.tz)),
+        (ValueType::Timestamp, Value::String(s)) => match steps.format {
+            None => default_timestamp(s, steps.tz),
+            Some(f) => parse_with_format(s, f, steps.tz).or_else(|| {
+                query
+                    .then(|| DateTime::parse_from_rfc3339(s).ok())
+                    .flatten()
+                    .and_then(|dt| timestamp(&dt))
+            }),
+        },
         (ValueType::Bool, Value::Bool(b)) => Some(IndexValue::Bool(*b)),
         (ValueType::String, Value::String(s)) => Some(IndexValue::String(s.clone())),
         _ => None,
@@ -335,15 +364,25 @@ mod tests {
         pipeline(&json!({"selector": {"attr": "/x"}, "transforms": transforms}))
     }
 
+    const SKIPPED: Extracted = Extracted { values: Vec::new(), skipped: 1 };
+
+    fn vals(values: Vec<IndexValue>) -> Extracted {
+        Extracted { values, skipped: 0 }
+    }
+
+    fn has_format(p: &Pipeline) -> bool {
+        p.transforms.iter().any(|t| matches!(t, Transform::ParseTimestamp(_)))
+    }
+
     fn extract(p: &Pipeline, vt: ValueType, x: &Value) -> Extracted {
         p.validate(vt).unwrap();
         let out = p.extract(vt, &group("/g", json!({ "x": x }))).unwrap();
-        // Query values convert like record values.
+        // Query values convert like record values; with a format, query values
+        // may also be RFC 3339.
         if !x.is_array() && !x.is_null() {
             let conv = p.convert(vt, x).unwrap();
-            match &out {
-                Extracted::Values(v) => assert_eq!(v.as_slice(), conv.as_slice()),
-                Extracted::Skipped => assert_eq!(conv, None),
+            if out.skipped == 0 || !has_format(p) {
+                assert_eq!(out.values.as_slice(), conv.as_slice(), "{x}");
             }
         }
         out
@@ -351,7 +390,7 @@ mod tests {
 
     fn one(p: &Pipeline, vt: ValueType, x: &Value) -> IndexValue {
         match extract(p, vt, x) {
-            Extracted::Values(mut v) if v.len() == 1 => v.remove(0),
+            Extracted { mut values, skipped: 0 } if values.len() == 1 => values.remove(0),
             other => panic!("{x} gave {other:?}"),
         }
     }
@@ -403,11 +442,29 @@ mod tests {
             (json!([{"assume_tz": "+2:00"}]), ValueType::Timestamp),
             (json!([{"assume_tz": "+24:00"}]), ValueType::Timestamp),
             (json!([{"parse_timestamp": "%Q"}]), ValueType::Timestamp),
+            (json!([{"parse_timestamp": "%Y-%m-%d %Z"}]), ValueType::Timestamp),
             (json!([{"round": "floor"}]), ValueType::Float64),
             (json!([{"assume_tz": "UTC"}]), ValueType::String),
             (json!([{"round": "floor"}, {"round": "ceil"}]), ValueType::Int64),
         ] {
             assert!(attr(&bad).validate(vt).is_err(), "{bad}");
+        }
+        let meta =
+            |f: &str| pipeline(&json!({"selector": {"meta": f}, "transforms": []}));
+        for (f, ok) in [
+            ("dtype", ValueType::String),
+            ("shape", ValueType::Int64),
+            ("dimension_names", ValueType::String),
+        ] {
+            for vt in [
+                ValueType::Int64,
+                ValueType::Float64,
+                ValueType::Timestamp,
+                ValueType::Bool,
+                ValueType::String,
+            ] {
+                assert_eq!(meta(f).validate(vt).is_ok(), vt == ok, "{f} {vt:?}");
+            }
         }
         assert!(
             pipeline(&json!({"selector": {"attr": "x"}, "transforms": []}))
@@ -458,7 +515,7 @@ mod tests {
             json!(1_752_575_400),
             json!(true),
         ] {
-            assert_eq!(extract(&p, vt, &bad), Extracted::Skipped, "{bad}");
+            assert_eq!(extract(&p, vt, &bad), SKIPPED, "{bad}");
         }
     }
 
@@ -469,8 +526,12 @@ mod tests {
         let doy =
             attr(&json!([{"parse_timestamp": "%Y%jT%H%M%S"}, {"assume_tz": "+00:00"}]));
         assert_eq!(one(&doy, vt, &json!("2025196T103000")), ts(T, 0));
-        // Query values in the default formats still convert.
-        assert_eq!(one(&doy, vt, &json!("2025-07-15T10:30:00Z")), ts(T, 0));
+        // Record values must match the format; query values may also be RFC 3339.
+        let rfc = json!("2025-07-15T10:30:00Z");
+        assert_eq!(extract(&doy, vt, &rfc), SKIPPED);
+        assert_eq!(doy.convert(vt, &rfc).unwrap(), Some(ts(T, 0)));
+        assert_eq!(doy.convert(vt, &json!("2025-07-15T10:30:00")).unwrap(), None);
+        assert_eq!(doy.convert(vt, &json!("2025-07-15")).unwrap(), None);
         let shifted =
             attr(&json!([{"assume_tz": "+02:00"}, {"parse_timestamp": "%Y%jT%H%M%S"}]));
         assert_eq!(one(&shifted, vt, &json!("2025196T123000")), ts(T, 0));
@@ -480,19 +541,18 @@ mod tests {
         assert_eq!(one(&date_only, vt, &json!("15/07/2025")), ts(DAY, 0));
         let epoch = attr(&json!([{"parse_timestamp": "%s"}, {"assume_tz": "+02:00"}]));
         assert_eq!(one(&epoch, vt, &json!("1752575400")), ts(T, 0));
-        // The format wins over the defaults for strings both accept.
+        // The format replaces the default formats.
         let swapped = attr(&json!([{"parse_timestamp": "%Y-%d-%m"}]));
         assert_eq!(one(&swapped, vt, &json!("2025-15-07")), ts(DAY, 0));
         assert_eq!(
             one(&swapped, vt, &json!("2025-01-02")),
             one(&p_default(), vt, &json!("2025-02-01"))
         );
+        assert_eq!(extract(&swapped, vt, &json!("2025-07-15")), SKIPPED);
+        assert_eq!(swapped.convert(vt, &json!("2025-07-15")).unwrap(), None);
         let hour_no_minute = attr(&json!([{"parse_timestamp": "%Y-%m-%d %H"}]));
-        assert_eq!(
-            extract(&hour_no_minute, vt, &json!("2025-07-15 10")),
-            Extracted::Skipped
-        );
-        assert_eq!(extract(&doy, vt, &json!("2025196")), Extracted::Skipped);
+        assert_eq!(extract(&hour_no_minute, vt, &json!("2025-07-15 10")), SKIPPED);
+        assert_eq!(extract(&doy, vt, &json!("2025196")), SKIPPED);
     }
 
     fn p_default() -> Pipeline {
@@ -505,14 +565,14 @@ mod tests {
         let (i, f) = (ValueType::Int64, ValueType::Float64);
         assert_eq!(one(&p, i, &json!(12.0)), IndexValue::Int64(12));
         assert_eq!(one(&p, i, &json!(-12)), IndexValue::Int64(-12));
-        assert_eq!(extract(&p, i, &json!(12.5)), Extracted::Skipped);
-        assert_eq!(extract(&p, i, &json!(u64::MAX)), Extracted::Skipped);
-        assert_eq!(extract(&p, i, &json!(1e19)), Extracted::Skipped);
+        assert_eq!(extract(&p, i, &json!(12.5)), SKIPPED);
+        assert_eq!(extract(&p, i, &json!(u64::MAX)), SKIPPED);
+        assert_eq!(extract(&p, i, &json!(1e19)), SKIPPED);
         assert_eq!(one(&p, i, &json!(-(2f64.powi(63)))), IndexValue::Int64(i64::MIN));
         assert_eq!(one(&p, i, &json!("7")), IndexValue::Int64(7));
         assert_eq!(one(&p, i, &json!("-7")), IndexValue::Int64(-7));
-        assert_eq!(extract(&p, i, &json!("7.0")), Extracted::Skipped);
-        assert_eq!(extract(&p, i, &json!(true)), Extracted::Skipped);
+        assert_eq!(extract(&p, i, &json!("7.0")), SKIPPED);
+        assert_eq!(extract(&p, i, &json!(true)), SKIPPED);
 
         let round = |mode: &str| attr(&json!([{ "round": mode }]));
         assert_eq!(one(&round("floor"), i, &json!(12.5)), IndexValue::Int64(12));
@@ -522,14 +582,20 @@ mod tests {
         assert_eq!(one(&round("nearest"), i, &json!(13.5)), IndexValue::Int64(14));
         assert_eq!(one(&round("nearest"), i, &json!(12.4)), IndexValue::Int64(12));
         assert_eq!(one(&round("floor"), i, &json!(12)), IndexValue::Int64(12));
-        assert_eq!(extract(&round("floor"), i, &json!(1e19)), Extracted::Skipped);
+        assert_eq!(extract(&round("floor"), i, &json!(1e19)), SKIPPED);
 
         assert_eq!(one(&p, f, &json!("7")), IndexValue::Float64(7.0));
         assert_eq!(one(&p, f, &json!(7)), IndexValue::Float64(7.0));
         assert_eq!(one(&p, f, &json!("-2.5e3")), IndexValue::Float64(-2500.0));
         assert_eq!(one(&p, f, &json!(0.1)), IndexValue::Float64(0.1));
+        // The record goes through JSON text (split_doc, then the attribute), so this
+        // needs a correctly rounded parser (serde_json `float_roundtrip`).
+        let IndexValue::Float64(lat) = one(&p, f, &json!(38.936333999245676)) else {
+            panic!("not a float")
+        };
+        assert_eq!(lat.to_bits(), 38.936333999245676_f64.to_bits());
         // 2^53 + 1 has no exact float64.
-        assert_eq!(extract(&p, f, &json!(9_007_199_254_740_993_i64)), Extracted::Skipped);
+        assert_eq!(extract(&p, f, &json!(9_007_199_254_740_993_i64)), SKIPPED);
         assert_eq!(
             one(&p, f, &json!(9_007_199_254_740_992_i64)),
             IndexValue::Float64(9.007_199_254_740_992e15)
@@ -542,7 +608,7 @@ mod tests {
             json!(false),
             json!({"a": 1}),
         ] {
-            assert_eq!(extract(&p, f, &bad), Extracted::Skipped, "{bad}");
+            assert_eq!(extract(&p, f, &bad), SKIPPED, "{bad}");
         }
     }
 
@@ -551,21 +617,25 @@ mod tests {
         let p = p_default();
         let s = ValueType::String;
         assert_eq!(one(&p, s, &json!("a")), IndexValue::String("a".into()));
-        assert_eq!(extract(&p, s, &json!(true)), Extracted::Skipped);
-        assert_eq!(extract(&p, s, &json!(7)), Extracted::Skipped);
+        assert_eq!(extract(&p, s, &json!(true)), SKIPPED);
+        assert_eq!(extract(&p, s, &json!(7)), SKIPPED);
         assert_eq!(one(&p, ValueType::Bool, &json!(true)), IndexValue::Bool(true));
-        assert_eq!(extract(&p, ValueType::Bool, &json!("true")), Extracted::Skipped);
+        assert_eq!(extract(&p, ValueType::Bool, &json!("true")), SKIPPED);
 
-        let ints = |v: &[i64]| {
-            Extracted::Values(v.iter().copied().map(IndexValue::Int64).collect())
-        };
+        let ints = |v: &[i64]| vals(v.iter().copied().map(IndexValue::Int64).collect());
         assert_eq!(extract(&p, ValueType::Int64, &json!([1, 2, 3])), ints(&[1, 2, 3]));
         assert_eq!(
             extract(&p, ValueType::Int64, &json!([3, 1, 3.0, null, "2"])),
             ints(&[1, 2, 3])
         );
-        assert_eq!(extract(&p, ValueType::Int64, &json!([1, 2.5])), Extracted::Skipped);
-        assert_eq!(extract(&p, ValueType::Int64, &json!([1, [2]])), Extracted::Skipped);
+        // Elements convert on their own; the others are counted.
+        let partial = |v: &[i64], skipped| Extracted { skipped, ..ints(v) };
+        assert_eq!(extract(&p, ValueType::Int64, &json!([1, 2.5])), partial(&[1], 1));
+        assert_eq!(
+            extract(&p, ValueType::Int64, &json!([3, [2], "x", 1, {"a": 1}])),
+            partial(&[1, 3], 3)
+        );
+        assert_eq!(extract(&p, ValueType::Int64, &json!([true, null])), SKIPPED);
         assert_eq!(extract(&p, ValueType::Int64, &json!([])), ints(&[]));
         assert_eq!(extract(&p, ValueType::Int64, &json!(null)), ints(&[]));
         assert_eq!(p.convert(ValueType::Int64, &json!(null)).unwrap(), None);
@@ -575,7 +645,7 @@ mod tests {
             pipeline(&json!({"selector": {"attr": "/nope/deeper"}, "transforms": []}));
         assert_eq!(
             missing.extract(s, &group("/g", json!({"x": 1}))).unwrap(),
-            Extracted::Values(vec![])
+            vals(vec![])
         );
         let nested =
             pipeline(&json!({"selector": {"attr": "/proj/epsg"}, "transforms": []}));
@@ -586,7 +656,7 @@ mod tests {
         let rec = group("/g", json!({"a/b": {"c~d": "v"}}));
         assert_eq!(
             escaped.extract(s, &rec).unwrap(),
-            Extracted::Values(vec![IndexValue::String("v".into())])
+            vals(vec![IndexValue::String("v".into())])
         );
         let colon =
             pipeline(&json!({"selector": {"attr": "/eo:cloud_cover"}, "transforms": []}));
@@ -601,7 +671,7 @@ mod tests {
         let meta =
             |f: &str| pipeline(&json!({"selector": {"meta": f}, "transforms": []}));
         let strs = |v: &[&str]| {
-            Extracted::Values(v.iter().map(|s| IndexValue::String((*s).into())).collect())
+            vals(v.iter().map(|s| IndexValue::String((*s).into())).collect())
         };
         assert_eq!(
             meta("dtype").extract(ValueType::String, &a).unwrap(),
@@ -610,7 +680,7 @@ mod tests {
         assert_eq!(meta("dtype").extract(ValueType::String, &g).unwrap(), strs(&[]));
         assert_eq!(
             meta("shape").extract(ValueType::Int64, &a).unwrap(),
-            Extracted::Values(vec![IndexValue::Int64(10), IndexValue::Int64(20)])
+            vals(vec![IndexValue::Int64(10), IndexValue::Int64(20)])
         );
         assert_eq!(meta("shape").extract(ValueType::Int64, &g).unwrap(), strs(&[]));
         assert_eq!(

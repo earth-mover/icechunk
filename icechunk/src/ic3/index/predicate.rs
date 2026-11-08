@@ -85,8 +85,15 @@ impl Predicate {
                 ps.iter().try_for_each(Self::validate)
             }
             Predicate::Not(p) => p.validate(),
-            Predicate::PathGlob(glob) if !glob.starts_with('/') => {
-                invalid_def(format!("path_glob {glob:?} must start with `/`"))
+            Predicate::PathGlob(glob)
+                if glob != "/"
+                    && !glob.strip_prefix('/').is_some_and(|rest| {
+                        rest.split('/').all(|seg| !seg.is_empty())
+                    }) =>
+            {
+                invalid_def(format!(
+                    "path_glob {glob:?} must start with `/` and have no empty segments"
+                ))
             }
             Predicate::Attr(test) => test.validate(),
             Predicate::PathGlob(_)
@@ -312,6 +319,8 @@ mod tests {
         );
         assert_eq!(parse(&json!({"dtype": "int16"})), Predicate::Dtype("int16".into()));
         assert_eq!(parse(&json!({"ndim": 2})), Predicate::Ndim(2));
+        parse(&json!({"path_glob": "/"}));
+        parse(&json!({"path_glob": "/**"}));
         let attr: Predicate = serde_json::from_value(
             json!({"attr": {"pointer": "/proj/epsg", "exists": true}}),
         )
@@ -340,6 +349,10 @@ mod tests {
         }
         for bad in [
             json!({"path_glob": "a/*"}),
+            json!({"path_glob": ""}),
+            json!({"path_glob": "/a//b"}),
+            json!({"path_glob": "/a/"}),
+            json!({"path_glob": "//"}),
             json!({"attr": {"pointer": "a"}}),
             json!({"attr": {"pointer": "/a"}}),
             json!({"attr": {"pointer": "/a~2", "exists": true}}),
