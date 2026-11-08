@@ -189,8 +189,8 @@ fn make_snapshot(
 }
 
 /// An empty transaction log for `snapshot_id`.
-fn make_tx_log(snapshot_id: &SnapshotId) -> TransactionLog {
-    TransactionLog::new_from_parts(
+fn make_tx_log(snapshot_id: &SnapshotId) -> Result<TransactionLog, BoxError> {
+    Ok(TransactionLog::new_from_parts(
         snapshot_id,
         std::iter::empty::<NodeId>(),
         std::iter::empty::<NodeId>(),
@@ -200,7 +200,7 @@ fn make_tx_log(snapshot_id: &SnapshotId) -> TransactionLog {
         std::iter::empty::<NodeId>(),
         std::iter::empty::<(NodeId, std::iter::Empty<ChunkIndices>)>(),
         std::iter::empty::<Move>(),
-    )
+    )?)
 }
 
 /// Write snapshot and its tx log; serialization on the blocking pool.
@@ -223,7 +223,7 @@ async fn write_snapshot_and_log(
             manifest_files,
             refs_per_manifest,
         )?;
-        let log = make_tx_log(&snapshot.id());
+        let log = make_tx_log(&snapshot.id())?;
         Ok::<_, BoxError>((Arc::new(snapshot), Arc::new(log)))
     })
     .await??;
@@ -325,7 +325,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
                 let mut arrays = Vec::with_capacity(per_snapshot);
                 let mut files = Vec::with_capacity(per_snapshot);
                 for j in 0..per_snapshot {
-                    let node = NodeId::random();
+                    let node = NodeId::random_v2();
                     let path = Path::try_from(format!("/garbage-{i}-{j}").as_str())?;
                     let info =
                         write_manifest(&am, node.clone(), random_ids(refs)).await?;
@@ -365,7 +365,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
     let mut splits: Vec<Split> = Vec::with_capacity(params.splits);
     let mut all_referenced: Vec<ChunkId> = Vec::new();
     for i in 0..params.splits {
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         let path = Path::try_from(format!("/array-{i:04}").as_str())?;
         let ids = random_ids(params.refs_per_manifest);
         all_referenced.extend(ids.iter().cloned());

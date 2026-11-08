@@ -1055,6 +1055,7 @@ pub enum PySpecVersion {
     V1 = 1u8,
     #[default]
     V2 = 2u8,
+    V3 = 3u8,
 }
 
 impl<'py> FromPyObject<'_, 'py> for PySpecVersion {
@@ -1069,6 +1070,7 @@ impl<'py> FromPyObject<'_, 'py> for PySpecVersion {
             match v {
                 1 => PySpecVersion::V1,
                 2 => PySpecVersion::V2,
+                3 => PySpecVersion::V3,
                 v => {
                     return Err(PyValueError::new_err(format!(
                         "Unsupported version {v}"
@@ -1088,6 +1090,7 @@ impl From<PySpecVersion> for SpecVersionBin {
         match value {
             PySpecVersion::V1 => Self::V1,
             PySpecVersion::V2 => Self::V2,
+            PySpecVersion::V3 => Self::V3,
         }
     }
 }
@@ -1097,6 +1100,7 @@ impl From<SpecVersionBin> for PySpecVersion {
         match value {
             SpecVersionBin::V1 => Self::V1,
             SpecVersionBin::V2 => Self::V2,
+            SpecVersionBin::V3 => Self::V3,
         }
     }
 }

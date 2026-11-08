@@ -160,7 +160,7 @@ impl NodeSnapshot {
 
 impl From<&generated::ObjectId8> for NodeId {
     fn from(value: &generated::ObjectId8) -> Self {
-        NodeId::new(value.0)
+        NodeId::from_v2_bytes(value.0)
     }
 }
 
@@ -523,6 +523,12 @@ impl Snapshot {
                 let ms1 = builder.create_vector::<generated::ManifestFileInfo>(&[]);
                 (ms1, Some(ms2))
             }
+            SpecVersionBin::V3 => {
+                return Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                    version: spec_version as u8,
+                })
+                .capture();
+            }
         };
 
         let metadata_items: Vec<_> = properties
@@ -840,7 +846,7 @@ fn mk_node<'bldr>(
     node: &NodeSnapshot,
     spec_version: SpecVersionBin,
 ) -> IcechunkResult<WIPOffset<generated::NodeSnapshot<'bldr>>> {
-    let id = generated::ObjectId8::new(&node.id.0);
+    let id = generated::ObjectId8::new(&node.id.try_v2_bytes().capture()?);
     let path = builder.create_string(node.path.to_string().as_str());
     let (node_data_type, node_data) =
         mk_node_data(builder, &node.node_data, spec_version)?;
@@ -866,9 +872,9 @@ fn mk_array_shapes<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     spec_version: SpecVersionBin,
     shape: &ArrayShape,
-) -> (Option<ShapeV1<'a>>, Option<ShapeV2<'a>>) {
+) -> IcechunkResult<(Option<ShapeV1<'a>>, Option<ShapeV2<'a>>)> {
     use SpecVersionBin::*;
-    match spec_version {
+    let shapes = match spec_version {
         V1 => {
             let shape = shape
                 .0
@@ -911,7 +917,14 @@ fn mk_array_shapes<'a>(
                 Some(builder.create_vector(shape.as_slice())),
             )
         }
-    }
+        V3 => {
+            return Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: spec_version as u8,
+            })
+            .capture();
+        }
+    };
+    Ok(shapes)
 }
 
 fn mk_node_data(
@@ -962,7 +975,7 @@ fn mk_node_data(
                     .collect::<Vec<_>>();
                 builder.create_vector(names.as_slice())
             });
-            let (shape_v1, shape_v2) = mk_array_shapes(builder, spec_version, shape);
+            let (shape_v1, shape_v2) = mk_array_shapes(builder, spec_version, shape)?;
             let node_data = generated::ArrayNodeData::create(
                 builder,
                 &generated::ArrayNodeDataArgs {
@@ -1116,7 +1129,7 @@ mod tests {
             extents: ManifestExtents::new(&[0, 0, 0], &[100, 100, 100]),
         };
 
-        let node_ids = iter::repeat_with(NodeId::random).take(7).collect::<Vec<_>>();
+        let node_ids = iter::repeat_with(NodeId::random_v2).take(7).collect::<Vec<_>>();
         // nodes must be sorted by path
         let nodes = vec![
             NodeSnapshot {

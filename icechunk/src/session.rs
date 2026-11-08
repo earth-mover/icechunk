@@ -241,10 +241,25 @@ pub enum SessionErrorKind {
     InvalidCommitConfiguration { reason: &'static str },
     #[error("unknown error: {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
+    #[error("{0} is not supported in ic3")]
+    Unsupported(String),
 }
 
 pub type SessionError = ICError<SessionErrorKind>;
 pub type SessionResult<T> = Result<T, SessionError>;
+
+fn unsupported_in_ic3<T>(operation: &str) -> SessionResult<T> {
+    Err(SessionError::capture(SessionErrorKind::Unsupported(operation.to_string())))
+}
+
+/// The id of a node the session creates: IC3 nodes get a session-local handle
+/// that the commit replaces.
+fn new_node_id(spec_version: SpecVersionBin) -> NodeId {
+    match spec_version {
+        SpecVersionBin::V1 | SpecVersionBin::V2 => NodeId::random_v2(),
+        SpecVersionBin::V3 => icechunk_format::v3::ids::new_handle(),
+    }
+}
 
 pub enum ReindexMapping<'a> {
     ForwardOnly(Box<dyn Fn(&ChunkIndices) -> ReindexOperationResult + 'a>),
@@ -744,7 +759,8 @@ impl Session {
     pub async fn status(&self) -> SessionResult<Diff> {
         // it doesn't really matter what Id we give to the tx log, it's not going to be persisted
         let tx_log =
-            transaction_log_from_change_set(&SnapshotId::random(), self.change_set());
+            transaction_log_from_change_set(&SnapshotId::random(), self.change_set())
+                .inject()?;
         let from_session = Self::create_readonly_session(
             self.config().clone(),
             self.storage_settings.as_ref().clone(),
@@ -769,7 +785,7 @@ impl Session {
     ) -> SessionResult<()> {
         match self.get_node(&path).await {
             Err(SessionError { kind: SessionErrorKind::NodeNotFound { .. }, .. }) => {
-                let id = NodeId::random();
+                let id = new_node_id(self.spec_version());
                 self.change_set_mut()?.add_group(path.clone(), id, definition)?;
                 Ok(())
             }
@@ -835,7 +851,7 @@ impl Session {
     ) -> SessionResult<()> {
         match self.get_node(&path).await {
             Err(SessionError { kind: SessionErrorKind::NodeNotFound { .. }, .. }) => {
-                let id = NodeId::random();
+                let id = new_node_id(self.spec_version());
                 self.change_set_mut()?.add_array(
                     path,
                     id,
@@ -1404,6 +1420,8 @@ impl Session {
                         .inject()
                 })))
             }
+            // FIXME(ic3): read native chunks.
+            Some(ChunkPayload::Native(_)) => unsupported_in_ic3("reading native chunks"),
             Some(_) => Ok(None),
             None => Ok(None),
         }
@@ -1774,6 +1792,7 @@ impl Session {
             }
             // unregistered snapshots don't touch the repo info
             (SpecVersionBin::V2, false) => Ok(()),
+            (SpecVersionBin::V3, _) => unsupported_in_ic3("flushing"),
         };
         if let Err(err) = res {
             self.mark_if_durable(&err);
@@ -2106,6 +2125,7 @@ impl Session {
                     self.commits_to_rebase_v2(branch_name.as_str()).await?;
                 (commits, Some(repo_info))
             }
+            SpecVersionBin::V3 => return unsupported_in_ic3("rebase"),
         };
 
         trace!("Found {} commits to rebase over", new_commits.len());
@@ -3338,7 +3358,8 @@ async fn do_flush(
     let new_snapshot_id = new_snapshot.id();
 
     let this_tx_log =
-        transaction_log_from_change_set(&new_snapshot_id, flush_data.change_set);
+        transaction_log_from_change_set(&new_snapshot_id, flush_data.change_set)
+            .inject()?;
     let new_tx_log = if commit_method == CommitMethod::NewCommit {
         this_tx_log
     } else {
@@ -3533,6 +3554,7 @@ async fn do_commit(
             )
             .await
         }
+        SpecVersionBin::V3 => return unsupported_in_ic3("committing"),
     };
 
     match res {
@@ -4334,7 +4356,7 @@ mod tests {
             100,
         );
 
-        let array_id = NodeId::random();
+        let array_id = NodeId::random_v2();
         let chunk1 = ChunkInfo {
             node: array_id.clone(),
             coord: ChunkIndices(vec![0, 0, 0]),
@@ -4375,7 +4397,7 @@ mod tests {
         let array_def = Bytes::from_static(br#"{"this":"array"}"#);
 
         let array1_path: Path = "/array1".try_into().unwrap();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let nodes = [
             NodeSnapshot {
                 path: Path::root(),
@@ -4676,7 +4698,7 @@ mod tests {
         // We need a new session after the commit
         let mut ds = repository.writable_session("main").await?;
 
-        //let node_id3 = NodeId::random();
+        //let node_id3 = NodeId::random_v2();
         assert_eq!(first_commit, ds.snapshot_id);
         assert!(matches!(
             ds.get_node(&Path::root()).await.ok(),

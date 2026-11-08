@@ -45,7 +45,7 @@ impl From<&ChunkPayload> for ChunkType {
         match payload {
             ChunkPayload::Inline(_) => ChunkType::Inline,
             ChunkPayload::Virtual(_) => ChunkType::Virtual,
-            ChunkPayload::Ref(_) => ChunkType::Native,
+            ChunkPayload::Ref(_) | ChunkPayload::Native(_) => ChunkType::Native,
             // ChunkPayload is non_exhaustive; unknown future variants are
             // classified as Uninitialized for now.
             _ => ChunkType::Uninitialized,

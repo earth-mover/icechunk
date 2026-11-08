@@ -62,6 +62,7 @@ pub fn serialize_snapshot(
 ) -> Result<(), std::io::Error> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => write.write_all(snapshot.bytes()),
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -72,6 +73,7 @@ pub fn serialize_manifest(
 ) -> Result<(), std::io::Error> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => write.write_all(manifest.bytes()),
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -84,6 +86,7 @@ pub fn serialize_transaction_log(
         SpecVersionBin::V1 | SpecVersionBin::V2 => {
             write.write_all(transaction_log.bytes())
         }
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -98,6 +101,7 @@ pub fn serialize_repo_info(
             std::io::ErrorKind::Unsupported,
             "Trying to write to an old Icechunk format version. Aborting.",
         )),
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -107,6 +111,7 @@ pub fn deserialize_snapshot(
 ) -> Result<Snapshot, IcechunkFormatError> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => Snapshot::from_buffer(version, buffer),
+        SpecVersionBin::V3 => unsupported(version),
     }
 }
 
@@ -116,6 +121,7 @@ pub fn deserialize_manifest(
 ) -> Result<Manifest, IcechunkFormatError> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => Manifest::from_buffer(buffer),
+        SpecVersionBin::V3 => unsupported(version),
     }
 }
 
@@ -125,6 +131,7 @@ pub fn deserialize_transaction_log(
 ) -> Result<TransactionLog, IcechunkFormatError> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => TransactionLog::from_buffer(buffer),
+        SpecVersionBin::V3 => unsupported(version),
     }
 }
 
@@ -140,7 +147,23 @@ pub fn deserialize_repo_info(
             })
             .capture()
         }
+        SpecVersionBin::V3 => unsupported(version),
     }
+}
+
+// FIXME(ic3): spec version 3 objects are not written through these serializers yet.
+fn unsupported<T>(version: SpecVersionBin) -> Result<T, IcechunkFormatError> {
+    Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+        version: version as u8,
+    })
+    .capture()
+}
+
+fn unsupported_io(version: SpecVersionBin) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("Icechunk {version} files are not written by this serializer"),
+    )
 }
 
 /// Files at or above this size should be verified before being written.
@@ -234,7 +257,7 @@ mod tests {
     }
 
     fn many_chunks_manifest(n: usize, payload: fn(usize) -> ChunkPayload) -> Vec<u8> {
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         let chunks = (0..n)
             .map(|i| ChunkInfo {
                 node: node.clone(),
@@ -269,7 +292,7 @@ mod tests {
                     NodeData::Group
                 };
                 Ok(NodeSnapshot {
-                    id: NodeId::random(),
+                    id: NodeId::random_v2(),
                     path: crate::Path::new(&format!("/node{i:012}")).expect("bad path"),
                     user_data: Bytes::from(vec![b'u'; 100]),
                     node_data,
@@ -293,8 +316,10 @@ mod tests {
 
     fn many_coords_transaction_log(n: usize) -> Vec<u8> {
         let empty = Vec::<NodeId>::new();
-        let chunks =
-            vec![(NodeId::random(), (0..n).map(|i| ChunkIndices(vec![i as u32, 0, 0])))];
+        let chunks = vec![(
+            NodeId::random_v2(),
+            (0..n).map(|i| ChunkIndices(vec![i as u32, 0, 0])),
+        )];
         TransactionLog::new_from_parts(
             &SnapshotId::random(),
             empty.clone().into_iter(),
@@ -306,6 +331,7 @@ mod tests {
             chunks.into_iter(),
             std::iter::empty(),
         )
+        .unwrap()
         .bytes()
         .to_vec()
     }
@@ -362,7 +388,7 @@ mod tests {
         Manifest::from_sorted_vec(
             &ManifestId::random(),
             vec![ChunkInfo {
-                node: NodeId::random(),
+                node: NodeId::random_v2(),
                 coord: ChunkIndices(vec![0, 0]),
                 payload: ChunkPayload::Ref(ChunkRef {
                     id: ChunkId::random(),
@@ -390,6 +416,7 @@ mod tests {
             no_chunks.into_iter(),
             std::iter::empty(),
         )
+        .unwrap()
     }
 
     fn a_repo_info() -> RepoInfo {

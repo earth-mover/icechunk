@@ -22,7 +22,9 @@ use crate::{
         snapshot::{Snapshot, SnapshotInfo},
     },
     refs::{RefError, RefResult, list_refs},
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, unsupported_in_ic3,
+    },
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
@@ -384,6 +386,7 @@ pub async fn pointed_snapshots<'a>(
             )?
             .right_stream())
         }
+        SpecVersionBin::V3 => unsupported_in_ic3("walking snapshots"),
     }
 }
 

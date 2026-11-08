@@ -167,7 +167,7 @@ mod tests {
         let manifest = Manifest::from_iter(
             &ManifestId::random(),
             vec![ChunkInfo {
-                node: NodeId::random(),
+                node: NodeId::random_v2(),
                 coord: ChunkIndices(vec![0]),
                 payload: ChunkPayload::Inline("hello".into()),
             }],

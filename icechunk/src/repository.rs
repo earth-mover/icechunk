@@ -189,9 +189,20 @@ pub enum RepositoryErrorKind {
     PoisonLock,
     #[error("unexpected error: {0}")]
     Other(String),
+    #[error("{0} is not supported in ic3")]
+    Unsupported(String),
 }
 
 pub type RepositoryError = ICError<RepositoryErrorKind>;
+
+/// The error for an operation that doesn't exist yet for spec version 3.
+pub(crate) fn ic3_unsupported_error(operation: &str) -> RepositoryError {
+    RepositoryError::capture(RepositoryErrorKind::Unsupported(operation.to_string()))
+}
+
+pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
+    Err(ic3_unsupported_error(operation))
+}
 
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
 
@@ -874,6 +885,7 @@ impl Repository {
                 let iter = AncestryIteratorV2::new(ri, &snapshot_id)?;
                 Ok(stream::iter(iter).right_stream())
             }
+            SpecVersionBin::V3 => unsupported_in_ic3("ancestry"),
         }
     }
 
@@ -963,6 +975,7 @@ impl Repository {
         match self.spec_version() {
             SpecVersionBin::V1 => self.create_branch_v1(branch_name, snapshot_id).await,
             SpecVersionBin::V2 => self.create_branch_v2(branch_name, snapshot_id).await,
+            SpecVersionBin::V3 => unsupported_in_ic3("creating branches"),
         }
     }
 
@@ -1051,6 +1064,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_branches_v1().await,
             SpecVersionBin::V2 => self.list_branches_v2().await,
+            SpecVersionBin::V3 => unsupported_in_ic3("listing branches"),
         }
     }
 
@@ -1102,6 +1116,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_branch_v1(branch).await,
             SpecVersionBin::V2 => self.lookup_branch_v2(branch, None).await,
+            SpecVersionBin::V3 => unsupported_in_ic3("looking up branches"),
         }
     }
 
@@ -1130,6 +1145,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_snapshot_v1(snapshot_id).await,
             SpecVersionBin::V2 => self.lookup_snapshot_v2(snapshot_id).await,
+            SpecVersionBin::V3 => unsupported_in_ic3("looking up snapshots"),
         }
     }
 
@@ -1158,6 +1174,7 @@ impl Repository {
             SpecVersionBin::V2 => {
                 self.reset_branch_v2(branch, to_snapshot_id, from_snapshot_id).await
             }
+            SpecVersionBin::V3 => unsupported_in_ic3("resetting branches"),
         }
     }
 
@@ -1254,6 +1271,7 @@ impl Repository {
             match self.spec_version {
                 SpecVersionBin::V1 => self.delete_branch_v1(branch).await,
                 SpecVersionBin::V2 => self.delete_branch_v2(branch).await,
+                SpecVersionBin::V3 => unsupported_in_ic3("deleting branches"),
             }
         }
     }
@@ -1309,6 +1327,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.delete_tag_v1(tag).await,
             SpecVersionBin::V2 => self.delete_tag_v2(tag).await,
+            SpecVersionBin::V3 => unsupported_in_ic3("deleting tags"),
         }
     }
 
@@ -1365,6 +1384,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.create_tag_v1(tag_name, snapshot_id).await,
             SpecVersionBin::V2 => self.create_tag_v2(tag_name, snapshot_id).await,
+            SpecVersionBin::V3 => unsupported_in_ic3("creating tags"),
         }
     }
 
@@ -1452,6 +1472,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_tags_v1().await,
             SpecVersionBin::V2 => self.list_tags_v2().await,
+            SpecVersionBin::V3 => unsupported_in_ic3("listing tags"),
         }
     }
 
@@ -1498,6 +1519,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_tag_v1(tag).await,
             SpecVersionBin::V2 => self.lookup_tag_v2(tag, None).await,
+            SpecVersionBin::V3 => unsupported_in_ic3("looking up tags"),
         }
     }
 
@@ -1576,6 +1598,7 @@ impl Repository {
                 };
                 self.resolve_version_v2(ri, version).await
             }
+            SpecVersionBin::V3 => unsupported_in_ic3("resolving versions"),
         }
     }
 
@@ -1667,6 +1690,7 @@ impl Repository {
         let repo_info = match self.spec_version {
             SpecVersionBin::V1 => None,
             SpecVersionBin::V2 => Some(self.get_repo_info().await.inject()?.0),
+            SpecVersionBin::V3 => return unsupported_in_ic3("diff").inject(),
         };
 
         let from =
@@ -1824,6 +1848,7 @@ impl Repository {
                 .inject()?;
                 self.lookup_branch_v2(branch, Some(&ri)).await?
             }
+            SpecVersionBin::V3 => return unsupported_in_ic3("writable sessions"),
         };
 
         let session = Session::create_writable_session(
@@ -2681,7 +2706,7 @@ mod tests {
 
         let commit_method = match spec_version {
             SpecVersionBin::V1 => CommitMethod::NewCommit,
-            SpecVersionBin::V2 => CommitMethod::Amend,
+            SpecVersionBin::V2 | SpecVersionBin::V3 => CommitMethod::Amend,
         };
 
         // make sure data is correct

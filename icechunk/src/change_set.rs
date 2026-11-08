@@ -891,7 +891,7 @@ impl ChangeSet {
 pub fn transaction_log_from_change_set(
     id: &crate::format::SnapshotId,
     cs: &ChangeSet,
-) -> crate::format::transaction_log::TransactionLog {
+) -> crate::format::IcechunkResult<crate::format::transaction_log::TransactionLog> {
     use crate::format::transaction_log::TransactionLog;
 
     let mut new_groups: Vec<_> = cs.new_groups().map(|(_, id)| id.clone()).collect();
@@ -1016,7 +1016,7 @@ mod tests {
     fn test_merge_conflict_both_created_same_group() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/grp".try_into().unwrap();
 
         a.new_groups.insert(p.clone(), (node_id.clone(), Bytes::from_static(b"v1")));
@@ -1033,7 +1033,7 @@ mod tests {
     fn test_merge_conflict_both_updated_same_group() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
 
         a.updated_groups.insert(node_id.clone(), Bytes::from_static(b"v1"));
         b.updated_groups.insert(node_id.clone(), Bytes::from_static(b"v2"));
@@ -1049,7 +1049,7 @@ mod tests {
     fn test_merge_conflict_both_created_same_array() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/arr".try_into().unwrap();
 
         a.new_arrays.insert(p.clone(), (node_id.clone(), sample_array_data()));
@@ -1066,7 +1066,7 @@ mod tests {
     fn test_merge_conflict_both_updated_same_array() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
 
         a.updated_arrays.insert(node_id.clone(), sample_array_data());
         b.updated_arrays.insert(node_id.clone(), sample_array_data_alt());
@@ -1082,7 +1082,7 @@ mod tests {
     fn test_merge_conflict_array_deleted_and_updated() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/arr".try_into().unwrap();
 
         // a deletes the array, b updates it
@@ -1100,7 +1100,7 @@ mod tests {
     fn test_merge_conflict_array_deleted_and_chunks_set() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/arr".try_into().unwrap();
 
         a.deleted_arrays.insert((p, node_id.clone()));
@@ -1117,11 +1117,11 @@ mod tests {
     fn test_merge_conflict_array_deleted_and_recreated() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/arr".try_into().unwrap();
 
         a.deleted_arrays.insert((p.clone(), node_id));
-        b.new_arrays.insert(p, (NodeId::random(), sample_array_data()));
+        b.new_arrays.insert(p, (NodeId::random_v2(), sample_array_data()));
 
         let result = a.merge(b.clone());
         assert_merge_error(&result, "Arrays were both deleted and modified");
@@ -1134,7 +1134,7 @@ mod tests {
     fn test_merge_conflict_array_deleted_and_chunks_outside_bounds() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/arr".try_into().unwrap();
 
         a.deleted_arrays.insert((p, node_id.clone()));
@@ -1151,7 +1151,7 @@ mod tests {
     fn test_merge_conflict_group_deleted_and_updated() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/grp".try_into().unwrap();
 
         a.deleted_groups.insert((p, node_id.clone()));
@@ -1168,11 +1168,11 @@ mod tests {
     fn test_merge_conflict_group_deleted_and_recreated() {
         let mut a = EditChanges::default();
         let mut b = EditChanges::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         let p: Path = "/grp".try_into().unwrap();
 
         a.deleted_groups.insert((p.clone(), node_id));
-        b.new_groups.insert(p, (NodeId::random(), Bytes::from_static(b"new")));
+        b.new_groups.insert(p, (NodeId::random_v2(), Bytes::from_static(b"new")));
 
         let result = a.merge(b.clone());
         assert_merge_error(&result, "Groups were both deleted and modified");
@@ -1189,8 +1189,8 @@ mod tests {
         let shape = ArrayShape::new(vec![(2, 2), (2, 2), (2, 2)]).unwrap();
         let dimension_names = Some(vec!["x".into(), "y".into(), "t".into()]);
 
-        let node_id1 = NodeId::random();
-        let node_id2 = NodeId::random();
+        let node_id1 = NodeId::random_v2();
+        let node_id2 = NodeId::random_v2();
         let array_data = ArrayData {
             shape: shape.clone(),
             dimension_names: dimension_names.clone(),
@@ -1287,21 +1287,21 @@ mod tests {
             Path::new("/foo/bar/old").unwrap(),
             Path::new("/foo/bar/new").unwrap(),
             std::iter::empty(),
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
         mt.record(
             Path::new("/foo/bar/new/inner-old1").unwrap(),
             Path::new("/foo/bar/new/inner-new").unwrap(),
             std::iter::empty(),
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
         mt.record(
             Path::new("/foo/bar/new/inner-old2").unwrap(),
             Path::new("/inner-new2").unwrap(),
             std::iter::empty(),
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
 
@@ -1339,21 +1339,21 @@ mod tests {
             Path::new("/foo/bar/old").unwrap(),
             Path::new("/foo/bar/new").unwrap(),
             std::iter::empty(),
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
         mt.record(
             Path::new("/foo/bar/new/inner-old1").unwrap(),
             Path::new("/foo/bar/new/inner-new").unwrap(),
             std::iter::empty(),
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
         mt.record(
             Path::new("/foo/bar/new/inner-old2").unwrap(),
             Path::new("/inner-new2").unwrap(),
             std::iter::empty(),
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
 
@@ -1401,7 +1401,7 @@ mod tests {
     fn test_moved_to_back_and_forth() {
         use super::MovedTo::*;
         let mut mt = MoveTracker::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         mt.record(
             Path::new("/foo/bar/old").unwrap(),
             Path::new("/foo/bar/new").unwrap(),
@@ -1438,7 +1438,7 @@ mod tests {
     fn test_moved_from_back_and_forth() {
         use super::MovedFrom::*;
         let mut mt = MoveTracker::default();
-        let node_id = NodeId::random();
+        let node_id = NodeId::random_v2();
         mt.record(
             Path::new("/foo/bar/old").unwrap(),
             Path::new("/foo/bar/new").unwrap(),
@@ -1517,10 +1517,10 @@ mod tests {
             "/g/a",
             "/g/b",
             &[
-                ("/g/a", NodeId::random(), NodeType::Group),
-                ("/g/a/x", NodeId::random(), NodeType::Array),
+                ("/g/a", NodeId::random_v2(), NodeType::Group),
+                ("/g/a/x", NodeId::random_v2(), NodeType::Array),
             ],
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
 
@@ -1544,11 +1544,11 @@ mod tests {
         // └── b         (G)
         //     └── y     [A]
         //
-        let grp_a = NodeId::random();
-        let grp_ax = NodeId::random();
-        let arr_axz = NodeId::random();
-        let grp_b = NodeId::random();
-        let arr_by = NodeId::random();
+        let grp_a = NodeId::random_v2();
+        let grp_ax = NodeId::random_v2();
+        let arr_axz = NodeId::random_v2();
+        let grp_b = NodeId::random_v2();
+        let arr_by = NodeId::random_v2();
 
         let mut mt = MoveTracker::default();
         // Move 1: /a -> /b/a (move /a into /b)
@@ -1655,7 +1655,7 @@ mod tests {
         // (parent before child). Build a ChangeSet to test the full path.
         let cs = ChangeSet::Rearrange(mt);
         let snap_id = crate::format::SnapshotId::random();
-        let tx = transaction_log_from_change_set(&snap_id, &cs);
+        let tx = transaction_log_from_change_set(&snap_id, &cs).unwrap();
         let move_pairs: Vec<_> = tx
             .moves()
             .map(|m| {
@@ -1685,10 +1685,10 @@ mod tests {
         // Tree: /ca (group), /ca/x (array), /c (group), /c/a (array)
         // Move: /c -> /d, /ca -> /da
         let mut mt = MoveTracker::default();
-        let id_c = NodeId::random();
-        let id_ca_arr = NodeId::random();
-        let id_ca_grp = NodeId::random();
-        let id_cax = NodeId::random();
+        let id_c = NodeId::random_v2();
+        let id_ca_arr = NodeId::random_v2();
+        let id_ca_grp = NodeId::random_v2();
+        let id_cax = NodeId::random_v2();
         record_move(
             &mut mt,
             "/c",
@@ -1714,7 +1714,7 @@ mod tests {
 
         let cs = ChangeSet::Rearrange(mt);
         let snap_id = crate::format::SnapshotId::random();
-        let tx = transaction_log_from_change_set(&snap_id, &cs);
+        let tx = transaction_log_from_change_set(&snap_id, &cs).unwrap();
         let move_pairs: Vec<_> = tx
             .moves()
             .map(|m| {
@@ -1758,8 +1758,8 @@ mod tests {
             &mut mt,
             "/a/x",
             "/b",
-            &[("/a/x", NodeId::random(), NodeType::Array)],
-            &NodeId::random(),
+            &[("/a/x", NodeId::random_v2(), NodeType::Array)],
+            &NodeId::random_v2(),
             NodeType::Array,
         );
         record_move(
@@ -1767,10 +1767,10 @@ mod tests {
             "/a",
             "/c",
             &[
-                ("/a", NodeId::random(), NodeType::Group),
-                ("/a/y", NodeId::random(), NodeType::Array),
+                ("/a", NodeId::random_v2(), NodeType::Group),
+                ("/a/y", NodeId::random_v2(), NodeType::Array),
             ],
-            &NodeId::random(),
+            &NodeId::random_v2(),
             NodeType::Group,
         );
 

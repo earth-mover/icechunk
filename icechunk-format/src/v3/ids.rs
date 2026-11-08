@@ -1,0 +1,227 @@
+//! Icechunk 3 identifiers: commit stamps, node ids, index ids, writer ids and
+//! the computed names of native chunks.
+
+use rand::{RngExt as _, rng};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::{V3Error, V3Result};
+use crate::NodeId;
+
+/// The generation field of a session-local handle. No committed id carries it.
+pub const HANDLE_GENERATION: u64 = (1 << 40) - 1;
+pub const MAX_GENERATION: u64 = HANDLE_GENERATION - 1;
+
+const SALT_MASK: u64 = (1 << 56) - 1;
+
+pub const SNAPSHOTS_DIR: &str = "snapshots";
+pub const NODES_DIR: &str = "nodes";
+pub const CHUNK_REFS_DIR: &str = "chunk-refs";
+pub const INDEX_BASE_DIR: &str = "indexes/base";
+pub const INDEX_DELTA_DIR: &str = "indexes/delta";
+pub const CHUNKS_DIR: &str = "chunks";
+pub const REPO_D_DIR: &str = "repo.d";
+
+/// One commit attempt: generation (40 bits) ‖ salt (56 bits), big-endian.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct CommitStamp(pub [u8; 12]);
+
+impl CommitStamp {
+    /// Fails if `generation` exceeds [`MAX_GENERATION`]; `salt` is masked to 56 bits.
+    pub fn new(generation: u64, salt: u64) -> V3Result<Self> {
+        if generation > MAX_GENERATION {
+            return Err(V3Error::Invalid(format!(
+                "generation {generation} exceeds the maximum {MAX_GENERATION}"
+            )));
+        }
+        let mut buf = [0u8; 12];
+        buf[0..5].copy_from_slice(&generation.to_be_bytes()[3..8]);
+        buf[5..12].copy_from_slice(&(salt & SALT_MASK).to_be_bytes()[1..8]);
+        Ok(Self(buf))
+    }
+
+    pub fn random(generation: u64) -> V3Result<Self> {
+        Self::new(generation, rng().random())
+    }
+
+    pub fn generation(&self) -> u64 {
+        generation_of(&self.0)
+    }
+
+    pub fn salt(&self) -> u64 {
+        let mut buf = [0u8; 8];
+        buf[1..8].copy_from_slice(&self.0[5..12]);
+        u64::from_be_bytes(buf)
+    }
+}
+
+fn generation_of(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[3..8].copy_from_slice(&bytes[0..5]);
+    u64::from_be_bytes(buf)
+}
+
+/// `stamp ‖ index` (u32 big-endian).
+pub fn node_id(stamp: &CommitStamp, index: u32) -> NodeId {
+    NodeId::new(stamp_and_counter(stamp, index))
+}
+
+/// A random id whose generation field is [`HANDLE_GENERATION`].
+pub fn new_handle() -> NodeId {
+    let mut buf = [0u8; 16];
+    rng().fill(&mut buf[..]);
+    buf[0..5].copy_from_slice(&HANDLE_GENERATION.to_be_bytes()[3..8]);
+    NodeId::new(buf)
+}
+
+pub fn is_handle(id: &NodeId) -> bool {
+    node_generation(id) == HANDLE_GENERATION
+}
+
+pub fn node_generation(id: &NodeId) -> u64 {
+    generation_of(&id.0)
+}
+
+fn stamp_and_counter(stamp: &CommitStamp, counter: u32) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0..12].copy_from_slice(&stamp.0);
+    buf[12..16].copy_from_slice(&counter.to_be_bytes());
+    buf
+}
+
+/// `stamp ‖ counter` (u32 big-endian) over the indexes one commit creates.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct IndexId(pub [u8; 16]);
+
+impl IndexId {
+    pub fn new(stamp: &CommitStamp, counter: u32) -> Self {
+        Self(stamp_and_counter(stamp, counter))
+    }
+}
+
+/// The random id of one process, forked session or worker that uploads chunks.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct WriterId(pub [u8; 16]);
+
+impl WriterId {
+    pub fn random() -> Self {
+        let mut buf = [0u8; 16];
+        rng().fill(&mut buf[..]);
+        Self(buf)
+    }
+}
+
+/// Crockford base32 (no padding) of H₃ ‖ writer ‖ seq (u64 BE), where
+/// H₃ = SHA-256(writer ‖ seq)[0..3]. 44 characters.
+pub fn chunk_name(writer: &WriterId, seq: u64) -> String {
+    let mut key = [0u8; 27];
+    key[3..19].copy_from_slice(&writer.0);
+    key[19..27].copy_from_slice(&seq.to_be_bytes());
+    let digest = Sha256::digest(&key[3..27]);
+    key[0..3].copy_from_slice(&digest[0..3]);
+    base32::encode(base32::Alphabet::Crockford, &key)
+}
+
+/// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`. `name` is base32, so ASCII.
+pub fn fanout_path(dir: &str, name: &str) -> String {
+    let xx = name.get(0..2).unwrap_or_default();
+    let yy = name.get(2..4).unwrap_or_default();
+    format!("{dir}/{xx}/{yy}/{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_id_round_trips_its_fields() -> V3Result<()> {
+        let (generation, salt) = (0x12_3456_789A, 0x00AB_CDEF_0123_4567);
+        let stamp = CommitStamp::new(generation, salt)?;
+        assert_eq!(stamp.generation(), generation);
+        assert_eq!(stamp.salt(), salt);
+
+        let id = node_id(&stamp, 0xDEAD_BEEF);
+        assert_eq!(node_generation(&id), generation);
+        assert_eq!(&id.0[0..12], &stamp.0);
+        assert_eq!(
+            u32::from_be_bytes([id.0[12], id.0[13], id.0[14], id.0[15]]),
+            0xDEAD_BEEF
+        );
+
+        let ids: Vec<NodeId> = [0u32, 1, 2, 255, 256, u32::MAX]
+            .into_iter()
+            .map(|i| node_id(&stamp, i))
+            .collect();
+        assert!(ids.is_sorted());
+        Ok(())
+    }
+
+    #[test]
+    fn salt_is_masked_to_56_bits() -> V3Result<()> {
+        let stamp = CommitStamp::new(MAX_GENERATION, u64::MAX)?;
+        assert_eq!(stamp.generation(), MAX_GENERATION);
+        assert_eq!(stamp.salt(), SALT_MASK);
+        Ok(())
+    }
+
+    #[test]
+    fn handles() -> V3Result<()> {
+        let handle = new_handle();
+        assert!(is_handle(&handle));
+        assert_ne!(handle, new_handle());
+        assert!(!is_handle(&node_id(&CommitStamp::random(MAX_GENERATION)?, u32::MAX)));
+        assert!(!is_handle(&node_id(&CommitStamp::random(0)?, 0)));
+        assert!(CommitStamp::new(HANDLE_GENERATION, 0).is_err());
+        assert!(CommitStamp::random(HANDLE_GENERATION).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn index_id_layout() -> V3Result<()> {
+        let stamp = CommitStamp::new(7, 9)?;
+        let id = IndexId::new(&stamp, 3);
+        assert_eq!(&id.0[0..12], &stamp.0);
+        assert_eq!(&id.0[12..16], &3u32.to_be_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_names() {
+        let writer = WriterId::random();
+        let other = WriterId::random();
+        let name = chunk_name(&writer, 0);
+        assert_eq!(name.len(), 44);
+        assert_eq!(name, chunk_name(&writer, 0));
+        assert_ne!(name, chunk_name(&writer, 1));
+        assert_ne!(name, chunk_name(&other, 0));
+
+        // H₃ spreads one writer's uploads over the fan-out directories.
+        let prefixes: std::collections::HashSet<String> =
+            (0..64).map(|seq| chunk_name(&writer, seq)[0..4].to_string()).collect();
+        assert!(prefixes.len() > 60);
+    }
+
+    #[test]
+    fn chunk_name_encodes_writer_and_seq() {
+        let writer = WriterId([0xAB; 16]);
+        let name = chunk_name(&writer, 0x0102_0304_0506_0708);
+        let decoded = base32::decode(base32::Alphabet::Crockford, &name).unwrap();
+        assert_eq!(decoded.len(), 27);
+        assert_eq!(&decoded[3..19], &writer.0);
+        assert_eq!(&decoded[19..27], &0x0102_0304_0506_0708u64.to_be_bytes());
+    }
+
+    #[test]
+    fn fanout() {
+        assert_eq!(
+            fanout_path("nodes", "XP44D64XGR6Y157T7B7G"),
+            "nodes/XP/44/XP44D64XGR6Y157T7B7G"
+        );
+    }
+}

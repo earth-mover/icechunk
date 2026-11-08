@@ -2208,7 +2208,7 @@ mod test {
         Ok(Manifest::from_iter(
             &ManifestId::random(),
             vec![ChunkInfo {
-                node: NodeId::random(),
+                node: NodeId::random_v2(),
                 coord: ChunkIndices(vec![0]),
                 payload: ChunkPayload::Inline("hello".into()),
             }],
@@ -2304,8 +2304,8 @@ mod test {
             100,
         );
 
-        let node1 = NodeId::random();
-        let node2 = NodeId::random();
+        let node1 = NodeId::random_v2();
+        let node2 = NodeId::random_v2();
         let ci1 = ChunkInfo {
             node: node1.clone(),
             coord: ChunkIndices(vec![0]),
@@ -2421,18 +2421,18 @@ mod test {
         );
 
         let ci1 = ChunkInfo {
-            node: NodeId::random(),
+            node: NodeId::random_v2(),
             coord: ChunkIndices(vec![]),
             payload: ChunkPayload::Inline(Bytes::copy_from_slice(b"a")),
         };
-        let ci2 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci3 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci4 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci5 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci6 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci7 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci8 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
-        let ci9 = ChunkInfo { node: NodeId::random(), ..ci1.clone() };
+        let ci2 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci3 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci4 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci5 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci6 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci7 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci8 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
+        let ci9 = ChunkInfo { node: NodeId::random_v2(), ..ci1.clone() };
 
         let manifest1 = Arc::new(
             Manifest::from_iter(&ManifestId::random(), vec![ci1, ci2, ci3], None)
@@ -2512,7 +2512,7 @@ mod test {
         let manifest = Manifest::from_iter(
             &ManifestId::random(),
             (0..5_000).map(|_| ChunkInfo {
-                node: NodeId::random(),
+                node: NodeId::random_v2(),
                 coord: ChunkIndices(Vec::from([rand::random(), rand::random()])),
                 payload: ChunkPayload::Inline("hello".into()),
             }),

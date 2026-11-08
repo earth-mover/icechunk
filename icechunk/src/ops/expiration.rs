@@ -28,7 +28,7 @@ use crate::{
         retry_on_repo_info_update,
     },
     refs::Ref,
-    repository::{RepositoryError, RepositoryErrorKind},
+    repository::{RepositoryError, RepositoryErrorKind, ic3_unsupported_error},
     storage,
 };
 use icechunk_types::error::ICResultCtxExt as _;
@@ -92,6 +92,9 @@ pub async fn expire(
                 num_updates_per_repo_info_file,
             )
             .await
+        }
+        SpecVersionBin::V3 => {
+            Err(GCError::Repository(ic3_unsupported_error("expiration")))
         }
     }
 }

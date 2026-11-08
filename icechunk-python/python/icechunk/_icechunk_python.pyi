@@ -2308,6 +2308,7 @@ class ManifestFileInfo:
 class SpecVersion(IntEnum):
     v1 = 1
     v2 = 2
+    v3 = 3
 
     def __eq__(self, other: object, /) -> bool: ...
     def __lt__(self, other: object, /) -> bool: ...

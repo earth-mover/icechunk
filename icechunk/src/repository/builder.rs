@@ -32,7 +32,7 @@ use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
 use super::{
     DetectedSpecVersion, Repository, RepositoryError, RepositoryErrorKind,
-    RepositoryResult, raise_if_cant_write,
+    RepositoryResult, raise_if_cant_write, unsupported_in_ic3,
 };
 
 /// Marker for [`Repository::open`].
@@ -297,6 +297,10 @@ async fn create(
     debug!("Creating Repository");
     raise_if_cant_write(storage.as_ref(), "Cannot create repository").await?;
     let spec_version = spec_version.unwrap_or_default();
+    if spec_version == SpecVersionBin::V3 {
+        // FIXME(ic3): create V3 repositories.
+        return unsupported_in_ic3("creating repositories");
+    }
     raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
     if storage.can_create_repository().await.inject()?
         == storage::RepositoryCreation::RefusedEmptyPrefix
@@ -365,7 +369,8 @@ async fn create(
             let empty_tx_log = transaction_log_from_change_set(
                 &Snapshot::INITIAL_SNAPSHOT_ID,
                 &ChangeSet::for_edits(),
-            );
+            )
+            .inject()?;
             // Concurrent creators all write these fixed names: the first
             // write wins, and the repo info copies the snapshot that stays.
             let (stored_snapshot, ()) = try_join!(

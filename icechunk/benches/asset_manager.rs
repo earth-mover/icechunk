@@ -18,7 +18,7 @@ fn make_snapshot(num_nodes: usize) -> Arc<Snapshot> {
 
     // Root group at "/"
     nodes.push(Ok(NodeSnapshot {
-        id: NodeId::random(),
+        id: NodeId::random_v2(),
         path: Path::root(),
         user_data: user_data.clone(),
         node_data: NodeData::Group,
@@ -29,7 +29,7 @@ fn make_snapshot(num_nodes: usize) -> Arc<Snapshot> {
         let path: Path = format!("/group/array_{i:04}").try_into().unwrap();
         let shape = ArrayShape::new(vec![(100, 10)]).unwrap();
         nodes.push(Ok(NodeSnapshot {
-            id: NodeId::random(),
+            id: NodeId::random_v2(),
             path,
             user_data: user_data.clone(),
             node_data: NodeData::Array {
@@ -97,7 +97,7 @@ fn benchmark_write_new_snapshot(c: &mut Criterion) {
 }
 
 fn make_manifest(num_chunks: u32, inline_size: usize) -> Arc<Manifest> {
-    let node_id = NodeId::random();
+    let node_id = NodeId::random_v2();
     let manifest_id = ManifestId::random();
     let inline_data = Bytes::from(vec![0xABu8; inline_size]);
     let chunks: Vec<ChunkInfo> = (0..num_chunks)

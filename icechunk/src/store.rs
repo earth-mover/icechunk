@@ -982,6 +982,7 @@ async fn get_chunk_size(
             ChunkPayload::Inline(bytes) => bytes.len() as u64,
             ChunkPayload::Virtual(virtual_chunk_ref) => virtual_chunk_ref.length,
             ChunkPayload::Ref(chunk_ref) => chunk_ref.length,
+            ChunkPayload::Native(native) => native.length,
             _ => 0,
         })
         .unwrap_or(0);
