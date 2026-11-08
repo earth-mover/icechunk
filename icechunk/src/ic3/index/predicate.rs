@@ -14,7 +14,7 @@ use crate::{
     session::SessionResult,
 };
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Predicate {
     And(Vec<Predicate>),
@@ -32,7 +32,7 @@ pub enum Predicate {
 /// Every given condition must hold. `exists` is JSON Pointer resolution, so an
 /// attribute set to `null` exists. `eq` and `lo ≤ v < hi` compare numbers
 /// numerically and strings by bytes; other mixed types don't match.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttrTest {
     pub pointer: String,

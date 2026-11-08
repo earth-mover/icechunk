@@ -19,7 +19,7 @@ use crate::{
     session::SessionResult,
 };
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
     pub selector: Selector,
@@ -29,7 +29,7 @@ pub struct Pipeline {
     pub transforms: Vec<Transform>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selector {
     /// JSON Pointer into the attributes.
@@ -45,7 +45,7 @@ pub enum MetaField {
     DimensionNames,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transform {
     /// `"UTC"` or `±HH:MM`; the zone of naive timestamps.

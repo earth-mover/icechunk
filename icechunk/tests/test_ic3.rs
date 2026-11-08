@@ -21,12 +21,17 @@ use icechunk::{
             ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
         },
         v3::{
-            ids::{REPO_D_DIR, chunk_name, is_handle, node_generation},
+            ids::{IndexId, REPO_D_DIR, chunk_name, is_handle, node_generation},
             keys::node_key,
             record::{ArrayMeta, RecordBody, RecordRefs},
         },
     },
-    ic3::read::existing_record,
+    ic3::{
+        index::{IndexDefinition, delta::visible_entries, maintain::record_entries},
+        read::{existing_descendants, existing_record},
+        snapshot::SnapshotV3,
+        tree::TreeReader,
+    },
     new_in_memory_storage, new_local_filesystem_storage,
     ops::{
         GCError,
@@ -1456,5 +1461,423 @@ async fn fork_and_merge() -> Result<(), Box<dyn std::error::Error>> {
         paths_of(reader.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?),
         sorted(["/", "/g", "/h", "/x", "/y"])
     );
+    Ok(())
+}
+
+fn index_def(
+    name: &str,
+    value_type: &str,
+    pointer: &str,
+    strict: bool,
+) -> IndexDefinition {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "value_type": value_type, "strict": strict,
+        "where": {"and": [{"node_type": "group"}, {"path_glob": "/2025/*/*/*"}]},
+        "pipeline": {"selector": {"attr": pointer}},
+    }))
+    .expect("index definition")
+}
+
+fn granule_indexes() -> [IndexDefinition; 3] {
+    [
+        index_def("datetime", "timestamp", "/datetime", true),
+        index_def("tile", "string", "/tile", false),
+        index_def("cloud", "int64", "/cloud", false),
+    ]
+}
+
+fn granule_path(i: u32) -> Path {
+    path(&format!("/2025/07/{:02}/G{i:04}", 1 + i % 28))
+}
+
+fn granule_attrs(i: u32, cloud: u32) -> serde_json::Value {
+    serde_json::json!({
+        "datetime": format!("2025-07-{:02}T{:02}:{:02}:00Z", 1 + i % 28, i % 24, (i * 7) % 60),
+        "tile": format!("T{:02}", i % 20),
+        "cloud": cloud,
+    })
+}
+
+/// A deterministic pseudo-random sequence.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+type IndexEntriesByName = BTreeMap<String, (IndexId, Vec<Vec<u8>>)>;
+
+/// Every index's entries visible in a snapshot: its tree merged with its deltas.
+async fn visible(
+    repo: &Repository,
+    snap: &SnapshotV3,
+) -> Result<IndexEntriesByName, Box<dyn std::error::Error>> {
+    let reader = TreeReader::new(Arc::clone(repo.asset_manager()), snap);
+    let mut out = BTreeMap::new();
+    for (pos, (def, _)) in snap.data.indexes.iter().enumerate() {
+        let entries: Vec<Vec<u8>> =
+            visible_entries(&reader, pos, Vec::new(), None).try_collect().await?;
+        out.insert(def.name.clone(), (def.id, entries));
+    }
+    Ok(out)
+}
+
+/// Every index's entries computed from all records of a snapshot.
+async fn brute_force(
+    repo: &Repository,
+    snap: &SnapshotV3,
+) -> Result<IndexEntriesByName, Box<dyn std::error::Error>> {
+    let defs: Vec<(IndexId, IndexDefinition)> = snap
+        .data
+        .indexes
+        .iter()
+        .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+        .collect::<Result<_, icechunk::session::SessionError>>()?;
+    let mut by_id: BTreeMap<IndexId, Vec<Vec<u8>>> =
+        defs.iter().map(|(id, _)| (*id, Vec::new())).collect();
+    for rec in existing_descendants(repo.asset_manager(), snap, &Path::root()).await? {
+        for (id, key) in record_entries(&defs, &rec)? {
+            by_id.get_mut(&id).expect("known index").push(key);
+        }
+    }
+    Ok(defs
+        .iter()
+        .map(|(id, def)| {
+            let mut keys = by_id.remove(id).unwrap_or_default();
+            keys.sort();
+            (def.name.clone(), (*id, keys))
+        })
+        .collect())
+}
+
+/// Indexes created after 10 commits of granules, then 15 commits of new, updated and
+/// deleted granules: after every commit each index's tree merged with its deltas
+/// equals the entries of the current records, and the delta list stays within the
+/// N§8.4 bound while deltas merge up the tiers.
+#[tokio_test]
+async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Error>> {
+    let (fanout, tiers) = (3u8, 3u8);
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(
+        &storage,
+        Ic3Config {
+            node_leaf_target_bytes: Some(4 << 10),
+            index_leaf_target_bytes: Some(1 << 10),
+            internal_target_bytes: Some(1 << 10),
+            root_budget_bytes: Some(2 << 10),
+            delta_root_budget_bytes: Some(256),
+            delta_fanout: Some(fanout),
+            delta_tiers: Some(tiers),
+            ..Ic3Config::default()
+        },
+    )
+    .await?;
+    let mut live: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut rng = Lcg(7);
+    let (mut updated, mut deleted) = (0, 0);
+    let (mut max_tier, mut paged_parts, mut paged_trees) = (0u8, false, false);
+    for commit in 1..=25u32 {
+        let mut session = repo.writable_session("main").await?;
+        if commit == 1 {
+            session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+            session.add_group(path("/2025"), group_meta(&serde_json::json!({}))).await?;
+            session
+                .add_group(path("/2025/07"), group_meta(&serde_json::json!({})))
+                .await?;
+            for d in 1..=28 {
+                let p = path(&format!("/2025/07/{d:02}"));
+                session.add_group(p, group_meta(&serde_json::json!({}))).await?;
+            }
+        }
+        if commit == 11 {
+            for def in granule_indexes() {
+                session.create_index(def).await?;
+            }
+        }
+        if commit >= 12 {
+            let n = if commit == 25 { 200 - updated } else { 15 };
+            let mut touched = BTreeSet::new();
+            for _ in 0..n {
+                let i = *live.keys().nth(rng.below(live.len())).expect("a granule");
+                let cloud = rng.below(101) as u32;
+                session
+                    .update_group(&granule_path(i), group_meta(&granule_attrs(i, cloud)))
+                    .await?;
+                live.insert(i, cloud);
+                touched.insert(i);
+                updated += 1;
+            }
+            if commit >= 14 {
+                let n = if commit == 25 { 100 - deleted } else { 8 };
+                for _ in 0..n {
+                    let candidates: Vec<u32> =
+                        live.keys().copied().filter(|i| !touched.contains(i)).collect();
+                    let i = candidates[rng.below(candidates.len())];
+                    session.delete_group(granule_path(i)).await?;
+                    live.remove(&i);
+                    touched.insert(i);
+                    deleted += 1;
+                }
+            }
+        }
+        for i in (commit - 1) * 80..commit * 80 {
+            let cloud = (i * 37) % 101;
+            session
+                .add_group(granule_path(i), group_meta(&granule_attrs(i, cloud)))
+                .await?;
+            live.insert(i, cloud);
+        }
+        let id = session.commit(format!("commit {commit}")).execute().await?;
+
+        let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+        if commit <= 10 {
+            assert!(snap.data.indexes.is_empty() && snap.data.deltas.is_empty());
+            continue;
+        }
+        let got = visible(&repo, &snap).await?;
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["cloud", "datetime", "tile"]);
+        assert_eq!(got, brute_force(&repo, &snap).await?, "commit {commit}");
+        for (name, (_, entries)) in &got {
+            assert_eq!(entries.len(), live.len(), "{name} after commit {commit}");
+        }
+        let below_top = snap.data.deltas.iter().filter(|d| d.tier < tiers - 1).count();
+        assert!(below_top <= usize::from(tiers - 1) * usize::from(fanout - 1));
+        assert!(snap.data.deltas.windows(2).all(|w| w[0].tier >= w[1].tier));
+        max_tier =
+            snap.data.deltas.iter().map(|d| d.tier).max().unwrap_or(0).max(max_tier);
+        paged_parts |=
+            snap.data.deltas.iter().flat_map(|d| &d.parts).any(|p| p.tree.height > 0);
+        paged_trees |= snap.data.indexes.iter().any(|(_, t)| t.height > 0);
+    }
+    assert_eq!((updated, deleted), (200, 100));
+    assert_eq!(live.len(), 1900);
+    assert_eq!(max_tier, tiers - 1);
+    assert!(paged_parts && paged_trees);
+    let session = main_session(&repo).await?;
+    let listed: Vec<String> =
+        session.list_indexes().await?.into_iter().map(|(_, d)| d.name).collect();
+    assert_eq!(
+        listed.into_iter().sorted().collect::<Vec<_>>(),
+        ["cloud", "datetime", "tile"]
+    );
+    Ok(())
+}
+
+/// Commits of granules with indexes, over enough commits to merge deltas.
+async fn indexed_granules(
+    storage: &Arc<dyn Storage + Send + Sync>,
+) -> Result<(Repository, SnapshotId), Box<dyn std::error::Error>> {
+    let repo = create_v3_with(
+        storage,
+        Ic3Config {
+            index_leaf_target_bytes: Some(1 << 10),
+            internal_target_bytes: Some(1 << 10),
+            delta_root_budget_bytes: Some(256),
+            delta_fanout: Some(3),
+            delta_tiers: Some(2),
+            ..Ic3Config::default()
+        },
+    )
+    .await?;
+    let mut session = repo.writable_session("main").await?;
+    for p in ["/", "/2025", "/2025/07"] {
+        session.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+    }
+    for d in 1..=28 {
+        session
+            .add_group(
+                path(&format!("/2025/07/{d:02}")),
+                group_meta(&serde_json::json!({})),
+            )
+            .await?;
+    }
+    for i in 0..100 {
+        session
+            .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
+            .await?;
+    }
+    for def in granule_indexes() {
+        session.create_index(def).await?;
+    }
+    let mut id = session.commit("first").execute().await?;
+    for commit in 1..6u32 {
+        let mut session = repo.writable_session("main").await?;
+        for i in commit * 100..commit * 100 + 50 {
+            session
+                .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
+                .await?;
+        }
+        for i in (commit - 1) * 100..(commit - 1) * 100 + 10 {
+            session
+                .update_group(
+                    &granule_path(i),
+                    group_meta(&granule_attrs(i, 100 - i % 101)),
+                )
+                .await?;
+        }
+        session.delete_group(granule_path((commit - 1) * 100 + 20)).await?;
+        id = session.commit(format!("commit {commit}")).execute().await?;
+    }
+    Ok((repo, id))
+}
+
+/// A dropped index loses its tree and its delta parts, the others keep their
+/// entries; a renamed index keeps its id and entries.
+#[tokio_test]
+async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, id) = indexed_granules(&storage).await?;
+    let before_snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    let before = visible(&repo, &before_snap).await?;
+    assert_eq!(before, brute_force(&repo, &before_snap).await?);
+    let cloud = before["cloud"].0;
+    assert!(before_snap.data.deltas.iter().any(|d| d.tier == 1));
+    assert!(
+        before_snap.data.deltas.iter().all(|d| d.parts.iter().any(|p| p.index == cloud))
+    );
+
+    let mut session = repo.writable_session("main").await?;
+    session.drop_index("cloud").await?;
+    let id = session.commit("drop cloud").execute().await?;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert!(snap.data.indexes.iter().all(|(d, _)| d.id != cloud && d.name != "cloud"));
+    assert!(snap.data.deltas.iter().flat_map(|d| &d.parts).all(|p| p.index != cloud));
+    assert_eq!(snap.data.deltas.len(), before_snap.data.deltas.len());
+    let mut expected = before.clone();
+    expected.remove("cloud");
+    assert_eq!(visible(&repo, &snap).await?, expected);
+    assert_eq!(
+        snap.data.indexes,
+        before_snap
+            .data
+            .indexes
+            .iter()
+            .filter(|(d, _)| d.id != cloud)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+
+    let mut session = repo.writable_session("main").await?;
+    session.rename_index("tile", "mgrs").await?;
+    let id = session.commit("rename tile").execute().await?;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    let renamed = visible(&repo, &snap).await?;
+    assert_eq!(renamed["mgrs"], expected["tile"]);
+    assert_eq!(renamed["datetime"], expected["datetime"]);
+    assert!(!renamed.contains_key("tile"));
+    assert_eq!(renamed, brute_force(&repo, &snap).await?);
+    let session = main_session(&repo).await?;
+    let listed: BTreeMap<String, IndexId> =
+        session.list_indexes().await?.into_iter().map(|(id, d)| (d.name, id)).collect();
+    assert_eq!(listed["mgrs"], expected["tile"].0);
+    assert_eq!(listed.len(), 2);
+
+    // later commits keep maintaining the renamed index under its id
+    let mut session = repo.writable_session("main").await?;
+    session.update_group(&granule_path(140), group_meta(&granule_attrs(1, 3))).await?;
+    let id = session.commit("update").execute().await?;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    let after = visible(&repo, &snap).await?;
+    assert_eq!(after, brute_force(&repo, &snap).await?);
+    assert_ne!(after["mgrs"], renamed["mgrs"]);
+    Ok(())
+}
+
+/// Index operations are checked against the base snapshot and the pending ones;
+/// creates, renames and drops of one commit apply in order.
+#[tokio_test]
+async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    session.add_group(granule_path(1), group_meta(&granule_attrs(1, 5))).await?;
+    let [datetime, tile, cloud] = granule_indexes();
+    session.create_index(cloud.clone()).await?;
+    assert!(session.create_index(cloud.clone()).await.is_err());
+    assert!(session.drop_index("tile").await.is_err());
+    assert!(session.rename_index("tile", "x").await.is_err());
+    assert!(session.rename_index("cloud", "").await.is_err());
+    let mut invalid = tile.clone();
+    invalid.r#where = serde_json::from_value(serde_json::json!({"path_glob": "x"}))?;
+    assert!(session.create_index(invalid).await.is_err());
+    // only the valid operation was recorded
+    session.commit("cloud").execute().await?;
+    let indexes = main_session(&repo).await?.list_indexes().await?;
+    assert_eq!(indexes.len(), 1);
+    let first_cloud = indexes[0].0;
+
+    let mut session = repo.writable_session("main").await?;
+    assert!(session.create_index(cloud.clone()).await.is_err());
+    session.rename_index("cloud", "cc").await?;
+    session.create_index(cloud.clone()).await?;
+    session.drop_index("cc").await?;
+    session.create_index(tile.clone()).await?;
+    session.rename_index("tile", "mgrs").await?;
+    session.create_index(datetime.clone()).await?;
+    session.drop_index("datetime").await?;
+    session.commit("ops").execute().await?;
+    let snap_id = repo.lookup_branch("main").await?;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&snap_id).await?;
+    let got = visible(&repo, &snap).await?;
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["cloud", "mgrs"]);
+    assert_ne!(got["cloud"].0, first_cloud);
+    assert_eq!(got, brute_force(&repo, &snap).await?);
+    assert_eq!(got["cloud"].1.len(), 1);
+
+    let mut reader = main_session(&repo).await?;
+    assert!(matches!(
+        reader.create_index(datetime.clone()).await.map_err(|e| e.kind),
+        Err(SessionErrorKind::ReadOnlySession)
+    ));
+
+    // a strict index fails the commit that creates it over a record it can't convert
+    let mut session = repo.writable_session("main").await?;
+    let mut bad = granule_attrs(2, 1);
+    bad["datetime"] = serde_json::json!("yesterday");
+    session.add_group(granule_path(2), group_meta(&bad)).await?;
+    session.commit("bad datetime").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    session.create_index(datetime.clone()).await?;
+    let err = session.commit("strict").execute().await.expect_err("strict").to_string();
+    assert!(
+        err.contains("datetime") && err.contains(&granule_path(2).to_string()),
+        "{err}"
+    );
+
+    // ... and a commit that writes such a record to a strict index
+    let mut session = repo.writable_session("main").await?;
+    session.delete_group(granule_path(2)).await?;
+    session.create_index(datetime.clone()).await?;
+    session.commit("strict").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(granule_path(3), group_meta(&bad)).await?;
+    let err = session.commit("bad").execute().await.expect_err("strict").to_string();
+    assert!(
+        err.contains("datetime") && err.contains(&granule_path(3).to_string()),
+        "{err}"
+    );
+
+    let v2 = Repository::create(new_in_memory_storage().await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
+    let mut session = v2.writable_session("main").await?;
+    for result in [
+        session.create_index(tile).await,
+        session.drop_index("tile").await,
+        session.list_indexes().await.map(|_| ()),
+    ] {
+        assert!(matches!(
+            result.map_err(|e| e.kind),
+            Err(SessionErrorKind::Unsupported(_))
+        ));
+    }
     Ok(())
 }

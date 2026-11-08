@@ -24,6 +24,7 @@ use crate::{
         manifest::{ChunkInfo, ChunkPayload},
         snapshot::{ArrayShape, DimensionName, NodeData, NodeSnapshot},
     },
+    ic3::index::IndexOp,
     session::{SessionError, SessionErrorKind, SessionResult},
 };
 use icechunk_types::ICResultExt as _;
@@ -65,11 +66,57 @@ pub struct EditChanges {
     deleted_groups: HashSet<(Path, NodeId)>,
     deleted_arrays: HashSet<(Path, NodeId)>,
 
+    /// Spec version 3 only; empty, and not serialized, otherwise. A single trailing
+    /// field: the positional (rmp) encoding can only skip the last one.
+    #[serde(default, skip_serializing_if = "V3Edits::is_empty")]
+    v3: V3Edits,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct V3Edits {
     /// The paths of `updated_arrays`, `updated_groups` and the existing arrays in
-    /// `set_chunks`, tracked for spec version 3 only: its node tree is keyed by path.
-    /// Empty, and not serialized, otherwise.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    /// `set_chunks`: the node tree is keyed by path.
     updated_paths: HashMap<NodeId, Path>,
+    /// In the order they were made.
+    #[serde(with = "index_ops_json")]
+    index_ops: Vec<IndexOp>,
+}
+
+impl V3Edits {
+    fn is_empty(&self) -> bool {
+        self.updated_paths.is_empty() && self.index_ops.is_empty()
+    }
+}
+
+/// Index operations as their JSON: definitions skip absent fields, which a
+/// positional encoding can't represent.
+mod index_ops_json {
+    use serde::{
+        Deserialize as _, Deserializer, Serializer, de::Error as _, ser::Error as _,
+    };
+
+    use crate::ic3::index::IndexOp;
+
+    pub(super) fn serialize<S: Serializer>(
+        ops: &[IndexOp],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let json: Vec<String> = ops
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<_, _>>()
+            .map_err(S::Error::custom)?;
+        s.collect_seq(json)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<IndexOp>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|op| serde_json::from_str(op).map_err(D::Error::custom))
+            .collect()
+    }
 }
 
 impl EditChanges {
@@ -202,7 +249,8 @@ impl EditChanges {
         self.updated_arrays.extend(other.updated_arrays);
         self.deleted_groups.extend(other.deleted_groups);
         self.deleted_arrays.extend(other.deleted_arrays);
-        self.updated_paths.extend(other.updated_paths);
+        self.v3.updated_paths.extend(other.v3.updated_paths);
+        self.v3.index_ops.extend(other.v3.index_ops);
         // FIXME: do we even test this?
         self.deleted_chunks_outside_bounds.extend(other.deleted_chunks_outside_bounds);
 
@@ -556,7 +604,7 @@ impl ChangeSet {
     pub fn delete_group(&mut self, path: Path, node_id: &NodeId) -> SessionResult<()> {
         let edits = self.edits_mut()?;
         edits.updated_groups.remove(node_id);
-        edits.updated_paths.remove(node_id);
+        edits.v3.updated_paths.remove(node_id);
         if edits.new_groups.remove(&path).is_none() {
             // it's an old group, we need to flag it as deleted
             edits.deleted_groups.insert((path, node_id.clone()));
@@ -624,7 +672,7 @@ impl ChangeSet {
         );
 
         edits.updated_arrays.remove(node_id);
-        edits.updated_paths.remove(node_id);
+        edits.v3.updated_paths.remove(node_id);
         edits.set_chunks.remove(node_id);
         if !is_new_array {
             edits.deleted_arrays.insert((path, node_id.clone()));
@@ -663,14 +711,25 @@ impl ChangeSet {
             || edits.updated_groups.contains_key(node_id)
             || (edits.set_chunks.contains_key(node_id) && !is_new)
         {
-            edits.updated_paths.insert(node_id.clone(), path.clone());
+            edits.v3.updated_paths.insert(node_id.clone(), path.clone());
         }
         Ok(())
     }
 
+    /// Records an index operation (spec version 3); the session validates it.
+    pub fn add_index_op(&mut self, op: IndexOp) -> SessionResult<()> {
+        self.edits_mut()?.v3.index_ops.push(op);
+        Ok(())
+    }
+
+    /// The index operations, in the order they were made.
+    pub fn index_ops(&self) -> &[IndexOp] {
+        &self.edits().v3.index_ops
+    }
+
     /// The path of an updated existing node, if tracked (spec version 3).
     pub fn updated_path(&self, node_id: &NodeId) -> Option<&Path> {
-        self.edits().updated_paths.get(node_id)
+        self.edits().v3.updated_paths.get(node_id)
     }
 
     /// Replaces node ids everywhere they appear: the commit of a fork gives new
@@ -705,7 +764,7 @@ impl ChangeSet {
         rekey(map, &mut edits.updated_groups);
         rekey(map, &mut edits.set_chunks);
         rekey(map, &mut edits.deleted_chunks_outside_bounds);
-        rekey(map, &mut edits.updated_paths);
+        rekey(map, &mut edits.v3.updated_paths);
         for set in [&mut edits.deleted_groups, &mut edits.deleted_arrays] {
             *set = mem::take(set)
                 .into_iter()
@@ -1576,6 +1635,50 @@ mod tests {
         assert_eq!(merged.updated_path(&id), None);
     }
 
+    /// Index operations survive serialization (their definitions skip absent
+    /// fields) and merges, alone or with tracked paths.
+    #[icechunk_macros::test]
+    fn test_index_ops_serialization() {
+        use crate::ic3::index::IndexOp;
+        let def = serde_json::from_value(serde_json::json!({
+            "name": "cloud", "value_type": "int64",
+            "where": {"and": [
+                {"attr": {"pointer": "/cloud", "lo": 0}},
+                {"attr": {"pointer": "/tile", "exists": true}},
+            ]},
+            "pipeline": {"selector": {"attr": "/cloud"}, "transforms": [{"round": "floor"}]},
+        }))
+        .unwrap();
+        let ops = vec![
+            IndexOp::Create(def),
+            IndexOp::Rename { from: "cloud".into(), to: "cc".into() },
+            IndexOp::Drop { name: "tile".into() },
+        ];
+        let mut only_ops = ChangeSet::for_edits();
+        for op in &ops {
+            only_ops.add_index_op(op.clone()).unwrap();
+        }
+        assert!(!only_ops.is_empty());
+        assert_eq!(only_ops.index_ops(), ops.as_slice());
+        let mut with_paths = only_ops.clone();
+        let id = NodeId::random_v2();
+        with_paths.update_array(&id, &pathify("/a"), sample_array_data()).unwrap();
+        with_paths.track_updated_path(&id, &pathify("/a")).unwrap();
+        for cs in [&only_ops, &with_paths] {
+            let back =
+                ChangeSet::import_from_bytes(&cs.export_to_bytes().unwrap()).unwrap();
+            assert_eq!(&back, cs);
+            assert_eq!(back.index_ops(), ops.as_slice());
+        }
+
+        let mut merged = ChangeSet::for_edits();
+        merged.add_index_op(ops[2].clone()).unwrap();
+        merged.merge(with_paths).unwrap();
+        assert_eq!(merged.index_ops(), [&ops[2..], &ops[..]].concat().as_slice());
+        assert_eq!(merged.updated_path(&id), Some(&pathify("/a")));
+        assert!(ChangeSet::for_rearranging().add_index_op(ops[2].clone()).is_err());
+    }
+
     #[icechunk_macros::test]
     fn test_moved_from_back_and_forth() {
         use super::MovedFrom::*;
@@ -1626,7 +1729,7 @@ mod tests {
             deleted_groups in hash_set((path(), node_id()), 0..3),
             deleted_arrays in hash_set((path(), node_id()), 0..3)
         ) -> EditChanges {
-            EditChanges{new_groups, updated_groups, updated_arrays, set_chunks, num_chunks: 0, excessive_num_chunks_warned: false, deleted_chunks_outside_bounds, deleted_arrays, deleted_groups, new_arrays, updated_paths: Default::default()}
+            EditChanges{new_groups, updated_groups, updated_arrays, set_chunks, num_chunks: 0, excessive_num_chunks_warned: false, deleted_chunks_outside_bounds, deleted_arrays, deleted_groups, new_arrays, v3: Default::default()}
         }
     }
 

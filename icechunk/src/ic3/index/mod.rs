@@ -1,7 +1,10 @@
-//! Index definitions (N§8.1): the where predicate over a node record and the
-//! value pipeline (N§8.2) that turns a record into typed index values. No I/O.
+//! Indexes: definitions (N§8.1), the where predicate over a node record and the
+//! value pipeline (N§8.2) that turns a record into typed index values; deltas
+//! (N§8.4) and index maintenance at commit (N§8.7, N§11.1).
 
 pub mod def;
+pub mod delta;
+pub mod maintain;
 pub mod pipeline;
 pub mod predicate;
 

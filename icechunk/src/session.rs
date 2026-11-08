@@ -68,12 +68,15 @@ use crate::{
         transaction_log::TransactionLog,
         v3::{
             fields::split_doc,
-            ids::WriterId,
+            ids::{IndexId, WriterId},
             page::SnapshotKind as V3SnapshotKind,
             record::{NodeRecord, RecordBody},
         },
     },
-    ic3,
+    ic3::{
+        self,
+        index::{IndexDefinition, IndexOp},
+    },
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
     storage::{self, RequestAttribution, StorageContext, StorageErrorKind, WriteHint},
@@ -1736,6 +1739,64 @@ impl Session {
         } else {
             self.list_nodes(group).await?.filter_ok(is_child).try_collect()
         }
+    }
+
+    /// Records the creation of an index (spec version 3), built at commit from the
+    /// base snapshot's nodes. The definition must be valid and its name free in the
+    /// base snapshot after the pending index operations.
+    #[instrument(skip(self, def))]
+    pub async fn create_index(&mut self, def: IndexDefinition) -> SessionResult<()> {
+        self.add_index_op("create_index", IndexOp::Create(def)).await
+    }
+
+    /// Records the drop of an index (spec version 3).
+    #[instrument(skip(self))]
+    pub async fn drop_index(&mut self, name: &str) -> SessionResult<()> {
+        self.add_index_op("drop_index", IndexOp::Drop { name: name.to_string() }).await
+    }
+
+    /// Records a new name for an index (spec version 3); its id and entries are kept.
+    #[instrument(skip(self))]
+    pub async fn rename_index(&mut self, from: &str, to: &str) -> SessionResult<()> {
+        let op = IndexOp::Rename { from: from.to_string(), to: to.to_string() };
+        self.add_index_op("rename_index", op).await
+    }
+
+    /// The index definitions of the base snapshot, by id (spec version 3).
+    #[instrument(skip(self))]
+    pub async fn list_indexes(&self) -> SessionResult<Vec<(IndexId, IndexDefinition)>> {
+        self.require_indexes("list_indexes")?;
+        let snap =
+            self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+        snap.data
+            .indexes
+            .iter()
+            .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+            .collect()
+    }
+
+    fn require_indexes(&self, operation: &str) -> SessionResult<()> {
+        if self.spec_version() < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "{operation} on a spec version {} repository",
+                self.spec_version() as u8
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks `op` against the base snapshot's definitions and the pending index
+    /// operations, then records it.
+    async fn add_index_op(&mut self, operation: &str, op: IndexOp) -> SessionResult<()> {
+        self.require_indexes(operation)?;
+        if self.read_only() {
+            return Err(SessionError::capture(SessionErrorKind::ReadOnlySession));
+        }
+        let base = self.list_indexes().await?;
+        let ops: Vec<IndexOp> =
+            self.change_set().index_ops().iter().cloned().chain([op.clone()]).collect();
+        ic3::index::maintain::plan_index_ops(&base, &ops)?;
+        self.change_set_mut()?.add_index_op(op)
     }
 
     #[instrument(skip(self))]

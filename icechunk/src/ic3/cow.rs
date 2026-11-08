@@ -249,6 +249,9 @@ pub struct Captured<I> {
     inserted: u64,
     removed: u64,
     old: Entries<I>,
+    /// Entries the mutations inserted or replaced, in key order; only kept by
+    /// [`capture_with_new`].
+    new: Entries<I>,
     /// Stored leaves the stretches replace, and their stored bytes.
     replaced: (u64, u64),
     /// Decoded bytes and entries of the leaves read.
@@ -260,6 +263,13 @@ impl<I: CowItem> Captured<I> {
     /// replacement by an equal item counts; a kept `PutIfAbsent` does not.
     pub fn old(&self) -> &[(Vec<u8>, I)] {
         &self.old
+    }
+
+    /// Entries inserted or replaced by the mutations, with their keys, in key order;
+    /// empty unless captured by [`capture_with_new`]. A replacement by an equal item
+    /// counts; a kept `PutIfAbsent` does not.
+    pub fn new_entries(&self) -> &[(Vec<u8>, I)] {
+        &self.new
     }
 }
 
@@ -286,6 +296,24 @@ pub async fn capture<I: CowItem>(
     reader: &TreeReader<'_>,
     tree: TreeSel,
     muts: Vec<Mutation<I>>,
+) -> SessionResult<Captured<I>> {
+    capture_inner(reader, tree, muts, false).await
+}
+
+/// [`capture`], also keeping the entries the mutations put ([`Captured::new_entries`]).
+pub async fn capture_with_new<I: CowItem>(
+    reader: &TreeReader<'_>,
+    tree: TreeSel,
+    muts: Vec<Mutation<I>>,
+) -> SessionResult<Captured<I>> {
+    capture_inner(reader, tree, muts, true).await
+}
+
+async fn capture_inner<I: CowItem>(
+    reader: &TreeReader<'_>,
+    tree: TreeSel,
+    muts: Vec<Mutation<I>>,
+    keep_new: bool,
 ) -> SessionResult<Captured<I>> {
     if tree.leaf_kind() != I::leaf_kind() {
         return Err(invalid(format!(
@@ -331,7 +359,8 @@ pub async fn capture<I: CowItem>(
             .filter_map(|l| l.id.clone().map(|id| (id, l.stored_len)))
             .collect();
         let inputs: Vec<LeafInput> = stretch.into_iter().map(|l| l.leaf).collect();
-        let merged = reader.am.run_blocking(move || Ok(merge_stretch(inputs, run_muts)));
+        let merged =
+            reader.am.run_blocking(move || Ok(merge_stretch(inputs, run_muts, keep_new)));
         jobs.push(async move {
             let merged = merged.await.inject()??;
             Ok::<_, crate::session::SessionError>((parent, ids, merged))
@@ -353,6 +382,7 @@ pub async fn capture<I: CowItem>(
         inserted: 0,
         removed: 0,
         old: Vec::new(),
+        new: Vec::new(),
         replaced: (0, 0),
         read,
     };
@@ -360,6 +390,7 @@ pub async fn capture<I: CowItem>(
         captured.inserted += m.inserted;
         captured.removed += m.removed;
         captured.old.extend(m.old);
+        captured.new.extend(m.new);
         if !m.changed {
             continue;
         }
@@ -595,11 +626,14 @@ struct Merged<I> {
     removed: u64,
     /// In key order.
     old: Entries<I>,
+    /// In key order; empty unless kept.
+    new: Entries<I>,
 }
 
 fn merge_stretch<I: CowItem>(
     inputs: Vec<LeafInput>,
     muts: Vec<Mutation<I>>,
+    keep_new: bool,
 ) -> SessionResult<Merged<I>> {
     let mut entries = Vec::new();
     for input in inputs {
@@ -609,7 +643,7 @@ fn merge_stretch<I: CowItem>(
         };
         entries.extend(I::decompose(leaf).inject()?);
     }
-    merge(entries, muts)
+    merge(entries, muts, keep_new)
 }
 
 /// Moves the entries below `key` to `out`.
@@ -627,6 +661,7 @@ fn copy_below<I>(
 fn merge<I: CowItem>(
     entries: Entries<I>,
     muts: Vec<Mutation<I>>,
+    keep_new: bool,
 ) -> SessionResult<Merged<I>> {
     if entries.windows(2).any(|w| w[0].0 >= w[1].0) {
         return Err(malformed("leaf keys out of order")).inject();
@@ -637,6 +672,7 @@ fn merge<I: CowItem>(
         inserted: 0,
         removed: 0,
         old: Vec::new(),
+        new: Vec::new(),
     };
     let mut replaced = false;
     let mut it = entries.into_iter().peekable();
@@ -674,6 +710,9 @@ fn merge<I: CowItem>(
             (Some(e), Some(n)) => {
                 replaced |= e.1 != n.1;
                 m.old.push(e);
+                if keep_new {
+                    m.new.push(n.clone());
+                }
                 m.entries.push(n);
             }
             (Some(e), None) => {
@@ -682,6 +721,9 @@ fn merge<I: CowItem>(
             }
             (None, Some(n)) => {
                 m.inserted += 1;
+                if keep_new {
+                    m.new.push(n.clone());
+                }
                 m.entries.push(n);
             }
             (None, None) => {}
@@ -1418,10 +1460,13 @@ mod tests {
     /// Valid mutations from `specs`, applied to `model`; returns them, the old entries
     /// and whether the model changed. A shrinking batch deletes existing keys in place
     /// of its puts.
+    /// Keys with their expected values, in key order.
+    type KeyValues = Vec<(Key, u64)>;
+
     fn mutations<I: TestItem>(
         (shrink, specs): Batch,
         model: &mut Model,
-    ) -> (Vec<Mutation<I>>, Vec<(Key, u64)>, bool) {
+    ) -> (Vec<Mutation<I>>, KeyValues, KeyValues, bool) {
         let mut resolved: Vec<(u8, Key, Option<Key>, u64)> = specs
             .into_iter()
             .map(|(kind, existing, idx, k, hi, v)| {
@@ -1451,7 +1496,7 @@ mod tests {
         resolved.sort_by(|a, b| a.1.cmp(&b.1));
         let mut bound: Option<(Key, bool)> = None;
         let mut muts = Vec::new();
-        let (mut old, mut changed) = (Vec::new(), false);
+        let (mut old, mut put, mut changed) = (Vec::new(), Vec::new(), false);
         for (kind, k, hi, v) in resolved {
             if let Some((b, strict)) = &bound
                 && (k < *b || (*strict && k == *b))
@@ -1483,6 +1528,7 @@ mod tests {
                     Mutation::DeleteRange(k, hi)
                 }
                 (0..=2 | 11, None) => {
+                    put.push((k.clone(), nv));
                     match model.insert(k.clone(), nv) {
                         Some(o) => {
                             changed |= o != nv;
@@ -1495,6 +1541,7 @@ mod tests {
                 (3..=4, None) => {
                     if !model.contains_key(&k) {
                         model.insert(k.clone(), nv);
+                        put.push((k.clone(), nv));
                         changed = true;
                     }
                     Mutation::PutIfAbsent(k, I::from_u64(v))
@@ -1516,6 +1563,7 @@ mod tests {
                         (Some(o), Some(n)) => {
                             changed |= o != n;
                             old.push((k.clone(), o));
+                            put.push((k.clone(), n));
                             model.insert(k.clone(), n);
                         }
                         (Some(o), None) => {
@@ -1525,6 +1573,7 @@ mod tests {
                         }
                         (None, Some(n)) => {
                             changed = true;
+                            put.push((k.clone(), n));
                             model.insert(k.clone(), n);
                         }
                         (None, None) => {}
@@ -1539,7 +1588,7 @@ mod tests {
             };
             muts.push(m);
         }
-        (muts, old, changed)
+        (muts, old, put, changed)
     }
 
     async fn check_batches<I: TestItem>(
@@ -1565,15 +1614,17 @@ mod tests {
         let mut root = build_tree(&am, tree, entries::<I>(&model)?, &policy).await?;
         check_tree::<I>(&am, &root, &model, &ranges, &policy).await?;
         for batch in batches {
-            let (muts, expected_old, changed) = mutations::<I>(batch, &mut model);
+            let (muts, expected_old, expected_new, changed) =
+                mutations::<I>(batch, &mut model);
             let snap = I::snapshot(root.clone());
             let reader = TreeReader::new(Arc::clone(&am), &snap);
             let puts_before = puts(&storage);
-            let captured = capture(&reader, tree, muts).await?;
+            let captured = capture_with_new(&reader, tree, muts).await?;
             let old = |o: &[(Key, I)]| -> Vec<(Key, u64)> {
                 o.iter().map(|(k, i)| (k.clone(), i.to_u64())).collect()
             };
             assert_eq!(old(captured.old()), expected_old);
+            assert_eq!(old(captured.new_entries()), expected_new);
             let out = finish(&am, captured, &policy).await?;
             assert_eq!(old(&out.old), expected_old);
             assert_eq!(out.changed, changed);
