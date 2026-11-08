@@ -39,7 +39,7 @@ use crate::{
     display::AncestryGraph,
     error::ICError,
     feature_flags::{
-        COMMIT_FLAG, CREATE_BRANCH_FLAG, CREATE_TAG_FLAG, DELETE_BRANCH_FLAG,
+        COMMIT_FLAG, CREATE_BRANCH_FLAG, CREATE_TAG_FLAG, CommitFlag, DELETE_BRANCH_FLAG,
         DELETE_TAG_FLAG, FEATURE_FLAGS, FeatureFlag, MOVE_NODE_FLAG, RESET_BRANCH_FLAG,
         UPDATE_CONFIG_FLAG, UPDATE_REPOSITORY_METADATA_FLAG, find_feature_flag_id,
         raise_if_feature_flag_disabled,
@@ -55,8 +55,12 @@ use crate::{
         },
         writer_features::WriterFeature,
     },
+    ic3,
     refs::{self, Ref, RefError, RefErrorKind},
-    session::{Session, SessionError, SessionErrorKind, SessionResult},
+    session::{
+        CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
+        do_commit_v2,
+    },
     storage::{self, Attribution, AttributionLabels, StorageContext, StorageErrorKind},
     virtual_chunks::{UndecodableVirtualChunkContainer, VirtualChunkResolver},
 };
@@ -203,6 +207,23 @@ pub(crate) fn ic3_unsupported_error(operation: &str) -> RepositoryError {
 
 pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
     Err(ic3_unsupported_error(operation))
+}
+
+/// A session-level error of a repository operation; kinds without a repository
+/// counterpart become `Other`.
+fn session_to_repository_error(err: SessionError) -> RepositoryError {
+    let ICError { kind, context } = err;
+    let kind = match kind {
+        SessionErrorKind::RepositoryError(kind) => kind,
+        SessionErrorKind::StorageError(kind) => RepositoryErrorKind::StorageError(kind),
+        SessionErrorKind::FormatError(kind) => RepositoryErrorKind::FormatError(kind),
+        SessionErrorKind::RefError(kind) => RepositoryErrorKind::Ref(kind),
+        SessionErrorKind::Unsupported(operation) => {
+            RepositoryErrorKind::Unsupported(operation)
+        }
+        other => RepositoryErrorKind::Other(other.to_string()),
+    };
+    ICError { kind, context }
 }
 
 /// Storage that uses the filesystem layout can't hold spec version 3
@@ -1917,6 +1938,49 @@ impl Repository {
         self.preload_manifests(snapshot_id);
 
         Ok(session)
+    }
+
+    /// Folds every top-tier index delta of the branch tip into the index trees and
+    /// records the result as a maintenance snapshot on the branch (N§8.5).
+    /// `Ok(None)` when the tip lists no top-tier delta. A branch that moved during
+    /// the compaction fails with `Conflict`.
+    #[instrument(skip(self))]
+    pub async fn compact_indexes(
+        &self,
+        branch: &str,
+    ) -> RepositoryResult<Option<SnapshotId>> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "compact_indexes on a spec version {} repository",
+                self.spec_version as u8
+            ));
+        }
+        self.raise_if_cant_write("Cannot compact indexes").await?;
+        self.fail_unless_modifiable("Cannot compact indexes").await?;
+        let (ri, _) = self.asset_manager.fetch_repo_info().await?;
+        raise_if_feature_flag_disabled(ri.as_ref(), COMMIT_FLAG, "compact indexes")
+            .inject()?;
+        let tip_id = self.lookup_branch_v2(branch, Some(&ri)).await?;
+        let tip = self.asset_manager.fetch_snapshot_v3(&tip_id).await?;
+        let Some(data) = ic3::compact::compact(&self.asset_manager, &self.config, &tip)
+            .await
+            .map_err(session_to_repository_error)?
+        else {
+            return Ok(None);
+        };
+        let snapshot = self.asset_manager.write_snapshot_v3(&data).await?;
+        do_commit_v2(
+            Arc::clone(&self.asset_manager),
+            branch,
+            &tip_id,
+            snapshot.info(None),
+            CommitMethod::NewCommit,
+            &[CommitFlag { id: COMMIT_FLAG, noun: None }],
+            self.config.repo_update_retries(),
+            self.config.num_updates_per_repo_info_file(),
+        )
+        .await?;
+        Ok(Some(data.id))
     }
 
     #[instrument(skip(self))]

@@ -4159,7 +4159,7 @@ async fn do_commit_v1(
 
 /// `new_snapshot` is the new snapshot's info; its parent is set here.
 #[expect(clippy::too_many_arguments)]
-async fn do_commit_v2(
+pub(crate) async fn do_commit_v2(
     asset_manager: Arc<AssetManager>,
     branch_name: &str,
     parent_snapshot_id: &SnapshotId,

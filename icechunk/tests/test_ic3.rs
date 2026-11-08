@@ -23,6 +23,7 @@ use icechunk::{
         v3::{
             ids::{IndexId, REPO_D_DIR, chunk_name, is_handle, node_generation},
             keys::node_key,
+            page::SnapshotKind,
             record::{ArrayMeta, RecordBody, RecordRefs},
         },
     },
@@ -2169,6 +2170,153 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         assert!(err.to_string().contains("doesn't convert"), "{err}");
         let err = session.query(&QueryExpr::And(vec![]), QueryOutput::Count, None).await;
         assert!(err.is_err());
+    }
+    Ok(())
+}
+
+/// The granule queries on snapshot `id` give the brute-force answers of `live`.
+async fn check_granule_queries(
+    repo: &Repository,
+    id: &SnapshotId,
+    live: &BTreeMap<u32, u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id.clone())).await?;
+    for q in &granule_queries() {
+        check_query(&session, q, &brute_force_query(live, q)).await?;
+    }
+    Ok(())
+}
+
+/// Compacting the granule history folds its top-tier delta into the index trees as a
+/// maintenance snapshot on `main`: every index's entries and every query answer stay
+/// the same, also after a later commit; tips without a top-tier delta are left alone.
+#[tokio_test]
+async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let mut history = GranuleHistory::new(&storage).await?;
+    let top = GRANULE_TIERS - 1;
+    let mut untouched_with_deltas = 0;
+    // tiers after commit 29: [2, 2, 0]
+    for commit in 1..=29u32 {
+        let id = history.commit(commit).await?;
+        let snap = history.repo.asset_manager().fetch_snapshot_v3(&id).await?;
+        if snap.data.deltas.iter().all(|d| d.tier < top) {
+            assert_eq!(history.repo.compact_indexes("main").await?, None);
+            assert_eq!(history.repo.lookup_branch("main").await?, id);
+            untouched_with_deltas += usize::from(!snap.data.deltas.is_empty());
+        }
+    }
+    assert!(untouched_with_deltas > 0);
+
+    let repo = &history.repo;
+    let tip_id = repo.lookup_branch("main").await?;
+    let tip = repo.asset_manager().fetch_snapshot_v3(&tip_id).await?;
+    let (consumed, kept): (Vec<_>, Vec<_>) =
+        tip.data.deltas.iter().partition(|d| d.tier == top);
+    assert!(consumed.len() > 1 && !kept.is_empty());
+    let before = visible(repo, &tip).await?;
+    check_granule_queries(repo, &tip_id, &history.live).await?;
+
+    let id = repo.compact_indexes("main").await?.expect("a top-tier delta");
+    assert_eq!(repo.lookup_branch("main").await?, id);
+    assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(tip_id.clone()));
+    let (ops, _, _) = repo.ops_log().await?;
+    let ops: Vec<_> = ops.try_collect().await?;
+    assert_eq!(
+        ops[0].1,
+        UpdateType::NewCommitUpdate {
+            branch: "main".to_string(),
+            new_snap_id: id.clone()
+        }
+    );
+
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert_eq!(snap.data.kind, SnapshotKind::Maintenance);
+    assert_eq!(snap.data.message, "compaction");
+    assert_eq!(snap.data.generation, tip.data.generation + 1);
+    assert!(snap.data.flushed_at > tip.data.flushed_at);
+    assert_eq!(snap.data.nodes, tip.data.nodes);
+    assert_eq!(snap.data.chunk_refs, tip.data.chunk_refs);
+    assert_eq!(snap.data.deltas.iter().collect::<Vec<_>>(), kept);
+    assert!(snap.data.deltas.len() < tip.data.deltas.len());
+    assert_eq!(snap.data.indexes.len(), tip.data.indexes.len());
+    for ((def, root), (old_def, old_root)) in
+        snap.data.indexes.iter().zip(&tip.data.indexes)
+    {
+        assert_eq!(def, old_def);
+        let folded = consumed.iter().flat_map(|d| &d.parts).any(|p| p.index == def.id);
+        assert_eq!(root != old_root, folded, "index {}", def.name);
+    }
+    let after = visible(repo, &snap).await?;
+    assert_eq!(after, before);
+    assert_eq!(after, brute_force(repo, &snap).await?);
+    check_granule_queries(repo, &id, &history.live).await?;
+    assert_eq!(repo.compact_indexes("main").await?, None);
+
+    let id = history.commit(30).await?;
+    let repo = &history.repo;
+    let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert_eq!(visible(repo, &snap).await?, brute_force(repo, &snap).await?);
+    check_granule_queries(repo, &id, &history.live).await?;
+
+    let v2 = Repository::create(new_in_memory_storage().await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
+    let err = v2.compact_indexes("main").await.expect_err("unsupported");
+    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+    Ok(())
+}
+
+/// A compaction and a commit racing from the same tip: exactly one moves the branch,
+/// the other fails with `Conflict` (P19); in practice the compaction loses.
+#[tokio_test]
+async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let mut cloud = 0;
+    let mut update =
+        async |repo: &Repository| -> Result<Session, Box<dyn std::error::Error>> {
+            let mut session = repo.writable_session("main").await?;
+            session
+                .update_group(&granule_path(1), group_meta(&granule_attrs(1, cloud)))
+                .await?;
+            cloud += 1;
+            Ok(session)
+        };
+    for _ in 0..4 {
+        loop {
+            let tip = repo.lookup_branch("main").await?;
+            let tip = repo.asset_manager().fetch_snapshot_v3(&tip).await?;
+            // tier 1 is the top
+            if tip.data.deltas.iter().any(|d| d.tier == 1) {
+                break;
+            }
+            update(&repo).await?.commit("more").execute().await?;
+        }
+        let mut session = update(&repo).await?;
+        let (compacted, committed) =
+            tokio::join!(repo.compact_indexes("main"), session.commit("race").execute());
+        let tip = repo.lookup_branch("main").await?;
+        match (compacted, committed) {
+            (Ok(Some(id)), Err(err)) => {
+                assert!(matches!(err.kind, SessionErrorKind::Conflict { .. }), "{err}");
+                assert_eq!(tip, id);
+            }
+            (Err(err), Ok(id)) => {
+                assert!(
+                    matches!(err.kind, RepositoryErrorKind::Conflict { .. }),
+                    "{err}"
+                );
+                assert_eq!(tip, id);
+            }
+            // the commit landed before the compaction read the tip
+            (Ok(Some(id)), Ok(committed)) => {
+                assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(committed));
+                assert_eq!(tip, id);
+            }
+            other => panic!("one of them must win: {other:?}"),
+        }
     }
     Ok(())
 }
