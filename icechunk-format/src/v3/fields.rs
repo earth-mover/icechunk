@@ -53,7 +53,8 @@ fn json<T: serde::Serialize + ?Sized>(v: &T) -> V3Result<Arc<[u8]>> {
         .map_err(|e| V3Error::Invalid(format!("zarr.json: {e}")))
 }
 
-/// Parses `zarr_json` once and splits it into fields, in member order.
+/// Parses `zarr_json` once and splits it into fields. Documents are normalized:
+/// members (and attributes) come out sorted by name.
 pub fn split_doc(zarr_json: &[u8]) -> V3Result<Doc> {
     let doc: Value = serde_json::from_slice(zarr_json)
         .map_err(|e| V3Error::Invalid(format!("zarr.json: {e}")))?;

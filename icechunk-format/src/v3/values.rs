@@ -112,6 +112,9 @@ pub fn decode_value(vt: ValueType, buf: &[u8]) -> V3Result<(IndexValue, usize)> 
         ValueType::Timestamp => {
             let [secs @ .., n0, n1, n2, n3] = fixed::<12>(buf, vt)?;
             let (secs, nanos) = (dec_i64(secs), u32::from_be_bytes([n0, n1, n2, n3]));
+            if nanos >= 1_000_000_000 {
+                return Err(V3Error::Malformed(format!("timestamp nanos {nanos}")));
+            }
             (IndexValue::Timestamp { secs, nanos }, 12)
         }
         ValueType::Bool => match fixed::<1>(buf, vt)? {
@@ -299,6 +302,8 @@ mod tests {
     fn malformed_values() {
         assert!(decode_value(ValueType::Int64, &[0; 7]).is_err());
         assert!(decode_value(ValueType::Timestamp, &[0; 11]).is_err());
+        let ts = IndexValue::Timestamp { secs: 0, nanos: 1_000_000_000 };
+        assert!(decode_value(ValueType::Timestamp, &index_key(&ts, b"")).is_err());
         assert!(decode_value(ValueType::Bool, &[2]).is_err());
         assert!(decode_value(ValueType::String, b"ab").is_err());
         assert!(decode_value(ValueType::String, b"ab\x00\x02").is_err());

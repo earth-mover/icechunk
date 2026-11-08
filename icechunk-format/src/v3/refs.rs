@@ -325,6 +325,13 @@ impl<'a> PackedRefsView<'a> {
         if (0..COLS).any(|j| start[j] > end[j] || end[j] > last[j]) {
             return Err(malformed(format!("block {b}: rows {start:?} .. {end:?}")));
         }
+        // Every native or virtual ref takes at least one byte of `lengths`, every
+        // inline ref one payload entry.
+        let (refs, bound) =
+            (end[0] - start[0], (end[5] - start[5]) + (end[6] - start[6]));
+        if refs > bound {
+            return Err(malformed(format!("block {b}: {refs} refs in {bound} values")));
+        }
         Ok((start, end))
     }
 
@@ -553,9 +560,16 @@ mod tests {
         let mut bad = s.clone();
         bad.kinds.pop();
         assert!(bad.view().is_err());
-        let mut bad = s;
+        let mut bad = s.clone();
         bad.block_pos.pop();
         assert!(bad.view().is_err());
+
+        // A uniform-kind section whose end row claims u32::MAX refs.
+        let mut bad = pack(&[vec![native(w0, 1, 2, 3)]]);
+        bad.block_pos[COLS] = u32::MAX;
+        let v = bad.view().unwrap();
+        assert!(matches!(v.block(0), Err(V3Error::Malformed(_))));
+        assert!(matches!(v.block_len(0), Err(V3Error::Malformed(_))));
     }
 
     fn payload() -> impl Strategy<Value = ChunkPayload> {
