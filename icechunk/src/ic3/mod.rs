@@ -1,5 +1,7 @@
-//! Icechunk 3 (spec version 3): page I/O and cache, tree packing and tree reads.
+//! Icechunk 3 (spec version 3): page I/O and cache, tree packing, tree reads and
+//! copy-on-write tree updates.
 
+pub mod cow;
 pub mod pack;
 pub mod pages;
 pub mod snapshot;

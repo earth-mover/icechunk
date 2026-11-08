@@ -263,6 +263,8 @@ impl PageSource for InternalSource<'_> {
 /// A closed page, encoded.
 #[derive(Debug)]
 pub(crate) struct PackedPage {
+    /// The source entries it holds.
+    pub(crate) range: Range<usize>,
     pub(crate) first_key: Vec<u8>,
     pub(crate) entries: u64,
     pub(crate) decoded_len: u64,
@@ -277,7 +279,8 @@ fn packed<S: PageSource>(
 ) -> V3Result<PackedPage> {
     Ok(PackedPage {
         first_key: src.key(range.start).to_vec(),
-        entries: src.entries(range)?,
+        entries: src.entries(range.clone())?,
+        range,
         decoded_len: decoded_len as u64,
         stored,
     })
@@ -389,9 +392,9 @@ const PACKED_QUEUE: usize = 4;
 const UPLOAD_CONCURRENCY: usize = 16;
 
 #[derive(Default)]
-struct Totals {
-    objects: u64,
-    stored_bytes: u64,
+pub(crate) struct Totals {
+    pub(crate) objects: u64,
+    pub(crate) stored_bytes: u64,
 }
 
 async fn upload(
@@ -407,7 +410,7 @@ async fn upload(
 }
 
 /// Uploads `pages` in parallel; the children come back in input order.
-async fn upload_all(
+pub(crate) async fn upload_all(
     am: &AssetManager,
     dir: PageDir,
     pages: impl stream::Stream<Item = PackedPage>,
@@ -519,7 +522,7 @@ pub async fn build_tree(
         }
     };
     let (height, children) =
-        build_upper_levels(am, dir, leaves, policy, &mut totals).await?;
+        build_upper_levels(am, dir, leaves, 1, policy, &mut totals).await?;
     Ok(TreeRootData {
         height,
         root: LeafOrInternal::Internal { level: height, children },
@@ -536,18 +539,19 @@ enum Level {
     Packed(Vec<ChildRef>, Vec<PackedPage>, Closer),
 }
 
-/// Adds internal levels above the uploaded `children` until the top level fits the
-/// root budget; returns the height and the top level's children.
-async fn build_upper_levels(
+/// Adds internal levels above the uploaded `children`, the child list of a root at
+/// `level`, until the top level fits the root budget; returns the height and the top
+/// level's children.
+pub(crate) async fn build_upper_levels(
     am: &AssetManager,
     dir: PageDir,
     mut children: Vec<ChildRef>,
+    mut level: u8,
     policy: &TreePolicy,
     totals: &mut Totals,
 ) -> RepositoryResult<(u8, Vec<ChildRef>)> {
     let root_budget = policy.root_budget;
     let mut closer = Closer::new(policy.internal);
-    let mut level = 1u8;
     loop {
         let packed = am
             .run_blocking(move || {

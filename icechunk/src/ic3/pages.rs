@@ -44,7 +44,8 @@ pub struct StoredPage {
 /// A decoded object held by the decoded tier.
 #[derive(Clone, Debug)]
 pub(crate) enum Decoded {
-    Page(Arc<Page>),
+    /// With its stored length.
+    Page(Arc<Page>, u64),
     /// With its decoded payload length.
     Snapshot(Arc<SnapshotV3>, u64),
 }
@@ -64,7 +65,7 @@ pub(crate) struct DecodedWeighter;
 impl Weighter<PageId, Decoded> for DecodedWeighter {
     fn weight(&self, _: &PageId, val: &Decoded) -> u64 {
         match val {
-            Decoded::Page(p) => p.decoded_len() as u64,
+            Decoded::Page(p, _) => p.decoded_len() as u64,
             Decoded::Snapshot(_, len) => *len,
         }
     }

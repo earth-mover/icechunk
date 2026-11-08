@@ -1557,16 +1557,28 @@ impl AssetManager {
 
     /// Decoded tier, then compressed tier, then storage. Decoding runs on a blocking
     /// thread.
-    #[instrument(skip(self))]
     pub async fn fetch_ic3_page(
         &self,
         dir: PageDir,
         kind: ObjectKind,
         id: &PageId,
     ) -> RepositoryResult<Arc<Page>> {
+        Ok(self.fetch_ic3_page_sized(dir, kind, id).await?.0)
+    }
+
+    /// [`AssetManager::fetch_ic3_page`] with the page's stored length.
+    #[instrument(skip(self))]
+    pub async fn fetch_ic3_page_sized(
+        &self,
+        dir: PageDir,
+        kind: ObjectKind,
+        id: &PageId,
+    ) -> RepositoryResult<(Arc<Page>, u64)> {
         let guard = match self.ic3_pages.decoded.get_value_or_guard_async(id).await {
-            Ok(Decoded::Page(page)) if page.kind() == kind => return Ok(page),
-            Ok(Decoded::Page(page)) => {
+            Ok(Decoded::Page(page, len)) if page.kind() == kind => {
+                return Ok((page, len));
+            }
+            Ok(Decoded::Page(page, _)) => {
                 return Err(V3Error::Malformed(format!(
                     "page {id} is a {:?}, not a {kind:?}",
                     page.kind()
@@ -1590,6 +1602,7 @@ impl AssetManager {
             }
         };
         let cap = self.ic3_decoded_cap();
+        let stored_len = stored.len() as u64;
         let page = self
             .run_blocking(move || {
                 let payload = decode_object(kind, &stored, cap).or_repo()?;
@@ -1597,8 +1610,8 @@ impl AssetManager {
             })
             .await?;
         let page = Arc::new(page);
-        let _fail_is_ok = guard.insert(Decoded::Page(Arc::clone(&page)));
-        Ok(page)
+        let _fail_is_ok = guard.insert(Decoded::Page(Arc::clone(&page), stored_len));
+        Ok((page, stored_len))
     }
 
     /// Compresses `payload` and uploads it under a random id.
@@ -1651,7 +1664,7 @@ impl AssetManager {
     ) -> RepositoryResult<Arc<SnapshotV3>> {
         let guard = match self.ic3_pages.decoded.get_value_or_guard_async(id).await {
             Ok(Decoded::Snapshot(snap, _)) => return Ok(snap),
-            Ok(Decoded::Page(_)) => {
+            Ok(Decoded::Page(..)) => {
                 return Err(V3Error::Malformed(format!(
                     "{id} is a page, not a snapshot"
                 )))
