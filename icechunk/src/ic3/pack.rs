@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 
 use super::{V3ResultExt as _, invalid, snapshot::TreeSel};
 use crate::{
@@ -425,13 +425,15 @@ async fn upload_all(
 
 /// What the leaf uploads saw.
 enum Leaves {
-    /// The packer produced one leaf, not uploaded yet.
-    Single(PackedPage),
+    /// The input ended while the leaves' decoded sizes summed to at most twice the
+    /// root budget: none was uploaded.
+    Held(Vec<PackedPage>),
     Uploaded(Vec<ChildRef>),
 }
 
 /// Packs sorted, distinct entries into a whole new tree (bulk build). Uploads pages
-/// through `am`.
+/// through `am`. A tree whose entries fit the root budget as one leaf is embedded
+/// (height 0), however many leaves the stored-size policy would close.
 pub async fn build_tree(
     am: &AssetManager,
     tree: TreeSel,
@@ -447,13 +449,20 @@ pub async fn build_tree(
     let dir = tree.dir();
     let entry_count = entries.len() as u64;
     let leaf_policy = policy.leaf;
+    let root_budget = policy.root_budget;
     let (tx, mut rx) = mpsc::channel::<PackedPage>(PACKED_QUEUE);
-    let packer = am.run_blocking(move || {
+    let packer = am.run_blocking_with_permit(move |permit| {
         check_ascending(&entries).or_repo()?;
         let mut closer = Closer::new(leaf_policy);
-        pack_pages(&entries, &mut closer, 1, |page| {
-            tx.blocking_send(page)
-                .map_err(|_| V3Error::Invalid("leaf uploads stopped".into()))
+        let stopped = || V3Error::Invalid("leaf uploads stopped".into());
+        pack_pages(&entries, &mut closer, 1, |page| match tx.try_send(page) {
+            Ok(()) => Ok(()),
+            // Waits for the uploads without holding the decode permit.
+            Err(TrySendError::Full(page)) => permit
+                .released(|| tx.blocking_send(page))
+                .map_err(|e| V3Error::Invalid(format!("decode permit: {e}")))?
+                .map_err(|_| stopped()),
+            Err(TrySendError::Closed(_)) => Err(stopped()),
         })
         .or_repo()?;
         Ok(entries)
@@ -461,36 +470,54 @@ pub async fn build_tree(
     let mut totals = Totals::default();
     let consumer =
         async {
-            let Some(first) = rx.recv().await else {
-                // The packer failed.
-                return Ok(Leaves::Uploaded(Vec::new()));
-            };
-            let Some(second) = rx.recv().await else {
-                return Ok(Leaves::Single(first));
-            };
+            let mut held = Vec::new();
+            let mut held_decoded = 0u64;
+            // Leaves repeat per-page overhead and restart front coding, so their sum
+            // overstates the whole leaf: hold up to twice the budget, then decide exactly.
+            while held_decoded <= root_budget.saturating_mul(2) {
+                let Some(page) = rx.recv().await else {
+                    return Ok(Leaves::Held(held));
+                };
+                held_decoded = held_decoded.saturating_add(page.decoded_len);
+                held.push(page);
+            }
             let rest = stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|page| (page, rx))
             });
-            let pages = stream::iter([first, second]).chain(rest);
+            let pages = stream::iter(held).chain(rest);
             upload_all(am, dir, pages, &mut totals).await.map(Leaves::Uploaded)
         };
     let (entries, leaves) = tokio::try_join!(packer, consumer)?;
-    let leaves = match leaves {
-        Leaves::Single(only) if only.decoded_len <= policy.root_budget => {
-            return Ok(TreeRootData {
-                height: 0,
-                root: LeafOrInternal::Leaf(entries),
-                entry_count,
-                object_count: 0,
-                stored_bytes: 0,
-            });
-        }
-        Leaves::Single(only) => {
-            upload_all(am, dir, stream::iter([only]), &mut totals).await?
-        }
-        Leaves::Uploaded(leaves) => leaves,
+    let embedded = |entries| TreeRootData {
+        height: 0,
+        root: LeafOrInternal::Leaf(entries),
+        entry_count,
+        object_count: 0,
+        stored_bytes: 0,
     };
-    drop(entries);
+    let leaves = match leaves {
+        Leaves::Held(held) if held.len() == 1 && held[0].decoded_len <= root_budget => {
+            return Ok(embedded(entries));
+        }
+        Leaves::Held(held) => {
+            let cap = root_budget.min(leaf_policy.decoded_cap);
+            let (entries, whole) = am
+                .run_blocking(move || {
+                    let len =
+                        build_leaf_range(&entries, 0..entries.len()).or_repo()?.len();
+                    Ok((entries, len as u64))
+                })
+                .await?;
+            if whole <= cap {
+                return Ok(embedded(entries));
+            }
+            upload_all(am, dir, stream::iter(held), &mut totals).await?
+        }
+        Leaves::Uploaded(leaves) => {
+            drop(entries);
+            leaves
+        }
+    };
     let (height, children) =
         build_upper_levels(am, dir, leaves, policy, &mut totals).await?;
     Ok(TreeRootData {
@@ -658,6 +685,43 @@ mod tests {
             let (walked, pages) = walk(&am, tree, &root, &policy).await?;
             assert_eq!(walked, keys, "{n} keys");
             assert_eq!(pages.len() as u64, root.object_count);
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn trees_within_the_root_budget_are_embedded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let keys = index_keys(2_000);
+        let entries = LeafEntries::Index(keys.clone());
+        let whole = build_leaf_range(&entries, 0..keys.len())?.len() as u64;
+        // The stored-size policy alone would close many leaves.
+        let leaf_target = 256;
+        assert!(whole > 8 * leaf_target, "{whole}");
+        for (budget, embedded) in
+            [(whole, true), (whole + 1000, true), (whole - 1, false)]
+        {
+            let (storage, am) = metered_manager().await;
+            let policy = tiny_policy(leaf_target, 2 << 10, budget);
+            let root =
+                build_tree(&am, TreeSel::Index(0), entries.clone(), &policy).await?;
+            let puts =
+                storage.snapshot().per_op.get("put_object").copied().unwrap_or_default();
+            assert_eq!(root.entry_count, 2_000);
+            if embedded {
+                assert_eq!(root.height, 0, "budget {budget}");
+                assert_eq!(
+                    (root.object_count, root.stored_bytes, puts.requests),
+                    (0, 0, 0)
+                );
+                assert_eq!(root.root, LeafOrInternal::Leaf(entries.clone()));
+            } else {
+                assert!(root.height >= 1, "budget {budget}");
+                assert!(root.object_count > 8);
+                assert_eq!(root.object_count, puts.requests);
+                let (walked, _) = walk(&am, TreeSel::Index(0), &root, &policy).await?;
+                assert_eq!(walked, keys);
+            }
         }
         Ok(())
     }

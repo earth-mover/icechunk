@@ -234,9 +234,9 @@ mod tests {
         let mut data = SnapshotV3::initial();
         data.metadata = vec![("author".to_string(), br#""me""#.to_vec())];
         let writer = manager(&storage, (1 << 20, 1 << 20));
-        writer.write_snapshot_v3(&data).await?;
+        assert_eq!(writer.write_snapshot_v3(&data).await?.data, data);
         // Written again: the existing object is kept.
-        writer.write_snapshot_v3(&data).await?;
+        assert_eq!(writer.write_snapshot_v3(&data).await?.data, data);
         assert_eq!(writer.fetch_snapshot_v3(&data.id).await?.data, data);
         assert_eq!(gets(&storage), 0);
 
@@ -261,6 +261,17 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // Another write under the same id gets the stored snapshot back.
+        let mut other = data.clone();
+        other.message = "another".to_string();
+        assert_eq!(writer.write_snapshot_v3(&other).await?.data, data);
+        let fresh = manager(&storage, (0, 0));
+        assert_eq!(fresh.write_snapshot_v3(&other).await?.data, data);
+        assert_eq!(fresh.fetch_snapshot_v3(&data.id).await?.data, data);
+        let mut new_id = other.clone();
+        new_id.id = crate::format::SnapshotId::random();
+        assert_eq!(fresh.write_snapshot_v3(&new_id).await?.data, new_id);
 
         let mut bad = SnapshotV3::initial();
         bad.id = crate::format::SnapshotId::random();

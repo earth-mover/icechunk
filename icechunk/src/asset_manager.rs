@@ -35,7 +35,7 @@ static RETRYABLE_ERROR: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 use tokio::{
     io::{AsyncBufRead, AsyncReadExt as _},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tracing::{debug, instrument, trace, warn};
 
@@ -1452,7 +1452,41 @@ fn ic3_page_cache(config: &Ic3Config) -> PageCache {
 }
 
 /// Any `FlatBuffers` buffer is below 2 GiB.
+// FIXME(ic3): a snapshot cap derived from the root budgets and index count.
 const SNAPSHOT_V3_DECODED_CAP: usize = (1 << 31) - 1;
+
+/// Readers accept pages up to this decoded size whatever the local writer config.
+const IC3_MIN_READ_CAP: u64 = 16 << 20;
+
+/// The decode permit of a blocking task, see
+/// [`AssetManager::run_blocking_with_permit`].
+pub(crate) struct DecodePermit {
+    semaphore: Arc<Semaphore>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl DecodePermit {
+    fn acquire(&mut self) -> Result<(), tokio::sync::AcquireError> {
+        #[cfg(not(feature = "shuttle"))]
+        {
+            self._permit = Some(futures::executor::block_on(
+                Arc::clone(&self.semaphore).acquire_owned(),
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Runs the blocking `f` without holding the permit.
+    pub(crate) fn released<T>(
+        &mut self,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, tokio::sync::AcquireError> {
+        self._permit = None;
+        let out = f();
+        self.acquire()?;
+        Ok(out)
+    }
+}
 
 fn ic3_object_metadata() -> Vec<(String, String)> {
     use format_constants::*;
@@ -1472,7 +1506,27 @@ fn ic3_object_metadata() -> Vec<(String, String)> {
 /// Icechunk 3 objects: pages through the two-tier page cache, and snapshots.
 impl AssetManager {
     fn ic3_decoded_cap(&self) -> usize {
-        usize::try_from(self.ic3_config.decoded_cap_bytes()).unwrap_or(usize::MAX)
+        let cap = self.ic3_config.decoded_cap_bytes().max(IC3_MIN_READ_CAP);
+        usize::try_from(cap).unwrap_or(usize::MAX)
+    }
+
+    /// Like [`AssetManager::run_blocking`], handing `f` the decode permit so it can
+    /// release it while it blocks on something else.
+    pub(crate) async fn run_blocking_with_permit<T, F>(&self, f: F) -> RepositoryResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut DecodePermit) -> RepositoryResult<T> + Send + 'static,
+    {
+        let semaphore = Arc::clone(&self.decode_semaphore);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || -> RepositoryResult<T> {
+            let _entered = span.entered();
+            let mut permit = DecodePermit { semaphore, _permit: None };
+            permit.acquire().capture()?;
+            f(&mut permit)
+        })
+        .await
+        .capture()?
     }
 
     /// Runs CPU-bound `f` on a blocking thread under the decode semaphore (P8).
@@ -1629,11 +1683,13 @@ impl AssetManager {
         Ok(snap)
     }
 
-    /// Writes the snapshot unless an object with its id exists. Snapshot ids are
-    /// random (or the well-known initial id), so an existing object is this write,
-    /// retried.
+    /// Writes the snapshot only if no object has its id, and returns the snapshot
+    /// stored under that id: this one, or the existing one read back.
     #[instrument(skip_all, fields(id = %snap.id))]
-    pub async fn write_snapshot_v3(&self, snap: &SnapshotData) -> RepositoryResult<()> {
+    pub async fn write_snapshot_v3(
+        &self,
+        snap: &SnapshotData,
+    ) -> RepositoryResult<Arc<SnapshotV3>> {
         if !self.storage.can_write().await.inject()? {
             return Err(RepositoryErrorKind::ReadonlyStorage(
                 "Cannot write snapshot".to_string(),
@@ -1667,11 +1723,15 @@ impl AssetManager {
             )
             .await?
         };
-        if outcome == PutOutcome::Written {
-            let id = snap.id().clone();
-            self.ic3_pages.decoded.insert(id, Decoded::Snapshot(Arc::new(snap), len));
+        match outcome {
+            PutOutcome::Written => {
+                let snap = Arc::new(snap);
+                let decoded = Decoded::Snapshot(Arc::clone(&snap), len);
+                self.ic3_pages.decoded.insert(snap.id().clone(), decoded);
+                Ok(snap)
+            }
+            PutOutcome::Exists => self.fetch_snapshot_v3(snap.id()).await,
         }
-        Ok(())
     }
 
     pub fn clear_ic3_page_cache(&self) {

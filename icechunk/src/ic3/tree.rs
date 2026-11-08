@@ -6,6 +6,7 @@ use std::{future::ready, ops::Range, sync::Arc};
 
 use async_stream::try_stream;
 use futures::{Stream, TryStreamExt as _, future::try_join_all};
+use icechunk_types::ICResultExt as _;
 
 use super::{
     V3ResultExt as _, invalid, malformed, snapshot::SnapshotV3, snapshot::TreeSel,
@@ -22,9 +23,10 @@ use crate::{
     repository::RepositoryResult,
 };
 
-#[derive(Clone, Copy, Debug)]
+/// Holds the asset manager by `Arc`, so that scans can fetch ahead in tasks.
+#[derive(Clone, Debug)]
 pub struct TreeReader<'a> {
-    pub am: &'a AssetManager,
+    pub am: Arc<AssetManager>,
     pub snap: &'a SnapshotV3,
 }
 
@@ -248,11 +250,20 @@ enum ScanTarget<'a> {
     Page(PageId),
 }
 
+/// A task aborted when its handle is dropped, e.g. with the scan that started it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Leaves a scan fetches ahead of the one its caller holds.
 const SCAN_READ_AHEAD: usize = 2;
 
 impl<'a> TreeReader<'a> {
-    pub fn new(am: &'a AssetManager, snap: &'a SnapshotV3) -> Self {
+    pub fn new(am: Arc<AssetManager>, snap: &'a SnapshotV3) -> Self {
         TreeReader { am, snap }
     }
 
@@ -413,14 +424,21 @@ impl<'a> TreeReader<'a> {
         targets
             .map_ok(move |target| {
                 let (lo, hi) = (Arc::clone(&lo), hi.clone());
+                // Started now, in a task: it progresses while the caller holds the
+                // leaves before it.
+                let fetch = match target {
+                    ScanTarget::Embedded(e) => Err(e),
+                    ScanTarget::Page(id) => {
+                        let am = Arc::clone(&self.am);
+                        Ok(AbortOnDrop(tokio::spawn(async move {
+                            am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await
+                        })))
+                    }
+                };
                 async move {
-                    let leaf = match target {
-                        ScanTarget::Embedded(e) => LeafRef::Embedded(e),
-                        ScanTarget::Page(id) => LeafRef::Page(
-                            self.am
-                                .fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id)
-                                .await?,
-                        ),
+                    let leaf = match fetch {
+                        Err(e) => LeafRef::Embedded(e),
+                        Ok(mut task) => LeafRef::Page((&mut task.0).await.capture()??),
                     };
                     let start = leaf.lower_bound(&lo)?;
                     let end = match hi.as_deref() {
@@ -540,6 +558,7 @@ mod tests {
         policy: (u64, u64, u64),
     ) -> Result<(), TestCaseError> {
         let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
         let tree = TreeSel::Index(0);
         let policy = tiny_policy(policy.0, policy.1, policy.2);
         let entries = LeafEntries::Index(keys.iter().cloned().collect());
@@ -547,7 +566,7 @@ mod tests {
             .await
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
         let snap = snapshot_with_index(root);
-        let reader = TreeReader::new(&am, &snap);
+        let reader = TreeReader::new(Arc::clone(&am), &snap);
         let fail =
             |e: crate::repository::RepositoryError| TestCaseError::fail(e.to_string());
 
@@ -622,8 +641,121 @@ mod tests {
     }
 
     #[icechunk_macros::tokio_test]
+    async fn node_and_chunk_refs_trees_read_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::format::{
+            NodeId, Path,
+            manifest::NativeChunkRef,
+            snapshot::ArrayShape,
+            v3::{
+                fields::split_doc,
+                ids::WriterId,
+                keys::{chunk_refs_key, node_key},
+                record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
+            },
+        };
+        let native = |seq: u64| {
+            ChunkPayload::Native(NativeChunkRef {
+                writer: WriterId([7; 16]),
+                seq,
+                offset: seq * 3,
+                length: 100 + seq,
+            })
+        };
+        let mut records: Vec<NodeRecord> = (0u32..2_000)
+            .map(|i| {
+                let path =
+                    Path::new(&format!("/group{:02}/array{i:05}", i % 13)).unwrap();
+                let body = match i % 3 {
+                    0 => RecordBody::Group,
+                    _ => RecordBody::Array(ArrayMeta {
+                        shape: ArrayShape::new([(8, 2), (6, 3)]).unwrap(),
+                        dimension_names: None,
+                        key_order: None,
+                        refs_stamp: None,
+                        refs: match i % 2 {
+                            0 => RecordRefs::InTree,
+                            _ => RecordRefs::Dense((0..6).map(native).collect()),
+                        },
+                    }),
+                };
+                let json = format!(r#"{{"zarr_format":3,"attributes":{{"i":{i}}}}}"#);
+                NodeRecord {
+                    key: node_key(&path),
+                    id: NodeId::new([(i % 251) as u8; 16]),
+                    doc: split_doc(json.as_bytes()).unwrap(),
+                    body,
+                }
+            })
+            .collect();
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        let refs: Vec<(Key, ChunkPayload)> = (0u32..3_000)
+            .map(|i| {
+                let id = NodeId::new([(i / 100) as u8; 16]);
+                let key = chunk_refs_key(&id, &[i % 100 / 10, i % 10], None).unwrap();
+                let payload = match i % 4 {
+                    0 => ChunkPayload::Inline(bytes::Bytes::from(vec![i as u8; 5])),
+                    _ => native(u64::from(i)),
+                };
+                (key, payload)
+            })
+            .collect();
+
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let policy = tiny_policy(2 << 10, 1 << 10, 2 << 10);
+        let mut data = SnapshotV3::initial();
+        data.nodes =
+            build_tree(&am, TreeSel::Nodes, LeafEntries::Node(records.clone()), &policy)
+                .await?;
+        data.chunk_refs = build_tree(
+            &am,
+            TreeSel::ChunkRefs,
+            LeafEntries::ChunkRefs(refs.clone()),
+            &policy,
+        )
+        .await?;
+        assert!(data.nodes.height >= 1 && data.chunk_refs.height >= 1);
+        let snap = SnapshotV3::new(data)?;
+        let reader = TreeReader::new(Arc::clone(&am), &snap);
+
+        for r in records.iter().step_by(37) {
+            let (leaf, i) =
+                reader.find(TreeSel::Nodes, &r.key).await?.ok_or("missing node")?;
+            assert_eq!(&leaf.node_record(i)?, r);
+        }
+        let leaves: Vec<_> =
+            reader.scan(TreeSel::Nodes, vec![], None).try_collect().await?;
+        let mut scanned = Vec::new();
+        for (leaf, range) in leaves {
+            for i in range {
+                scanned.push(leaf.node_record(i)?);
+            }
+        }
+        assert_eq!(scanned, records);
+
+        for (k, p) in refs.iter().step_by(41) {
+            let (leaf, i) =
+                reader.find(TreeSel::ChunkRefs, k).await?.ok_or("missing ref")?;
+            assert_eq!(&leaf.chunk_ref(i)?, p);
+        }
+        let (lo, hi) = (refs[1_000].0.clone(), refs[2_000].0.clone());
+        let leaves: Vec<_> =
+            reader.scan(TreeSel::ChunkRefs, lo, Some(hi)).try_collect().await?;
+        let mut scanned = Vec::new();
+        for (leaf, range) in leaves {
+            for i in range {
+                scanned.push((leaf.key(i)?, leaf.chunk_ref(i)?));
+            }
+        }
+        assert_eq!(scanned, refs[1_000..2_000]);
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
     async fn reads_need_one_fetch_per_level() -> Result<(), Box<dyn std::error::Error>> {
         let (storage, am) = metered_manager().await;
+        let am = Arc::new(am);
         let tree = TreeSel::Index(0);
         // Hashed, so that leaves compress poorly.
         let mut keys: Vec<Key> = (0u64..100_000)
@@ -636,7 +768,7 @@ mod tests {
         let height = root.height;
         assert!(height >= 2, "height {height}");
         let snap = snapshot_with_index(root);
-        let reader = TreeReader::new(&am, &snap);
+        let reader = TreeReader::new(Arc::clone(&am), &snap);
         am.clear_ic3_page_cache();
         storage.reset();
         let gets = || {
