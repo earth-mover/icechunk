@@ -273,7 +273,7 @@ impl PySession {
                     .get_node(&path)
                     .await
                     .map_err(PyIcechunkStoreError::SessionError)?;
-                Ok(node.id.to_string())
+                Ok(node.id.to_display_string())
             })
         })
     }
@@ -294,7 +294,7 @@ impl PySession {
                 .get_node(&path)
                 .await
                 .map_err(PyIcechunkStoreError::SessionError)?;
-            Ok(node.id.to_string())
+            Ok(node.id.to_display_string())
         })
     }
 

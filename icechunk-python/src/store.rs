@@ -699,6 +699,7 @@ impl PyStore {
                             lengths.push(bytes.len() as u64);
                             inlined.push((i, bytes));
                         }
+                        // FIXME(ic3): native refs
                         other => {
                             Err(PyIcechunkStoreError::PyValueError(format!(
                                 "array_chunk_iterator encountered an unsupported ChunkPayload variant: {other:?}"

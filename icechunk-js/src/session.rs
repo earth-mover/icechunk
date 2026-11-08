@@ -116,7 +116,7 @@ impl JsSession {
         let path = Path::try_from(path.as_str()).map_napi_err()?;
         let session = self.0.read().await;
         let node = session.get_node(&path).await.map_napi_err()?;
-        Ok(node.id.to_string())
+        Ok(node.id.to_display_string())
     }
 
     #[napi]

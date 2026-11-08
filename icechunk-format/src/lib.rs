@@ -154,6 +154,15 @@ impl NodeId {
         low.try_into().ok()
     }
 
+    /// The string users see: an IC2 id prints as the base32 of its 8 stored
+    /// bytes (13 characters), any other id in full.
+    pub fn to_display_string(&self) -> String {
+        match self.v2_bytes() {
+            Some(bytes) => base32::encode(base32::Alphabet::Crockford, &bytes),
+            None => self.to_string(),
+        }
+    }
+
     /// Like [`NodeId::v2_bytes`], but an error for ids IC2 files can't store.
     pub fn try_v2_bytes(&self) -> Result<[u8; 8], IcechunkFormatErrorKind> {
         self.v2_bytes().ok_or_else(|| {
@@ -1164,6 +1173,16 @@ mod tests {
             assert!(tx.group_created(&id));
             assert_eq!(tx.new_groups().collect::<Vec<_>>(), vec![id]);
             Ok(())
+        }
+
+        #[icechunk_macros::test]
+        fn display_strings() {
+            let id = NodeId::from_v2_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(id.to_display_string(), "000G40R40M30E");
+            assert_eq!(id.to_display_string().len(), 13);
+            let handle = new_handle();
+            assert_eq!(handle.to_display_string(), handle.to_string());
+            assert_eq!(handle.to_display_string().len(), 26);
         }
 
         #[icechunk_macros::test]

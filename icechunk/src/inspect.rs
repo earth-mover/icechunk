@@ -126,7 +126,7 @@ pub(crate) struct NodeSnapshotInspect {
 impl From<NodeSnapshot> for NodeSnapshotInspect {
     fn from(value: NodeSnapshot) -> Self {
         Self {
-            id: value.id.to_string(),
+            id: value.id.to_display_string(),
             path: value.path.to_string(),
             node_type: match value.node_type() {
                 NodeType::Group => "group".to_string(),
@@ -479,7 +479,7 @@ async fn inspect_manifest(
     let mut arrays = Vec::with_capacity(node_ids.len());
     for node_id in node_ids {
         let (mut num_inline, mut num_native, mut num_virtual) = (0, 0, 0);
-        let node_id_str = node_id.to_string();
+        let node_id_str = node_id.to_display_string();
         for payload in Arc::clone(&manifest).iter(node_id).inject()? {
             match payload.inject()? {
                 (_, ChunkPayload::Inline(_)) => num_inline += 1,
