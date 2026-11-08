@@ -301,7 +301,7 @@ impl VirtualChunkLocation {
     }
 
     /// Wrap a pre-validated location string without re-parsing.
-    fn from_trusted(s: String) -> Self {
+    pub(crate) fn from_trusted(s: String) -> Self {
         VirtualChunkLocation(s)
     }
 
