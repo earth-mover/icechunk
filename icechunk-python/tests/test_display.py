@@ -34,9 +34,11 @@ from tests.conftest import fs_storage
 
 
 @pytest.fixture
-def repo() -> Repository:
+def repo(request: pytest.FixtureRequest) -> Repository:
     """Create an in-memory repository for testing."""
-    return Repository.create(storage=in_memory_storage())
+    # an indirect parameter pins the spec version
+    spec_version = getattr(request, "param", None)
+    return Repository.create(storage=in_memory_storage(), spec_version=spec_version)
 
 
 def assert_repr_roundtrips(obj: object) -> None:
@@ -543,6 +545,8 @@ class TestReprStructural:
         html = info._repr_html_()
         assert "icechunk.snapshots.SnapshotInfo" in html
 
+    # FIXME(ic3): pinned to spec version 2: diff is not supported in ic3
+    @pytest.mark.parametrize("repo", [2], indirect=True)
     def test_diff(self, repo: Repository) -> None:
         session = repo.writable_session("main")
         zarr.open_array(session.store, path="arr", mode="w", shape=(10,), dtype="f8")
@@ -557,6 +561,8 @@ class TestReprStructural:
         html = diff._repr_html_()
         assert "icechunk.snapshots.Diff" in html
 
+    # FIXME(ic3): pinned to spec version 2: GC is not supported in ic3
+    @pytest.mark.parametrize("repo", [2], indirect=True)
     def test_gc_summary(self, repo: Repository) -> None:
         session = repo.writable_session("main")
         zarr.group(session.store)
@@ -595,6 +601,8 @@ class TestReprStructural:
         html = update._repr_html_()
         assert "icechunk.ops.Update" in html
 
+    # FIXME(ic3): pinned to spec version 2: stats are not supported in ic3
+    @pytest.mark.parametrize("repo", [2], indirect=True)
     def test_chunk_storage_stats(self, repo: Repository) -> None:
         stats = repo.chunk_storage_stats()
         repr_str = repr(stats)

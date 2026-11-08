@@ -722,7 +722,7 @@ class VersionControlStateMachine(RuleBasedStateMachine):
     @initialize(
         data=st.data(),
         target=branches,
-        spec_version=st.sampled_from([1, 2]),
+        spec_version=st.sampled_from([1, 2, 3]),
         # Both latencies are zero (~75%) or both non-zero (~25%)
         # to exercise the flushed_at vs created_at timing gap in GC.
         latency=st.one_of(
@@ -735,7 +735,7 @@ class VersionControlStateMachine(RuleBasedStateMachine):
     def initialize(
         self,
         data: st.DataObject,
-        spec_version: Literal[1, 2],
+        spec_version: Literal[1, 2, 3],
         latency: tuple[int, int] = (0, 0),
     ) -> str:
         write_latency_ms, read_latency_ms = latency
@@ -1100,6 +1100,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.repo.delete_tag(tag)
             self.model.delete_tag(tag)
 
+    # FIXME(ic3): expiration is not supported in ic3
+    @precondition(lambda self: self.model.spec_version < 3)
     @precondition(lambda self: bool(self.model.commits))
     @rule(
         data=st.data(),
@@ -1187,6 +1189,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         for branch in actual_deleted_branches:
             self.maybe_checkout_branch(branch)
 
+    # FIXME(ic3): GC is not supported in ic3
+    @precondition(lambda self: self.model.spec_version < 3)
     @precondition(lambda self: bool(self.model.commit_times))
     @rule(data=st.data())
     def garbage_collect(self, data: st.DataObject) -> None:
@@ -1300,6 +1304,9 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         ver = self.model.spec_version
         if ver == 1:
             return
+        elif ver == 3:
+            # FIXME(ic3): inspect_repo_info is not supported in ic3
+            return
         elif ver == 2:
             expected = "2.0"
         else:
@@ -1330,7 +1337,11 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             if p.startswith("transactions/")
         }
 
-        if self.model.spec_version >= 2:
+        if self.model.spec_version >= 3:
+            # FIXME(ic3): ic3 has no transaction logs, its snapshot keys fan out,
+            # and inspect is not supported
+            pass
+        elif self.model.spec_version >= 2:
             # Reads depend on this invariant. Every snapshot in every
             # ref's ancestry must have its snapshot file and its own tx
             # log. Each pruned ancestor must have its tx log. Files

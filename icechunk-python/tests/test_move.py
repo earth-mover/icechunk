@@ -1,3 +1,5 @@
+# FIXME(ic3): pinned to spec version 2: moves and rearrange sessions are not
+# supported in ic3.
 import itertools
 
 import numpy.testing
@@ -48,9 +50,7 @@ def _format_tree_mismatch(
 
 
 async def test_basic_move() -> None:
-    repo = ic.Repository.create(
-        storage=ic.in_memory_storage(),
-    )
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")
     store = session.store
     root = zarr.group(store=store, overwrite=True)
@@ -171,7 +171,7 @@ def test_invalid_moves(
     since rejections happen before the change_set is touched.
     """
     tree, moves = tree_moves
-    _, session, repo = tree_to_model_and_icechunk(tree)
+    _, session, repo = tree_to_model_and_icechunk(tree, spec_version=2)
     session.commit("init")
 
     tree_before = repr(
@@ -214,7 +214,7 @@ def test_valid_moves(
     """
     tree, moves = tree_moves
 
-    model, session, repo = tree_to_model_and_icechunk(tree)
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=2)
     session.commit("init")
     original_tree = repr(zarr.open_group(model).tree())
 
@@ -262,7 +262,7 @@ def test_mixed_moves(
     untouched; valid moves must apply and have the expected final tree.
     """
     tree, moves = tree_moves
-    model, session, repo = tree_to_model_and_icechunk(tree)
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=2)
     session.commit("init")
 
     rearrange = repo.rearrange_session("main")
@@ -321,7 +321,7 @@ def test_moves_amend(
         note(f"  move {i}: {s} -> {d}")
 
     # Repo A: all moves in one commit
-    _, session_a, repo_a = tree_to_model_and_icechunk(tree)
+    _, session_a, repo_a = tree_to_model_and_icechunk(tree, spec_version=2)
     session_a.commit("init")
     session_a = repo_a.rearrange_session("main")
     for source, dest in moves:
@@ -329,7 +329,7 @@ def test_moves_amend(
     session_a.commit("all moves")
 
     # Repo B: same moves split across multiple amends
-    _, session_b, repo_b = tree_to_model_and_icechunk(tree)
+    _, session_b, repo_b = tree_to_model_and_icechunk(tree, spec_version=2)
     session_b.commit("init")
 
     for batch in batches:
@@ -364,9 +364,7 @@ def test_moves_amend(
 
 
 async def test_doesnt_rebase() -> None:
-    repo = ic.Repository.create(
-        storage=ic.in_memory_storage(),
-    )
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")
     store = session.store
     root = zarr.group(store=store, overwrite=True)

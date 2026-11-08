@@ -161,11 +161,14 @@ def test_requests_carry_attribution(fake_store: HTTPServer) -> None:
     )
     config = ic.RepositoryConfig.default()
     config.inline_chunk_threshold_bytes = 0
+    # FIXME(ic3): pinned to spec version 2: the fake store lists nothing, and
+    # ic3 finds its repo info version by listing `repo.d/`
     repo = ic.Repository.create(
         storage,
         config=config,
         check_clean_root=False,
         attribution=ic.Attribution(client="wrapper/1.0", workload="wl", principal="me"),
+        spec_version=2,
     )
     session = repo.writable_session("main")
     group = zarr.open_group(store=session.store, mode="w")

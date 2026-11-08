@@ -67,8 +67,10 @@ def test_error_kind_enum_in_sync_with_rust() -> None:
 
 
 @pytest.fixture
-def repo() -> ic.Repository:
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+def repo(request: pytest.FixtureRequest) -> ic.Repository:
+    # an indirect parameter pins the spec version
+    spec_version = getattr(request, "param", None)
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     root = zarr.group(store=session.store)
     root.create_array("some-array", shape=(10, 10), chunks=(1, 1), dtype="i4")
@@ -97,6 +99,8 @@ def test_commit_conflict(conflicted_session: ic.Session) -> None:
     assert err.actual_parent is not None
 
 
+# FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
+@pytest.mark.parametrize("repo", [2], indirect=True)
 def test_rebase_failed(conflicted_session: ic.Session) -> None:
     with pytest.raises(ic.ConflictError) as excinfo:
         conflicted_session.commit("b", rebase_with=ic.ConflictDetector())
@@ -116,6 +120,8 @@ def test_branch_update_conflict(repo: ic.Repository) -> None:
     assert "branch update conflict" in str(err)
 
 
+# FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+@pytest.mark.parametrize("repo", [2], indirect=True)
 def test_node_not_found(repo: ic.Repository) -> None:
     session = repo.rearrange_session("main")
     with pytest.raises(KeyError) as excinfo:
@@ -275,7 +281,8 @@ def set_first_parent_offset(buf: bytearray, parent_offset: int) -> None:
 
 
 def test_repo_info_with_an_old_spec_version_is_a_format_error(tmp_path: Path) -> None:
-    ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)))
+    # FIXME(ic3): pinned to spec version 2: edits the spec 2 `repo` object
+    ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=2)
     edit_repo_info(tmp_path / "repo", lambda buf: set_spec_version(buf, 1))
     with pytest.raises(ic.FormatError) as excinfo:
         ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))
@@ -283,7 +290,8 @@ def test_repo_info_with_an_old_spec_version_is_a_format_error(tmp_path: Path) ->
 
 
 def test_malformed_repo_info_is_a_format_error(tmp_path: Path) -> None:
-    ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)))
+    # FIXME(ic3): pinned to spec version 2: edits the spec 2 `repo` object
+    ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=2)
     # the only snapshot's parent is out of range
     edit_repo_info(tmp_path / "repo", lambda buf: set_first_parent_offset(buf, 7))
     repo = ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))

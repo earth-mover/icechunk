@@ -44,8 +44,10 @@ class SerialParallelStateMachine(RuleBasedStateMachine):
         log_filter = "warn,icechunk::storage::object_store=error"
         ic.set_logs_filter(log_filter)
 
-        self.storage = fs_storage(self.backend, tempfile.mkdtemp())
-        self.repo = ic.Repository.create(self.storage)
+        # FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
+        spec_version = 2 if self.backend == "filesystem" else None
+        self.storage = fs_storage(self.backend, tempfile.mkdtemp(), spec_version)
+        self.repo = ic.Repository.create(self.storage, spec_version=spec_version)
         self.repo.create_branch("parallel", self.repo.lookup_branch("main"))
 
         # TODO: should this just be Zarr memory store instead?

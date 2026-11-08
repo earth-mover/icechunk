@@ -54,7 +54,7 @@ class TestIcechunkStore(StoreTests[IcechunkStore, cpu.Buffer]):
         }
         return kwargs
 
-    @pytest.fixture(params=[1, 2])
+    @pytest.fixture(params=[1, 2, 3])
     async def store(
         self,
         request: pytest.FixtureRequest,
@@ -63,6 +63,8 @@ class TestIcechunkStore(StoreTests[IcechunkStore, cpu.Buffer]):
     ) -> IcechunkStore:  # type: ignore[override, unused-ignore]
         if fs_backend == "filesystem" and request.param == 1:
             pytest.skip("FilesystemStorage refuses IC1 repos")
+        if fs_backend == "filesystem" and request.param == 3:
+            pytest.skip("FIXME(ic3): filesystem storage is not supported in ic3")
         read_only = store_kwargs.pop("read_only")
         repo = Repository.open_or_create(**store_kwargs, create_version=request.param)
         if read_only:

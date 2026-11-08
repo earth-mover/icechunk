@@ -113,11 +113,17 @@ def fs_backend(request: pytest.FixtureRequest) -> str:
 
 
 def fs_storage(
-    backend: str, path: str, spec_version: SpecVersion | int | None = None
+    backend: str,
+    path: str,
+    spec_version: SpecVersion | int | Literal["unknown"] | None = "unknown",
 ) -> Storage:
+    """`spec_version` is the version the caller creates, `None` for the
+    default; "unknown" when it opens an existing repository."""
     if backend == "filesystem":
         if spec_version == 1:
             pytest.skip("FilesystemStorage refuses IC1 repos")
+        if spec_version is None or spec_version == 3:
+            pytest.skip("FIXME(ic3): filesystem storage is not supported in ic3")
         return filesystem_storage(path)
     return local_filesystem_storage(path)
 

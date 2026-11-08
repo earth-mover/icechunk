@@ -10,6 +10,8 @@ from tests.conftest import fs_storage, readable_path
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 def test_total_chunks_storage(any_spec_version: int | None) -> None:
     """We only test the interface, more detailed test is done in Rust"""
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): chunk storage stats are not supported in ic3")
 
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
@@ -38,6 +40,8 @@ def test_total_chunks_storage(any_spec_version: int | None) -> None:
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_total_chunks_storage_async(any_spec_version: int | None) -> None:
     """Test the async version of total_chunks_storage"""
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): chunk storage stats are not supported in ic3")
 
     repo = await ic.Repository.create_async(
         storage=ic.in_memory_storage(),

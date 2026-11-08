@@ -88,7 +88,8 @@ async def test_inspect_transaction_log(fs_backend: str, split_repo: str) -> None
 
 async def test_inspect_reports_writing_library_version() -> None:
     """Files this build writes are stamped with this build's version."""
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    # FIXME(ic3): pinned to spec version 2: inspect is not supported in ic3
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")
     zarr.group(store=session.store, overwrite=True)
     snap = session.commit("commit")

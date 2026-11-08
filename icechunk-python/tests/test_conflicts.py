@@ -13,6 +13,8 @@ from tests.conftest import fs_storage
 def repo(
     tmpdir: Path, any_spec_version: int | None, fs_backend: str
 ) -> icechunk.Repository:
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): rebase and conflict detection are not supported in ic3")
     repo = icechunk.Repository.create(
         storage=fs_storage(fs_backend, str(tmpdir), any_spec_version),
         spec_version=any_spec_version,
@@ -201,6 +203,8 @@ def test_rebase_chunks_with_ours(
 
 async def test_rebase_async(any_spec_version: int | None) -> None:
     """Test async rebase functionality with conflict detection and resolution."""
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): rebase is not supported in ic3")
     repo = await icechunk.Repository.create_async(
         storage=icechunk.in_memory_storage(),
         spec_version=any_spec_version,

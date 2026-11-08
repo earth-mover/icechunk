@@ -36,6 +36,8 @@ def test_error_message_when_snapshot_deleted(
 def test_error_message_when_manifest_file_altered(
     tmpdir: Path, any_spec_version: int | None, fs_backend: str
 ) -> None:
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): ic3 has no manifest files")
     tmpdir = Path(tmpdir)
     storage = fs_storage(fs_backend, str(tmpdir), any_spec_version)
     repo = ic.Repository.create(

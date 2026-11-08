@@ -1053,8 +1053,8 @@ fn mk_update(
 #[derive(PartialEq, Default, Clone, PartialOrd, Debug)]
 pub enum PySpecVersion {
     V1 = 1u8,
-    #[default]
     V2 = 2u8,
+    #[default]
     V3 = 3u8,
 }
 

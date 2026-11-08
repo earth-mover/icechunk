@@ -350,7 +350,10 @@ impl Repository {
         };
 
         // A version in `repo.d/` means spec version 3. It is looked for first;
-        // an older repository costs one extra LIST.
+        // an older repository costs one extra LIST. A failed LIST (credentials
+        // without list permission can still open older repositories) is
+        // reported only if no older repository is found either.
+        let mut v3_error = None;
         if !refuses_ic3(storage.as_ref()).await? {
             let v3_am = AssetManager::new_no_cache(
                 Arc::clone(&storage),
@@ -369,7 +372,7 @@ impl Repository {
                     kind: RepositoryErrorKind::RepositoryDoesntExist,
                     ..
                 }) => {}
-                Err(err) => return Err(err),
+                Err(err) => v3_error = Some(err),
             }
         }
 
@@ -412,7 +415,11 @@ impl Repository {
         .in_current_span();
 
         let (is_v1, after_v1) = try_join!(is_v1, after_v1).inject()?;
-        Self::detected_older(is_v1, after_v1)
+        match (Self::detected_older(is_v1, after_v1), v3_error) {
+            (Ok(Some(older)), _) => Ok(Some(older)),
+            (_, Some(err)) => Err(err),
+            (older, None) => older,
+        }
     }
 
     fn detected_older(

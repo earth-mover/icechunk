@@ -18,6 +18,7 @@ from icechunk import (
     RepositoryConfig,
     RepoStatus,
     SessionMode,
+    StorageError,
     UpdateType,
     VirtualChunkContainer,
     VirtualChunkSpec,
@@ -288,6 +289,11 @@ def test_repository_open_no_list_bucket(any_spec_version: int | None) -> None:
     session.commit("tag and branch")
 
     # Opening the repo with a storage without ListBucket permissions
+    if repo.spec_version >= 3:
+        # spec version 3 finds the current repo info version by listing `repo.d/`
+        with pytest.raises(StorageError, match="Access Denied"):
+            Repository.open(storage=readonly_storage, config=config)
+        return
     repo = Repository.open(storage=readonly_storage, config=config)
     if any_spec_version:
         assert repo.spec_version == any_spec_version
@@ -553,7 +559,11 @@ def test_open_doesnt_create_dir(fs_backend: str) -> None:
             Repository.open(fs_storage(fs_backend, str(missing)))
         assert not missing.exists()
 
-        Repository.create(fs_storage(fs_backend, str(present)))
+        # FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
+        spec_version = 2 if fs_backend == "filesystem" else None
+        Repository.create(
+            fs_storage(fs_backend, str(present), spec_version), spec_version=spec_version
+        )
         assert present.exists()
 
 

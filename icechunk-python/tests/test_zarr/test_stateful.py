@@ -139,7 +139,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
         self.model.spec_version = 1
         zarr.group(store=self.model)
 
-    @initialize(spec_version=st.sampled_from([1, 2]))
+    @initialize(spec_version=st.sampled_from([1, 2, 3]))
     def init_store(self, spec_version: int) -> None:
         """Override parent's init_store to sample spec_version and create repository."""
         # necessary to control the order of calling. if multiple intiliazes they will be
@@ -284,6 +284,8 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             self.repo.save_config()
         self.store = self.repo.writable_session("main").store
 
+    # FIXME(ic3): rewrite_manifests is not supported in ic3
+    @precondition(lambda self: self.model.spec_version < 3)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)
     @rule(data=st.data())
     def rewrite_manifests(self, data: st.DataObject) -> None:
@@ -373,8 +375,9 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             if "array.rectilinear_chunks" in zarr.config:
                 zarr.config.set({"array.rectilinear_chunks": True})
 
+    # FIXME(ic3): moves and diff are not supported in ic3
     @rule(data=st.data(), num_moves=st.integers(min_value=1, max_value=5))
-    @precondition(lambda self: self.model.spec_version >= 2)
+    @precondition(lambda self: 2 <= self.model.spec_version < 3)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)
     @precondition(lambda self: bool(self.all_arrays) or bool(self.all_groups))
     def move_operations(self, data: st.DataObject, num_moves: int) -> None:

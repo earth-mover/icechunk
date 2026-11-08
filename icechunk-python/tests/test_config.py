@@ -80,7 +80,8 @@ def test_no_inline_chunks(tmp_store: tuple[icechunk.IcechunkStore, str]) -> None
     # Check that the chunks directory was created, since each chunk is 4 bytes and the
     # inline_chunk_threshold is 1, we should have 10 chunks in the chunks directory
     assert os.path.isdir(f"{store_path}/chunks")
-    assert len(os.listdir(f"{store_path}/chunks")) == 10
+    # spec version 3 fans chunk keys out under `chunks/`
+    assert sum(len(files) for _, _, files in os.walk(f"{store_path}/chunks")) == 10
 
 
 def test_inline_chunks(tmp_store: tuple[icechunk.IcechunkStore, str]) -> None:
@@ -120,7 +121,8 @@ def test_inline_chunks(tmp_store: tuple[icechunk.IcechunkStore, str]) -> None:
     # Check that the chunks directory was not created, since each chunk is 8 bytes and the
     # inline_chunk_threshold is 40, we should have 10 chunks in the chunks directory
     assert os.path.isdir(f"{store_path}/chunks")
-    assert len(os.listdir(f"/{store_path}/chunks")) == 10
+    # spec version 3 fans chunk keys out under `chunks/`
+    assert sum(len(files) for _, _, files in os.walk(f"{store_path}/chunks")) == 10
 
 
 def test_virtual_chunk_containers() -> None:

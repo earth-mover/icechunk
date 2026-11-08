@@ -145,6 +145,8 @@ def test_logs_go_to_stdout_when_requested() -> None:
 def test_warn_on_small_caches(
     capfd: CaptureFixture[str], any_spec_version: int | None
 ) -> None:
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): ic3 has no manifest or snapshot-node caches")
     # first with logs disabled
     ic.set_logs_filter("warn")
     config = ic.RepositoryConfig(
@@ -368,7 +370,8 @@ def test_python_logging_trace_level_and_fields(
     python_logs: pytest.LogCaptureFixture,
 ) -> None:
     ic.set_logs_filter("icechunk=trace")
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    # FIXME(ic3): pinned to spec version 2: asserts the spec 2 snapshot write event
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")
     array = zarr.create_array(
         store=session.store, name="a", shape=(4,), chunks=(2,), dtype="int8"
@@ -630,7 +633,8 @@ QUEUE_SIZE_SNIPPET = (
     "ic.set_logs_filter('icechunk=debug')\n"
     "ic.set_logs_destination('python')\n"
     "for _ in range(5):\n"
-    "    ic.Repository.create(storage=ic.in_memory_storage())\n"
+    # FIXME(ic3): pinned to spec version 2: the bound needs spec 2's debug volume
+    "    ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)\n"
     "resume.set()\n"
     "_flush_python_logs()\n"
     "print(len(messages), sum(m.startswith('Dropped ') for m in messages))\n"

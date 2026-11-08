@@ -348,7 +348,7 @@ def upgrade_icechunk_repository(
 
 
 def supported_spec_versions() -> list[SpecVersion]:
-    return [SpecVersion.v2, SpecVersion.v1]
+    return [SpecVersion.v3, SpecVersion.v2, SpecVersion.v1]
 
 
 initialize_logs()

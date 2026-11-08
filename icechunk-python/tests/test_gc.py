@@ -46,6 +46,8 @@ def cutoff_past_second_boundary() -> datetime:
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 @pytest.mark.parametrize("use_async", [True, False])
 async def test_expire_and_gc(use_async: bool, any_spec_version: int | None) -> None:
+    if any_spec_version is None:
+        pytest.skip("FIXME(ic3): GC and expiration are not supported in ic3")
     prefix, repo = mk_repo(any_spec_version)
 
     session = repo.writable_session("main")

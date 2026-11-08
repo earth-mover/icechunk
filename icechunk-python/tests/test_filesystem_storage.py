@@ -1,3 +1,5 @@
+# FIXME(ic3): pinned to spec version 2: filesystem storage, its conversions and GC
+# are not supported in ic3.
 import hashlib
 import os
 import pickle
@@ -62,7 +64,7 @@ def read_array(repo: Repository) -> np.ndarray:
 
 
 def test_create_commit_reopen(tmp_path: Path) -> None:
-    repo = Repository.create(filesystem_storage(str(tmp_path)))
+    repo = Repository.create(filesystem_storage(str(tmp_path)), spec_version=2)
     write_array(repo)
 
     reopened = Repository.open(filesystem_storage(str(tmp_path)))
@@ -72,7 +74,7 @@ def test_create_commit_reopen(tmp_path: Path) -> None:
 def test_settings(tmp_path: Path) -> None:
     storage = Storage.new_filesystem(str(tmp_path), fsync=False)
     assert isinstance(storage, FilesystemStorage)
-    repo = Repository.create(storage)
+    repo = Repository.create(storage, spec_version=2)
     write_array(repo)
     np.testing.assert_array_equal(read_array(repo), np.arange(4))
 
@@ -96,7 +98,7 @@ def test_refuses_ic1(tmp_path: Path) -> None:
 
 
 def test_gc_deletes_leftovers(tmp_path: Path) -> None:
-    repo = Repository.create(filesystem_storage(str(tmp_path)))
+    repo = Repository.create(filesystem_storage(str(tmp_path)), spec_version=2)
     write_array(repo)
 
     leftover = tmp_path / "repo.d" / f"stage.{uuid.uuid4()}"
@@ -110,7 +112,9 @@ def test_gc_deletes_leftovers(tmp_path: Path) -> None:
 
 
 def test_convert_to_filesystem_layout(tmp_path: Path) -> None:
-    write_array(Repository.create(local_filesystem_storage(str(tmp_path))))
+    write_array(
+        Repository.create(local_filesystem_storage(str(tmp_path)), spec_version=2)
+    )
 
     storage = filesystem_storage(str(tmp_path))
     with pytest.raises(StorageError, match="convert_to_filesystem_layout"):
@@ -122,7 +126,9 @@ def test_convert_to_filesystem_layout(tmp_path: Path) -> None:
 
 
 async def test_convert_to_filesystem_layout_async(tmp_path: Path) -> None:
-    write_array(Repository.create(local_filesystem_storage(str(tmp_path))))
+    write_array(
+        Repository.create(local_filesystem_storage(str(tmp_path)), spec_version=2)
+    )
 
     storage = filesystem_storage(str(tmp_path))
     with pytest.raises(StorageError, match="convert_to_filesystem_layout"):
@@ -139,14 +145,14 @@ def test_convert_filesystem_repo_changes_nothing(tmp_path: Path) -> None:
     with pytest.raises(StorageError) as exc_info:
         storage.convert_to_filesystem_layout()
     assert exc_info.value.kind == ErrorKind.OBJECT_NOT_FOUND
-    write_array(Repository.create(storage))
+    write_array(Repository.create(storage, spec_version=2))
     assert not storage.convert_to_filesystem_layout()
     np.testing.assert_array_equal(read_array(Repository.open(storage)), np.arange(4))
 
 
 def test_convert_to_object_store_layout(tmp_path: Path) -> None:
     storage = filesystem_storage(str(tmp_path))
-    write_array(Repository.create(storage))
+    write_array(Repository.create(storage, spec_version=2))
 
     assert storage.convert_to_object_store_layout()
     assert not (tmp_path / "repo.d").exists()
@@ -163,7 +169,7 @@ def test_convert_to_object_store_layout(tmp_path: Path) -> None:
 
 async def test_convert_to_object_store_layout_async(tmp_path: Path) -> None:
     storage = filesystem_storage(str(tmp_path))
-    write_array(await Repository.create_async(storage))
+    write_array(await Repository.create_async(storage, spec_version=2))
 
     assert await storage.convert_to_object_store_layout_async()
     assert not await storage.convert_to_object_store_layout_async()
@@ -182,7 +188,7 @@ def current_version(root: Path) -> Path:
 
 def test_publish_mirror_repairs_a_lagging_or_missing_mirror(tmp_path: Path) -> None:
     storage = filesystem_storage(str(tmp_path))
-    repo = Repository.create(storage)
+    repo = Repository.create(storage, spec_version=2)
     mirror = tmp_path / "repo"
     lagging = mirror.read_bytes()
     write_array(repo)
@@ -201,7 +207,7 @@ def test_publish_mirror_repairs_a_lagging_or_missing_mirror(tmp_path: Path) -> N
 
 async def test_publish_mirror_async(tmp_path: Path) -> None:
     storage = filesystem_storage(str(tmp_path))
-    await Repository.create_async(storage)
+    await Repository.create_async(storage, spec_version=2)
     (tmp_path / "repo").unlink()
     outcome = await storage.publish_mirror_async()
     assert outcome.current
@@ -212,14 +218,14 @@ async def test_publish_mirror_async(tmp_path: Path) -> None:
 def fork(root: Path, other: Path) -> None:
     """Writes over the mirror the repo info of another repository, in the object
     store layout."""
-    Repository.create(local_filesystem_storage(str(other)))
+    Repository.create(local_filesystem_storage(str(other)), spec_version=2)
     (root / "repo").write_bytes((other / "repo").read_bytes())
 
 
 def test_publish_mirror_refuses_a_fork(tmp_path: Path) -> None:
     root = tmp_path / "repo-root"
     storage = filesystem_storage(str(root))
-    Repository.create(storage)
+    Repository.create(storage, spec_version=2)
     fork(root, tmp_path / "other")
 
     with pytest.raises(RepositoryForkedError) as exc_info:
@@ -230,7 +236,7 @@ def test_publish_mirror_refuses_a_fork(tmp_path: Path) -> None:
 
 def test_publish_mirror_refuses_an_unreadable_mirror(tmp_path: Path) -> None:
     storage = filesystem_storage(str(tmp_path))
-    Repository.create(storage)
+    Repository.create(storage, spec_version=2)
     (tmp_path / "repo").write_bytes(b"not a repo info")
 
     with pytest.raises(StorageError) as exc_info:
@@ -241,7 +247,7 @@ def test_publish_mirror_refuses_an_unreadable_mirror(tmp_path: Path) -> None:
 
 def test_a_change_that_finds_a_fork_is_durable(tmp_path: Path) -> None:
     root = tmp_path / "repo-root"
-    repo = Repository.create(filesystem_storage(str(root)))
+    repo = Repository.create(filesystem_storage(str(root)), spec_version=2)
     fork(root, tmp_path / "other")
 
     session = repo.writable_session("main")
@@ -280,7 +286,7 @@ def test_a_change_that_finds_a_fork_is_durable(tmp_path: Path) -> None:
 
 def test_a_flush_that_finds_a_fork_is_durable(tmp_path: Path) -> None:
     root = tmp_path / "repo-root"
-    repo = Repository.create(filesystem_storage(str(root)))
+    repo = Repository.create(filesystem_storage(str(root)), spec_version=2)
     tip = repo.lookup_branch("main")
     fork(root, tmp_path / "other")
 
@@ -331,7 +337,7 @@ def test_an_interrupted_conversion_to_the_object_store_layout_refuses_writes_unt
 ) -> None:
     root = tmp_path / "repo-root"
     storage = filesystem_storage(str(root))
-    write_array(Repository.create(storage))
+    write_array(Repository.create(storage, spec_version=2))
     converted = object_store_repo_info(root, tmp_path)
     plant_current_version(root, converted)
 
@@ -372,7 +378,7 @@ def test_local_filesystem_storage_reads_the_mirror_and_cannot_write(
     it, or a copy without `repo.d` (as on other storage) through the mirror,
     and refuse every modification."""
     root = tmp_path / "repo-root"
-    created = Repository.create(filesystem_storage(str(root)))
+    created = Repository.create(filesystem_storage(str(root)), spec_version=2)
     write_array(created)
     created.create_tag("v1", created.lookup_branch("main"))
     if copy != "in_place":
@@ -416,7 +422,7 @@ def set_status(repo: Repository, availability: RepoAvailability) -> None:
 def test_a_consistent_copy(tmp_path: Path) -> None:
     """`ReadOnly`, copy every entry, check the copy, then `Online` again."""
     root = tmp_path / "repo-root"
-    repo = Repository.create(filesystem_storage(str(root)))
+    repo = Repository.create(filesystem_storage(str(root)), spec_version=2)
     write_array(repo)
     set_status(repo, RepoAvailability.read_only)
     with pytest.raises(ReadOnlyError) as exc_info:
@@ -449,7 +455,7 @@ def test_make_a_writable_copy_on_other_storage(tmp_path: Path) -> None:
     `local_filesystem_storage`."""
     root = tmp_path / "repo-root"
     storage = filesystem_storage(str(root))
-    repo = Repository.create(storage)
+    repo = Repository.create(storage, spec_version=2)
     write_array(repo)
     set_status(repo, RepoAvailability.read_only)
     assert storage.convert_to_object_store_layout()
@@ -475,7 +481,7 @@ def test_gc_refuses_a_fork(tmp_path: Path) -> None:
     """GC's own change lands, then its publication finds the fork: nothing is
     deleted and the fork is left alone."""
     root = tmp_path / "repo-root"
-    repo = Repository.create(filesystem_storage(str(root)))
+    repo = Repository.create(filesystem_storage(str(root)), spec_version=2)
     write_array(repo)
     overwrite_array(repo, 7)
     repo.reset_branch("main", list(repo.ancestry(branch="main"))[1].id)
@@ -497,7 +503,7 @@ def test_local_filesystem_storage_refuses_to_write_a_fork(tmp_path: Path) -> Non
     """While `repo.d` exists, `local_filesystem_storage` refuses every write of
     `repo` and GC, even when `repo` doesn't list the writer feature."""
     root = tmp_path / "repo-root"
-    write_array(Repository.create(filesystem_storage(str(root))))
+    write_array(Repository.create(filesystem_storage(str(root)), spec_version=2))
     fork_bytes = object_store_repo_info(root, tmp_path)
     (root / "repo").write_bytes(fork_bytes)
 
@@ -518,14 +524,14 @@ def test_local_filesystem_storage_refuses_to_write_a_fork(tmp_path: Path) -> Non
 
 
 def test_gc_in_memory_has_no_leftovers() -> None:
-    repo = Repository.create(in_memory_storage())
+    repo = Repository.create(in_memory_storage(), spec_version=2)
     write_array(repo)
     summary = repo.garbage_collect(datetime.now(UTC))
     assert summary.storage_leftovers_deleted == 0
 
 
 def test_pickle_repository(tmp_path: Path) -> None:
-    repo = Repository.create(filesystem_storage(str(tmp_path)))
+    repo = Repository.create(filesystem_storage(str(tmp_path)), spec_version=2)
     write_array(repo)
 
     roundtripped = pickle.loads(pickle.dumps(repo))
