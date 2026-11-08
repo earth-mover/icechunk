@@ -6,22 +6,31 @@ use std::{
     sync::Arc,
 };
 
+use bytes::Bytes;
 use futures::TryStreamExt as _;
 use icechunk::{
     Repository, RepositoryConfig, Storage,
+    config::Ic3Config,
+    conflicts::detector::ConflictDetector,
     format::{
-        OVERWRITTEN_FILES_PATH,
+        OVERWRITTEN_FILES_PATH, Path, SnapshotId,
         format_constants::SpecVersionBin,
         repo_info::{RepoAvailability, RepoStatus},
-        snapshot::SnapshotProperties,
-        v3::ids::REPO_D_DIR,
+        snapshot::{
+            ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
+        },
+        v3::{
+            ids::{REPO_D_DIR, node_generation},
+            keys::node_key,
+        },
     },
     new_in_memory_storage,
     ops::{
         GCError,
         gc::{GCConfig, garbage_collect},
     },
-    repository::RepositoryErrorKind,
+    repository::{RepositoryErrorKind, VersionInfo},
+    session::{Session, SessionErrorKind},
     storage::{Settings, StorageContext, latency::LatencyStorage},
 };
 use icechunk_macros::tokio_test;
@@ -93,7 +102,7 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(reopened.lookup_branch("dev").await?, main);
     assert_eq!(reopened.lookup_tag("v1").await?, main);
     let ancestry: Vec<_> = reopened
-        .ancestry(&icechunk::repository::VersionInfo::TagRef("v1".to_string()))
+        .ancestry(&VersionInfo::TagRef("v1".to_string()))
         .await?
         .try_collect()
         .await?;
@@ -266,5 +275,314 @@ async fn filesystem_storage_is_refused() -> Result<(), Box<dyn std::error::Error
         .await
         .expect_err("ic3 refuses filesystem storage");
     assert_eq!(err.kind.to_string(), "filesystem storage is not supported in ic3");
+    Ok(())
+}
+
+fn path(p: &str) -> Path {
+    Path::new(p).expect("valid path")
+}
+
+fn json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).expect("JSON metadata")
+}
+
+fn group_meta(attrs: &serde_json::Value) -> Bytes {
+    serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3, "node_type": "group", "attributes": attrs
+    }))
+    .expect("JSON")
+    .into()
+}
+
+fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
+    serde_json::to_vec(&serde_json::json!({
+        "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "int32",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0, "codecs": [{"name": "bytes"}], "attributes": attrs,
+        "dimension_names": ["t", null],
+    }))
+    .expect("JSON")
+    .into()
+}
+
+fn dims() -> Option<Vec<DimensionName>> {
+    Some(vec![DimensionName::Name("t".to_string()), DimensionName::NotSpecified])
+}
+
+fn shape(lens: &[u64]) -> ArrayShape {
+    ArrayShape::new(lens.iter().map(|&n| (n, n as u32))).expect("shape")
+}
+
+async fn main_session(repo: &Repository) -> Result<Session, Box<dyn std::error::Error>> {
+    Ok(repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?)
+}
+
+fn paths_of(nodes: Vec<NodeSnapshot>) -> BTreeSet<String> {
+    nodes.into_iter().map(|n| n.path.to_string()).collect()
+}
+
+/// Every node of `expected` reads back from `session` with equal metadata.
+async fn assert_nodes(
+    session: &Session,
+    expected: &[NodeSnapshot],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for want in expected {
+        let got = session.get_node(&want.path).await?;
+        assert_eq!(got.id, want.id, "{}", want.path);
+        assert_eq!(json(&got.user_data), json(&want.user_data), "{}", want.path);
+        match (&got.node_data, &want.node_data) {
+            (NodeData::Group, NodeData::Group) => {}
+            (
+                NodeData::Array { shape, dimension_names, .. },
+                NodeData::Array { shape: s, dimension_names: d, .. },
+            ) => {
+                assert_eq!((shape, dimension_names), (s, d), "{}", want.path);
+            }
+            other => panic!("{}: {other:?}", want.path),
+        }
+    }
+    let listed: Vec<_> =
+        session.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?;
+    assert_eq!(listed.len(), expected.len());
+    Ok(())
+}
+
+async fn snapshot_generation(
+    repo: &Repository,
+    id: &SnapshotId,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(repo.asset_manager().fetch_snapshot_v3(id).await?.data.generation)
+}
+
+/// Metadata commits: create, update and delete groups and arrays, and read them back
+/// from new sessions.
+#[tokio_test]
+async fn metadata_commits() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({"root": true}))).await?;
+    session.add_group(path("/a"), group_meta(&serde_json::json!({"n": 1}))).await?;
+    session.add_group(path("/a/b"), group_meta(&serde_json::json!({}))).await?;
+    session
+        .add_array(
+            path("/a/x"),
+            shape(&[10, 4]),
+            dims(),
+            array_meta(&[10, 4], &serde_json::json!({"x": "y"})),
+        )
+        .await?;
+    session
+        .add_array(
+            path("/a/b/y"),
+            shape(&[3, 3]),
+            dims(),
+            array_meta(&[3, 3], &serde_json::json!({})),
+        )
+        .await?;
+    let status = session.status().await?;
+    assert_eq!(status.new_groups, ["/", "/a", "/a/b"].map(path).into());
+    assert_eq!(status.new_arrays, ["/a/x", "/a/b/y"].map(path).into());
+    let created: Vec<NodeSnapshot> =
+        session.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?;
+    let first = session.commit("create").execute().await?;
+
+    // ids: the base's generation, a fresh salt, indexes in node-key order
+    let base_generation = snapshot_generation(&repo, &first).await? - 1;
+    let reader = main_session(&repo).await?;
+    let mut committed: Vec<NodeSnapshot> = Vec::new();
+    for node in &created {
+        committed.push(NodeSnapshot {
+            id: reader.get_node(&node.path).await?.id,
+            ..node.clone()
+        });
+    }
+    committed.sort_by_key(|n| node_key(&n.path));
+    for (i, node) in committed.iter().enumerate() {
+        assert_eq!(node_generation(&node.id), base_generation);
+        assert_eq!(node.id.0[..12], committed[0].id.0[..12]);
+        assert_eq!(node.id.0[12..], (i as u32).to_be_bytes());
+    }
+    assert_nodes(&reader, &committed).await?;
+    assert_eq!(
+        paths_of(reader.list_nodes(&path("/a")).await?.collect::<Result<_, _>>()?),
+        ["/a", "/a/b", "/a/x", "/a/b/y"].map(String::from).into()
+    );
+    assert_eq!(
+        paths_of(reader.list_children(&path("/a")).await?),
+        ["/a/b", "/a/x"].map(String::from).into()
+    );
+
+    // nothing to commit, unless allowed
+    let mut empty = repo.writable_session("main").await?;
+    let err = empty.commit("nothing").execute().await.expect_err("no changes");
+    assert!(matches!(err.kind, SessionErrorKind::NoChangesToCommit), "{err}");
+
+    // update an array and a group, delete an array
+    let mut session = repo.writable_session("main").await?;
+    let x_meta = array_meta(&[20, 4], &serde_json::json!({"x": "z", "more": [1, 2]}));
+    session.update_array(&path("/a/x"), shape(&[20, 4]), dims(), x_meta.clone()).await?;
+    let a_meta = group_meta(&serde_json::json!({"n": 2}));
+    session.update_group(&path("/a"), a_meta.clone()).await?;
+    session.delete_array(path("/a/b/y")).await?;
+    let status = session.status().await?;
+    assert_eq!(status.updated_arrays, [path("/a/x")].into());
+    assert_eq!(status.updated_groups, [path("/a")].into());
+    assert_eq!(status.deleted_arrays, [path("/a/b/y")].into());
+    assert!(status.new_groups.is_empty() && status.new_arrays.is_empty());
+    let second = session.commit("update").execute().await?;
+    assert_eq!(snapshot_generation(&repo, &second).await?, base_generation + 2);
+
+    let expected: Vec<NodeSnapshot> = committed
+        .iter()
+        .filter(|n| n.path != path("/a/b/y"))
+        .map(|n| match n.path.to_string().as_str() {
+            "/a/x" => NodeSnapshot {
+                user_data: x_meta.clone(),
+                node_data: NodeData::Array {
+                    shape: shape(&[20, 4]),
+                    dimension_names: dims(),
+                    manifests: Vec::new(),
+                },
+                ..n.clone()
+            },
+            "/a" => NodeSnapshot { user_data: a_meta.clone(), ..n.clone() },
+            _ => n.clone(),
+        })
+        .collect();
+    let reader = main_session(&repo).await?;
+    assert_nodes(&reader, &expected).await?;
+    assert!(reader.list_children(&path("/a/b")).await?.is_empty());
+    assert!(reader.get_node(&path("/a/b/y")).await.is_err());
+
+    // a node created by a later commit carries that commit's base generation, and a
+    // node deleted and created again at the same path gets a new id
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/a/z"), group_meta(&serde_json::json!({}))).await?;
+    session.delete_group(path("/a/b")).await?;
+    session
+        .add_group(path("/a/b"), group_meta(&serde_json::json!({"again": true})))
+        .await?;
+    let third = session.commit("more").execute().await?;
+    let reader = main_session(&repo).await?;
+    let z = reader.get_node(&path("/a/z")).await?;
+    assert_eq!(node_generation(&z.id), snapshot_generation(&repo, &second).await?);
+    let b = reader.get_node(&path("/a/b")).await?;
+    let old_b = expected.iter().find(|n| n.path == path("/a/b")).expect("/a/b");
+    assert_ne!(b.id, old_b.id);
+    assert_eq!(json(&b.user_data)["attributes"]["again"], true);
+    assert_eq!(
+        paths_of(reader.list_children(&path("/a")).await?),
+        ["/a/b", "/a/x", "/a/z"].map(String::from).into()
+    );
+    // untouched and updated nodes keep their ids
+    for n in expected.iter().filter(|n| n.path != path("/a/b")) {
+        assert_eq!(reader.get_node(&n.path).await?.id, n.id);
+    }
+
+    let mut empty = repo.writable_session("main").await?;
+    let fourth = empty.commit("empty").allow_empty(true).execute().await?;
+    assert_eq!(repo.lookup_snapshot(&fourth).await?.parent_id, Some(third.clone()),);
+    let reader = main_session(&repo).await?;
+    assert_eq!(reader.list_nodes(&Path::root()).await?.count(), 5);
+    let ancestry: Vec<_> = repo
+        .ancestry(&VersionInfo::BranchTipRef("main".to_string()))
+        .await?
+        .map_ok(|info| info.id)
+        .try_collect()
+        .await?;
+    assert_eq!(ancestry.len(), 5);
+    assert_eq!(ancestry[..4], [fourth, third, second, first]);
+    Ok(())
+}
+
+/// Enough nodes for a node tree of height ≥ 1 under a tiny configuration.
+#[tokio_test]
+async fn many_groups() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let config = RepositoryConfig {
+        ic3: Some(Ic3Config {
+            node_leaf_target_bytes: Some(4 << 10),
+            internal_target_bytes: Some(4 << 10),
+            root_budget_bytes: Some(4 << 10),
+            ..Ic3Config::default()
+        }),
+        ..RepositoryConfig::default()
+    };
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V3)
+        .config(config)
+        .execute()
+        .await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    for i in 0..3_000 {
+        let p = path(&format!("/g{i:04}"));
+        session.add_group(p, group_meta(&serde_json::json!({"i": i}))).await?;
+    }
+    let snap = session.commit("many").execute().await?;
+    let stored = repo.asset_manager().fetch_snapshot_v3(&snap).await?;
+    assert!(stored.data.nodes.height >= 1, "height {}", stored.data.nodes.height);
+    assert_eq!(stored.data.nodes.entry_count, 3_001);
+
+    let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
+    let reader = main_session(&reopened).await?;
+    let children = reader.list_children(&Path::root()).await?;
+    assert_eq!(children.len(), 3_000);
+    for (i, child) in children.iter().enumerate() {
+        assert_eq!(child.path, path(&format!("/g{i:04}")));
+        assert_eq!(json(&child.user_data)["attributes"]["i"], i);
+    }
+    for i in [0, 1, 1_499, 2_999] {
+        let node = reader.get_node(&path(&format!("/g{i:04}"))).await?;
+        assert_eq!(json(&node.user_data)["attributes"]["i"], i);
+    }
+    assert_eq!(reader.list_nodes(&Path::root()).await?.count(), 3_001);
+    assert!(reader.get_node(&path("/g3000")).await.is_err());
+
+    // one more group: the tree is updated in place
+    let mut session = reopened.writable_session("main").await?;
+    session.delete_group(path("/g1500")).await?;
+    session.add_group(path("/g1500x"), group_meta(&serde_json::json!({}))).await?;
+    session.commit("one more").execute().await?;
+    let reader = main_session(&reopened).await?;
+    assert_eq!(reader.list_children(&Path::root()).await?.len(), 3_000);
+    assert!(reader.get_node(&path("/g1500")).await.is_err());
+    reader.get_node(&path("/g1500x")).await?;
+    Ok(())
+}
+
+/// A commit whose branch moved fails with a conflict; there is no rebase.
+#[tokio_test]
+async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut first = repo.writable_session("main").await?;
+    let mut second = repo.writable_session("main").await?;
+    first.add_group(path("/a"), group_meta(&serde_json::json!({}))).await?;
+    second.add_group(path("/b"), group_meta(&serde_json::json!({}))).await?;
+    let tip = first.commit("first").execute().await?;
+
+    let err = second.commit("second").execute().await.expect_err("branch moved");
+    assert!(
+        matches!(
+            &err.kind,
+            SessionErrorKind::Conflict { actual_parent: Some(actual), .. } if *actual == tip
+        ),
+        "{err}"
+    );
+    let err = second
+        .commit("second")
+        .rebase(&ConflictDetector, 3)
+        .execute()
+        .await
+        .expect_err("no rebase in ic3");
+    assert_eq!(err.kind.to_string(), "rebase is not supported in ic3");
+    assert_eq!(repo.lookup_branch("main").await?, tip);
+    let reader = main_session(&repo).await?;
+    reader.get_node(&path("/a")).await?;
+    assert!(reader.get_node(&path("/b")).await.is_err());
     Ok(())
 }

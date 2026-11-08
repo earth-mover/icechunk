@@ -64,6 +64,11 @@ pub struct EditChanges {
     deleted_chunks_outside_bounds: BTreeMap<NodeId, HashSet<ChunkIndices>>,
     deleted_groups: HashSet<(Path, NodeId)>,
     deleted_arrays: HashSet<(Path, NodeId)>,
+
+    /// The paths of `updated_arrays` and `updated_groups`, tracked for spec version 3
+    /// only: its node tree is keyed by path. Empty, and not serialized, otherwise.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    updated_paths: HashMap<NodeId, Path>,
 }
 
 impl EditChanges {
@@ -196,6 +201,7 @@ impl EditChanges {
         self.updated_arrays.extend(other.updated_arrays);
         self.deleted_groups.extend(other.deleted_groups);
         self.deleted_arrays.extend(other.deleted_arrays);
+        self.updated_paths.extend(other.updated_paths);
         // FIXME: do we even test this?
         self.deleted_chunks_outside_bounds.extend(other.deleted_chunks_outside_bounds);
 
@@ -549,6 +555,7 @@ impl ChangeSet {
     pub fn delete_group(&mut self, path: Path, node_id: &NodeId) -> SessionResult<()> {
         let edits = self.edits_mut()?;
         edits.updated_groups.remove(node_id);
+        edits.updated_paths.remove(node_id);
         if edits.new_groups.remove(&path).is_none() {
             // it's an old group, we need to flag it as deleted
             edits.deleted_groups.insert((path, node_id.clone()));
@@ -616,6 +623,7 @@ impl ChangeSet {
         );
 
         edits.updated_arrays.remove(node_id);
+        edits.updated_paths.remove(node_id);
         edits.set_chunks.remove(node_id);
         if !is_new_array {
             edits.deleted_arrays.insert((path, node_id.clone()));
@@ -639,6 +647,70 @@ impl ChangeSet {
 
     pub fn get_updated_group(&self, node_id: &NodeId) -> Option<&Bytes> {
         self.edits().updated_groups.get(node_id)
+    }
+
+    /// Records the path of an updated existing node (spec version 3).
+    pub fn track_updated_path(
+        &mut self,
+        node_id: &NodeId,
+        path: &Path,
+    ) -> SessionResult<()> {
+        let edits = self.edits_mut()?;
+        if edits.updated_arrays.contains_key(node_id)
+            || edits.updated_groups.contains_key(node_id)
+        {
+            edits.updated_paths.insert(node_id.clone(), path.clone());
+        }
+        Ok(())
+    }
+
+    /// The path of an updated existing node, if tracked (spec version 3).
+    pub fn updated_path(&self, node_id: &NodeId) -> Option<&Path> {
+        self.edits().updated_paths.get(node_id)
+    }
+
+    /// Replaces node ids everywhere they appear: the commit of a fork gives new
+    /// nodes their ids in place of session-local handles.
+    pub fn replace_node_ids(&mut self, map: &HashMap<NodeId, NodeId>) {
+        fn swap(map: &HashMap<NodeId, NodeId>, id: &mut NodeId) {
+            if let Some(new) = map.get(id) {
+                *id = new.clone();
+            }
+        }
+        fn rekey<V, M>(map: &HashMap<NodeId, NodeId>, m: &mut M)
+        where
+            M: Default + IntoIterator<Item = (NodeId, V)> + FromIterator<(NodeId, V)>,
+        {
+            *m = mem::take(m)
+                .into_iter()
+                .map(|(mut id, v)| {
+                    swap(map, &mut id);
+                    (id, v)
+                })
+                .collect();
+        }
+        let ChangeSet::Edit(edits) = self else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        edits.new_groups.values_mut().for_each(|(id, _)| swap(map, id));
+        edits.new_arrays.values_mut().for_each(|(id, _)| swap(map, id));
+        rekey(map, &mut edits.updated_arrays);
+        rekey(map, &mut edits.updated_groups);
+        rekey(map, &mut edits.set_chunks);
+        rekey(map, &mut edits.deleted_chunks_outside_bounds);
+        rekey(map, &mut edits.updated_paths);
+        for set in [&mut edits.deleted_groups, &mut edits.deleted_arrays] {
+            *set = mem::take(set)
+                .into_iter()
+                .map(|(path, mut id)| {
+                    swap(map, &mut id);
+                    (path, id)
+                })
+                .collect();
+        }
     }
 
     pub fn set_chunk_ref(
@@ -1435,6 +1507,61 @@ mod tests {
     }
 
     #[icechunk_macros::test]
+    fn test_replace_node_ids() {
+        use crate::format::v3::ids::new_handle;
+        let mut cs = ChangeSet::for_edits();
+        let (group, array, existing) = (new_handle(), new_handle(), NodeId::random_v2());
+        cs.add_group(pathify("/g"), group.clone(), Bytes::from_static(b"{}")).unwrap();
+        cs.add_array(pathify("/g/a"), array.clone(), sample_array_data()).unwrap();
+        let coords = ChunkIndices(vec![0]);
+        cs.set_chunk_ref(
+            array.clone(),
+            coords.clone(),
+            Some(ChunkPayload::Inline("x".into())),
+        )
+        .unwrap();
+        cs.update_group(&existing, &pathify("/e"), Bytes::from_static(b"{}")).unwrap();
+        cs.track_updated_path(&existing, &pathify("/e")).unwrap();
+
+        let (g, a) = (NodeId::new([1; 16]), NodeId::new([2; 16]));
+        cs.replace_node_ids(&[(group, g.clone()), (array.clone(), a.clone())].into());
+        assert_eq!(cs.get_group(&pathify("/g")).map(|(id, _)| id), Some(&g));
+        assert_eq!(cs.get_array(&pathify("/g/a")).map(|(id, _)| id), Some(&a));
+        assert!(cs.get_chunk_ref(&a, &coords).is_some());
+        assert!(cs.get_chunk_ref(&array, &coords).is_none());
+        assert_eq!(cs.updated_path(&existing), Some(&pathify("/e")));
+    }
+
+    /// Tracked paths survive serialization and merges, and leave untracked change
+    /// sets as they were.
+    #[icechunk_macros::test]
+    fn test_updated_paths_serialization() {
+        let id = NodeId::random_v2();
+        let mut untracked = ChangeSet::for_edits();
+        untracked.update_array(&id, &pathify("/a"), sample_array_data()).unwrap();
+        let mut tracked = untracked.clone();
+        tracked.track_updated_path(&id, &pathify("/a")).unwrap();
+        // only updated nodes are tracked
+        tracked.track_updated_path(&NodeId::random_v2(), &pathify("/b")).unwrap();
+        assert_eq!(tracked.updated_path(&id), Some(&pathify("/a")));
+
+        for cs in [&untracked, &tracked] {
+            let bytes = cs.export_to_bytes().unwrap();
+            assert_eq!(&ChangeSet::import_from_bytes(&bytes).unwrap(), cs);
+        }
+        assert!(
+            untracked.export_to_bytes().unwrap().len()
+                < tracked.export_to_bytes().unwrap().len()
+        );
+
+        let mut merged = ChangeSet::for_edits();
+        merged.merge(tracked.clone()).unwrap();
+        assert_eq!(merged.updated_path(&id), Some(&pathify("/a")));
+        merged.delete_array(pathify("/a"), &id).unwrap();
+        assert_eq!(merged.updated_path(&id), None);
+    }
+
+    #[icechunk_macros::test]
     fn test_moved_from_back_and_forth() {
         use super::MovedFrom::*;
         let mut mt = MoveTracker::default();
@@ -1484,7 +1611,7 @@ mod tests {
             deleted_groups in hash_set((path(), node_id()), 0..3),
             deleted_arrays in hash_set((path(), node_id()), 0..3)
         ) -> EditChanges {
-            EditChanges{new_groups, updated_groups, updated_arrays, set_chunks, num_chunks: 0, excessive_num_chunks_warned: false, deleted_chunks_outside_bounds, deleted_arrays, deleted_groups, new_arrays}
+            EditChanges{new_groups, updated_groups, updated_arrays, set_chunks, num_chunks: 0, excessive_num_chunks_warned: false, deleted_chunks_outside_bounds, deleted_arrays, deleted_groups, new_arrays, updated_paths: Default::default()}
         }
     }
 

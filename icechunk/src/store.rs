@@ -627,6 +627,20 @@ impl Store {
                     ListDirItem::Prefix("c".to_string()),
                 ]
             }
+            Ok(NodeSnapshot { node_data: NodeData::Group, .. })
+                if session.spec_version() >= SpecVersionBin::V3 =>
+            {
+                // the group's own metadata, then its children: one prefix scan
+                let children = session.list_children(&path).await.inject()?;
+                iter::once(ListDirItem::Key("zarr.json".to_string()))
+                    .chain(children.into_iter().filter_map(|child| {
+                        child
+                            .path
+                            .name()
+                            .map(|name| ListDirItem::Prefix(name.to_string()))
+                    }))
+                    .collect()
+            }
             Ok(NodeSnapshot { node_data: NodeData::Group, .. }) => {
                 // if the prefix is the path to a group we need to discover any nodes with the prefix as node path
                 // listing chunks is unnecessary
@@ -1465,6 +1479,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
     use proptest::{collection::vec, option};
+    use rstest::rstest;
+    use rstest_reuse::{self, *};
     use tempfile::TempDir;
 
     prop_compose! {
@@ -1508,8 +1524,31 @@ mod tests {
         Ok(())
     }
 
-    async fn create_memory_store_repository() -> Repository {
-        create_memory_store_repository_with_spec(None).await
+    async fn create_memory_store_repository(spec_version: SpecVersionBin) -> Repository {
+        create_memory_store_repository_with_spec(Some(spec_version)).await
+    }
+
+    /// The tests that run on both spec versions 2 and 3.
+    #[template]
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
+
+    /// Metadata documents are equal: as bytes in spec version 2, as JSON values in
+    /// spec version 3, which stores them normalized.
+    fn assert_same_metadata(
+        spec_version: SpecVersionBin,
+        actual: &Bytes,
+        expected: &Bytes,
+    ) {
+        if spec_version >= SpecVersionBin::V3 {
+            let parse =
+                |b: &Bytes| serde_json::from_slice::<serde_json::Value>(b).unwrap();
+            assert_eq!(parse(actual), parse(expected));
+        } else {
+            assert_eq!(actual, expected);
+        }
     }
 
     async fn create_memory_store_repository_with_spec(
@@ -1719,8 +1758,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_metadata_set_and_get() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_metadata_set_and_get(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -1759,8 +1801,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_scalar_array_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_scalar_array_roundtrip(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let session = repo.writable_session("main").await?;
         let session = Arc::new(RwLock::new(session));
         let store = Store::from_session(Arc::clone(&session)).await;
@@ -1792,9 +1837,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_rectilinear_chunk_grid_metadata()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_rectilinear_chunk_grid_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let session = repo.writable_session("main").await?;
         let session = Arc::new(RwLock::new(session));
         let store = Store::from_session(Arc::clone(&session)).await;
@@ -1963,8 +2010,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_metadata_delete() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_metadata_delete(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
         let group_data =
@@ -2002,10 +2052,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio_test]
-    async fn test_chunk_set_and_get() -> Result<(), Box<dyn std::error::Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[ignore = "FIXME(ic3): chunks in Task 8"]
+    #[case::v3(SpecVersionBin::V3)]
+    #[tokio::test]
+    async fn test_chunk_set_and_get(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // TODO: turn this test into pure Store operations once we support writes through Zarr
-        let repo = create_memory_store_repository().await;
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2093,9 +2149,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_chunk_delete() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_chunk_delete(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2139,9 +2198,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_delete_dir() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_delete_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2193,9 +2255,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_metadata_list() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_metadata_list(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2258,9 +2323,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_set_array_metadata() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_set_array_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2290,9 +2358,15 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[ignore = "FIXME(ic3): chunks in Task 8"]
+    #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
-    async fn test_chunk_list() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_chunk_list(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&session)).await;
 
@@ -2363,9 +2437,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_list_dir() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_list_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2480,9 +2557,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_list_dir_with_prefix() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_list_dir_with_prefix(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2512,9 +2592,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_get_partial_values() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_get_partial_values(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2569,9 +2652,15 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[ignore = "FIXME(ic3): chunks in Task 8"]
+    #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
-    async fn test_commit_and_checkout() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_commit_and_checkout(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2666,9 +2755,15 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[ignore = "FIXME(ic3): chunks in Task 8"]
+    #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
-    async fn test_clear() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_clear(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2760,10 +2855,13 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_overwrite(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // GH347
-        let repo = create_memory_store_repository().await;
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2815,18 +2913,26 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        assert_eq!(&store.get("zarr.json", &ByteRange::ALL).await.unwrap(), &meta2);
-        assert_eq!(
+        assert_same_metadata(
+            spec_version,
+            &store.get("zarr.json", &ByteRange::ALL).await.unwrap(),
+            &meta2,
+        );
+        assert_same_metadata(
+            spec_version,
             &store.get("array/zarr.json", &ByteRange::ALL).await.unwrap(),
-            &zarr_meta2
+            &zarr_meta2,
         );
 
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_branch_reset() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_branch_reset(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2892,9 +2998,10 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_access_mode() {
-        let repo = create_memory_store_repository().await;
+    async fn test_access_mode(#[case] spec_version: SpecVersionBin) {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await.unwrap();
         let writable_store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 

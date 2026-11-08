@@ -4,6 +4,7 @@ use icechunk_format::Move;
 use itertools::Itertools as _;
 
 use crate::{
+    change_set::ChangeSet,
     format::{ChunkIndices, NodeId, Path, transaction_log::TransactionLog},
     repository::RepositoryResult,
     session::{Session, SessionResult},
@@ -48,6 +49,20 @@ impl DiffBuilder {
         }
 
         Ok(())
+    }
+
+    /// The changes of an uncommitted change set, for sessions that have no
+    /// transaction log of them (spec version 3).
+    pub fn add_change_set(&mut self, cs: &ChangeSet) {
+        self.new_groups.extend(cs.new_groups().map(|(_, id)| id.clone()));
+        self.new_arrays.extend(cs.new_arrays().map(|(_, id, _)| id.clone()));
+        self.deleted_groups.extend(cs.deleted_groups().map(|(_, id)| id.clone()));
+        self.deleted_arrays.extend(cs.deleted_arrays().map(|(_, id)| id.clone()));
+        self.updated_groups.extend(cs.updated_groups().cloned());
+        self.updated_arrays.extend(cs.updated_arrays().cloned());
+        for (node, chunks) in cs.changed_chunks() {
+            self.updated_chunks.entry(node.clone()).or_default().extend(chunks.cloned());
+        }
     }
 
     pub async fn to_diff(self, from: &Session, to: &Session) -> SessionResult<Diff> {

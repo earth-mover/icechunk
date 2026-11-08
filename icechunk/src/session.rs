@@ -63,7 +63,12 @@ use crate::{
             inject_icechunk_metadata,
         },
         transaction_log::TransactionLog,
+        v3::{
+            page::SnapshotKind as V3SnapshotKind,
+            record::{NodeRecord, RecordBody},
+        },
     },
+    ic3,
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
     storage::{self, RequestAttribution, StorageContext, StorageErrorKind, WriteHint},
@@ -732,6 +737,8 @@ impl Session {
             ));
         }
         let snap = if self.has_uncommitted_changes() {
+            // FIXME(ic3): the parent must adopt the node ids the fork snapshot gives
+            // its new nodes (`ChangeSet::replace_node_ids`, Task 9).
             // TODO: why do we allow Clone?
             self.clone().commit("fork").unregistered_anonymous().execute().await?
         } else {
@@ -757,10 +764,18 @@ impl Session {
 
     /// Compute an overview of the current session changes
     pub async fn status(&self) -> SessionResult<Diff> {
-        // it doesn't really matter what Id we give to the tx log, it's not going to be persisted
-        let tx_log =
-            transaction_log_from_change_set(&SnapshotId::random(), self.change_set())
-                .inject()?;
+        let mut builder = DiffBuilder::default();
+        if self.spec_version() >= SpecVersionBin::V3 {
+            // FIXME(ic3): `to_diff` lists every node of both sessions to name the
+            // changed ids; the change set could name most of them.
+            builder.add_change_set(self.change_set());
+        } else {
+            // it doesn't really matter what Id we give to the tx log, it's not going to be persisted
+            let tx_log =
+                transaction_log_from_change_set(&SnapshotId::random(), self.change_set())
+                    .inject()?;
+            builder.add_changes(&tx_log).inject()?;
+        }
         let from_session = Self::create_readonly_session(
             self.config().clone(),
             self.storage_settings.as_ref().clone(),
@@ -769,8 +784,6 @@ impl Session {
             Arc::clone(&self.virtual_resolver),
             self.snapshot_id.clone(),
         );
-        let mut builder = DiffBuilder::default();
-        builder.add_changes(&tx_log).inject()?;
         builder.to_diff(&from_session, self).await
     }
 
@@ -889,12 +902,16 @@ impl Session {
                     // without referencing self, only the field
                     let _ = self.change_set_mut()?;
                 }
+                let track_path = self.spec_version() >= SpecVersionBin::V3;
                 let change_set = &mut self.change_set;
                 change_set.update_array(
                     &node.id,
                     path,
                     ArrayData { shape, dimension_names, user_data },
                 )?;
+                if track_path {
+                    change_set.track_updated_path(&node.id, path)?;
+                }
                 Ok(())
             }
             Err(e) => Err(e),
@@ -910,9 +927,14 @@ impl Session {
         path: &Path,
         definition: Bytes,
     ) -> SessionResult<()> {
-        self.get_group(path).await.and_then(|node| {
-            self.change_set_mut()?.update_group(&node.id, path, definition)
-        })
+        let node = self.get_group(path).await?;
+        let track_path = self.spec_version() >= SpecVersionBin::V3;
+        let change_set = self.change_set_mut()?;
+        change_set.update_group(&node.id, path, definition)?;
+        if track_path {
+            change_set.track_updated_path(&node.id, path)?;
+        }
+        Ok(())
     }
 
     /// Delete an array in the hierarchy
@@ -1546,6 +1568,27 @@ impl Session {
         .await
     }
 
+    /// The nodes directly under `group`, with the session's changes.
+    #[instrument(skip(self))]
+    pub async fn list_children(&self, group: &Path) -> SessionResult<Vec<NodeSnapshot>> {
+        let is_child = |node: &NodeSnapshot| node.path.parent().as_ref() == Some(group);
+        if self.spec_version() >= SpecVersionBin::V3 {
+            let snap =
+                self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+            let existing =
+                ic3::read::existing_children(&self.asset_manager, &snap, group).await?;
+            let mut nodes = Vec::with_capacity(existing.len());
+            for rec in &existing {
+                let node = ic3::read::record_to_node(rec)?;
+                nodes.extend(self.change_set().update_existing_node(node));
+            }
+            nodes.extend(self.change_set().new_nodes_iterator().filter(is_child));
+            Ok(nodes)
+        } else {
+            self.list_nodes(group).await?.filter_ok(is_child).try_collect()
+        }
+    }
+
     #[instrument(skip(self))]
     pub async fn all_chunks(
         &self,
@@ -1660,20 +1703,22 @@ impl Session {
         CommitBuilder::new(self, message.into())
     }
 
+    /// `new_snap` is the new snapshot's info; its parent is set here.
     async fn flush_v2(
         &mut self,
-        new_snap: Arc<Snapshot>,
+        new_snap: SnapshotInfo,
         required_flags: &[CommitFlag],
     ) -> SessionResult<()> {
+        let new_snap_id = new_snap.id.clone();
         let update_type =
-            UpdateType::NewDetachedSnapshotUpdate { new_snap_id: new_snap.id().clone() };
+            UpdateType::NewDetachedSnapshotUpdate { new_snap_id: new_snap_id.clone() };
         let num_updates = self.config.num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
             raise_if_commit_flags_disabled(repo_info.as_ref(), "flush", required_flags)
                 .inject()?;
             let new_snapshot_info = SnapshotInfo {
                 parent_id: Some(self.snapshot_id().clone()),
-                ..SnapshotInfo::from_snapshot_file(new_snap.as_ref()).inject()?
+                ..new_snap.clone()
             };
             Ok(Arc::new(
                 repo_info
@@ -1694,7 +1739,7 @@ impl Session {
             .update_repo_info(self.config.repo_update_retries(), do_update)
             .await
             .map(|_| ())
-            .map_err(|err| commit_error(err, new_snap.id().clone()))
+            .map_err(|err| commit_error(err, new_snap_id))
     }
 
     async fn flush_v1(&mut self, _: Arc<Snapshot>) -> SessionResult<()> {
@@ -1712,14 +1757,38 @@ impl Session {
         if self.change_set.updated_arrays().next().is_none() {
             return Ok(false);
         }
+        let shrinks = |old: &ArrayShape, new: &ArrayShape| {
+            old.len() != new.len()
+                || old.num_chunks().zip(new.num_chunks()).any(|(o, n)| n < o)
+        };
+        if self.spec_version() >= SpecVersionBin::V3 {
+            let (paths, new_shapes): (Vec<Path>, Vec<&ArrayShape>) = self
+                .change_set
+                .updated_arrays()
+                .filter_map(|id| {
+                    let path = self.change_set.updated_path(id)?;
+                    let data = self.change_set.get_updated_array(id)?;
+                    Some((path.clone(), &data.shape))
+                })
+                .unzip();
+            let snap =
+                self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+            let old =
+                ic3::read::existing_records(&self.asset_manager, &snap, &paths).await?;
+            return Ok(old.iter().zip(new_shapes).any(|(rec, new)| match rec {
+                Some(NodeRecord { body: RecordBody::Array(meta), .. }) => {
+                    shrinks(&meta.shape, new)
+                }
+                _ => false,
+            }));
+        }
         let snapshot =
             self.asset_manager.fetch_snapshot(&self.snapshot_id).await.inject()?;
         for node in snapshot.iter() {
             let node = node.inject()?;
             if let NodeData::Array { shape: old, .. } = &node.node_data
                 && let Some(new) = self.change_set.get_updated_array(&node.id)
-                && (old.len() != new.shape.len()
-                    || old.num_chunks().zip(new.shape.num_chunks()).any(|(o, n)| n < o))
+                && shrinks(old, &new.shape)
             {
                 return Ok(true);
             }
@@ -1768,31 +1837,27 @@ impl Session {
         )
         .await?;
 
-        let flush_data = FlushProcess::new(
-            Arc::clone(&self.asset_manager),
+        let new_snap = flush_snapshot(
+            &self.asset_manager,
+            &self.config,
             &self.change_set,
             self.snapshot_id(),
-            self.config.manifest(),
-        );
-        let new_snap = do_flush(
-            flush_data,
             message,
             max_concurrent_nodes,
             properties,
             false,
             CommitMethod::NewCommit,
-            self.config.manifest().splitting(),
         )
         .await?;
+        let new_snap_id = new_snap.id();
 
-        let res = match (self.spec_version(), register) {
-            (SpecVersionBin::V1, _) => self.flush_v1(Arc::clone(&new_snap)).await,
-            (SpecVersionBin::V2, true) => {
-                self.flush_v2(Arc::clone(&new_snap), &required_flags).await
+        let res = match (new_snap, register) {
+            (FlushedSnapshot::File(snap), _) => self.flush_v1(snap).await,
+            (FlushedSnapshot::Info(info), true) => {
+                self.flush_v2(info, &required_flags).await
             }
             // unregistered snapshots don't touch the repo info
-            (SpecVersionBin::V2, false) => Ok(()),
-            (SpecVersionBin::V3, _) => unsupported_in_ic3("flushing"),
+            (FlushedSnapshot::Info(_), false) => Ok(()),
         };
         if let Err(err) = res {
             self.mark_if_durable(&err);
@@ -1801,11 +1866,11 @@ impl Session {
 
         info!(
             parent_id=%self.snapshot_id(),
-            new_snapshot_id=%new_snap.id(),
+            new_snapshot_id=%new_snap_id,
             "Flush done"
         );
-        self.mark_committed(new_snap.id().clone());
-        Ok(new_snap.id().clone())
+        self.mark_committed(new_snap_id.clone());
+        Ok(new_snap_id)
     }
 
     #[instrument(skip(self, properties))]
@@ -1904,10 +1969,9 @@ impl Session {
             Some(properties),
             rewrite_manifests,
             commit_method,
-            self.config.manifest(),
+            &self.config,
             allow_empty,
             &required_flags,
-            self.config.repo_update_retries(),
             num_updates,
         )
         .await;
@@ -2347,7 +2411,7 @@ async fn updated_node_chunks_iterator<'a>(
 
 /// Warning: The presence of a single error may mean multiple missing items
 async fn node_chunk_iterator<'a>(
-    asset_manager: &'a AssetManager,
+    asset_manager: &'a Arc<AssetManager>,
     change_set: &'a ChangeSet,
     snapshot_id: &'a SnapshotId,
     path: &Path,
@@ -2501,10 +2565,23 @@ pub async fn get_chunk(
 
 async fn updated_existing_nodes<'a>(
     parent_group: &Path,
-    asset_manager: &AssetManager,
+    asset_manager: &Arc<AssetManager>,
     change_set: &'a ChangeSet,
     parent_id: &SnapshotId,
 ) -> SessionResult<impl Iterator<Item = SessionResult<NodeSnapshot>> + use<'a>> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        let snap = asset_manager.fetch_snapshot_v3(parent_id).await.inject()?;
+        let records =
+            ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
+        let nodes: Vec<NodeSnapshot> =
+            records.iter().map(ic3::read::record_to_node).try_collect()?;
+        return Ok(itertools::Either::Left(
+            nodes
+                .into_iter()
+                .filter_map(move |node| change_set.update_existing_node(node))
+                .map(Ok),
+        ));
+    }
     let parent_group = parent_group.clone();
     let snapshot = asset_manager.fetch_snapshot(parent_id).await.inject()?;
 
@@ -2531,14 +2608,14 @@ async fn updated_existing_nodes<'a>(
         })
         .map(|n| n.map_err(|err| err.inject()));
 
-    Ok(moved_nodes.into_iter().chain(unmoved))
+    Ok(itertools::Either::Right(moved_nodes.into_iter().chain(unmoved)))
 }
 
 /// Yields nodes with the snapshot, applying any relevant updates in the changeset,
 /// *and* new nodes in the changeset
 async fn updated_nodes<'a>(
     parent_group: &Path,
-    asset_manager: &AssetManager,
+    asset_manager: &Arc<AssetManager>,
     change_set: &'a ChangeSet,
     parent_id: &SnapshotId,
 ) -> SessionResult<impl Iterator<Item = SessionResult<NodeSnapshot>> + use<'a>> {
@@ -2548,7 +2625,7 @@ async fn updated_nodes<'a>(
 }
 
 async fn get_node(
-    asset_manager: &AssetManager,
+    asset_manager: &Arc<AssetManager>,
     change_set: &ChangeSet,
     snapshot_id: &SnapshotId,
     path: &Path,
@@ -2571,11 +2648,28 @@ async fn get_node(
 }
 
 async fn get_existing_node(
-    asset_manager: &AssetManager,
+    asset_manager: &Arc<AssetManager>,
     change_set: &ChangeSet,
     snapshot_id: &SnapshotId,
     path: &Path,
 ) -> SessionResult<NodeSnapshot> {
+    let not_found = || {
+        SessionError::capture(SessionErrorKind::NodeNotFound {
+            path: path.clone(),
+            message: "existing node not found".to_string(),
+        })
+    };
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
+        let rec = ic3::read::existing_record(asset_manager, &snap, path)
+            .await?
+            .ok_or_else(not_found)?;
+        return Ok(with_updated_metadata(
+            change_set,
+            Arc::new(ic3::read::record_to_node(&rec)?),
+        ));
+    }
+
     // An existing node is one that is present in a Snapshot file on storage
     let snapshot = asset_manager.fetch_snapshot(snapshot_id).await.inject()?;
 
@@ -2594,39 +2688,7 @@ async fn get_existing_node(
 
     match snapshot.get_node(renamed_path.as_ref()) {
         Ok(node) => {
-            let node = match node.node_data {
-                // this overly verbose match arm allows us to minimize clones
-                NodeData::Array { .. } => match change_set.get_updated_array(&node.id) {
-                    Some(new_data) => {
-                        if let NodeData::Array { manifests, .. } = &node.node_data {
-                            let node_data = NodeData::Array {
-                                shape: new_data.shape.clone(),
-                                dimension_names: new_data.dimension_names.clone(),
-                                manifests: manifests.clone(),
-                            };
-                            NodeSnapshot {
-                                user_data: new_data.user_data.clone(),
-                                node_data,
-                                id: node.id.clone(),
-                                path: node.path.clone(),
-                            }
-                        } else {
-                            unreachable!()
-                        }
-                    }
-                    None => Arc::unwrap_or_clone(node),
-                },
-                NodeData::Group => {
-                    let node = Arc::unwrap_or_clone(node);
-                    if let Some(updated_definition) =
-                        change_set.get_updated_group(&node.id)
-                    {
-                        NodeSnapshot { user_data: updated_definition.clone(), ..node }
-                    } else {
-                        node
-                    }
-                }
-            };
+            let node = with_updated_metadata(change_set, node);
             let node = if was_moved {
                 // this is technically unnecessary for back-and-forth moves
                 // but we will ignore that rare case
@@ -2641,11 +2703,46 @@ async fn get_existing_node(
         Err(IcechunkFormatError {
             kind: IcechunkFormatErrorKind::NodeNotFound { .. },
             ..
-        }) => Err(SessionError::capture(SessionErrorKind::NodeNotFound {
-            path: path.clone(),
-            message: "existing node not found".to_string(),
-        })),
+        }) => Err(not_found()),
         Err(err) => Err(err.inject()),
+    }
+}
+
+/// An existing node with the session's metadata update, if any.
+fn with_updated_metadata(
+    change_set: &ChangeSet,
+    node: Arc<NodeSnapshot>,
+) -> NodeSnapshot {
+    match node.node_data {
+        // this overly verbose match arm allows us to minimize clones
+        NodeData::Array { .. } => match change_set.get_updated_array(&node.id) {
+            Some(new_data) => {
+                if let NodeData::Array { manifests, .. } = &node.node_data {
+                    let node_data = NodeData::Array {
+                        shape: new_data.shape.clone(),
+                        dimension_names: new_data.dimension_names.clone(),
+                        manifests: manifests.clone(),
+                    };
+                    NodeSnapshot {
+                        user_data: new_data.user_data.clone(),
+                        node_data,
+                        id: node.id.clone(),
+                        path: node.path.clone(),
+                    }
+                } else {
+                    unreachable!()
+                }
+            }
+            None => Arc::unwrap_or_clone(node),
+        },
+        NodeData::Group => {
+            let node = Arc::unwrap_or_clone(node);
+            if let Some(updated_definition) = change_set.get_updated_group(&node.id) {
+                NodeSnapshot { user_data: updated_definition.clone(), ..node }
+            } else {
+                node
+            }
+        }
     }
 }
 
@@ -2847,7 +2944,7 @@ async fn write_manifest_with_changes(
 /// Otherwise returns the manifest refs and files for this node.
 #[expect(clippy::too_many_arguments)]
 async fn flush_existing_node(
-    asset_manager: &AssetManager,
+    asset_manager: &Arc<AssetManager>,
     manifest_config: &ManifestConfig,
     change_set: &ChangeSet,
     parent_id: &SnapshotId,
@@ -3128,6 +3225,81 @@ pub enum CommitMethod {
     Amend,
 }
 
+/// A written snapshot: spec version 1 branches point at the snapshot file, later
+/// versions record its info in the repo info.
+enum FlushedSnapshot {
+    File(Arc<Snapshot>),
+    /// Without a parent.
+    Info(SnapshotInfo),
+}
+
+impl FlushedSnapshot {
+    fn id(&self) -> SnapshotId {
+        match self {
+            FlushedSnapshot::File(snap) => snap.id(),
+            FlushedSnapshot::Info(info) => info.id.clone(),
+        }
+    }
+}
+
+/// Writes the snapshot of `change_set` on top of `parent_id`.
+#[expect(clippy::too_many_arguments)]
+async fn flush_snapshot(
+    asset_manager: &Arc<AssetManager>,
+    config: &RepositoryConfig,
+    change_set: &ChangeSet,
+    parent_id: &SnapshotId,
+    message: &str,
+    max_concurrent_nodes: usize,
+    properties: SnapshotProperties,
+    rewrite_manifests: bool,
+    commit_method: CommitMethod,
+) -> SessionResult<FlushedSnapshot> {
+    match asset_manager.spec_version() {
+        SpecVersionBin::V3 => {
+            if rewrite_manifests {
+                return unsupported_in_ic3("rewriting manifests");
+            }
+            let res = ic3::commit::write_snapshot(ic3::commit::CommitRequest {
+                am: asset_manager,
+                config,
+                base: parent_id,
+                change_set,
+                message,
+                properties,
+                kind: V3SnapshotKind::Commit,
+            })
+            .await?;
+            Ok(FlushedSnapshot::Info(res.snapshot.info(None)))
+        }
+        spec_version @ (SpecVersionBin::V1 | SpecVersionBin::V2) => {
+            let flush_data = FlushProcess::new(
+                Arc::clone(asset_manager),
+                change_set,
+                parent_id,
+                config.manifest(),
+            );
+            let snap = do_flush(
+                flush_data,
+                message,
+                max_concurrent_nodes,
+                properties,
+                rewrite_manifests,
+                commit_method,
+                config.manifest().splitting(),
+            )
+            .await?;
+            if spec_version == SpecVersionBin::V1 {
+                Ok(FlushedSnapshot::File(snap))
+            } else {
+                Ok(FlushedSnapshot::Info(
+                    SnapshotInfo::from_snapshot_file(snap.as_ref()).inject()?,
+                ))
+            }
+        }
+    }
+}
+
 async fn do_flush(
     mut flush_data: FlushProcess<'_>,
     message: &str,
@@ -3185,7 +3357,7 @@ async fn do_flush(
             let old_snapshot = Arc::clone(&old_snapshot);
             async move {
                 flush_existing_node(
-                    asset_manager.as_ref(),
+                    &asset_manager,
                     manifest_config,
                     change_set,
                     parent_id,
@@ -3276,7 +3448,7 @@ async fn do_flush(
     // this is a requirement for Snapshot::from_iter
     let mut all_nodes: Vec<_> = updated_nodes(
         &Path::root(),
-        flush_data.asset_manager.as_ref(),
+        &flush_data.asset_manager,
         flush_data.change_set,
         flush_data.parent_id,
     )
@@ -3491,10 +3663,9 @@ async fn do_commit(
     properties: Option<SnapshotProperties>,
     rewrite_manifests: bool,
     commit_method: CommitMethod,
-    manifest_config: &ManifestConfig,
+    config: &RepositoryConfig,
     allow_empty: bool,
     required_flags: &[CommitFlag],
-    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> SessionResult<SnapshotId> {
     info!(branch_name, old_snapshot_id=%snapshot_id, "Commit started");
@@ -3512,26 +3683,22 @@ async fn do_commit(
         .await?;
 
     let properties = properties.unwrap_or_default();
-    let flush_data = FlushProcess::new(
-        Arc::clone(&asset_manager),
+    let new_snapshot = flush_snapshot(
+        &asset_manager,
+        config,
         change_set,
         snapshot_id,
-        manifest_config,
-    );
-    let new_snapshot = do_flush(
-        flush_data,
         message,
         max_concurrent_nodes,
         properties,
         rewrite_manifests,
         commit_method,
-        manifest_config.splitting(),
     )
     .await?;
     let new_snapshot_id = new_snapshot.id();
 
-    let res = match asset_manager.spec_version() {
-        SpecVersionBin::V1 => {
+    let res = match new_snapshot {
+        FlushedSnapshot::File(_) => {
             do_commit_v1(
                 asset_manager.storage().as_ref(),
                 &asset_manager.storage_context(),
@@ -3541,20 +3708,19 @@ async fn do_commit(
             )
             .await
         }
-        SpecVersionBin::V2 => {
+        FlushedSnapshot::Info(info) => {
             do_commit_v2(
                 asset_manager,
                 branch_name,
                 snapshot_id,
-                new_snapshot,
+                info,
                 commit_method,
                 required_flags,
-                repo_update_retries,
+                config.repo_update_retries(),
                 num_updates_per_repo_info_file,
             )
             .await
         }
-        SpecVersionBin::V3 => return unsupported_in_ic3("committing"),
     };
 
     match res {
@@ -3633,19 +3799,20 @@ async fn do_commit_v1(
     }
 }
 
+/// `new_snapshot` is the new snapshot's info; its parent is set here.
 #[expect(clippy::too_many_arguments)]
 async fn do_commit_v2(
     asset_manager: Arc<AssetManager>,
     branch_name: &str,
     parent_snapshot_id: &SnapshotId,
-    new_snapshot: Arc<Snapshot>,
+    new_snapshot: SnapshotInfo,
     commit_method: CommitMethod,
     required_flags: &[CommitFlag],
     repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> RepositoryResult<storage::VersionInfo> {
     let mut attempt = 0;
-    let new_snapshot_id = new_snapshot.id();
+    let new_snapshot_id = new_snapshot.id.clone();
     let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
         raise_if_commit_flags_disabled(repo_info.as_ref(), "commit", required_flags)
             .inject()?;
@@ -3678,7 +3845,7 @@ async fn do_commit_v2(
                 CommitMethod::Amend => parent_snapshot.pruned_ancestor_tx_logs.clone(),
                 CommitMethod::NewCommit => Vec::new(),
             },
-            ..SnapshotInfo::from_snapshot_file(new_snapshot.as_ref()).inject()?
+            ..new_snapshot.clone()
         };
 
         let update_type = match commit_method {

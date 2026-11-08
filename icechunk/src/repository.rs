@@ -1891,7 +1891,7 @@ impl Repository {
 
         let snapshot_id = match self.spec_version() {
             SpecVersionBin::V1 => self.lookup_branch(branch).await?,
-            SpecVersionBin::V2 => {
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
                 let (ri, _) = self.asset_manager().fetch_repo_info().await?;
                 raise_if_feature_flag_disabled(
                     ri.as_ref(),
@@ -1901,7 +1901,6 @@ impl Repository {
                 .inject()?;
                 self.lookup_branch_v2(branch, Some(&ri)).await?
             }
-            SpecVersionBin::V3 => return unsupported_in_ic3("writable sessions"),
         };
 
         let session = Session::create_writable_session(
