@@ -837,7 +837,8 @@ class Session:
 
         Returns
         -------
-        Paths and records come in node-key order (path segment by segment).
+        Paths and records come in node-key order: a group's children, by name, come
+        before the nodes deeper below it, so ``/a/c`` comes before ``/a/b/c``.
         """
         res = self._session.query(json.dumps(q.to_json()), output, limit)
         return query_output(output, res)

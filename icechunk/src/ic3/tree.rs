@@ -2,11 +2,12 @@
 //! `k` with `firstkey(i) <= k < firstkey(i + 1)`, and keys below `firstkey(0)` belong
 //! to child 0. Level 1 pages list leaves; a tree of height 0 is its embedded leaf.
 
-use std::{future::ready, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use async_stream::try_stream;
-use futures::{Stream, TryStreamExt as _, future::try_join_all};
+use futures::{Stream, future::try_join_all};
 use icechunk_types::ICResultExt as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use super::{
     V3ResultExt as _, invalid, malformed, snapshot::SnapshotV3, snapshot::TreeSel,
@@ -151,6 +152,22 @@ impl LeafRef<'_> {
         }
     }
 
+    /// The keys and refs of the chunk-refs entries in `range`, decoding only the refs
+    /// blocks that hold them.
+    pub fn chunk_refs_in(
+        &self,
+        range: Range<usize>,
+    ) -> RepositoryResult<Vec<(Vec<u8>, ChunkPayload)>> {
+        match self {
+            LeafRef::Embedded(LeafEntries::ChunkRefs(v)) => v
+                .get(range.clone())
+                .map(<[_]>::to_vec)
+                .ok_or_else(|| out_of_range(range.end, v.len())),
+            LeafRef::Embedded(e) => Err(wrong_leaf(e.kind(), "chunk refs")),
+            LeafRef::Page(p) => p.chunk_refs_in(range).or_repo(),
+        }
+    }
+
     /// The whole leaf.
     pub fn entries(&self) -> RepositoryResult<LeafEntries> {
         match self {
@@ -258,12 +275,6 @@ pub(crate) enum Visit<'a> {
     Inner(Inner<'a>),
 }
 
-/// A leaf a scan reaches, still to be fetched.
-enum ScanTarget<'a> {
-    Embedded(&'a LeafEntries),
-    Page(PageId),
-}
-
 /// A task aborted when its handle is dropped, e.g. with the scan that started it.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -273,8 +284,87 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Leaves a scan fetches ahead of the one its caller holds.
-const SCAN_READ_AHEAD: usize = 2;
+/// A leaf fetch a scan started, with its place in the scan's window.
+type LeafFetch = (OwnedSemaphorePermit, AbortOnDrop<RepositoryResult<Arc<Page>>>);
+
+async fn fetch_internal(
+    am: &AssetManager,
+    tree: TreeSel,
+    level: u8,
+    id: &PageId,
+) -> RepositoryResult<Arc<Page>> {
+    let page = am.fetch_ic3_page(tree.dir(), ObjectKind::Internal, id).await?;
+    if page.level() != level {
+        return Err(malformed(format!(
+            "internal page {id} at level {} where level {level} was expected",
+            page.level()
+        )));
+    }
+    Ok(page)
+}
+
+/// Walks the subtrees of `ids`, children at `level` of a scan's root, in key order,
+/// and starts a fetch of each leaf that meets `[lo, hi)` as soon as `window` has a
+/// permit for it. Runs in its own task, so the scan's reads progress while its
+/// reader holds a leaf.
+#[expect(clippy::too_many_arguments)]
+async fn drive_scan(
+    am: Arc<AssetManager>,
+    tree: TreeSel,
+    lo: Arc<[u8]>,
+    hi: Option<Arc<[u8]>>,
+    level: u8,
+    ids: Vec<PageId>,
+    window: Arc<Semaphore>,
+    leaves: mpsc::UnboundedSender<RepositoryResult<LeafFetch>>,
+) {
+    let walk = async {
+        let mut stack = vec![(level, ids.into_iter())];
+        while let Some((level, mut ids)) = stack.pop() {
+            let Some(id) = ids.next() else { continue };
+            stack.push((level, ids));
+            if level == 1 {
+                let permit = Arc::clone(&window)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| invalid("a closed scan window"))?;
+                let am = Arc::clone(&am);
+                let fetch = AbortOnDrop(tokio::spawn(async move {
+                    am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await
+                }));
+                if leaves.send(Ok((permit, fetch))).is_err() {
+                    // the scan was dropped
+                    return Ok(());
+                }
+                continue;
+            }
+            let sub = Inner::Page(fetch_internal(&am, tree, level - 1, &id).await?);
+            let ids = sub
+                .overlapping(&lo, hi.as_deref())?
+                .map(|c| sub.child(c).map(|child| child.id))
+                .collect::<RepositoryResult<Vec<_>>>()?;
+            stack.push((level - 1, ids.into_iter()));
+        }
+        Ok(())
+    };
+    if let Err(err) = walk.await {
+        let _gone = leaves.send(Err(err));
+    }
+}
+
+/// The entries of `leaf` in `[lo, hi)`.
+fn entries_in(
+    leaf: &LeafRef<'_>,
+    lo: &[u8],
+    hi: Option<&[u8]>,
+) -> RepositoryResult<Range<usize>> {
+    let start = leaf.lower_bound(lo)?;
+    let end = match hi {
+        Some(hi) => leaf.lower_bound(hi)?,
+        None => leaf.len(),
+    };
+    Ok(start..end.max(start))
+}
 
 impl<'a> TreeReader<'a> {
     pub fn new(am: Arc<AssetManager>, snap: &'a SnapshotV3) -> Self {
@@ -313,14 +403,7 @@ impl<'a> TreeReader<'a> {
             let page = self.am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), id).await?;
             return Ok(Visit::Leaf(LeafRef::Page(page)));
         }
-        let page = self.am.fetch_ic3_page(tree.dir(), ObjectKind::Internal, id).await?;
-        if page.level() != level {
-            return Err(malformed(format!(
-                "internal page {id} at level {} where level {level} was expected",
-                page.level()
-            )));
-        }
-        Ok(Visit::Inner(Inner::Page(page)))
+        Ok(Visit::Inner(Inner::Page(fetch_internal(&self.am, tree, level, id).await?)))
     }
 
     pub async fn find(
@@ -389,8 +472,9 @@ impl<'a> TreeReader<'a> {
     }
 
     /// Leaves overlapping `[lo, hi)` in key order, with the entry range inside each
-    /// leaf; hi None = unbounded. Leaves without entries in range are skipped. The
-    /// next leaf's fetch is in flight while the caller holds the current one.
+    /// leaf; hi None = unbounded. Leaves without entries in range are skipped. Once
+    /// polled, a task walks the tree and keeps up to `scan_read_ahead` leaf fetches in
+    /// flight ahead of the caller, whether or not the caller polls.
     pub fn scan<'b>(
         &'b self,
         tree: TreeSel,
@@ -399,71 +483,53 @@ impl<'a> TreeReader<'a> {
     ) -> impl Stream<Item = RepositoryResult<(LeafRef<'a>, Range<usize>)>> + 'b {
         let (lo, hi): (Arc<[u8]>, Option<Arc<[u8]>>) = (lo.into(), hi.map(Arc::from));
         let empty = hi.as_deref().is_some_and(|hi| hi <= &*lo);
-        let targets = {
-            let (lo, hi) = (Arc::clone(&lo), hi.clone());
-            try_stream! {
-                if !empty {
-                    match self.root(tree)? {
-                        Visit::Leaf(LeafRef::Embedded(e)) => yield ScanTarget::Embedded(e),
-                        Visit::Leaf(LeafRef::Page(_)) => {
-                            Err::<(), _>(malformed("a fetched page as a tree root"))?;
+        try_stream! {
+            if !empty {
+                match self.root(tree)? {
+                    Visit::Leaf(LeafRef::Embedded(e)) => {
+                        let leaf = LeafRef::Embedded(e);
+                        let range = entries_in(&leaf, &lo, hi.as_deref())?;
+                        if !range.is_empty() {
+                            yield (leaf, range);
                         }
-                        Visit::Inner(root) => {
-                            let range = root.overlapping(&lo, hi.as_deref())?;
-                            let mut stack = vec![(root, range)];
-                            while let Some((node, mut range)) = stack.pop() {
-                                let Some(c) = range.next() else { continue };
-                                let child = node.child(c)?;
-                                let level = node.level();
-                                stack.push((node, range));
-                                if level == 1 {
-                                    yield ScanTarget::Page(child.id);
-                                    continue;
-                                }
-                                match self.fetch_child(tree, level - 1, &child.id).await? {
-                                    Visit::Inner(sub) => {
-                                        let range = sub.overlapping(&lo, hi.as_deref())?;
-                                        stack.push((sub, range));
-                                    }
-                                    Visit::Leaf(_) => {
-                                        Err::<(), _>(malformed("a leaf above level 0"))?;
-                                    }
-                                }
+                    }
+                    Visit::Leaf(LeafRef::Page(_)) => {
+                        Err::<(), _>(malformed("a fetched page as a tree root"))?;
+                    }
+                    Visit::Inner(root) => {
+                        let ids = root
+                            .overlapping(&lo, hi.as_deref())?
+                            .map(|c| root.child(c).map(|child| child.id))
+                            .collect::<RepositoryResult<Vec<_>>>()?;
+                        let window =
+                            Arc::new(Semaphore::new(self.am.ic3_config().scan_read_ahead()));
+                        let (tx, mut leaves) = mpsc::unbounded_channel();
+                        let mut driver = AbortOnDrop(tokio::spawn(drive_scan(
+                            Arc::clone(&self.am),
+                            tree,
+                            Arc::clone(&lo),
+                            hi.clone(),
+                            root.level(),
+                            ids,
+                            window,
+                            tx,
+                        )));
+                        while let Some(next) = leaves.recv().await {
+                            let (permit, mut fetch) = next?;
+                            let page = (&mut fetch.0).await.capture()??;
+                            drop(permit);
+                            let leaf = LeafRef::Page(page);
+                            let range = entries_in(&leaf, &lo, hi.as_deref())?;
+                            if !range.is_empty() {
+                                yield (leaf, range);
                             }
                         }
+                        // all leaves were sent, unless the walk panicked
+                        (&mut driver.0).await.capture()?;
                     }
                 }
             }
-        };
-        targets
-            .map_ok(move |target| {
-                let (lo, hi) = (Arc::clone(&lo), hi.clone());
-                // Started now, in a task: it progresses while the caller holds the
-                // leaves before it.
-                let fetch = match target {
-                    ScanTarget::Embedded(e) => Err(e),
-                    ScanTarget::Page(id) => {
-                        let am = Arc::clone(&self.am);
-                        Ok(AbortOnDrop(tokio::spawn(async move {
-                            am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await
-                        })))
-                    }
-                };
-                async move {
-                    let leaf = match fetch {
-                        Err(e) => LeafRef::Embedded(e),
-                        Ok(mut task) => LeafRef::Page((&mut task.0).await.capture()??),
-                    };
-                    let start = leaf.lower_bound(&lo)?;
-                    let end = match hi.as_deref() {
-                        Some(hi) => leaf.lower_bound(hi)?,
-                        None => leaf.len(),
-                    };
-                    Ok((leaf, start..end.max(start)))
-                }
-            })
-            .try_buffered(SCAN_READ_AHEAD)
-            .try_filter(|(_, range)| ready(!range.is_empty()))
+        }
     }
 
     /// Exact count of keys in `[lo, hi)` using child entry counts; reads only boundary
@@ -545,6 +611,8 @@ impl<'a> TreeReader<'a> {
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeSet, ops::Bound};
+
+    use futures::TryStreamExt as _;
 
     use proptest::prelude::*;
 

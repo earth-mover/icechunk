@@ -201,6 +201,8 @@ pub struct Ic3Config {
     pub page_cache_compressed_bytes: Option<u64>,
     #[serde(default)]
     pub page_cache_decoded_bytes: Option<u64>,
+    #[serde(default)]
+    pub scan_read_ahead: Option<u16>,
 }
 
 impl Ic3Config {
@@ -247,6 +249,10 @@ impl Ic3Config {
     pub fn page_cache_decoded_bytes(&self) -> u64 {
         self.page_cache_decoded_bytes.unwrap_or(256 << 20)
     }
+    /// Leaf fetches a scan keeps in flight ahead of its reader (at least 1).
+    pub fn scan_read_ahead(&self) -> usize {
+        usize::from(self.scan_read_ahead.unwrap_or(16).max(1))
+    }
 
     pub fn merge(&self, other: Self) -> Self {
         Self {
@@ -279,6 +285,7 @@ impl Ic3Config {
             page_cache_decoded_bytes: other
                 .page_cache_decoded_bytes
                 .or(self.page_cache_decoded_bytes),
+            scan_read_ahead: other.scan_read_ahead.or(self.scan_read_ahead),
         }
     }
 }

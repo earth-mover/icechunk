@@ -10,6 +10,8 @@ pub mod pages;
 pub mod query;
 pub mod read;
 pub mod repo_d;
+#[cfg(test)]
+mod request_count_tests;
 pub mod snapshot;
 pub mod tree;
 

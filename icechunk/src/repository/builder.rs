@@ -24,7 +24,7 @@ use crate::{
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
-    ic3::snapshot::SnapshotV3,
+    ic3::{repo_d::RepoDVersion, snapshot::SnapshotV3},
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -542,8 +542,13 @@ async fn open(
     trace!(%spec_version, "Repository version found");
     raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
 
+    let repo_d_seed = match &detected {
+        DetectedSpecVersion::V3(latest) => Some(latest.clone()),
+        DetectedSpecVersion::V1 | DetectedSpecVersion::V2Plus { .. } => None,
+    };
     let (persisted_config, undecodable_config, config_version) = match detected {
-        DetectedSpecVersion::V2Plus { repo_info, .. } => {
+        DetectedSpecVersion::V2Plus { repo_info, .. }
+        | DetectedSpecVersion::V3(RepoDVersion { info: repo_info, .. }) => {
             let (config, undecodable) = repo_info
                 .config_bytes_raw()
                 .inject()?
@@ -593,19 +598,21 @@ async fn open(
     let final_config =
         RepositoryConfig { storage: Some(storage_settings.clone()), ..merged_config };
 
-    let asset_manager = Arc::new(
-        AssetManager::new_with_config(
-            Arc::clone(&storage),
-            storage_settings.clone(),
-            spec_version,
-            final_config.caching(),
-            final_config.compression().level(),
-            final_config.max_concurrent_requests(),
-            final_config.max_concurrent_decodes(),
-        )
-        .with_attribution(attribution)
-        .with_ic3_config(*final_config.ic3()),
-    );
+    let mut asset_manager = AssetManager::new_with_config(
+        Arc::clone(&storage),
+        storage_settings.clone(),
+        spec_version,
+        final_config.caching(),
+        final_config.compression().level(),
+        final_config.max_concurrent_requests(),
+        final_config.max_concurrent_decodes(),
+    )
+    .with_attribution(attribution)
+    .with_ic3_config(*final_config.ic3());
+    if let Some(latest) = repo_d_seed {
+        asset_manager = asset_manager.with_repo_d_version(latest);
+    }
+    let asset_manager = Arc::new(asset_manager);
 
     Repository::new(
         spec_version,

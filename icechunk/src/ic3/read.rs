@@ -10,9 +10,7 @@ use bytes::Bytes;
 use futures::{Stream, TryStreamExt as _, try_join};
 use icechunk_types::error::ICResultCtxExt as _;
 
-use super::{
-    V3ResultExt as _, invalid, malformed, snapshot::SnapshotV3, tree::TreeReader,
-};
+use super::{V3ResultExt as _, invalid, snapshot::SnapshotV3, tree::TreeReader};
 use crate::{
     asset_manager::AssetManager,
     format::{
@@ -24,7 +22,6 @@ use crate::{
                 children_prefix, chunk_refs_key, chunk_refs_range, group_prefix,
                 node_key, prefix_successor, split_chunk_refs_key,
             },
-            page::LeafEntries,
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
         },
     },
@@ -221,16 +218,7 @@ pub fn existing_chunks<'a>(
             let reader = TreeReader::new(Arc::clone(am), snap);
             let mut leaves = std::pin::pin!(reader.scan(TreeSel::ChunkRefs, lo, Some(hi)));
             while let Some((leaf, range)) = leaves.try_next().await.inject()? {
-                let entries = match leaf.entries().inject()? {
-                    LeafEntries::ChunkRefs(entries) => entries,
-                    other => {
-                        let kind = other.kind();
-                        Err::<(), _>(malformed(format!("a {kind:?} in a chunk-refs scan")))
-                            .inject()?;
-                        Vec::new()
-                    }
-                };
-                for (key, payload) in entries.into_iter().take(range.end).skip(range.start) {
+                for (key, payload) in leaf.chunk_refs_in(range).inject()? {
                     if key.len() != key_len {
                         continue;
                     }

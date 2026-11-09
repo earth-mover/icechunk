@@ -37,7 +37,7 @@ use tokio::{
     io::{AsyncBufRead, AsyncReadExt as _},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
-use tracing::{debug, instrument, trace, warn};
+use tracing::{Instrument as _, debug, instrument, trace, warn};
 
 use crate::format::repo_info::RepoAvailability;
 use crate::storage::GetModifiedResult;
@@ -250,6 +250,12 @@ impl AssetManager {
             ic3_pages: ic3_page_cache(&Ic3Config::default()),
             ic3_config: Ic3Config::default(),
         }
+    }
+
+    /// Seeds the spec version 3 repo-info cache with the version an open just read.
+    pub(crate) fn with_repo_d_version(mut self, latest: RepoDVersion) -> Self {
+        self.repo_d_cache = RwLock::new(Some(latest));
+        self
     }
 
     /// Icechunk 3 writer parameters; also sizes the page cache.
@@ -1238,8 +1244,18 @@ impl AssetManager {
         Ok(())
     }
 
+    /// The spec version 3 repo info this manager read or wrote last, without a
+    /// request; `None` below spec version 3 or before the first read.
+    pub(crate) fn last_seen_repo_d_info(
+        &self,
+    ) -> RepositoryResult<Option<Arc<RepoInfo>>> {
+        Ok(self.cached_repo_d()?.map(|latest| latest.info))
+    }
+
     /// The latest `repo.d/` version and the listing it came from.
-    async fn fetch_repo_d_latest(&self) -> RepositoryResult<(RepoDVersion, Vec<u64>)> {
+    pub(crate) async fn fetch_repo_d_latest(
+        &self,
+    ) -> RepositoryResult<(RepoDVersion, Vec<u64>)> {
         let cached = self.cached_repo_d()?;
         let (latest, listed) = repo_d::fetch_latest_listed(
             self.storage.as_ref(),
@@ -1310,6 +1326,24 @@ impl AssetManager {
         Ok(repo_d::version_info(n))
     }
 
+    /// Deletes the listed `repo.d/` versions below `below` in the background: the
+    /// change doesn't wait for its tidy-up, which is best effort.
+    fn spawn_tidy(&self, below: u64, listed: Vec<u64>) {
+        if !listed.iter().any(|n| *n < below) {
+            return;
+        }
+        let storage = Arc::clone(&self.storage);
+        let settings = self.storage_settings.clone();
+        let labels = self.attribution_labels.clone();
+        tokio::spawn(
+            async move {
+                let ctx = StorageContext::without_node(&settings, &labels);
+                repo_d::tidy(storage.as_ref(), &ctx, below, &listed).await;
+            }
+            .in_current_span(),
+        );
+    }
+
     /// One attempt of the update loop on `repo.d/`: `None` if another change
     /// wrote the next version first.
     async fn try_repo_d_update(
@@ -1332,13 +1366,7 @@ impl AssetManager {
         )?;
         match self.write_repo_d_after(&base, new_repo, backup_path.as_str()).await {
             Ok(new_version) => {
-                repo_d::tidy(
-                    self.storage.as_ref(),
-                    &self.storage_context(),
-                    base.n + 1,
-                    &listed,
-                )
-                .await;
+                self.spawn_tidy(base.n + 1, listed);
                 Ok(Some(new_version))
             }
             Err(RepositoryError {

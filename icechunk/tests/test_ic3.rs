@@ -74,6 +74,19 @@ async fn listed(
     Ok(names)
 }
 
+/// Waits for the background tidy-up of `repo.d/` to leave the current version alone.
+async fn tidied(
+    storage: &Arc<dyn Storage + Send + Sync>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..500 {
+        if listed(storage, REPO_D_DIR).await?.len() == 1 {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Err(format!("repo.d/ holds {:?}", listed(storage, REPO_D_DIR).await?).into())
+}
+
 fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
     names.into_iter().map(String::from).collect()
 }
@@ -192,7 +205,7 @@ async fn repo_info_changes() -> Result<(), Box<dyn std::error::Error>> {
     let ops: Vec<_> = ops.try_collect().await?;
     // initialization, metadata, config, flag, flag, tag, status, status
     assert_eq!(ops.len(), 8);
-    assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 1);
+    tidied(&storage).await?;
     Ok(())
 }
 
@@ -208,7 +221,7 @@ async fn changes_leave_one_version_and_backups() -> Result<(), Box<dyn std::erro
     repo.create_tag("t", &main).await?;
     repo.delete_branch("a").await?;
 
-    assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 1);
+    tidied(&storage).await?;
     assert_eq!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.len(), 4);
     assert_eq!(repo.list_branches().await?, names(["b", "main"]));
     Ok(())
@@ -231,7 +244,7 @@ async fn concurrent_changes_retry() -> Result<(), Box<dyn std::error::Error>> {
     b?;
     let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
     assert_eq!(reopened.list_branches().await?, names(["a", "b", "main"]));
-    assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 1);
+    tidied(&storage).await?;
     // two winning changes and the attempt that lost
     assert_eq!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.len(), 3);
     Ok(())

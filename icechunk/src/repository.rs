@@ -55,7 +55,7 @@ use crate::{
         },
         writer_features::WriterFeature,
     },
-    ic3,
+    ic3::{self, repo_d::RepoDVersion},
     refs::{self, Ref, RefError, RefErrorKind},
     session::{
         CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
@@ -109,7 +109,12 @@ impl TryFrom<&VersionInfo> for RefVersionInfo {
 #[derive(Debug)]
 pub enum DetectedSpecVersion {
     V1,
-    V2Plus { version: SpecVersionBin, repo_info: Arc<RepoInfo> },
+    V2Plus {
+        version: SpecVersionBin,
+        repo_info: Arc<RepoInfo>,
+    },
+    /// The latest `repo.d/` version, which seeds the opened repository's cache.
+    V3(RepoDVersion),
 }
 
 impl DetectedSpecVersion {
@@ -117,6 +122,7 @@ impl DetectedSpecVersion {
         match self {
             Self::V1 => SpecVersionBin::V1,
             Self::V2Plus { version, .. } => *version,
+            Self::V3(_) => SpecVersionBin::V3,
         }
     }
 }
@@ -363,11 +369,8 @@ impl Repository {
                 DEFAULT_MAX_CONCURRENT_REQUESTS,
             )
             .with_attribution(attribution.clone());
-            match v3_am.fetch_repo_info().await {
-                Ok((repo_info, _)) => {
-                    let version = repo_info.spec_version().inject()?;
-                    return Ok(Some(DetectedSpecVersion::V2Plus { version, repo_info }));
-                }
+            match v3_am.fetch_repo_d_latest().await {
+                Ok((latest, _)) => return Ok(Some(DetectedSpecVersion::V3(latest))),
                 Err(RepositoryError {
                     kind: RepositoryErrorKind::RepositoryDoesntExist,
                     ..
@@ -510,14 +513,15 @@ impl Repository {
         .await?;
 
         match detected {
-            Some(DetectedSpecVersion::V2Plus { repo_info, .. }) => {
-                Ok(repo_info.config_bytes_raw().inject()?.map(|config| {
-                    (
-                        RepositoryConfig::from_stored(&config).0,
-                        storage::VersionInfo::for_creation(),
-                    )
-                }))
-            }
+            Some(
+                DetectedSpecVersion::V2Plus { repo_info, .. }
+                | DetectedSpecVersion::V3(RepoDVersion { info: repo_info, .. }),
+            ) => Ok(repo_info.config_bytes_raw().inject()?.map(|config| {
+                (
+                    RepositoryConfig::from_stored(&config).0,
+                    storage::VersionInfo::for_creation(),
+                )
+            })),
             Some(DetectedSpecVersion::V1) => {
                 let am = AssetManager::new_no_cache(
                     Arc::clone(&storage),
@@ -1892,27 +1896,32 @@ impl Repository {
     }
 
     /// Refuses unless the repository can be modified (see
-    /// [`AssetManager::ensure_modifiable`]).
-    async fn fail_unless_modifiable(&self, error_msg: &str) -> RepositoryResult<()> {
-        if self.spec_version() >= SpecVersionBin::V2 {
-            let (repo_info, _) = self.asset_manager().fetch_repo_info().await?;
-            self.asset_manager()
-                .ensure_modifiable(&repo_info, Modification::Any, Some(error_msg))
-                .await?;
+    /// [`AssetManager::ensure_modifiable`]). Returns the repo info it checked,
+    /// `None` for spec version 1.
+    async fn fail_unless_modifiable(
+        &self,
+        error_msg: &str,
+    ) -> RepositoryResult<Option<Arc<RepoInfo>>> {
+        if self.spec_version() < SpecVersionBin::V2 {
+            return Ok(None);
         }
-        Ok(())
+        let (repo_info, _) = self.asset_manager().fetch_repo_info().await?;
+        self.asset_manager()
+            .ensure_modifiable(&repo_info, Modification::Any, Some(error_msg))
+            .await?;
+        Ok(Some(repo_info))
     }
 
     #[instrument(skip(self))]
     pub async fn writable_session(&self, branch: &str) -> RepositoryResult<Session> {
         self.raise_if_cant_write("Cannot create writable session").await?;
 
-        self.fail_unless_modifiable("Cannot create writable session").await?;
+        let checked =
+            self.fail_unless_modifiable("Cannot create writable session").await?;
 
-        let snapshot_id = match self.spec_version() {
-            SpecVersionBin::V1 => self.lookup_branch(branch).await?,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                let (ri, _) = self.asset_manager().fetch_repo_info().await?;
+        let snapshot_id = match checked {
+            None => self.lookup_branch(branch).await?,
+            Some(ri) => {
                 raise_if_feature_flag_disabled(
                     ri.as_ref(),
                     COMMIT_FLAG,
@@ -1955,8 +1964,10 @@ impl Repository {
             ));
         }
         self.raise_if_cant_write("Cannot compact indexes").await?;
-        self.fail_unless_modifiable("Cannot compact indexes").await?;
-        let (ri, _) = self.asset_manager.fetch_repo_info().await?;
+        let ri = match self.fail_unless_modifiable("Cannot compact indexes").await? {
+            Some(ri) => ri,
+            None => self.asset_manager.fetch_repo_info().await?.0,
+        };
         raise_if_feature_flag_disabled(ri.as_ref(), COMMIT_FLAG, "compact indexes")
             .inject()?;
         let tip_id = self.lookup_branch_v2(branch, Some(&ri)).await?;

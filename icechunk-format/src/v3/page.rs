@@ -989,6 +989,43 @@ impl<'a> PageRef<'a> {
             .ok_or_else(|| malformed(format!("chunk ref {i} past its block")))
     }
 
+    /// Decodes only the refs blocks that hold `range`.
+    fn chunk_refs_in(
+        &self,
+        range: Range<usize>,
+    ) -> V3Result<Vec<(Vec<u8>, ChunkPayload)>> {
+        let Body::ChunkRefs(r) = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "chunk refs"));
+        };
+        if range.end > self.len() {
+            return Err(V3Error::Invalid(format!("entries {range:?} of {}", self.len())));
+        }
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.keys()?;
+        let mut keys = keys.iter_from(range.start);
+        let mut out = Vec::with_capacity(range.len());
+        for b in range.start / RESTART_INTERVAL..=(range.end - 1) / RESTART_INTERVAL {
+            let first = b * RESTART_INTERVAL;
+            let block = self.refs_block(r, b as u32)?;
+            for (i, payload) in (first..).zip(block) {
+                if i >= range.end {
+                    break;
+                }
+                if i >= range.start {
+                    let key =
+                        keys.next().ok_or_else(|| malformed("more refs than keys"))??;
+                    out.push((key, payload));
+                }
+            }
+        }
+        if out.len() != range.len() {
+            return Err(malformed(format!("{} refs for entries {range:?}", out.len())));
+        }
+        Ok(out)
+    }
+
     fn delta_put(&self, i: usize) -> V3Result<bool> {
         let Body::Delta { puts } = &self.cols.body else {
             return Err(wrong_kind(self.cols.kind, "delta entry"));
@@ -1127,6 +1164,15 @@ impl Page {
 
     pub fn delta_put(&self, i: usize) -> V3Result<bool> {
         self.r().delta_put(i)
+    }
+
+    /// The keys and refs of the chunk-refs entries in `range`, decoding only the
+    /// refs blocks that hold them.
+    pub fn chunk_refs_in(
+        &self,
+        range: Range<usize>,
+    ) -> V3Result<Vec<(Vec<u8>, ChunkPayload)>> {
+        self.r().chunk_refs_in(range)
     }
 
     /// The whole leaf, for copy-on-write.
@@ -1708,6 +1754,10 @@ mod tests {
         }
         assert!(page.chunk_ref(40).is_err());
         assert!(page.node_record(0).is_err());
+        for range in [0..0, 0..40, 0..1, 3..16, 15..17, 16..32, 17..39, 39..40, 5..33] {
+            assert_eq!(page.chunk_refs_in(range.clone()).unwrap(), entries[range]);
+        }
+        assert!(page.chunk_refs_in(30..41).is_err());
     }
 
     #[test]

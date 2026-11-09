@@ -284,7 +284,7 @@ fn with_timeout(
 
 /// The SDK default HTTPS client, with `pem` as the only trust roots. `None` trusts nothing.
 fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHttpClient {
-    use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
+    use aws_smithy_http_client::tls;
     let mut trust_store = tls::TrustStore::empty();
     if let Some(pem) = pem {
         trust_store = trust_store.with_pem_certificate(pem);
@@ -294,10 +294,21 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
         .with_trust_store(trust_store)
         .build()
         .expect("TlsContextBuilder::build is infallible");
+    https_client(Some(ctx))
+}
+
+/// The SDK default HTTPS client. Set explicitly so that clients derived with
+/// `Config::to_builder` share its connection pool instead of building their own.
+fn https_client(
+    tls_context: Option<aws_smithy_http_client::tls::TlsContext>,
+) -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
     Builder::new().build_with_connector_fn(move |settings, components| {
         let mut conn = ConnectorBuilder::default()
-            .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
-            .tls_context(ctx.clone());
+            .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc));
+        if let Some(ctx) = &tls_context {
+            conn = conn.tls_context(ctx.clone());
+        }
         conn.set_connector_settings(settings.cloned());
         if let Some(components) = components {
             conn.set_sleep_impl(components.sleep_impl());
@@ -351,7 +362,9 @@ pub async fn mk_client(
     aws_config = aws_config.stalled_stream_protection(stalled_stream);
 
     match icechunk_storage::tls::tls_ca_bundle() {
-        Ok(None) => {}
+        Ok(None) => {
+            aws_config = aws_config.http_client(https_client(None));
+        }
         Ok(Some(pem)) => {
             aws_config = aws_config.http_client(https_client_with_roots(Some(pem)));
         }
@@ -710,7 +723,8 @@ impl S3Storage {
         id_root: String,
     ) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
         // The SDK paginator drops per-request config, so the attribution
-        // fragment goes into the config of a client for this listing.
+        // fragment goes into the config of a client for this listing. It shares
+        // the HTTP client, and so the connection pool, set in `mk_client`.
         let client = self.get_client(ctx.settings).await;
         let client = Client::from_conf(
             client

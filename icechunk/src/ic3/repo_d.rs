@@ -161,8 +161,22 @@ pub async fn fetch_latest_listed(
     decode: &Arc<Semaphore>,
     cached: Option<&RepoDVersion>,
 ) -> RepositoryResult<(RepoDVersion, Vec<u64>)> {
+    fetch_latest_from(storage, ctx, decode, cached, None).await
+}
+
+/// [`fetch_latest_listed`], starting from `listing` if it was just taken.
+async fn fetch_latest_from(
+    storage: &dyn Storage,
+    ctx: &StorageContext<'_>,
+    decode: &Arc<Semaphore>,
+    cached: Option<&RepoDVersion>,
+    mut listing: Option<Vec<u64>>,
+) -> RepositoryResult<(RepoDVersion, Vec<u64>)> {
     for _ in 0..MAX_LISTINGS {
-        let listed = list_versions(storage, ctx).await?;
+        let listed = match listing.take() {
+            Some(listed) => listed,
+            None => list_versions(storage, ctx).await?,
+        };
         let Some(&latest) = listed.iter().max() else {
             return Err(RepositoryError::capture(
                 RepositoryErrorKind::RepositoryDoesntExist,
@@ -276,7 +290,7 @@ async fn in_current_history(
     if !listed.iter().any(|m| *m > n) {
         return Ok(None);
     }
-    let (latest, _) = fetch_latest_listed(storage, ctx, decode, None).await?;
+    let (latest, _) = fetch_latest_from(storage, ctx, decode, None, Some(listed)).await?;
     if latest.n <= n {
         return Ok(None);
     }
@@ -758,7 +772,13 @@ mod tests {
         let latest = fetch_latest(storage.as_ref(), &ctx, sem()).await?;
         assert_eq!(latest.n, first + 3);
         assert_eq!(tags(&latest), ["w", "x", "y"].map(String::from).into());
-        assert_eq!(list_versions(storage.as_ref(), &ctx).await?, vec![first + 3]);
+        // the tidy-up runs in the background
+        let mut waited = 0;
+        while list_versions(storage.as_ref(), &ctx).await? != vec![first + 3] {
+            assert!(waited < 500, "repo.d/ is never tidied");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
         Ok(())
     }
 

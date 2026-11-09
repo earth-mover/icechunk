@@ -4106,6 +4106,22 @@ async fn raise_if_flags_disabled_before_upload(
     Ok(())
 }
 
+/// [`raise_if_flags_disabled_before_upload`] for a commit, whose repo-info update
+/// checks the flags again: on spec version 3 the repo info last seen settles it
+/// without a request when it allows the commit.
+async fn raise_if_commit_disabled_before_upload(
+    asset_manager: &AssetManager,
+    required_flags: &[CommitFlag],
+) -> SessionResult<()> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3
+        && let Some(seen) = asset_manager.last_seen_repo_d_info().inject()?
+        && raise_if_commit_flags_disabled(seen.as_ref(), "commit", required_flags).is_ok()
+    {
+        return Ok(());
+    }
+    raise_if_flags_disabled_before_upload(asset_manager, "commit", required_flags).await
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn do_commit(
     asset_manager: Arc<AssetManager>,
@@ -4133,8 +4149,7 @@ async fn do_commit(
         return Err(SessionError::capture(SessionErrorKind::NoAmendForInitialCommit));
     }
 
-    raise_if_flags_disabled_before_upload(&asset_manager, "commit", required_flags)
-        .await?;
+    raise_if_commit_disabled_before_upload(&asset_manager, required_flags).await?;
 
     let properties = properties.unwrap_or_default();
     let (new_snapshot, _) = flush_snapshot(

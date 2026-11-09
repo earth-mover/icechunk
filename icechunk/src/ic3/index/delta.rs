@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_stream::try_stream;
-use futures::{Stream, TryStreamExt as _, future::try_join_all};
+use futures::{Stream, StreamExt as _, TryStreamExt as _, future::try_join_all};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use crate::{
@@ -221,7 +221,8 @@ pub(crate) fn overlapping_parts(
 
 /// Entries of an index visible in a snapshot over [lo, hi): index tree merged with
 /// every overlapping delta part, newest wins, tombstones removed. The overlapping
-/// parts are read in full before the first entry.
+/// parts are read in full before the first entry, concurrently with the start of
+/// the index-tree scan.
 pub fn visible_entries<'a>(
     reader: &'a TreeReader<'a>,
     index: usize,
@@ -237,12 +238,18 @@ pub fn visible_entries<'a>(
             .ok_or_else(|| invalid(format!("no index at position {index}")))
             .inject()?;
         let parts = overlapping_parts(&data.deltas, &id, &lo, hi.as_deref());
-        let inputs = try_join_all(
-            parts.into_iter().map(|tree| part_entries(reader, tree, lo.clone(), hi.clone())),
-        )
-        .await?;
-        let mut overlay = merge_newest_wins(inputs)?.into_iter().peekable();
-        let mut leaves = pin!(reader.scan(TreeSel::Index(index), lo, hi));
+        let mut leaves =
+            pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());
+        // peeking starts the scan, whose reads then continue in the background
+        let (inputs, _) = futures::join!(
+            try_join_all(
+                parts
+                    .into_iter()
+                    .map(|tree| part_entries(reader, tree, lo.clone(), hi.clone())),
+            ),
+            leaves.as_mut().peek(),
+        );
+        let mut overlay = merge_newest_wins(inputs?)?.into_iter().peekable();
         while let Some((leaf, range)) = leaves.try_next().await.inject()? {
             for key in leaf.keys_in(range).inject()? {
                 while let Some(e) = overlay.next_if(|e| e.key < key) {

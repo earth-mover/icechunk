@@ -106,6 +106,31 @@ pub(crate) trait Intercept: fmt::Debug + Send + Sync {
     ) -> StorageResult<GetModifiedResult> {
         backend.get_object_conditional(ctx, path, previous_version).await
     }
+
+    async fn get_object_range(
+        &self,
+        backend: Backend<'_>,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+    {
+        backend.get_object_range(ctx, path, range).await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn put_object(
+        &self,
+        backend: Backend<'_>,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        hint: WriteHint,
+    ) -> StorageResult<()> {
+        backend.put_object(ctx, path, bytes, content_type, metadata, hint).await
+    }
 }
 
 /// Intercepts nothing: what a deserialized [`InterceptingStorage`] gets.
@@ -184,7 +209,7 @@ impl Storage for InterceptingStorage {
         range: Option<&Range<u64>>,
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
-        self.backend.get_object_range(ctx, path, range).await
+        self.intercept.get_object_range(self.backend.as_ref(), ctx, path, range).await
     }
 
     async fn put_object(
@@ -196,7 +221,17 @@ impl Storage for InterceptingStorage {
         metadata: Vec<(String, String)>,
         hint: WriteHint,
     ) -> StorageResult<()> {
-        self.backend.put_object(ctx, path, bytes, content_type, metadata, hint).await
+        self.intercept
+            .put_object(
+                self.backend.as_ref(),
+                ctx,
+                path,
+                bytes,
+                content_type,
+                metadata,
+                hint,
+            )
+            .await
     }
 
     async fn put_object_conditional(

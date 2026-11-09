@@ -401,7 +401,8 @@ fn intersect_all(mut lists: Vec<Keys>) -> Keys {
 /// `strategy`, or one with at most 1/8 of the next smallest estimate), the driver's
 /// node keys are the candidates that each other child narrows, by probe where its
 /// values are enumerable; the children that can't be probed are scanned together with
-/// the driver. Without a driver every child is scanned and the lists intersect.
+/// the driver, then the probes of the others run together. Without a driver every
+/// child is scanned and the lists intersect.
 async fn evaluate_and(
     reader: &TreeReader<'_>,
     children: &[Pred],
@@ -449,17 +450,26 @@ async fn evaluate_and(
     for keys in &lists {
         candidates = intersect(candidates, keys);
     }
-    for &i in rest {
-        if candidates.is_empty() {
-            break;
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let probes = rest.iter().filter_map(|&i| match &children[i] {
+        Pred::Leaf(l) => l.values.as_ref().map(|values| (l, values)),
+        Pred::And(_) | Pred::Or(_) => None,
+    });
+    let lists = try_join_all(probes.map(|(l, values)| {
+        let candidates = &candidates;
+        async move {
+            if values.len().saturating_mul(candidates.len()) <= MAX_PROBE_KEYS {
+                probe_leaf(reader, l, values, candidates.clone()).await
+            } else {
+                scan_leaf(reader, l).await
+            }
         }
-        let Pred::Leaf(l) = &children[i] else { continue };
-        let Some(values) = &l.values else { continue };
-        candidates = if values.len().saturating_mul(candidates.len()) <= MAX_PROBE_KEYS {
-            probe_leaf(reader, l, values, candidates).await?
-        } else {
-            intersect(candidates, &scan_leaf(reader, l).await?)
-        };
+    }))
+    .await?;
+    for keys in &lists {
+        candidates = intersect(candidates, keys);
     }
     Ok(candidates)
 }
