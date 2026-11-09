@@ -3358,6 +3358,26 @@ class LatencyStorage(Storage):
     def read_latency_ms(self, ms: int) -> None: ...
 
 @final
+class MeteredStorage(Storage):
+    """Storage wrapper that counts the requests Icechunk makes and the bytes they move,
+    by object kind and op.
+
+    Kinds: ``repo``, ``config``, ``snapshots``, ``nodes``, ``chunk-refs``,
+    ``index-base``, ``index-delta``, ``chunks``, ``manifests``, ``transactions``,
+    ``repo.d``, ``other``. Ops: ``get``, ``head``, ``put``, ``list``, ``delete``; only
+    ``get`` and ``put`` count bytes. Virtual chunk reads are not counted.
+
+    Parameters
+    ----------
+    inner : Storage
+        The storage backend to wrap.
+    """
+
+    def __new__(cls, inner: Storage) -> MeteredStorage: ...
+    def counters(self) -> dict[tuple[str, str], tuple[int, int]]:
+        """Cumulative ``(kind, op) -> (requests, bytes)``, nonzero entries only."""
+
+@final
 class FilesystemStorage(Storage):
     """The `Storage` returned by `filesystem_storage`.
 

@@ -2977,6 +2977,53 @@ impl PyLatencyStorage {
     }
 }
 
+/// Storage wrapper that counts the requests Icechunk makes and the bytes they move,
+/// by object kind and op.
+///
+/// Wraps any Storage backend. Counting is lock-free on the request path; nothing is
+/// called in Python per request. Virtual chunk reads go through their containers' own
+/// clients and are not counted.
+///
+/// Parameters
+/// ----------
+/// inner : Storage
+///     The storage backend to wrap.
+///
+/// Examples
+/// --------
+/// >>> storage = ic.MeteredStorage(ic.s3_storage(bucket="b", prefix="p", from_env=True))
+/// >>> repo = ic.Repository.open(storage)
+/// >>> storage.counters()  # {("snapshots", "get"): (1, 5321), ...}
+#[pyclass(name = "MeteredStorage", extends = PyStorage)]
+#[derive(Clone, Debug)]
+pub(crate) struct PyMeteredStorage {
+    metering: Arc<storage::metering::MeteringStorage>,
+}
+
+#[pymethods]
+impl PyMeteredStorage {
+    #[new]
+    fn new(inner: PyStorage) -> PyClassInitializer<Self> {
+        let metering = Arc::new(storage::metering::MeteringStorage::new(inner.0));
+        let base = PyStorage(Arc::clone(&metering) as Arc<dyn Storage + Send + Sync>);
+        PyClassInitializer::from(base).add_subclass(Self { metering })
+    }
+
+    /// Cumulative `(kind, op) -> (requests, bytes)` since the wrapper was created,
+    /// nonzero entries only.
+    fn counters(&self) -> HashMap<(&'static str, &'static str), (u64, u64)> {
+        self.metering
+            .counters()
+            .into_iter()
+            .map(|((kind, op), t)| ((kind.as_str(), op.as_str()), (t.requests, t.bytes)))
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        "MeteredStorage(...)".to_string()
+    }
+}
+
 /// The `Storage` returned by `filesystem_storage`, with the operations
 /// specific to its repository format.
 #[pyclass(name = "FilesystemStorage", extends = PyStorage)]

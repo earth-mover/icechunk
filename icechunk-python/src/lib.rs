@@ -23,11 +23,11 @@ use config::{
     PyCompressionAlgorithm, PyCompressionConfig, PyCredentials, PyFilesystemStorage,
     PyGcsBearerCredential, PyGcsCredentials, PyGcsStaticCredentials, PyLatencyStorage,
     PyManifestConfig, PyManifestPreloadCondition, PyManifestPreloadConfig,
-    PyManifestVirtualChunkLocationCompressionConfig, PyObjectStoreConfig,
-    PyPublishOutcome, PyRepoUpdateRetryConfig, PyRepositoryConfig, PyS3Credentials,
-    PyS3Options, PyS3StaticCredentials, PyStorage, PyStorageConcurrencySettings,
-    PyStorageObjectInfo, PyStorageRetriesSettings, PyStorageSettings,
-    PyStorageTimeoutSettings, PyVirtualChunkContainer,
+    PyManifestVirtualChunkLocationCompressionConfig, PyMeteredStorage,
+    PyObjectStoreConfig, PyPublishOutcome, PyRepoUpdateRetryConfig, PyRepositoryConfig,
+    PyS3Credentials, PyS3Options, PyS3StaticCredentials, PyStorage,
+    PyStorageConcurrencySettings, PyStorageObjectInfo, PyStorageRetriesSettings,
+    PyStorageSettings, PyStorageTimeoutSettings, PyVirtualChunkContainer,
 };
 use config::{
     PyManifestSplitCondition, PyManifestSplitDimCondition, PyManifestSplittingConfig,
@@ -235,6 +235,7 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPublishOutcome>()?;
     m.add_class::<PyStorage>()?;
     m.add_class::<PyLatencyStorage>()?;
+    m.add_class::<PyMeteredStorage>()?;
     m.add_class::<PyFilesystemStorage>()?;
     m.add_class::<PyVirtualChunkContainer>()?;
     m.add_class::<PyCompressionAlgorithm>()?;
