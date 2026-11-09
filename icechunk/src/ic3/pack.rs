@@ -72,8 +72,9 @@ impl TreePolicy {
 
 /// Bytes of tables, vtables, vector lengths and padding added to the estimates.
 const OVERHEAD: u64 = 64;
-/// The step bound assumes new bytes store in at most half their estimated size.
-const STEP_FACTOR: f64 = 2.0;
+/// The step bound assumes new bytes store at no more than this many times the
+/// stored/estimate ratio of the last measurement.
+const RATIO_SLACK: f64 = 1.5;
 /// Steps grow the estimate by at least 5%.
 const MIN_STEP_DIV: u64 = 20;
 
@@ -83,12 +84,15 @@ const MIN_STEP_DIV: u64 = 20;
 ///   the decoded cap, or
 /// - its estimate times the stored/estimate ratio of the last measurement reaches
 ///   the stored target, or
-/// - its estimate grew by [`STEP_FACTOR`] times the stored gap to the target left at
-///   the page's last measurement (at its start: the whole target), but by at least
+/// - its estimate grew by the stored gap to the target left at the page's last
+///   measurement (at its start: the whole target), converted to estimate bytes at
+///   [`RATIO_SLACK`] times the stored/estimate ratio, but by at least
 ///   1/[`MIN_STEP_DIV`] of the estimate then, so a stale ratio cannot carry the page
 ///   far past the target.
 ///
-/// The ratios carry over from page to page of one level.
+/// Steps scale with the measured ratio, so a page takes a few measurements however
+/// well its entries compress. The ratios carry over from page to page of one level;
+/// a new closer assumes 1.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Closer {
     policy: ClosePolicy,
@@ -110,7 +114,8 @@ impl Closer {
     fn due(&self, estimate: u64) -> bool {
         let (at, stored) = self.last;
         let gap = self.policy.stored_target.saturating_sub(stored);
-        let step = ((gap as f64 * STEP_FACTOR) as u64).max(at / MIN_STEP_DIV);
+        let step = ((gap as f64 / (RATIO_SLACK * self.stored_ratio)) as u64)
+            .max(at / MIN_STEP_DIV);
         estimate as f64 * self.decoded_ratio >= self.policy.decoded_cap as f64
             || estimate as f64 * self.stored_ratio >= self.policy.stored_target as f64
             || estimate.saturating_sub(at) >= step
@@ -594,13 +599,18 @@ pub(crate) async fn build_upper_levels(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{cell::Cell, sync::Arc};
 
+    use bytes::Bytes;
     use icechunk_macros::tokio_test;
 
     use super::*;
     use crate::{
-        format::v3::page::Page,
+        format::{
+            NodeId,
+            manifest::{VirtualChunkLocation, VirtualChunkRef},
+            v3::{keys::chunk_refs_key, page::Page},
+        },
         ic3::{
             snapshot::TreeSel,
             test_utils::{metered_manager, tiny_policy},
@@ -782,6 +792,105 @@ mod tests {
         assert!(pages.iter().all(|p| p.decoded_len <= CAP));
         assert!(pages.iter().rev().skip(1).all(|p| p.decoded_len > CAP / 2));
         assert_eq!(pages.iter().map(|p| p.entries).sum::<u64>(), 50_000);
+        Ok(())
+    }
+
+    /// Counts the candidates built.
+    struct CountBuilds<'a, S> {
+        src: &'a S,
+        builds: Cell<usize>,
+    }
+
+    impl<S: PageSource> PageSource for CountBuilds<'_, S> {
+        fn kind(&self) -> ObjectKind {
+            self.src.kind()
+        }
+        fn len(&self) -> usize {
+            self.src.len()
+        }
+        fn key(&self, i: usize) -> &[u8] {
+            self.src.key(i)
+        }
+        fn estimate(&self, i: usize) -> u64 {
+            self.src.estimate(i)
+        }
+        fn entries(&self, range: Range<usize>) -> V3Result<u64> {
+            self.src.entries(range)
+        }
+        fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>> {
+            self.builds.set(self.builds.get() + 1);
+            self.src.build(range)
+        }
+    }
+
+    /// Packs `entries` against a stored `target`; checks that every page but the last
+    /// closed at the target with a small overshoot and returns the builds per page.
+    fn builds_per_page(
+        entries: &LeafEntries,
+        target: u64,
+    ) -> Result<f64, Box<dyn std::error::Error>> {
+        let src = CountBuilds { src: entries, builds: Cell::new(0) };
+        let mut closer = Closer::new(ClosePolicy {
+            stored_target: target,
+            decoded_cap: 1 << 30,
+            zstd_level: 3,
+        });
+        let mut pages = Vec::new();
+        pack_pages(&src, &mut closer, 1, |p| {
+            pages.push(p);
+            Ok(())
+        })?;
+        assert!(pages.len() > 5, "{} pages", pages.len());
+        for p in &pages[..pages.len() - 1] {
+            let stored = p.stored.len() as u64;
+            assert!((target..target + target / 10).contains(&stored), "{stored}");
+        }
+        assert_eq!(pages.iter().map(|p| p.entries).sum::<u64>(), entries.len() as u64);
+        Ok(src.builds.get() as f64 / pages.len() as f64)
+    }
+
+    fn splitmix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[test]
+    fn pages_take_few_builds_however_they_compress()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = NodeId::new([7; 16]);
+        // Virtual refs into one file per 96 refs: stored at a few percent of the estimate.
+        let virtual_refs = (0..120_000u32)
+            .map(|i| {
+                let file = i / 96;
+                let url = format!("s3://bucket/era5/t2m/{file:06}/t2m_{file:06}.nc");
+                let payload = ChunkPayload::Virtual(VirtualChunkRef {
+                    location: VirtualChunkLocation::from_url(&url)?,
+                    offset: u64::from(i % 96) * 600_000,
+                    length: 400_000 + splitmix(i.into()) % 200_000,
+                    checksum: None,
+                });
+                Ok((chunk_refs_key(&id, &[i / 4, i % 4], None)?, payload))
+            })
+            .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+        let compressible =
+            builds_per_page(&LeafEntries::ChunkRefs(virtual_refs), 32 << 10)?;
+        // Random inline chunks: stored at about their estimate.
+        let inline = (0..4_000u32)
+            .map(|i| {
+                let bytes: Vec<u8> = (0..8)
+                    .flat_map(|j| splitmix(u64::from(i) * 8 + j).to_le_bytes())
+                    .collect();
+                Ok((
+                    chunk_refs_key(&id, &[i], None)?,
+                    ChunkPayload::Inline(Bytes::from(bytes)),
+                ))
+            })
+            .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+        let incompressible = builds_per_page(&LeafEntries::ChunkRefs(inline), 32 << 10)?;
+        assert!(compressible <= 6.0, "{compressible} builds per page");
+        assert!(incompressible <= 6.0, "{incompressible} builds per page");
         Ok(())
     }
 
