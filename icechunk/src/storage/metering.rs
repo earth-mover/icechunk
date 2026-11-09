@@ -1,11 +1,16 @@
-//! Storage wrapper that counts requests and bytes per operation (for benchmarks).
+//! Storage wrapper that counts requests and bytes per operation and per object kind
+//! (benchmarks, the IC3 demo's S3 activity chart).
 
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, io,
     ops::Range,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -14,6 +19,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt as _, stream::BoxStream};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 
 use super::{
     DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
@@ -26,7 +32,7 @@ use icechunk_storage::sealed;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OpStats {
     pub requests: u64,
-    /// Only `get_object_range` counts bytes read, as they are yielded by the stream.
+    /// `get_object_range` and `get_object_conditional` count bytes read, as they are yielded.
     pub bytes_read: u64,
     /// Only the `put_object` label counts bytes written, for both
     /// `put_object` and `put_object_conditional`.
@@ -52,6 +58,154 @@ pub struct MeteringReport {
     pub read_timeline: Vec<SecondStats>,
 }
 
+/// What a storage operation touches, from the leading segments of its key (or list/delete
+/// prefix): the repository's object directories and files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectKind {
+    Repo,
+    Config,
+    Snapshots,
+    Nodes,
+    ChunkRefs,
+    IndexBase,
+    IndexDelta,
+    Chunks,
+    Manifests,
+    Transactions,
+    RepoD,
+    Other,
+}
+
+impl ObjectKind {
+    pub const ALL: [Self; 12] = [
+        Self::Repo,
+        Self::Config,
+        Self::Snapshots,
+        Self::Nodes,
+        Self::ChunkRefs,
+        Self::IndexBase,
+        Self::IndexDelta,
+        Self::Chunks,
+        Self::Manifests,
+        Self::Transactions,
+        Self::RepoD,
+        Self::Other,
+    ];
+
+    pub fn of_key(key: &str) -> Self {
+        let mut segments = key.trim_matches('/').split('/');
+        match (segments.next(), segments.next()) {
+            (Some("repo"), None) => Self::Repo,
+            (Some("config.yaml"), None) => Self::Config,
+            (Some("snapshots"), _) => Self::Snapshots,
+            (Some("nodes"), _) => Self::Nodes,
+            (Some("chunk-refs"), _) => Self::ChunkRefs,
+            (Some("indexes"), Some("base")) => Self::IndexBase,
+            (Some("indexes"), Some("delta")) => Self::IndexDelta,
+            (Some("chunks"), _) => Self::Chunks,
+            (Some("manifests"), _) => Self::Manifests,
+            (Some("transactions"), _) => Self::Transactions,
+            (Some("repo.d"), _) => Self::RepoD,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Config => "config",
+            Self::Snapshots => "snapshots",
+            Self::Nodes => "nodes",
+            Self::ChunkRefs => "chunk-refs",
+            Self::IndexBase => "index-base",
+            Self::IndexDelta => "index-delta",
+            Self::Chunks => "chunks",
+            Self::Manifests => "manifests",
+            Self::Transactions => "transactions",
+            Self::RepoD => "repo.d",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The kind of request a storage method makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OpClass {
+    Get,
+    Head,
+    Put,
+    List,
+    Delete,
+}
+
+impl OpClass {
+    pub const ALL: [Self; 5] =
+        [Self::Get, Self::Head, Self::Put, Self::List, Self::Delete];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Head => "head",
+            Self::Put => "put",
+            Self::List => "list",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Requests and the bytes they moved (only `get` and `put` move counted bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Traffic {
+    pub requests: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default)]
+struct Cell {
+    requests: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// (requests, bytes) per kind × op, updated with relaxed atomic adds: no lock per request.
+#[derive(Debug, Default)]
+struct KindOpTable([[Cell; OpClass::ALL.len()]; ObjectKind::ALL.len()]);
+
+impl KindOpTable {
+    fn cell(&self, kind: ObjectKind, op: OpClass) -> &Cell {
+        &self.0[kind as usize][op as usize]
+    }
+
+    fn request(&self, kind: ObjectKind, op: OpClass) {
+        self.cell(kind, op).requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn bytes(&self, kind: ObjectKind, op: OpClass, bytes: u64) {
+        self.cell(kind, op).bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> BTreeMap<(ObjectKind, OpClass), Traffic> {
+        ObjectKind::ALL
+            .into_iter()
+            .flat_map(|kind| OpClass::ALL.into_iter().map(move |op| (kind, op)))
+            .filter_map(|(kind, op)| {
+                let cell = self.cell(kind, op);
+                let traffic = Traffic {
+                    requests: cell.requests.load(Ordering::Relaxed),
+                    bytes: cell.bytes.load(Ordering::Relaxed),
+                };
+                (traffic != Traffic::default()).then_some(((kind, op), traffic))
+            })
+            .collect()
+    }
+
+    fn clear(&self) {
+        for cell in self.0.iter().flatten() {
+            cell.requests.store(0, Ordering::Relaxed);
+            cell.bytes.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Meter {
     /// Second 0 of the timeline. Moved by [`Meter::reset`] so a measurement
@@ -59,6 +213,7 @@ struct Meter {
     started: Mutex<Instant>,
     per_op: Mutex<BTreeMap<&'static str, OpStats>>,
     timeline: Mutex<Vec<SecondStats>>,
+    table: KindOpTable,
 }
 
 impl Default for Meter {
@@ -67,6 +222,7 @@ impl Default for Meter {
             started: Mutex::new(Instant::now()),
             per_op: Mutex::new(BTreeMap::new()),
             timeline: Mutex::new(Vec::new()),
+            table: KindOpTable::default(),
         }
     }
 }
@@ -113,10 +269,25 @@ impl Meter {
         self.with_op(op, |s| s.objects_deleted += objects);
     }
 
+    fn count(&self, kind: ObjectKind, op: OpClass) {
+        self.table.request(kind, op);
+    }
+
+    fn got(&self, op: &'static str, kind: ObjectKind, bytes: u64) {
+        self.read(op, bytes);
+        self.table.bytes(kind, OpClass::Get, bytes);
+    }
+
+    fn put(&self, kind: ObjectKind, bytes: u64) {
+        self.written("put_object", bytes);
+        self.table.bytes(kind, OpClass::Put, bytes);
+    }
+
     fn reset(&self) {
         *self.started.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
         self.per_op.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.timeline.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.table.clear();
     }
 
     fn snapshot(&self) -> MeteringReport {
@@ -151,6 +322,12 @@ impl MeteringStorage {
     /// the report describes only what happens after this point.
     pub fn reset(&self) {
         self.meter.reset();
+    }
+
+    /// Cumulative requests and bytes per object kind and op since creation (or the last
+    /// [`MeteringStorage::reset`]); only nonzero entries.
+    pub fn counters(&self) -> BTreeMap<(ObjectKind, OpClass), Traffic> {
+        self.meter.table.snapshot()
     }
 }
 
@@ -195,6 +372,7 @@ impl Storage for MeteringStorage {
 
     async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
         self.meter.request("root_is_clean");
+        self.meter.count(ObjectKind::Other, OpClass::List);
         self.backend.root_is_clean(ctx).await
     }
 
@@ -212,11 +390,13 @@ impl Storage for MeteringStorage {
         hint: WriteHint,
     ) -> StorageResult<()> {
         self.meter.request("put_object");
+        let kind = ObjectKind::of_key(path);
+        self.meter.count(kind, OpClass::Put);
         let written = bytes.len() as u64;
         let result =
             self.backend.put_object(ctx, path, bytes, content_type, metadata, hint).await;
         if result.is_ok() {
-            self.meter.written("put_object", written);
+            self.meter.put(kind, written);
         }
         result
     }
@@ -231,13 +411,15 @@ impl Storage for MeteringStorage {
         condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
         self.meter.request("put_object");
+        let kind = ObjectKind::of_key(path);
+        self.meter.count(kind, OpClass::Put);
         let written = bytes.len() as u64;
         let result = self
             .backend
             .put_object_conditional(ctx, path, bytes, content_type, metadata, condition)
             .await;
         if result.is_ok() {
-            self.meter.written("put_object", written);
+            self.meter.put(kind, written);
         }
         result
     }
@@ -251,6 +433,7 @@ impl Storage for MeteringStorage {
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
         self.meter.request("copy_object");
+        self.meter.count(ObjectKind::of_key(to), OpClass::Put);
         self.backend.copy_object(ctx, from, to, content_type, version).await
     }
 
@@ -260,6 +443,7 @@ impl Storage for MeteringStorage {
         prefix: &str,
     ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
         self.meter.request("list_objects");
+        self.meter.count(ObjectKind::of_key(prefix), OpClass::List);
         let stream = self.backend.list_objects(ctx, prefix).await?;
         let meter = Arc::clone(&self.meter);
         Ok(stream
@@ -278,6 +462,7 @@ impl Storage for MeteringStorage {
         id_prefixes: &[String],
     ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
         self.meter.request("list_objects_with_id_prefixes");
+        self.meter.count(ObjectKind::of_key(prefix), OpClass::List);
         let stream =
             self.backend.list_objects_with_id_prefixes(ctx, prefix, id_prefixes).await?;
         let meter = Arc::clone(&self.meter);
@@ -301,6 +486,7 @@ impl Storage for MeteringStorage {
         batch: Vec<(String, u64)>,
     ) -> StorageResult<DeleteObjectsResult> {
         self.meter.request("delete_batch");
+        self.meter.count(ObjectKind::of_key(prefix), OpClass::Delete);
         // count what the backend reports deleted, not what we asked it to
         // delete: a batch can come back `Ok` with per-key failures inside
         let result = self.backend.delete_batch(ctx, prefix, batch).await?;
@@ -315,6 +501,7 @@ impl Storage for MeteringStorage {
         dry_run: bool,
     ) -> StorageResult<DeleteObjectsResult> {
         self.meter.request("sweep_leftovers");
+        self.meter.count(ObjectKind::Other, OpClass::Delete);
         let result = self.backend.sweep_leftovers(ctx, older_than, dry_run).await?;
         self.meter.deleted("sweep_leftovers", result.deleted_objects);
         Ok(result)
@@ -326,6 +513,7 @@ impl Storage for MeteringStorage {
         path: &str,
     ) -> StorageResult<DateTime<Utc>> {
         self.meter.request("get_object_last_modified");
+        self.meter.count(ObjectKind::of_key(path), OpClass::Head);
         self.backend.get_object_last_modified(ctx, path).await
     }
 
@@ -336,7 +524,24 @@ impl Storage for MeteringStorage {
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<GetModifiedResult> {
         self.meter.request("get_object_conditional");
-        self.backend.get_object_conditional(ctx, path, previous_version).await
+        let kind = ObjectKind::of_key(path);
+        self.meter.count(kind, OpClass::Get);
+        Ok(
+            match self.backend.get_object_conditional(ctx, path, previous_version).await?
+            {
+                GetModifiedResult::Modified { data, new_version } => {
+                    GetModifiedResult::Modified {
+                        data: Box::pin(CountingReader {
+                            inner: data,
+                            meter: Arc::clone(&self.meter),
+                            kind,
+                        }),
+                        new_version,
+                    }
+                }
+                GetModifiedResult::OnLatestVersion => GetModifiedResult::OnLatestVersion,
+            },
+        )
     }
 
     async fn get_object_range(
@@ -347,14 +552,55 @@ impl Storage for MeteringStorage {
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
         self.meter.request("get_object_range");
+        let kind = ObjectKind::of_key(path);
+        self.meter.count(kind, OpClass::Get);
         let stream = self.backend.get_object_range(ctx, path, range).await?;
         let meter = Arc::clone(&self.meter);
         let stream = stream.inspect(move |item| {
             if let Ok(bytes) = item {
-                meter.read("get_object_range", bytes.len() as u64);
+                meter.got("get_object_range", kind, bytes.len() as u64);
             }
         });
         Ok(Box::pin(stream))
+    }
+}
+
+/// Counts the bytes of a conditional get's body as they are read.
+struct CountingReader {
+    inner: Pin<Box<dyn AsyncBufRead + Send>>,
+    meter: Arc<Meter>,
+    kind: ObjectKind,
+}
+
+impl AsyncRead for CountingReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = this.inner.as_mut().poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = poll {
+            let n = (buf.filled().len() - before) as u64;
+            this.meter.got("get_object_conditional", this.kind, n);
+        }
+        poll
+    }
+}
+
+impl AsyncBufRead for CountingReader {
+    fn poll_fill_buf(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<&[u8]>> {
+        self.get_mut().inner.as_mut().poll_fill_buf(cx)
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        this.meter.got("get_object_conditional", this.kind, amt as u64);
+        this.inner.as_mut().consume(amt);
     }
 }
 
@@ -452,5 +698,105 @@ mod tests {
         let sweep = storage.snapshot().per_op["sweep_leftovers"];
         assert_eq!(sweep.requests, 1);
         assert_eq!(sweep.objects_deleted, 1);
+    }
+
+    #[test]
+    fn classifies_keys_by_their_leading_segments() {
+        use crate::format::{
+            CHUNKS_FILE_PATH, CONFIG_FILE_PATH, MANIFESTS_FILE_PATH, REPO_INFO_FILE_PATH,
+            SNAPSHOTS_FILE_PATH, TRANSACTION_LOGS_FILE_PATH,
+            v3::ids::{
+                CHUNK_REFS_DIR, INDEX_BASE_DIR, INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR,
+            },
+        };
+        let cases = [
+            (REPO_INFO_FILE_PATH.to_string(), ObjectKind::Repo),
+            (CONFIG_FILE_PATH.to_string(), ObjectKind::Config),
+            (format!("{SNAPSHOTS_FILE_PATH}/ABC"), ObjectKind::Snapshots),
+            (format!("{NODES_DIR}/ab/cd"), ObjectKind::Nodes),
+            (format!("{CHUNK_REFS_DIR}/ab/cd"), ObjectKind::ChunkRefs),
+            (format!("{INDEX_BASE_DIR}/ab"), ObjectKind::IndexBase),
+            (format!("{INDEX_DELTA_DIR}/ab"), ObjectKind::IndexDelta),
+            (format!("{CHUNKS_FILE_PATH}/x"), ObjectKind::Chunks),
+            (format!("{MANIFESTS_FILE_PATH}/x"), ObjectKind::Manifests),
+            (format!("{TRANSACTION_LOGS_FILE_PATH}/x"), ObjectKind::Transactions),
+            (format!("{REPO_D_DIR}/stage.1"), ObjectKind::RepoD),
+            // list prefixes, with or without the trailing slash
+            (format!("{NODES_DIR}/"), ObjectKind::Nodes),
+            ("/snapshots".to_string(), ObjectKind::Snapshots),
+            ("indexes".to_string(), ObjectKind::Other),
+            ("repo/x".to_string(), ObjectKind::Other),
+            (String::new(), ObjectKind::Other),
+        ];
+        for (key, kind) in cases {
+            assert_eq!(ObjectKind::of_key(&key), kind, "{key}");
+        }
+        // the table is indexed by discriminant
+        for (i, k) in ObjectKind::ALL.iter().enumerate() {
+            assert_eq!(*k as usize, i);
+        }
+        for (i, o) in OpClass::ALL.iter().enumerate() {
+            assert_eq!(*o as usize, i);
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_requests_and_bytes_by_kind_and_op() {
+        use tokio::io::AsyncReadExt as _;
+
+        let storage = MeteringStorage::new(new_in_memory_storage().await.unwrap());
+        let settings = storage.default_settings().await.unwrap();
+        let ctx = StorageContext::unattributed(&settings);
+        let put = |path: &'static str, body: &'static [u8]| {
+            storage.put_object(
+                &ctx,
+                path,
+                Bytes::from_static(body),
+                None,
+                vec![],
+                WriteHint::Atomic,
+            )
+        };
+        put("snapshots/AAA", b"hello").await.unwrap();
+        put("nodes/x/y", b"abc").await.unwrap();
+        put("repo", b"info").await.unwrap();
+
+        let stream = storage.get_object_range(&ctx, "snapshots/AAA", None).await.unwrap();
+        let _: Vec<Bytes> = stream.try_collect().await.unwrap();
+        match storage.get_object_conditional(&ctx, "repo", None).await.unwrap() {
+            GetModifiedResult::Modified { mut data, .. } => {
+                let mut body = Vec::new();
+                data.read_to_end(&mut body).await.unwrap();
+                assert_eq!(body, b"info");
+            }
+            GetModifiedResult::OnLatestVersion => panic!("expected the object"),
+        }
+        let _: Vec<_> = storage
+            .list_objects(&ctx, "nodes/")
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        storage.get_object_last_modified(&ctx, "nodes/x/y").await.unwrap();
+        storage.delete_batch(&ctx, "nodes", vec![("x/y".to_string(), 3)]).await.unwrap();
+
+        let t = |requests, bytes| Traffic { requests, bytes };
+        let expected = BTreeMap::from([
+            ((ObjectKind::Repo, OpClass::Get), t(1, 4)),
+            ((ObjectKind::Repo, OpClass::Put), t(1, 4)),
+            ((ObjectKind::Snapshots, OpClass::Get), t(1, 5)),
+            ((ObjectKind::Snapshots, OpClass::Put), t(1, 5)),
+            ((ObjectKind::Nodes, OpClass::Head), t(1, 0)),
+            ((ObjectKind::Nodes, OpClass::Put), t(1, 3)),
+            ((ObjectKind::Nodes, OpClass::List), t(1, 0)),
+            ((ObjectKind::Nodes, OpClass::Delete), t(1, 0)),
+        ]);
+        assert_eq!(storage.counters(), expected);
+        // the conditional get's bytes reach the per-method report too
+        assert_eq!(storage.snapshot().per_op["get_object_conditional"].bytes_read, 4);
+
+        storage.reset();
+        assert!(storage.counters().is_empty());
     }
 }
