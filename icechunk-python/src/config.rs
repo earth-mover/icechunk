@@ -2980,9 +2980,11 @@ impl PyLatencyStorage {
 /// Storage wrapper that counts the requests Icechunk makes and the bytes they move,
 /// by object kind and op.
 ///
-/// Wraps any Storage backend. Counting is lock-free on the request path; nothing is
-/// called in Python per request. Virtual chunk reads go through their containers' own
-/// clients and are not counted.
+/// Wraps any Storage backend. The kind × op counters are lock-free; nothing is called in
+/// Python per request. Virtual chunk reads go through their containers' own clients and
+/// are not counted. Wrapping a filesystem storage splits a large `repo` read into ranged
+/// parts, each counted as a separate get: the wrapper doesn't forward the filesystem
+/// backend's whole-object read of `repo`.
 ///
 /// Parameters
 /// ----------
