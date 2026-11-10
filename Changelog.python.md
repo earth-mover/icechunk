@@ -10,6 +10,10 @@
   - `VirtualChunkRef`, for a reference to a chunk stored outside the repository.
   - `None`, when no chunk is stored for a given chunk index.
 
+### Fixes
+
+- The `object_store` backends (`local_filesystem_storage`, `gcs_storage`, `azure_storage` and `s3_object_store_storage`) now return listed keys decoded. In spec 1 repositories, branches and tags named with characters such as `é` or `%` were missing from `list_branches` and `list_tags`, and `expire_snapshots` followed by `garbage_collect` deleted the snapshot of such a tag ([#2521](https://github.com/earth-mover/icechunk/issues/2521)).
+
 ## Python Icechunk Library 2.6.0
 
 ### Features
