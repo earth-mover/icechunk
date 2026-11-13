@@ -9,7 +9,7 @@ use std::{
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use itertools::Itertools as _;
-use tracing::{debug, info, instrument, trace};
+use tracing::{debug, info, instrument, trace, warn};
 
 use crate::{
     asset_manager::AssetManager,
@@ -36,7 +36,7 @@ use crate::{
         warn_on_low_fd_limit,
     },
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
-    storage::{self, ListInfo},
+    storage::{self, ListInfo, StorageErrorKind},
 };
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -46,6 +46,10 @@ pub use crate::ops::{
     expiration::{ExpireResult, ExpiredRefAction, expire, expire_v2},
 };
 
+/// GC warns for a cutoff less than this before now.
+/// Such a cutoff can delete the objects of an open session.
+const RECENT_CUTOFF: TimeDelta = TimeDelta::hours(1);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Keep,
@@ -53,6 +57,13 @@ pub enum Action {
 }
 
 impl Action {
+    fn is_recent(&self, now: DateTime<Utc>) -> bool {
+        match self {
+            Action::DeleteIfCreatedBefore(before) => *before > now - RECENT_CUTOFF,
+            Action::Keep => false,
+        }
+    }
+
     fn deletes(&self, created_at: DateTime<Utc>) -> bool {
         match self {
             Action::DeleteIfCreatedBefore(before) => {
@@ -221,6 +232,19 @@ impl GCConfig {
         self.dangling_snapshots != Action::Keep
     }
 
+    /// True if any cutoff is less than `RECENT_CUTOFF` before `now`.
+    fn deletes_recent_objects(&self, now: DateTime<Utc>) -> bool {
+        [
+            &self.dangling_chunks,
+            &self.dangling_manifests,
+            &self.dangling_attributes,
+            &self.dangling_transaction_logs,
+            &self.dangling_snapshots,
+        ]
+        .into_iter()
+        .any(|action| action.is_recent(now))
+    }
+
     fn must_delete_chunk(&self, chunk: &ListInfo<ChunkId>) -> bool {
         self.dangling_chunks.deletes(chunk.created_at)
     }
@@ -354,8 +378,14 @@ pub async fn find_retained(
             .unwrap_or(NonZeroU16::MIN),
     };
     let consumer = Arc::new(RetainedChunks::default());
-    let result =
-        walk_manifests(asset_manager, limits, Arc::clone(&consumer), snaps).await?;
+    let result = walk_manifests(asset_manager, limits, Arc::clone(&consumer), snaps)
+        .await
+        .map_err(|err| match err.kind() {
+            RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound) => {
+                GCError::MissingObject(err)
+            }
+            _ => GCError::Repository(err),
+        })?;
     // the workers have all exited, so ours is the last reference
     let retained = Arc::try_unwrap(consumer)
         .map_err(|_| {
@@ -381,6 +411,14 @@ pub async fn garbage_collect(
     )
     .await?;
     warn_on_low_fd_limit(config.peak_concurrent_requests(), "Garbage collection");
+    if !config.dry_run && config.deletes_recent_objects(Utc::now()) {
+        warn!(
+            "The garbage collection cutoff is less than one hour before now. \
+             It can delete the objects of a session that is still open, and the \
+             commit of that session then references missing objects. Use such a \
+             cutoff only when no writer runs."
+        );
+    }
     retry_on_repo_info_update(repo_update_retries, "GC", async || {
         garbage_collect_one_attempt(
             Arc::clone(&asset_manager),
@@ -955,10 +993,44 @@ mod tests {
         assert!(!created_entirely_before(at(100, 400_000_000), at(100, 400_000_000)));
     }
 
+    /// A cutoff within the last hour can delete the objects of an open session.
+    #[test]
+    fn cutoffs_within_the_last_hour_are_recent() {
+        let now = at(100_000, 0);
+        let hour = TimeDelta::hours(1);
+        let recent = |before| Action::DeleteIfCreatedBefore(before).is_recent(now);
+        assert!(recent(now + hour));
+        assert!(recent(now));
+        assert!(recent(now - TimeDelta::minutes(59)));
+        assert!(!recent(now - hour));
+        assert!(!recent(now - hour * 2));
+        assert!(!Action::Keep.is_recent(now));
+
+        let config = |chunks_age, metadata_age| {
+            GCConfig::clean_all(
+                chunks_age,
+                metadata_age,
+                None,
+                NonZeroU16::new(1).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
+                NonZeroU16::new(1).unwrap(),
+                NonZeroU16::new(1).unwrap(),
+                NonZeroU16::new(1).unwrap(),
+                None,
+                false,
+            )
+            .deletes_recent_objects(now)
+        };
+        assert!(config(now, now - hour * 2));
+        assert!(config(now - hour * 2, now));
+        assert!(!config(now - hour * 2, now - hour * 2));
+    }
+
     #[cfg(not(feature = "shuttle"))]
-    /// A V2 repo with exactly 3 garbage snapshots, 3 garbage tx logs,
-    /// 1 garbage manifest and 4 garbage chunks.
-    async fn repo_with_garbage(
+    /// A V2 repo whose `main` tip holds an array with 4 chunk objects and
+    /// 1 manifest.
+    async fn repo_with_chunks(
         backend: &Arc<dyn Storage + Send + Sync>,
     ) -> Result<crate::Repository, Box<dyn std::error::Error>> {
         use crate::format::{ChunkIndices, Path, snapshot::ArrayShape};
@@ -986,7 +1058,16 @@ mod tests {
                 .await?;
         }
         session.commit("c5").max_concurrent_nodes(8).execute().await?;
+        Ok(repo)
+    }
 
+    #[cfg(not(feature = "shuttle"))]
+    /// A V2 repo with exactly 3 garbage snapshots, 3 garbage tx logs,
+    /// 1 garbage manifest and 4 garbage chunks.
+    async fn repo_with_garbage(
+        backend: &Arc<dyn Storage + Send + Sync>,
+    ) -> Result<crate::Repository, Box<dyn std::error::Error>> {
+        let repo = repo_with_chunks(backend).await?;
         let mid = repo.lookup_tag("mid").await?;
         repo.delete_tag("tip").await?;
         repo.delete_branch("other").await?;
@@ -1083,6 +1164,40 @@ mod tests {
         assert_eq!(second.chunks_deleted, 4);
         assert_eq!(second.objects_failed_to_delete, 0);
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 0);
+        Ok(())
+    }
+
+    /// A live manifest is missing, as after a GC run with a too-short cutoff.
+    /// GC must name that likely cause and delete nothing.
+    #[tokio_test]
+    async fn missing_retained_object_is_explained_and_deletes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_chunks(&backend).await?;
+        let ctx = repo.storage_context();
+        let manifests: Vec<_> = backend
+            .list_objects(&ctx, MANIFESTS_FILE_PATH)
+            .await?
+            .map_ok(|info| (info.id, info.size_bytes))
+            .try_collect()
+            .await?;
+        assert_eq!(manifests.len(), 1);
+        backend
+            .delete_objects(&ctx, MANIFESTS_FILE_PATH, stream::iter(manifests).boxed())
+            .await?;
+
+        // a fresh asset manager, so the deleted manifest is not served from cache
+        let (_, am) = logging_asset_manager(
+            &backend,
+            repo.storage_settings().clone(),
+            SpecVersionBin::V2,
+        );
+        let err = garbage_collect(am, &gc_config(50), None, 10)
+            .await
+            .expect_err("GC must fail on a missing manifest");
+        assert!(matches!(err, GCError::MissingObject(_)), "unexpected error: {err}");
+        assert!(err.to_string().contains("earlier garbage collection"), "{err}");
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
         Ok(())
     }
 

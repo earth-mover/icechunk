@@ -582,7 +582,9 @@ fn classify_gc(error: &GCError) -> Classified {
     // GCError is exhaustive: a new variant here is a compile error.
     match error {
         GCError::Ref(e) => classify_ref(e.kind()),
-        GCError::Repository(e) => classify_repository(e.kind()),
+        GCError::Repository(e) | GCError::MissingObject(e) => {
+            classify_repository(e.kind())
+        }
         GCError::FormatError(e) => classify_format(e.kind()),
         GCError::StorageError(e) => classify_storage(e.kind()),
         GCError::DeletesFailing { .. } => {

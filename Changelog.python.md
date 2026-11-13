@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `garbage_collect` logs a warning when its cutoff is less than one hour before now. If it finds a retained snapshot that references a missing object, the error gives the likely cause: an earlier garbage collection with a too-short cutoff. Garbage collection then deletes nothing ([#2545](https://github.com/earth-mover/icechunk/issues/2545)).
+
 ## Python Icechunk Library 2.4.1
 
 No changes to the Python library. This release ships a fix for the `icechunk-js` npm package.

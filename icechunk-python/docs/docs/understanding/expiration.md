@@ -187,6 +187,7 @@ at the same time, so the safety of these operations rests on the thresholds you 
   abandoned data. If the cutoff is more recent than the start of such a session, its chunks can be deleted
   before it commits. **It is not safe to run garbage collection with a `delete_object_older_than` that is
   shorter than your longest writing session.**
+  Garbage collection logs a warning for a cutoff less than one hour before now.
 - **`expire_snapshots(older_than=...)`**: the cutoff must be earlier than any version that is concurrently
   being read, listed, or used as the parent of a commit. Otherwise another session may be using a snapshot
   that is about to disappear.

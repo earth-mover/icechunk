@@ -39,6 +39,12 @@ pub enum GCError {
     StorageError(#[from] StorageError),
     #[error("too many consecutive delete failures under {prefix}: {last_error}")]
     DeletesFailing { prefix: String, last_error: String },
+    #[error(
+        "a retained snapshot references a missing object, so garbage collection \
+         deleted nothing. An earlier garbage collection with a cutoff shorter than \
+         an open session probably deleted it. {0}"
+    )]
+    MissingObject(RepositoryError),
 }
 
 pub type GCResult<A> = Result<A, GCError>;

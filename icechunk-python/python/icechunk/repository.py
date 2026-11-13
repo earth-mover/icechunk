@@ -2007,7 +2007,7 @@ class Repository:
         ------
         This is an administrative operation, it should be run
         carefully. The repository can still operate concurrently while
-        `garbage_collect` runs, but other reades can get inconsistent
+        `garbage_collect` runs, but other readers can get inconsistent
         views if they are trying to access the expired snapshots.
 
         `delete_object_older_than` must be earlier than the start of the
@@ -2099,7 +2099,7 @@ class Repository:
         ------
         This is an administrative operation, it should be run
         carefully. The repository can still operate concurrently while
-        `garbage_collect` runs, but other reades can get inconsistent
+        `garbage_collect` runs, but other readers can get inconsistent
         views if they are trying to access the expired snapshots.
 
         `delete_object_older_than` must be earlier than the start of the
