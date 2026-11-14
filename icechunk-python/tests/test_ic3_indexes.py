@@ -343,6 +343,11 @@ async def test_async_variants(granules: Granules) -> None:
     session = repo.readonly_session("main")
     q = ic.Eq("tile", "T07")
     assert await session.query_async(q) == oracle(granules, q)
+    pl = pytest.importorskip("polars")
+    assert (
+        pl.DataFrame(await session.index_table_async("tile")).rows()
+        == pl.DataFrame(session.index_table("tile")).rows()
+    )
     assert await session.query_async(q, output="count") == len(oracle(granules, q))
     records = await session.query_async(q, output="records", limit=2)
     assert [p for p, _ in records] == oracle(granules, q)[:2]
@@ -362,6 +367,103 @@ async def test_async_variants(granules: Granules) -> None:
     assert repo.readonly_session("main").query(ic.Eq("tile2", "T07")) == oracle(
         granules, q
     )
+
+
+def index_rows(
+    g: Granules,
+    name: str,
+    lo: Any = None,
+    hi: Any = None,
+) -> list[tuple[Any, str]]:
+    def value(v: Any) -> Any:
+        return parse_dt(v) if name == "datetime" and isinstance(v, str) else v
+
+    rows = [(value(a[name]), p) for p, a in g.attrs.items()]
+    rows = [
+        r
+        for r in rows
+        if (lo is None or value(lo) <= r[0]) and (hi is None or r[0] < value(hi))
+    ]
+    return sorted(rows, key=lambda r: (r[0], r[1].split("/")))
+
+
+@pytest.mark.parametrize("name", ["tile", "cloud", "datetime"])
+def test_index_table_rows(granules: Granules, name: str) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    assert pl.DataFrame(session.index_table(name)).rows() == index_rows(granules, name)
+
+
+def test_index_table_matches_query(granules: Granules) -> None:
+    session = granules.repo.readonly_session("main")
+    ranges = [q for q in QUERIES if isinstance(q, ic.Range)]
+    # naive bound
+    ranges.append(ic.Range("datetime", lo=datetime.datetime(2025, 7, 10)))  # noqa: DTZ001
+    for q in ranges:
+        table = session.index_table(q.index, q.lo, q.hi)
+        paths = pytest.importorskip("polars").DataFrame(table)["path"].to_list()
+        assert set(paths) == set(session.query(q)), q
+
+
+def test_index_table_duckdb_join(granules: Granules) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    # DuckDB reads a Polars frame through pyarrow, which is not installed
+    my_df = duckdb.sql(  # noqa: F841
+        "SELECT * FROM (VALUES ('T03', 'a'), ('T05', 'b')) AS v(tile, label)"
+    )
+    t = granules.repo.readonly_session("main").index_table("tile")  # noqa: F841
+    labels = {"T03": "a", "T05": "b"}
+    expected = sorted(
+        (
+            (labels[a["tile"]], p)
+            for p, a in granules.attrs.items()
+            if a["tile"] in labels
+        ),
+        key=lambda r: r[1],
+    )
+    got = duckdb.sql(
+        "SELECT d.label, t.path FROM my_df d JOIN t ON d.tile = t.value ORDER BY t.path"
+    ).fetchall()
+    assert got == expected
+
+
+def test_index_table_reads_twice(granules: Granules) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    t = granules.repo.readonly_session("main").index_table("tile")  # noqa: F841
+    first = duckdb.sql("SELECT value, path FROM t ORDER BY path").fetchall()
+    second = duckdb.sql("SELECT value, path FROM t ORDER BY path").fetchall()
+    assert first == second
+    assert first
+
+
+def test_index_table_empty(granules: Granules) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    pl = pytest.importorskip("polars")
+    t = granules.repo.readonly_session("main").index_table("cloud", lo=50, hi=50)
+    df = pl.DataFrame(t)
+    assert df.columns == ["value", "path"]
+    assert df.height == 0
+    assert duckdb.sql("SELECT value, path FROM t").fetchall() == []
+
+
+def test_index_table_ignores_uncommitted(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.writable_session("main")
+    granules.write(session, N_GRANULES)
+    group = zarr.open_group(session.store, path=granule_path(N_GRANULES).lstrip("/"))
+    group.attrs["tile"] = "T99"
+    assert pl.DataFrame(session.index_table("tile", lo="T99")).height == 0
+
+
+def test_index_table_errors(granules: Granules) -> None:
+    session = granules.repo.readonly_session("main")
+    with pytest.raises(ic.IcechunkError):
+        session.index_table("nope")
+    with pytest.raises(ic.IcechunkError):
+        session.index_table("cloud", lo="x")
+    v2 = ic.Repository.create(ic.in_memory_storage(), spec_version=2)
+    with pytest.raises(ic.IcechunkError):
+        v2.readonly_session("main").index_table("x")
 
 
 def test_index_operations_need_v3() -> None:

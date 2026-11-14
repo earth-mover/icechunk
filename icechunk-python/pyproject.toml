@@ -54,6 +54,8 @@ test = [
   "rich",
   "flatbuffers",
   "zstandard",
+  "duckdb; python_version < '3.15'",
+  "polars; python_version < '3.15'",
 ]
 benchmark = [
   "pytest-benchmark[histogram]",

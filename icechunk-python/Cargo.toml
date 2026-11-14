@@ -19,7 +19,7 @@ name = "_icechunk_python"
 crate-type = ["cdylib"]
 
 [dependencies]
-icechunk = { workspace = true, features = ["logs"] }
+icechunk = { workspace = true, features = ["logs", "arrow"] }
 
 async-stream.workspace = true
 async-trait.workspace = true
@@ -30,6 +30,7 @@ itertools.workspace = true
 miette.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
+pyo3-arrow.workspace = true
 pyo3-async-runtimes.workspace = true
 pyo3-bytes.workspace = true
 rand.workspace = true

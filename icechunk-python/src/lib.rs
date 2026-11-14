@@ -6,6 +6,7 @@ mod config;
 mod conflicts;
 mod display;
 mod errors;
+mod index_table;
 mod pickle;
 mod python_logs;
 mod repository;
@@ -43,6 +44,7 @@ use errors::{
     PyUpdateDurableButRepositoryForkedError,
 };
 use icechunk::format::format_constants::SpecVersionBin;
+use index_table::PyIndexTable;
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use pyo3::wrap_pyfunction;
@@ -207,6 +209,7 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRepository>()?;
     m.add_class::<PyRepositoryConfig>()?;
     m.add_class::<PySession>()?;
+    m.add_class::<PyIndexTable>()?;
     m.add_class::<ChunkType>()?;
     m.add_class::<PySessionMode>()?;
     m.add_class::<PyStore>()?;

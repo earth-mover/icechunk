@@ -2,7 +2,7 @@ import json
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from typing import Any, Literal, cast, overload
 
-from icechunk._icechunk_python import ChunkType, PySession, SessionMode
+from icechunk._icechunk_python import ChunkType, IndexTable, PySession, SessionMode
 from icechunk.config import RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.query import (
@@ -11,6 +11,7 @@ from icechunk.query import (
     ValueType,
     definition_from_json,
     definition_json,
+    query_value,
 )
 from icechunk.snapshots import Diff
 from icechunk.store import IcechunkStore
@@ -865,6 +866,39 @@ class Session:
         res = await self._session.query_async(json.dumps(q.to_json()), output, limit)
         return query_output(output, res)
 
+    def index_table(self, index: str, lo: Any = None, hi: Any = None) -> IndexTable:
+        """
+        An index as an Arrow table, for joins in DuckDB or Polars.
+
+        The table reads the base snapshot, not uncommitted changes. Rows come in value
+        order and then node-key order. A node with many values has one row for each
+        value.
+
+        Parameters
+        ----------
+        index : str
+            The name of the index.
+        lo : Any, optional
+            Inclusive lower bound of the values; ``None`` is open.
+        hi : Any, optional
+            Exclusive upper bound of the values; ``None`` is open. Bounds have the
+            semantics of `Range`.
+
+        Returns
+        -------
+        IndexTable
+            An Arrow table with the columns ``value`` and ``path``. It implements the
+            Arrow PyCapsule interface, so ``polars.DataFrame(table)`` and
+            ``duckdb.sql("SELECT * FROM table")`` read it without ``pyarrow``.
+        """
+        return self._session.index_table(*bound_json(index, lo, hi))
+
+    async def index_table_async(
+        self, index: str, lo: Any = None, hi: Any = None
+    ) -> IndexTable:
+        """An index as an Arrow table (async version of `index_table`)."""
+        return await self._session.index_table_async(*bound_json(index, lo, hi))
+
     def index_stats(self) -> dict[str, Any]:
         """
         Statistics of the base snapshot's indexes (spec version 3 repositories only).
@@ -955,3 +989,11 @@ class ForkSession(Session):
         if not isinstance(state, dict):
             raise ValueError("Invalid state")  # noqa: TRY004
         self._session = PySession.from_bytes(state["_session"])
+
+
+def bound_json(index: str, lo: Any, hi: Any) -> tuple[str, str | None, str | None]:
+    return (
+        index,
+        None if lo is None else json.dumps(query_value(lo)),
+        None if hi is None else json.dumps(query_value(hi)),
+    )

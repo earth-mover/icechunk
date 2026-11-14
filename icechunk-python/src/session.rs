@@ -36,6 +36,7 @@ use crate::{
     conflicts::PyConflictSolver,
     display::{PyRepr, ReprMode, py_bool},
     errors::{PyIcechunkStoreError, PyIcechunkStoreResult},
+    index_table::PyIndexTable,
     repository::{PyDiff, PySnapshotProperties},
     store::{PyStore, parse_array_path},
     streams::PyAsyncCloseableIterator,
@@ -865,6 +866,36 @@ impl PySession {
         })
     }
 
+    #[pyo3(signature = (name, lo_json=None, hi_json=None))]
+    pub fn index_table(
+        &self,
+        py: Python<'_>,
+        name: String,
+        lo_json: Option<String>,
+        hi_json: Option<String>,
+    ) -> PyResult<PyIndexTable> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::index_table_inner(session, name, lo_json, hi_json))
+        })
+    }
+
+    #[pyo3(signature = (name, lo_json=None, hi_json=None))]
+    pub fn index_table_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        name: String,
+        lo_json: Option<String>,
+        hi_json: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            Self::index_table_inner(session, name, lo_json, hi_json),
+        )
+    }
+
     pub fn index_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let session = Arc::clone(&self.0);
         let snap = py.detach(move || {
@@ -1133,6 +1164,29 @@ impl PySession {
             .query(&expr, output, limit)
             .await
             .map_err(PyIcechunkStoreError::SessionError)?)
+    }
+
+    async fn index_table_inner(
+        session: Arc<RwLock<Session>>,
+        name: String,
+        lo_json: Option<String>,
+        hi_json: Option<String>,
+    ) -> PyResult<PyIndexTable> {
+        let parse = |what: &str, json: Option<String>| {
+            json.map(|j| serde_json::from_str::<serde_json::Value>(&j))
+                .transpose()
+                .map_err(|e| invalid_json(what, e))
+        };
+        let lo = parse("lower bound", lo_json)?;
+        let hi = parse("upper bound", hi_json)?;
+        let (schema, batches) = session
+            .read()
+            .await
+            .index_table(&name, lo.as_ref(), hi.as_ref())
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        let table = pyo3_arrow::PyTable::try_new(batches, schema)?;
+        Python::attach(|py| PyIndexTable::new(py, table))
     }
 
     async fn snapshot_v3_inner(
