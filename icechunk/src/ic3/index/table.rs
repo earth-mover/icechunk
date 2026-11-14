@@ -6,7 +6,7 @@ use std::{pin::pin, sync::Arc};
 use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{
-        BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+        BooleanBuilder, Float64Builder, Int64Builder, StringViewBuilder,
         TimestampNanosecondBuilder,
     },
 };
@@ -43,7 +43,7 @@ fn value_type(vt: ValueType) -> DataType {
             DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
         }
         ValueType::Bool => DataType::Boolean,
-        ValueType::String => DataType::Utf8,
+        ValueType::String => DataType::Utf8View,
     }
 }
 
@@ -51,7 +51,7 @@ fn value_type(vt: ValueType) -> DataType {
 pub fn index_schema(vt: ValueType) -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("value", value_type(vt), false),
-        Field::new("path", DataType::Utf8, false),
+        Field::new("path", DataType::Utf8View, false),
     ]))
 }
 
@@ -60,19 +60,24 @@ enum ValueColumn {
     Float64(Float64Builder),
     Timestamp(TimestampNanosecondBuilder),
     Bool(BooleanBuilder),
-    String(StringBuilder),
+    String(StringViewBuilder),
 }
 
 impl ValueColumn {
-    fn new(vt: ValueType) -> Self {
+    fn new(vt: ValueType, batch_rows: usize) -> Self {
         match vt {
-            ValueType::Int64 => Self::Int64(Int64Builder::new()),
-            ValueType::Float64 => Self::Float64(Float64Builder::new()),
-            ValueType::Timestamp => {
-                Self::Timestamp(TimestampNanosecondBuilder::new().with_timezone("UTC"))
+            ValueType::Int64 => Self::Int64(Int64Builder::with_capacity(batch_rows)),
+            ValueType::Float64 => {
+                Self::Float64(Float64Builder::with_capacity(batch_rows))
             }
-            ValueType::Bool => Self::Bool(BooleanBuilder::new()),
-            ValueType::String => Self::String(StringBuilder::new()),
+            ValueType::Timestamp => Self::Timestamp(
+                TimestampNanosecondBuilder::with_capacity(batch_rows)
+                    .with_timezone("UTC"),
+            ),
+            ValueType::Bool => Self::Bool(BooleanBuilder::with_capacity(batch_rows)),
+            ValueType::String => Self::String(
+                StringViewBuilder::with_capacity(batch_rows).with_deduplicate_strings(),
+            ),
         }
     }
 
@@ -102,8 +107,8 @@ impl ValueColumn {
         Ok(())
     }
 
-    fn finish(&mut self) -> ArrayRef {
-        match self {
+    fn finish(mut self) -> ArrayRef {
+        match &mut self {
             Self::Int64(b) => Arc::new(b.finish()),
             Self::Float64(b) => Arc::new(b.finish()),
             Self::Timestamp(b) => Arc::new(b.finish()),
@@ -116,22 +121,21 @@ impl ValueColumn {
 struct RowBuilder {
     schema: SchemaRef,
     values: ValueColumn,
-    paths: StringBuilder,
+    paths: StringViewBuilder,
     rows: usize,
 }
 
 impl RowBuilder {
-    fn new(vt: ValueType) -> Self {
+    fn new(vt: ValueType, batch_rows: usize) -> Self {
         Self {
             schema: index_schema(vt),
-            values: ValueColumn::new(vt),
-            paths: StringBuilder::new(),
+            values: ValueColumn::new(vt, batch_rows),
+            paths: StringViewBuilder::with_capacity(batch_rows),
             rows: 0,
         }
     }
 
-    fn finish(&mut self) -> SessionResult<RecordBatch> {
-        self.rows = 0;
+    fn finish(mut self) -> SessionResult<RecordBatch> {
         let columns = vec![self.values.finish(), Arc::new(self.paths.finish())];
         RecordBatch::try_new(Arc::clone(&self.schema), columns)
             .map_err(malformed)
@@ -146,7 +150,7 @@ pub fn index_batches<'a>(
     batch_rows: usize,
 ) -> impl Stream<Item = SessionResult<RecordBatch>> + 'a {
     try_stream! {
-        let mut rows = RowBuilder::new(range.vt);
+        let mut rows = RowBuilder::new(range.vt, batch_rows);
         let mut keys =
             pin!(visible_entries(reader, range.pos, range.lo.clone(), range.hi.clone()));
         while let Some(key) = keys.try_next().await? {
@@ -156,7 +160,8 @@ pub fn index_batches<'a>(
             rows.paths.append_value(path);
             rows.rows += 1;
             if rows.rows >= batch_rows {
-                yield rows.finish()?;
+                let full = std::mem::replace(&mut rows, RowBuilder::new(range.vt, batch_rows));
+                yield full.finish()?;
             }
         }
         if rows.rows > 0 {

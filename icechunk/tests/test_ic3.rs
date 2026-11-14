@@ -2523,7 +2523,7 @@ fn table_rows(
     batch_rows: usize,
 ) -> Vec<(Cell, String)> {
     use arrow_array::{
-        Array as _, BooleanArray, Float64Array, Int64Array, StringArray,
+        Array as _, BooleanArray, Float64Array, Int64Array, StringViewArray,
         TimestampNanosecondArray, cast::AsArray as _,
     };
     let mut rows = Vec::new();
@@ -2531,9 +2531,9 @@ fn table_rows(
         assert!((1..=batch_rows).contains(&batch.num_rows()), "{}", batch.num_rows());
         let value = batch.column_by_name("value").expect("value column");
         let paths = batch.column_by_name("path").expect("path column");
-        let paths: &StringArray = paths.as_string();
+        let paths: &StringViewArray = paths.as_string_view();
         for i in 0..batch.num_rows() {
-            let cell = if let Some(a) = value.as_any().downcast_ref::<StringArray>() {
+            let cell = if let Some(a) = value.as_any().downcast_ref::<StringViewArray>() {
                 Cell::Str(a.value(i).to_string())
             } else if let Some(a) = value.as_any().downcast_ref::<Int64Array>() {
                 Cell::Int(a.value(i))
@@ -2619,7 +2619,7 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
         schema.field_with_name("value")?.data_type(),
         &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
     );
-    assert_eq!(schema.field_with_name("path")?.data_type(), &DataType::Utf8);
+    assert_eq!(schema.field_with_name("path")?.data_type(), &DataType::Utf8View);
     let expected = chrono::DateTime::parse_from_rfc3339(&granule_datetime(0))?
         .timestamp_nanos_opt()
         .expect("in range");
@@ -2629,7 +2629,7 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
     for batch in &batches {
         let values: &TimestampNanosecondArray =
             batch.column_by_name("value").unwrap().as_primitive();
-        let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+        let paths = batch.column_by_name("path").unwrap().as_string_view();
         found.extend(
             (0..batch.num_rows())
                 .filter(|&i| paths.value(i) == wanted)
@@ -2639,9 +2639,70 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(found, [expected]);
 
     let (schema, _) = session.index_table("tile", None, None).await?;
-    assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Utf8);
+    assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Utf8View);
     let (schema, _) = session.index_table("cloud", None, None).await?;
     assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Int64);
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_dedups_long_values() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{Array as _, StringViewArray, cast::AsArray as _};
+
+    const LONG: &str = "a-value-longer-than-twelve-bytes";
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    for p in ["/", "/a", "/b", "/c"] {
+        let attrs = serde_json::json!({"kind": LONG});
+        session.add_group(path(p), group_meta(&attrs)).await?;
+    }
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "kind", "value_type": "string",
+            "pipeline": {"selector": {"attr": "/kind"}},
+        }))?)
+        .await?;
+    let id = session.commit("kind").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let (_, batches) = session.index_table("kind", None, None).await?;
+    assert_eq!(batches.len(), 1);
+    let array: &StringViewArray =
+        batches[0].column_by_name("value").unwrap().as_string_view();
+    assert_eq!(array.len(), 4);
+    assert_eq!(array.data_buffers().iter().map(|b| b.len()).sum::<usize>(), LONG.len());
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_builders_fit_the_batch() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{Int64Array, StringViewArray, cast::AsArray as _};
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let fits = |capacity: usize, len: usize| capacity <= len * 11 / 10;
+    for index in ["cloud", "tile"] {
+        let (_, batches) = session.index_table_with(index, None, None, 64).await?;
+        assert!(batches.len() > 1, "{index}");
+        for batch in &batches[..batches.len() - 1] {
+            let paths: &StringViewArray =
+                batch.column_by_name("path").unwrap().as_string_view();
+            let views = paths.views().inner();
+            assert!(fits(views.capacity(), views.len()), "{index} path");
+            let value = batch.column_by_name("value").unwrap();
+            if let Some(values) = value.as_any().downcast_ref::<Int64Array>() {
+                let buffer = values.values().inner();
+                assert!(fits(buffer.capacity(), buffer.len()), "{index} value");
+            } else {
+                let views = value.as_string_view().views().inner();
+                assert!(fits(views.capacity(), views.len()), "{index} value");
+            }
+        }
+    }
     Ok(())
 }
 
