@@ -187,26 +187,68 @@ pub async fn run_query_with(
     }
 }
 
+fn resolve_index(
+    snap: &SnapshotV3,
+    name: &str,
+) -> SessionResult<(usize, IndexId, IndexDefinition)> {
+    match snap.index_by_name(name) {
+        Some((pos, d)) => Ok((pos, d.id, IndexDefinition::from_data(d)?)),
+        None => invalid_query(format!("unknown index {name:?}")),
+    }
+}
+
+fn convert_value(def: &IndexDefinition, v: &Value) -> SessionResult<IndexValue> {
+    match def.pipeline.convert(def.value_type, v)? {
+        Some(converted) => Ok(converted),
+        None => invalid_query(format!(
+            "value {v} doesn't convert to {:?} for index {:?}",
+            def.value_type, def.name
+        )),
+    }
+}
+
+/// A named index with the key bounds of a half-open value range.
+#[derive(Debug)]
+pub struct IndexRange {
+    pub name: String,
+    pub pos: usize,
+    pub vt: ValueType,
+    pub lo: Vec<u8>,
+    /// `None`: unbounded. `Some(empty)`: an empty range.
+    pub hi: Option<Vec<u8>>,
+}
+
+/// Resolves `name` in `snap` and compiles the bounds `[lo, hi)` to index keys.
+pub fn index_range(
+    snap: &SnapshotV3,
+    name: &str,
+    lo: Option<&Value>,
+    hi: Option<&Value>,
+) -> SessionResult<IndexRange> {
+    let (pos, _, def) = resolve_index(snap, name)?;
+    let lo = lo.map(|v| convert_value(&def, v)).transpose()?;
+    let hi = hi.map(|v| convert_value(&def, v)).transpose()?;
+    let (lo, hi) = table_bounds(def.value_type, lo.as_ref(), hi.as_ref());
+    Ok(IndexRange { name: def.name, pos, vt: def.value_type, lo, hi })
+}
+
+/// Key bounds for a full table scan: unbounded when both bounds are absent.
+fn table_bounds(
+    vt: ValueType,
+    lo: Option<&IndexValue>,
+    hi: Option<&IndexValue>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    if lo.is_none() && hi.is_none() {
+        return (Vec::new(), None);
+    }
+    range_keys(vt, lo, hi).unwrap_or_else(|| (Vec::new(), Some(Vec::new())))
+}
+
 fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
-    let index = |name: &str| -> SessionResult<(usize, IndexId, IndexDefinition)> {
-        match snap.index_by_name(name) {
-            Some((pos, d)) => Ok((pos, d.id, IndexDefinition::from_data(d)?)),
-            None => invalid_query(format!("unknown index {name:?}")),
-        }
-    };
-    let convert = |def: &IndexDefinition, v: &Value| -> SessionResult<IndexValue> {
-        match def.pipeline.convert(def.value_type, v)? {
-            Some(converted) => Ok(converted),
-            None => invalid_query(format!(
-                "value {v} doesn't convert to {:?} for index {:?}",
-                def.value_type, def.name
-            )),
-        }
-    };
     match e {
         QueryExpr::Eq { index: name, value } => {
-            let (pos, id, def) = index(name)?;
-            let enc = encode(&convert(&def, value)?);
+            let (pos, id, def) = resolve_index(snap, name)?;
+            let enc = encode(&convert_value(&def, value)?);
             Ok(Pred::Leaf(Leaf {
                 pos,
                 id,
@@ -218,9 +260,9 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
             }))
         }
         QueryExpr::Range { index: name, lo, hi } => {
-            let (pos, id, def) = index(name)?;
-            let lo = lo.as_ref().map(|v| convert(&def, v)).transpose()?;
-            let hi = hi.as_ref().map(|v| convert(&def, v)).transpose()?;
+            let (pos, id, def) = resolve_index(snap, name)?;
+            let lo = lo.as_ref().map(|v| convert_value(&def, v)).transpose()?;
+            let hi = hi.as_ref().map(|v| convert_value(&def, v)).transpose()?;
             Ok(Pred::Leaf(range_leaf(pos, id, def.value_type, lo.as_ref(), hi.as_ref())))
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
@@ -239,27 +281,17 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
     }
 }
 
-fn range_leaf(
-    pos: usize,
-    id: IndexId,
+/// Encoded `[lo, hi)` key bounds of a value range. `None`: the range is empty.
+fn range_keys(
     vt: ValueType,
     lo: Option<&IndexValue>,
     hi: Option<&IndexValue>,
-) -> Leaf {
-    let empty = Leaf {
-        pos,
-        id,
-        vt,
-        lo: Vec::new(),
-        hi: Some(Vec::new()),
-        values: Some(Vec::new()),
-        eq: false,
-    };
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let is_nan =
         |v: Option<&IndexValue>| matches!(v, Some(IndexValue::Float64(f)) if f.is_nan());
     // no value compares with NaN
     if is_nan(lo) || is_nan(hi) {
-        return empty;
+        return None;
     }
     let lo_enc = lo.map(encode).unwrap_or_default();
     let hi_enc = match (hi, vt) {
@@ -269,8 +301,29 @@ fn range_leaf(
         (None, _) => None,
     };
     if hi_enc.as_ref().is_some_and(|hi| *hi <= lo_enc) {
-        return empty;
+        return None;
     }
+    Some((lo_enc, hi_enc))
+}
+
+fn range_leaf(
+    pos: usize,
+    id: IndexId,
+    vt: ValueType,
+    lo: Option<&IndexValue>,
+    hi: Option<&IndexValue>,
+) -> Leaf {
+    let Some((lo_enc, hi_enc)) = range_keys(vt, lo, hi) else {
+        return Leaf {
+            pos,
+            id,
+            vt,
+            lo: Vec::new(),
+            hi: Some(Vec::new()),
+            values: Some(Vec::new()),
+            eq: false,
+        };
+    };
     let values = match (lo, hi) {
         (Some(IndexValue::Int64(a)), Some(IndexValue::Int64(b)))
             if i128::from(*b) - i128::from(*a) <= MAX_PROBE_VALUES =>
@@ -563,6 +616,25 @@ mod tests {
     fn in_range(l: &Leaf, v: &IndexValue) -> bool {
         let k = encode(v);
         k >= l.lo && l.hi.as_ref().is_none_or(|hi| k < *hi)
+    }
+
+    #[icechunk_macros::test]
+    fn table_bounds_cover_the_range() {
+        let e = |v: IndexValue| encode(&v);
+        assert_eq!(table_bounds(ValueType::Int64, None, None), (vec![], None));
+        assert_eq!(table_bounds(ValueType::Float64, None, None), (vec![], None));
+        assert_eq!(
+            table_bounds(ValueType::Float64, float(1.0).as_ref(), None),
+            (e(IndexValue::Float64(1.0)), Some(e(IndexValue::Float64(f64::NAN))))
+        );
+        assert_eq!(
+            table_bounds(ValueType::Int64, int(1).as_ref(), int(9).as_ref()),
+            (e(IndexValue::Int64(1)), Some(e(IndexValue::Int64(9))))
+        );
+        assert_eq!(
+            table_bounds(ValueType::Int64, int(5).as_ref(), int(5).as_ref()),
+            (vec![], Some(vec![]))
+        );
     }
 
     #[icechunk_macros::test]
