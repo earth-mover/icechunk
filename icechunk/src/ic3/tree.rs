@@ -140,16 +140,27 @@ impl LeafRef<'_> {
 
     /// The keys of the entries in `range`, decoded in one pass.
     pub fn keys_in(&self, range: Range<usize>) -> RepositoryResult<Vec<Vec<u8>>> {
-        match self {
-            LeafRef::Embedded(_) => range.map(|i| self.key(i)).collect(),
-            LeafRef::Page(p) => {
-                let keys = p.keys().or_repo()?;
-                keys.iter_from(range.start)
-                    .take(range.len())
-                    .map(|k| k.or_repo())
-                    .collect()
-            }
-        }
+        self.keys_iter(range).collect()
+    }
+
+    /// The keys of the entries in `range`, decoded one at a time.
+    pub fn keys_iter(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = RepositoryResult<Vec<u8>>> + '_ {
+        let keys: Box<dyn Iterator<Item = RepositoryResult<Vec<u8>>> + Send + '_> =
+            match self {
+                LeafRef::Embedded(_) => Box::new(range.map(|i| self.key(i))),
+                LeafRef::Page(p) => match p.keys().or_repo() {
+                    Ok(keys) => Box::new(
+                        keys.iter_from(range.start)
+                            .take(range.len())
+                            .map(|k| k.or_repo()),
+                    ),
+                    Err(e) => Box::new(std::iter::once(Err(e))),
+                },
+            };
+        keys
     }
 
     /// The keys and refs of the chunk-refs entries in `range`, decoding only the refs
@@ -711,6 +722,20 @@ mod tests {
             let mut scanned = Vec::new();
             for (leaf, range) in leaves {
                 prop_assert!(!range.is_empty());
+                let keys = leaf.keys_in(range.clone()).map_err(fail)?;
+                if range.len() >= 3 {
+                    let inner = range.start + 1..range.end - 1;
+                    let got = leaf
+                        .keys_iter(inner.clone())
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(fail)?;
+                    prop_assert_eq!(got, leaf.keys_in(inner).map_err(fail)?);
+                }
+                let lazy = leaf
+                    .keys_iter(range.clone())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(fail)?;
+                prop_assert_eq!(&lazy, &keys);
                 for i in range {
                     scanned.push(leaf.key(i).map_err(fail)?);
                 }

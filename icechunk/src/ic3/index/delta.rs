@@ -187,16 +187,24 @@ pub(crate) async fn part_entries(
     lo: Vec<u8>,
     hi: Option<Vec<u8>>,
 ) -> SessionResult<Vec<DeltaEntry>> {
-    let mut out = Vec::new();
-    let mut leaves = pin!(reader.scan(tree, lo, hi));
-    while let Some((leaf, range)) = leaves.try_next().await.inject()? {
-        let keys = leaf.keys_in(range.clone()).inject()?;
-        out.reserve(keys.len());
-        for (key, i) in keys.into_iter().zip(range) {
-            out.push(DeltaEntry { key, put: leaf.delta_put(i).inject()? });
+    part_stream(reader, tree, lo, hi).try_collect().await
+}
+
+/// The entries of delta part `tree` in `[lo, hi)`, read lazily.
+pub(crate) fn part_stream<'a>(
+    reader: &'a TreeReader<'a>,
+    tree: TreeSel,
+    lo: Vec<u8>,
+    hi: Option<Vec<u8>>,
+) -> impl Stream<Item = SessionResult<DeltaEntry>> + Send + 'a {
+    try_stream! {
+        let mut leaves = pin!(reader.scan(tree, lo, hi));
+        while let Some((leaf, range)) = leaves.try_next().await.inject()? {
+            for (key, i) in leaf.keys_iter(range.clone()).zip(range) {
+                yield DeltaEntry { key: key.inject()?, put: leaf.delta_put(i).inject()? };
+            }
         }
     }
-    Ok(out)
 }
 
 /// The delta parts of index `id` overlapping `[lo, hi)`, oldest first.

@@ -202,7 +202,7 @@ impl<'a> FcKeys<'a> {
     }
 
     /// The keys from index `i` on.
-    pub fn iter_from(&self, i: usize) -> impl Iterator<Item = V3Result<Vec<u8>>> + '_ {
+    pub fn iter_from(&self, i: usize) -> impl Iterator<Item = V3Result<Vec<u8>>> + 'a {
         let mut state = Some(self.cursor(i));
         std::iter::from_fn(move || match state.take()? {
             Err(e) => Some(Err(e)),
