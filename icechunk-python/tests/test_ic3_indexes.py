@@ -343,11 +343,6 @@ async def test_async_variants(granules: Granules) -> None:
     session = repo.readonly_session("main")
     q = ic.Eq("tile", "T07")
     assert await session.query_async(q) == oracle(granules, q)
-    pl = pytest.importorskip("polars")
-    assert (
-        pl.DataFrame(await session.index_table_async("tile")).rows()
-        == pl.DataFrame(session.index_table("tile")).rows()
-    )
     assert await session.query_async(q, output="count") == len(oracle(granules, q))
     records = await session.query_async(q, output="records", limit=2)
     assert [p for p, _ in records] == oracle(granules, q)[:2]
@@ -366,6 +361,15 @@ async def test_async_variants(granules: Granules) -> None:
     assert sorted(names) == ["datetime", "mgrs", "tile2"]
     assert repo.readonly_session("main").query(ic.Eq("tile2", "T07")) == oracle(
         granules, q
+    )
+
+
+async def test_index_table_async(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    assert (
+        pl.DataFrame(await session.index_table_async("tile")).rows()
+        == pl.DataFrame(session.index_table("tile")).rows()
     )
 
 
