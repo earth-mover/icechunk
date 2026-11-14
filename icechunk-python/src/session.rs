@@ -1185,7 +1185,7 @@ impl PySession {
             .index_table_source(&name, lo.as_ref(), hi.as_ref())
             .await
             .map_err(PyIcechunkStoreError::SessionError)?;
-        Ok(PyIndexTable::new(source))
+        Ok(PyIndexTable(source))
     }
 
     async fn snapshot_v3_inner(

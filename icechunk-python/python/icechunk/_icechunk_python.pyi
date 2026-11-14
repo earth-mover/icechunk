@@ -2837,7 +2837,6 @@ class PySession:
 
 @final
 class IndexTable:
-    def __arrow_c_schema__(self) -> object: ...
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
 
 class PyStore:

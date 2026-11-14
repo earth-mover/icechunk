@@ -147,20 +147,16 @@ impl LeafRef<'_> {
     pub fn keys_iter(
         &self,
         range: Range<usize>,
-    ) -> impl Iterator<Item = RepositoryResult<Vec<u8>>> + '_ {
-        let keys: Box<dyn Iterator<Item = RepositoryResult<Vec<u8>>> + Send + '_> =
-            match self {
-                LeafRef::Embedded(_) => Box::new(range.map(|i| self.key(i))),
-                LeafRef::Page(p) => match p.keys().or_repo() {
-                    Ok(keys) => Box::new(
-                        keys.iter_from(range.start)
-                            .take(range.len())
-                            .map(|k| k.or_repo()),
-                    ),
-                    Err(e) => Box::new(std::iter::once(Err(e))),
-                },
-            };
-        keys
+    ) -> Box<dyn Iterator<Item = RepositoryResult<Vec<u8>>> + Send + '_> {
+        match self {
+            LeafRef::Embedded(_) => Box::new(range.map(|i| self.key(i))),
+            LeafRef::Page(p) => match p.keys().or_repo() {
+                Ok(keys) => Box::new(
+                    keys.iter_from(range.start).take(range.len()).map(|k| k.or_repo()),
+                ),
+                Err(e) => Box::new(std::iter::once(Err(e))),
+            },
+        }
     }
 
     /// The keys and refs of the chunk-refs entries in `range`, decoding only the refs

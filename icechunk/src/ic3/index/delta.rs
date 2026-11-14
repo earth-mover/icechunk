@@ -65,9 +65,6 @@ impl PartialEq for Head {
 
 impl Eq for Head {}
 
-/// The inputs whose entry a `NewestWins::pop` used up, each with its last key.
-type UsedUp = Vec<(usize, Vec<u8>)>;
-
 /// A heap with the current entry of each input.
 /// It applies the rules of `merge_newest_wins`.
 struct NewestWins {
@@ -95,16 +92,15 @@ impl NewestWins {
     }
 
     /// The winning entry of the smallest key, and the inputs whose entry was used up.
-    fn pop(&mut self) -> Option<(DeltaEntry, UsedUp)> {
+    fn pop(&mut self) -> Option<(DeltaEntry, Vec<usize>)> {
         let Head { entry, src } = self.heap.pop()?;
-        let mut used = vec![(src, entry.key.clone())];
+        let mut used = vec![src];
         // older entries of the same key lose
         while let Some(top) = self.heap.peek_mut() {
             if top.entry.key != entry.key {
                 break;
             }
-            let Head { entry: old, src } = PeekMut::pop(top);
-            used.push((src, old.key));
+            used.push(PeekMut::pop(top).src);
         }
         Some((entry, used))
     }
@@ -125,8 +121,8 @@ pub fn merge_newest_wins(inputs: Vec<Vec<DeltaEntry>>) -> SessionResult<Vec<Delt
         merge.push(src, it.next(), None).inject()?;
     }
     while let Some((entry, used)) = merge.pop() {
-        for (src, key) in used {
-            merge.push(src, iters[src].next(), Some(&key)).inject()?;
+        for src in used {
+            merge.push(src, iters[src].next(), Some(&entry.key)).inject()?;
         }
         out.push(entry);
     }
@@ -144,9 +140,9 @@ pub(crate) fn merge_newest_wins_stream<'a>(
             merge.push(src, first, None).inject()?;
         }
         while let Some((entry, used)) = merge.pop() {
-            for (src, key) in used {
+            for src in used {
                 let next = inputs[src].try_next().await?;
-                merge.push(src, next, Some(&key)).inject()?;
+                merge.push(src, next, Some(&entry.key)).inject()?;
             }
             yield entry;
         }

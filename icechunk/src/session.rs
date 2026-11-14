@@ -1903,36 +1903,8 @@ impl Session {
         ic3::query::run_query_with(&reader, expr, output, limit, strategy).await
     }
 
-    /// An index as Arrow record batches (spec version 3), over the values in
-    /// `[lo, hi)` of the base snapshot, in key order.
-    #[cfg(feature = "arrow")]
-    #[instrument(skip(self))]
-    pub async fn index_table(
-        &self,
-        name: &str,
-        lo: Option<&serde_json::Value>,
-        hi: Option<&serde_json::Value>,
-    ) -> SessionResult<(arrow_schema::SchemaRef, Vec<arrow_array::RecordBatch>)> {
-        self.index_table_with(name, lo, hi, ic3::index::table::BATCH_ROWS).await
-    }
-
-    /// [`Session::index_table`] with a batch size.
-    #[cfg(feature = "arrow")]
-    #[doc(hidden)]
-    #[instrument(skip(self))]
-    pub async fn index_table_with(
-        &self,
-        name: &str,
-        lo: Option<&serde_json::Value>,
-        hi: Option<&serde_json::Value>,
-        batch_rows: usize,
-    ) -> SessionResult<(arrow_schema::SchemaRef, Vec<arrow_array::RecordBatch>)> {
-        let source = self.index_table_source_with(name, lo, hi, batch_rows).await?;
-        let batches = source.stream().try_collect().await?;
-        Ok((source.schema(), batches))
-    }
-
-    /// A restartable scan of [`Session::index_table`] that holds no rows.
+    /// A restartable scan of an index as Arrow record batches (spec version 3), over
+    /// the values in `[lo, hi)` of the base snapshot, in key order. It holds no rows.
     #[cfg(feature = "arrow")]
     #[instrument(skip(self))]
     pub async fn index_table_source(
@@ -1941,30 +1913,16 @@ impl Session {
         lo: Option<&serde_json::Value>,
         hi: Option<&serde_json::Value>,
     ) -> SessionResult<ic3::index::table::IndexTableSource> {
-        self.index_table_source_with(name, lo, hi, ic3::index::table::BATCH_ROWS).await
-    }
-
-    /// [`Session::index_table_source`] with a batch size.
-    #[cfg(feature = "arrow")]
-    #[doc(hidden)]
-    #[instrument(skip(self))]
-    pub async fn index_table_source_with(
-        &self,
-        name: &str,
-        lo: Option<&serde_json::Value>,
-        hi: Option<&serde_json::Value>,
-        batch_rows: usize,
-    ) -> SessionResult<ic3::index::table::IndexTableSource> {
         self.require_indexes("index_table")?;
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
         let range = ic3::query::index_range(&snap, name, lo, hi)?;
-        Ok(ic3::index::table::IndexTableSource::new(
-            Arc::clone(&self.asset_manager),
-            snap,
+        Ok(ic3::index::table::IndexTableSource {
+            asset_manager: Arc::clone(&self.asset_manager),
+            snapshot: snap,
             range,
-            batch_rows,
-        ))
+            batch_rows: ic3::index::table::BATCH_ROWS,
+        })
     }
 
     fn require_indexes(&self, operation: &str) -> SessionResult<()> {

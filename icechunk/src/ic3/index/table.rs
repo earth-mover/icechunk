@@ -6,13 +6,13 @@ use std::{pin::pin, sync::Arc};
 use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{
-        BooleanBuilder, Float64Builder, Int64Builder, StringViewBuilder,
-        TimestampNanosecondBuilder,
+        ArrayBuilder as _, BooleanBuilder, Float64Builder, Int64Builder,
+        StringViewBuilder, TimestampNanosecondBuilder,
     },
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_stream::try_stream;
-use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
+use futures::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::delta::visible_entries;
@@ -156,7 +156,6 @@ struct RowBuilder {
     schema: SchemaRef,
     values: ValueColumn,
     paths: StringViewBuilder,
-    rows: usize,
 }
 
 impl RowBuilder {
@@ -165,7 +164,6 @@ impl RowBuilder {
             schema: index_schema(vt),
             values: ValueColumn::new(vt, batch_rows),
             paths: StringViewBuilder::with_capacity(batch_rows),
-            rows: 0,
         }
     }
 
@@ -177,63 +175,19 @@ impl RowBuilder {
     }
 }
 
-/// The entries of `range` as batches of `batch_rows` rows; only the last can have fewer.
-pub fn index_batches<'a>(
-    reader: &'a TreeReader<'a>,
-    range: &'a IndexRange,
-    batch_rows: usize,
-) -> impl Stream<Item = SessionResult<RecordBatch>> + 'a {
-    try_stream! {
-        // The builder of a batch starts at its first row, after the previous batch yields.
-        let mut rows: Option<RowBuilder> = None;
-        let mut keys =
-            pin!(visible_entries(reader, range.pos, range.lo.clone(), range.hi.clone()));
-        while let Some(key) = keys.try_next().await? {
-            let (value, node_key) = split_index_key(range.vt, &key).or_repo().inject()?;
-            let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
-            let b = rows.get_or_insert_with(|| RowBuilder::new(range.vt, batch_rows));
-            b.values.push(value, &range.name, &path)?;
-            b.paths.append_value(path);
-            b.rows += 1;
-            if b.rows >= batch_rows
-                && let Some(full) = rows.take()
-            {
-                yield full.finish()?;
-            }
-        }
-        if let Some(rest) = rows {
-            yield rest.finish()?;
-        }
-    }
-}
-
 /// An owned index scan that restarts on each [`IndexTableSource::stream`] call.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IndexTableSource {
-    asset_manager: Arc<AssetManager>,
-    snapshot: Arc<SnapshotV3>,
-    range: IndexRange,
-    batch_rows: usize,
-}
-
-impl std::fmt::Debug for IndexTableSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IndexTableSource")
-            .field("index", &self.range.name)
-            .field("batch_rows", &self.batch_rows)
-            .finish_non_exhaustive()
-    }
+    pub(crate) asset_manager: Arc<AssetManager>,
+    pub(crate) snapshot: Arc<SnapshotV3>,
+    pub(crate) range: IndexRange,
+    pub(crate) batch_rows: usize,
 }
 
 impl IndexTableSource {
-    /// A scan of `range` in `snapshot`, in batches of `batch_rows` rows.
-    pub fn new(
-        asset_manager: Arc<AssetManager>,
-        snapshot: Arc<SnapshotV3>,
-        range: IndexRange,
-        batch_rows: usize,
-    ) -> Self {
-        Self { asset_manager, snapshot, range, batch_rows }
+    /// The same scan in batches of `batch_rows` rows.
+    pub fn with_batch_rows(self, batch_rows: usize) -> Self {
+        Self { batch_rows, ..self }
     }
 
     /// The schema of each batch.
@@ -241,14 +195,30 @@ impl IndexTableSource {
         index_schema(self.range.vt)
     }
 
-    /// A new scan on each call.
+    /// A new scan on each call, in batches of `batch_rows` rows; only the last can
+    /// have fewer.
     pub fn stream(&self) -> BoxStream<'static, SessionResult<RecordBatch>> {
         let Self { asset_manager, snapshot, range, batch_rows } = self.clone();
         try_stream! {
             let reader = TreeReader::new(asset_manager, &snapshot);
-            let mut batches = pin!(index_batches(&reader, &range, batch_rows));
-            while let Some(batch) = batches.try_next().await? {
-                yield batch;
+            // The builder of a batch starts at its first row, after the previous batch yields.
+            let mut rows: Option<RowBuilder> = None;
+            let mut keys =
+                pin!(visible_entries(&reader, range.pos, range.lo.clone(), range.hi.clone()));
+            while let Some(key) = keys.try_next().await? {
+                let (value, node_key) = split_index_key(range.vt, &key).or_repo().inject()?;
+                let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
+                let b = rows.get_or_insert_with(|| RowBuilder::new(range.vt, batch_rows));
+                b.values.push(value, &range.name, &path)?;
+                b.paths.append_value(path);
+                if b.paths.len() >= batch_rows
+                    && let Some(full) = rows.take()
+                {
+                    yield full.finish()?;
+                }
+            }
+            if let Some(rest) = rows {
+                yield rest.finish()?;
             }
         }
         .boxed()

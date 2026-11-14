@@ -2516,6 +2516,17 @@ enum Cell {
     Str(String),
 }
 
+/// The schema and the batches of one scan of `source`.
+#[cfg(feature = "arrow")]
+async fn read_table(
+    source: icechunk::ic3::index::table::IndexTableSource,
+) -> icechunk::session::SessionResult<(
+    arrow_schema::SchemaRef,
+    Vec<arrow_array::RecordBatch>,
+)> {
+    Ok((source.schema(), source.stream().try_collect().await?))
+}
+
 /// The `(value, path)` rows of the batches; every batch has 1 to `batch_rows` rows.
 #[cfg(feature = "arrow")]
 fn table_rows(
@@ -2588,9 +2599,13 @@ async fn index_tables_match_queries() -> Result<(), Box<dyn std::error::Error>> 
         let expected: BTreeSet<String> = paths.iter().map(ToString::to_string).collect();
         let mut first = None;
         for batch_rows in [1, 7, BATCH_ROWS] {
-            let (schema, batches) = session
-                .index_table_with(index, lo.as_ref(), hi.as_ref(), batch_rows)
-                .await?;
+            let (schema, batches) = read_table(
+                session
+                    .index_table_source(index, lo.as_ref(), hi.as_ref())
+                    .await?
+                    .with_batch_rows(batch_rows),
+            )
+            .await?;
             assert!(batches.iter().all(|b| b.schema() == schema));
             let rows = table_rows(&batches, batch_rows);
             let got: BTreeSet<String> = rows.iter().map(|(_, p)| p.clone()).collect();
@@ -2614,7 +2629,8 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
     let session =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
 
-    let (schema, batches) = session.index_table("datetime", None, None).await?;
+    let (schema, batches) =
+        read_table(session.index_table_source("datetime", None, None).await?).await?;
     assert_eq!(
         schema.field_with_name("value")?.data_type(),
         &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
@@ -2638,9 +2654,11 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert_eq!(found, [expected]);
 
-    let (schema, _) = session.index_table("tile", None, None).await?;
+    let (schema, _) =
+        read_table(session.index_table_source("tile", None, None).await?).await?;
     assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Utf8View);
-    let (schema, _) = session.index_table("cloud", None, None).await?;
+    let (schema, _) =
+        read_table(session.index_table_source("cloud", None, None).await?).await?;
     assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Int64);
     Ok(())
 }
@@ -2666,7 +2684,8 @@ async fn index_table_dedups_long_values() -> Result<(), Box<dyn std::error::Erro
         .await?;
     let id = session.commit("kind").execute().await?;
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
-    let (_, batches) = session.index_table("kind", None, None).await?;
+    let (_, batches) =
+        read_table(session.index_table_source("kind", None, None).await?).await?;
     assert_eq!(batches.len(), 1);
     let array: &StringViewArray =
         batches[0].column_by_name("value").unwrap().as_string_view();
@@ -2686,7 +2705,10 @@ async fn index_table_builders_fit_the_batch() -> Result<(), Box<dyn std::error::
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
     let fits = |capacity: usize, len: usize| capacity <= len * 11 / 10;
     for index in ["cloud", "tile"] {
-        let (_, batches) = session.index_table_with(index, None, None, 64).await?;
+        let (_, batches) = read_table(
+            session.index_table_source(index, None, None).await?.with_batch_rows(64),
+        )
+        .await?;
         assert!(batches.len() > 1, "{index}");
         for batch in &batches[..batches.len() - 1] {
             let paths: &StringViewArray =
@@ -2734,7 +2756,8 @@ async fn index_table_multi_valued() -> Result<(), Box<dyn std::error::Error>> {
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let rows =
         async |lo: Option<&serde_json::Value>| -> Result<_, Box<dyn std::error::Error>> {
-            let (_, batches) = session.index_table("tags", lo, None).await?;
+            let (_, batches) =
+                read_table(session.index_table_source("tags", lo, None).await?).await?;
             Ok(table_rows(&batches, BATCH_ROWS))
         };
     let s = |v: &str, p: &str| (Cell::Str(v.to_string()), p.to_string());
@@ -2768,14 +2791,16 @@ async fn index_table_float_and_bool() -> Result<(), Box<dyn std::error::Error>> 
     let id = session.commit("float and bool").execute().await?;
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
 
-    let (schema, batches) = session.index_table("f", None, None).await?;
+    let (schema, batches) =
+        read_table(session.index_table_source("f", None, None).await?).await?;
     assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Float64);
     let f = |v: f64, p: &str| (Cell::Float(v), p.to_string());
     assert_eq!(
         table_rows(&batches, BATCH_ROWS),
         [f(-2.25, "/b"), f(1.5, "/a"), f(10.0, "/c")]
     );
-    let (schema, batches) = session.index_table("b", None, None).await?;
+    let (schema, batches) =
+        read_table(session.index_table_source("b", None, None).await?).await?;
     assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Boolean);
     let b = |v: bool, p: &str| (Cell::Bool(v), p.to_string());
     assert_eq!(
@@ -2792,7 +2817,8 @@ async fn index_table_float_and_bool() -> Result<(), Box<dyn std::error::Error>> 
             panic!("paths expected");
         };
         let expected: BTreeSet<String> = paths.iter().map(ToString::to_string).collect();
-        let (_, batches) = session.index_table(index, Some(&lo), None).await?;
+        let (_, batches) =
+            read_table(session.index_table_source(index, Some(&lo), None).await?).await?;
         let got: BTreeSet<String> =
             table_rows(&batches, BATCH_ROWS).into_iter().map(|(_, p)| p).collect();
         assert!(!got.is_empty());
@@ -2818,7 +2844,10 @@ async fn index_table_timestamp_out_of_range() -> Result<(), Box<dyn std::error::
         .await?;
     let id = session.commit("old").execute().await?;
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
-    let err = session.index_table("t", None, None).await.unwrap_err().to_string();
+    let err = read_table(session.index_table_source("t", None, None).await?)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains(r#"index "t""#) && err.contains("/old"), "{err}");
     Ok(())
 }
@@ -2830,17 +2859,17 @@ async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
     let (repo, _) = indexed_granules(&storage).await?;
     let session =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let err = session.index_table("nope", None, None).await.unwrap_err();
+    let err = session.index_table_source("nope", None, None).await.unwrap_err();
     assert!(err.to_string().contains(r#"unknown index "nope""#), "{err}");
     let lo = serde_json::Value::from("x");
-    assert!(session.index_table("cloud", Some(&lo), None).await.is_err());
+    assert!(session.index_table_source("cloud", Some(&lo), None).await.is_err());
 
     let v2 = Repository::create(new_in_memory_storage().await?)
         .spec_version(SpecVersionBin::V2)
         .execute()
         .await?;
     let session = v2.writable_session("main").await?;
-    let err = session.index_table("tile", None, None).await.unwrap_err();
+    let err = session.index_table_source("tile", None, None).await.unwrap_err();
     assert!(matches!(err.kind, SessionErrorKind::Unsupported(_)), "{err}");
     Ok(())
 }
@@ -2852,10 +2881,13 @@ async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>>
     let (repo, _) = indexed_granules(&storage).await?;
     let session =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let source = session.index_table_source_with("tile", None, None, 7).await?;
+    let source = session.index_table_source("tile", None, None).await?.with_batch_rows(7);
     let first: Vec<_> = source.stream().try_collect().await?;
     let second: Vec<_> = source.stream().try_collect().await?;
-    let (schema, direct) = session.index_table_with("tile", None, None, 7).await?;
+    let (schema, direct) = read_table(
+        session.index_table_source("tile", None, None).await?.with_batch_rows(7),
+    )
+    .await?;
     assert_eq!(source.schema(), schema);
     assert_eq!(table_rows(&first, 7), table_rows(&second, 7));
     assert_eq!(table_rows(&first, 7), table_rows(&direct, 7));
@@ -2869,7 +2901,7 @@ async fn index_table_source_is_static() -> Result<(), Box<dyn std::error::Error>
     let (repo, _) = indexed_granules(&storage).await?;
     let session =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let source = session.index_table_source_with("tile", None, None, 7).await?;
+    let source = session.index_table_source("tile", None, None).await?.with_batch_rows(7);
     drop(session);
     let spawned: Vec<arrow_array::RecordBatch> =
         tokio::spawn(source.stream().try_collect::<Vec<_>>()).await??;
@@ -2888,7 +2920,7 @@ async fn index_table_source_ignores_later_commits()
     let (repo, _) = indexed_granules(&storage).await?;
     let session =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let source = session.index_table_source_with("tile", None, None, 7).await?;
+    let source = session.index_table_source("tile", None, None).await?.with_batch_rows(7);
     let before: Vec<_> = source.stream().try_collect().await?;
 
     let mut writer = repo.writable_session("main").await?;
@@ -2911,7 +2943,9 @@ async fn index_table_source_ignores_later_commits()
     assert!(rows.iter().all(|(_, p)| *p != added));
 
     let tip = repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let (_, latest) = tip.index_table_with("tile", None, None, 7).await?;
+    let (_, latest) =
+        read_table(tip.index_table_source("tile", None, None).await?.with_batch_rows(7))
+            .await?;
     assert!(table_rows(&latest, 7).iter().any(|(_, p)| *p == added));
     Ok(())
 }
