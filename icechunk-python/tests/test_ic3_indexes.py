@@ -407,10 +407,8 @@ def test_index_table_matches_query(granules: Granules) -> None:
 
 def test_index_table_duckdb_join(granules: Granules) -> None:
     duckdb = pytest.importorskip("duckdb")
-    # DuckDB reads a Polars frame through pyarrow, which is not installed
-    my_df = duckdb.sql(  # noqa: F841
-        "SELECT * FROM (VALUES ('T03', 'a'), ('T05', 'b')) AS v(tile, label)"
-    )
+    pd = pytest.importorskip("pandas")
+    my_df = pd.DataFrame({"tile": ["T03", "T05"], "label": ["a", "b"]})  # noqa: F841
     t = granules.repo.readonly_session("main").index_table("tile")  # noqa: F841
     labels = {"T03": "a", "T05": "b"}
     expected = sorted(
