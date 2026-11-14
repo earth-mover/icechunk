@@ -24,6 +24,8 @@ icechunk-s3 = { workspace = true, optional = true }
 icechunk-fs = { workspace = true, optional = true }
 
 async-recursion.workspace = true
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
 async-stream.workspace = true
 async-trait.workspace = true
 backon.workspace = true
@@ -128,6 +130,7 @@ default = [
   "redirect",
 ]
 napi-send-contract = []
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
 s3 = ["dep:icechunk-s3"]
 fs = ["dep:icechunk-fs"]
 object-store-s3 = ["icechunk-arrow-object-store/s3"]

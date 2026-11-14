@@ -33,6 +33,8 @@ icechunk-types = { path = "icechunk-types", version = "2.3.1" }
 
 # External dependencies
 anyhow = "1.0.102"
+arrow-array = { version = "60.1", default-features = false }
+arrow-schema = "60.1"
 assert_fs = "1.1.4"
 async-recursion = "1.1.1"
 async-stream = "0.3.6"

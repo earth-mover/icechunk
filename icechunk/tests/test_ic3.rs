@@ -2506,3 +2506,191 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     check(session, live).await?;
     Ok(())
 }
+
+#[cfg(feature = "arrow")]
+#[derive(Clone, Debug, PartialEq, PartialOrd)]
+enum Cell {
+    Int(i64),
+    Str(String),
+}
+
+/// The `(value, path)` rows of the batches; every batch has 1 to `batch_rows` rows.
+#[cfg(feature = "arrow")]
+fn table_rows(
+    batches: &[arrow_array::RecordBatch],
+    batch_rows: usize,
+) -> Vec<(Cell, String)> {
+    use arrow_array::{
+        Array as _, Int64Array, StringArray, TimestampNanosecondArray, cast::AsArray as _,
+    };
+    let mut rows = Vec::new();
+    for batch in batches {
+        assert!((1..=batch_rows).contains(&batch.num_rows()), "{}", batch.num_rows());
+        let value = batch.column_by_name("value").expect("value column");
+        let paths = batch.column_by_name("path").expect("path column");
+        let paths: &StringArray = paths.as_string();
+        for i in 0..batch.num_rows() {
+            let cell = if let Some(a) = value.as_any().downcast_ref::<StringArray>() {
+                Cell::Str(a.value(i).to_string())
+            } else if let Some(a) = value.as_any().downcast_ref::<Int64Array>() {
+                Cell::Int(a.value(i))
+            } else if let Some(a) =
+                value.as_any().downcast_ref::<TimestampNanosecondArray>()
+            {
+                Cell::Int(a.value(i))
+            } else {
+                panic!("unexpected value type {}", value.data_type());
+            };
+            rows.push((cell, paths.value(i).to_string()));
+        }
+    }
+    rows
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_tables_match_queries() -> Result<(), Box<dyn std::error::Error>> {
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let cases: [(&str, Option<serde_json::Value>, Option<serde_json::Value>); 7] = [
+        ("tile", None, None),
+        ("tile", Some("T03".into()), Some("T07".into())),
+        ("cloud", None, None),
+        ("cloud", Some(20.into()), Some(50.into())),
+        ("cloud", None, Some(10.into())),
+        ("datetime", Some("2025-07-10T00:00:00Z".into()), None),
+        ("cloud", Some(50.into()), Some(50.into())),
+    ];
+    for (index, lo, hi) in cases {
+        let expr =
+            QueryExpr::Range { index: index.to_string(), lo: lo.clone(), hi: hi.clone() };
+        let QueryResult::Paths(paths) =
+            session.query(&expr, QueryOutput::Paths, None).await?
+        else {
+            panic!("paths expected");
+        };
+        let QueryResult::Count(count) =
+            session.query(&expr, QueryOutput::Count, None).await?
+        else {
+            panic!("count expected");
+        };
+        let expected: BTreeSet<String> = paths.iter().map(ToString::to_string).collect();
+        let mut first = None;
+        for batch_rows in [1, 7, BATCH_ROWS] {
+            let (schema, batches) = session
+                .index_table_with(index, lo.as_ref(), hi.as_ref(), batch_rows)
+                .await?;
+            assert!(batches.iter().all(|b| b.schema() == schema));
+            let rows = table_rows(&batches, batch_rows);
+            let got: BTreeSet<String> = rows.iter().map(|(_, p)| p.clone()).collect();
+            assert_eq!(got, expected, "{index} {lo:?} {hi:?}");
+            assert_eq!(rows.len() as u64, count, "{index} {lo:?} {hi:?}");
+            assert!(rows.windows(2).all(|w| w[0].0 <= w[1].0), "{index}");
+            assert_eq!(&rows, first.get_or_insert_with(|| rows.clone()), "{batch_rows}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{TimestampNanosecondArray, cast::AsArray as _};
+    use arrow_schema::{DataType, TimeUnit};
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+
+    let (schema, batches) = session.index_table("datetime", None, None).await?;
+    assert_eq!(
+        schema.field_with_name("value")?.data_type(),
+        &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+    );
+    assert_eq!(schema.field_with_name("path")?.data_type(), &DataType::Utf8);
+    let expected = chrono::DateTime::parse_from_rfc3339(&granule_datetime(0))?
+        .timestamp_nanos_opt()
+        .expect("in range");
+    let wanted = granule_path(0).to_string();
+    assert!(wanted.starts_with('/'));
+    let mut found = Vec::new();
+    for batch in &batches {
+        let values: &TimestampNanosecondArray =
+            batch.column_by_name("value").unwrap().as_primitive();
+        let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+        found.extend(
+            (0..batch.num_rows())
+                .filter(|&i| paths.value(i) == wanted)
+                .map(|i| values.value(i)),
+        );
+    }
+    assert_eq!(found, [expected]);
+
+    let (schema, _) = session.index_table("tile", None, None).await?;
+    assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Utf8);
+    let (schema, _) = session.index_table("cloud", None, None).await?;
+    assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Int64);
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_multi_valued() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    for (p, tags) in [
+        ("/", None),
+        ("/a", Some(serde_json::json!(["x", "y"]))),
+        ("/b", Some(serde_json::json!(["y"]))),
+        ("/c", Some(serde_json::json!([]))),
+    ] {
+        let attrs =
+            tags.map_or(serde_json::json!({}), |t| serde_json::json!({"tags": t}));
+        session.add_group(path(p), group_meta(&attrs)).await?;
+    }
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "tags", "value_type": "string",
+            "pipeline": {"selector": {"attr": "/tags"}},
+        }))?)
+        .await?;
+    let id = session.commit("tags").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let rows =
+        async |lo: Option<&serde_json::Value>| -> Result<_, Box<dyn std::error::Error>> {
+            let (_, batches) = session.index_table("tags", lo, None).await?;
+            Ok(table_rows(&batches, 8192))
+        };
+    let s = |v: &str, p: &str| (Cell::Str(v.to_string()), p.to_string());
+    assert_eq!(rows(None).await?, [s("x", "/a"), s("y", "/a"), s("y", "/b")]);
+    assert_eq!(rows(Some(&"y".into())).await?, [s("y", "/a"), s("y", "/b")]);
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let err = session.index_table("nope", None, None).await.unwrap_err();
+    assert!(err.to_string().contains(r#"unknown index "nope""#), "{err}");
+    let lo = serde_json::Value::from("x");
+    assert!(session.index_table("cloud", Some(&lo), None).await.is_err());
+
+    let v2 = Repository::create(new_in_memory_storage().await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
+    let session = v2.writable_session("main").await?;
+    let err = session.index_table("tile", None, None).await.unwrap_err();
+    assert!(matches!(err.kind, SessionErrorKind::Unsupported(_)), "{err}");
+    Ok(())
+}

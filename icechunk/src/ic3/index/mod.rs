@@ -7,6 +7,8 @@ pub mod delta;
 pub mod maintain;
 pub mod pipeline;
 pub mod predicate;
+#[cfg(feature = "arrow")]
+pub mod table;
 
 use std::fmt::Display;
 

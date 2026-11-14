@@ -1,0 +1,163 @@
+//! An index as Arrow record batches: one `(value, path)` row for each index entry,
+//! in key order.
+
+use std::{pin::pin, sync::Arc};
+
+use arrow_array::{
+    ArrayRef, RecordBatch,
+    builder::{
+        BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+        TimestampNanosecondBuilder,
+    },
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use async_stream::try_stream;
+use futures::{Stream, TryStreamExt as _};
+use icechunk_types::error::ICResultCtxExt as _;
+
+use super::delta::visible_entries;
+use crate::{
+    format::v3::{
+        keys::path_from_node_key,
+        values::{IndexValue, ValueType, split_index_key},
+    },
+    ic3::{V3ResultExt as _, invalid, malformed, query::IndexRange, tree::TreeReader},
+    session::SessionResult,
+};
+
+/// Rows in a full batch.
+pub const BATCH_ROWS: usize = 8192;
+
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+fn value_type(vt: ValueType) -> DataType {
+    match vt {
+        ValueType::Int64 => DataType::Int64,
+        ValueType::Float64 => DataType::Float64,
+        ValueType::Timestamp => {
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+        }
+        ValueType::Bool => DataType::Boolean,
+        ValueType::String => DataType::Utf8,
+    }
+}
+
+/// The schema of an index with values of type `vt`: `value` and `path`, both not null.
+pub fn index_schema(vt: ValueType) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("value", value_type(vt), false),
+        Field::new("path", DataType::Utf8, false),
+    ]))
+}
+
+enum ValueColumn {
+    Int64(Int64Builder),
+    Float64(Float64Builder),
+    Timestamp(TimestampNanosecondBuilder),
+    Bool(BooleanBuilder),
+    String(StringBuilder),
+}
+
+impl ValueColumn {
+    fn new(vt: ValueType) -> Self {
+        match vt {
+            ValueType::Int64 => Self::Int64(Int64Builder::new()),
+            ValueType::Float64 => Self::Float64(Float64Builder::new()),
+            ValueType::Timestamp => {
+                Self::Timestamp(TimestampNanosecondBuilder::new().with_timezone("UTC"))
+            }
+            ValueType::Bool => Self::Bool(BooleanBuilder::new()),
+            ValueType::String => Self::String(StringBuilder::new()),
+        }
+    }
+
+    fn push(&mut self, value: IndexValue, index: &str, path: &str) -> SessionResult<()> {
+        match (self, value) {
+            (Self::Int64(b), IndexValue::Int64(v)) => b.append_value(v),
+            (Self::Float64(b), IndexValue::Float64(v)) => b.append_value(v),
+            (Self::Timestamp(b), IndexValue::Timestamp { secs, nanos }) => {
+                let nanos = secs
+                    .checked_mul(NANOS_PER_SEC)
+                    .and_then(|n| n.checked_add(i64::from(nanos)))
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "index {index:?}: timestamp at {path} is outside the nanosecond range"
+                        ))
+                    })
+                    .inject()?;
+                b.append_value(nanos);
+            }
+            (Self::Bool(b), IndexValue::Bool(v)) => b.append_value(v),
+            (Self::String(b), IndexValue::String(v)) => b.append_value(v),
+            (_, v) => {
+                return Err(malformed(format!(
+                    "index {index:?}: unexpected value {v:?}"
+                )))
+                .inject();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        match self {
+            Self::Int64(b) => Arc::new(b.finish()),
+            Self::Float64(b) => Arc::new(b.finish()),
+            Self::Timestamp(b) => Arc::new(b.finish()),
+            Self::Bool(b) => Arc::new(b.finish()),
+            Self::String(b) => Arc::new(b.finish()),
+        }
+    }
+}
+
+struct RowBuilder {
+    schema: SchemaRef,
+    values: ValueColumn,
+    paths: StringBuilder,
+    rows: usize,
+}
+
+impl RowBuilder {
+    fn new(vt: ValueType) -> Self {
+        Self {
+            schema: index_schema(vt),
+            values: ValueColumn::new(vt),
+            paths: StringBuilder::new(),
+            rows: 0,
+        }
+    }
+
+    fn finish(&mut self) -> SessionResult<RecordBatch> {
+        self.rows = 0;
+        let columns = vec![self.values.finish(), Arc::new(self.paths.finish())];
+        RecordBatch::try_new(Arc::clone(&self.schema), columns)
+            .map_err(malformed)
+            .inject()
+    }
+}
+
+/// The entries of `range` as batches of `batch_rows` rows; only the last can have fewer.
+pub fn index_batches<'a>(
+    reader: &'a TreeReader<'a>,
+    range: &'a IndexRange,
+    batch_rows: usize,
+) -> impl Stream<Item = SessionResult<RecordBatch>> + 'a {
+    try_stream! {
+        let mut rows = RowBuilder::new(range.vt);
+        let mut keys =
+            pin!(visible_entries(reader, range.pos, range.lo.clone(), range.hi.clone()));
+        while let Some(key) = keys.try_next().await? {
+            let (value, node_key) = split_index_key(range.vt, &key).or_repo().inject()?;
+            let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
+            rows.values.push(value, &range.name, &path)?;
+            rows.paths.append_value(path);
+            rows.rows += 1;
+            if rows.rows >= batch_rows {
+                yield rows.finish()?;
+            }
+        }
+        if rows.rows > 0 {
+            yield rows.finish()?;
+        }
+    }
+}

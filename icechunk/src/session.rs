@@ -1903,6 +1903,41 @@ impl Session {
         ic3::query::run_query_with(&reader, expr, output, limit, strategy).await
     }
 
+    /// An index as Arrow record batches (spec version 3), over the values in
+    /// `[lo, hi)` of the base snapshot, in key order.
+    #[cfg(feature = "arrow")]
+    #[instrument(skip(self))]
+    pub async fn index_table(
+        &self,
+        name: &str,
+        lo: Option<&serde_json::Value>,
+        hi: Option<&serde_json::Value>,
+    ) -> SessionResult<(arrow_schema::SchemaRef, Vec<arrow_array::RecordBatch>)> {
+        self.index_table_with(name, lo, hi, ic3::index::table::BATCH_ROWS).await
+    }
+
+    /// [`Session::index_table`] with a batch size.
+    #[cfg(feature = "arrow")]
+    #[doc(hidden)]
+    #[instrument(skip(self))]
+    pub async fn index_table_with(
+        &self,
+        name: &str,
+        lo: Option<&serde_json::Value>,
+        hi: Option<&serde_json::Value>,
+        batch_rows: usize,
+    ) -> SessionResult<(arrow_schema::SchemaRef, Vec<arrow_array::RecordBatch>)> {
+        self.require_indexes("index_table")?;
+        let snap =
+            self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+        let range = ic3::query::index_range(&snap, name, lo, hi)?;
+        let reader = TreeReader::new(Arc::clone(&self.asset_manager), &snap);
+        let batches = ic3::index::table::index_batches(&reader, &range, batch_rows)
+            .try_collect()
+            .await?;
+        Ok((ic3::index::table::index_schema(range.vt), batches))
+    }
+
     fn require_indexes(&self, operation: &str) -> SessionResult<()> {
         if self.spec_version() < SpecVersionBin::V3 {
             return unsupported_in_ic3(&format!(
