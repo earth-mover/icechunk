@@ -1179,14 +1179,13 @@ impl PySession {
         };
         let lo = parse("lower bound", lo_json)?;
         let hi = parse("upper bound", hi_json)?;
-        let (schema, batches) = session
+        let source = session
             .read()
             .await
-            .index_table(&name, lo.as_ref(), hi.as_ref())
+            .index_table_source(&name, lo.as_ref(), hi.as_ref())
             .await
             .map_err(PyIcechunkStoreError::SessionError)?;
-        let table = pyo3_arrow::PyTable::try_new(batches, schema)?;
-        Python::attach(|py| PyIndexTable::new(py, table))
+        Ok(PyIndexTable::new(source))
     }
 
     async fn snapshot_v3_inner(

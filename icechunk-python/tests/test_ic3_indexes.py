@@ -2,7 +2,12 @@
 
 import asyncio
 import datetime
+import json
+import subprocess
+import sys
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,6 +17,8 @@ import icechunk as ic
 import xarray as xr
 import zarr
 from icechunk.xarray import to_icechunk
+from tests.conftest import Permission
+from zarr.core.buffer import default_buffer_prototype
 
 UTC = datetime.UTC
 N_GRANULES = 300
@@ -456,6 +463,143 @@ def test_index_table_errors(granules: Granules) -> None:
     v2 = ic.Repository.create(ic.in_memory_storage(), spec_version=2)
     with pytest.raises(ic.IcechunkError):
         v2.readonly_session("main").index_table("x")
+
+
+def test_index_table_reads_after_commit(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    t = granules.repo.readonly_session("main").index_table("tile")
+    before = pl.DataFrame(t).rows()
+    session = granules.repo.writable_session("main")
+    granules.write(session, N_GRANULES)
+    group = zarr.open_group(session.store, path=granule_path(N_GRANULES).lstrip("/"))
+    group.attrs["tile"] = "T03"
+    session.commit("one more granule")
+    assert pl.DataFrame(t).rows() == before
+    tip = granules.repo.readonly_session("main").index_table("tile")
+    assert pl.DataFrame(tip).height == len(before) + 1
+
+
+def test_index_table_limit_then_full_read(granules: Granules) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    pl = pytest.importorskip("polars")
+    t = granules.repo.readonly_session("main").index_table("tile")
+    assert len(duckdb.sql("SELECT * FROM t LIMIT 1").fetchall()) == 1
+    assert pl.DataFrame(t).height == len(granules.attrs)
+
+
+N_CREDS_GRANULES = 20_000
+
+# Reads the index table of a repository with a Python credential callback.
+# Args: icechunk-python dir, repo prefix, counter file.
+CREDS_CHILD = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import duckdb, polars as pl
+import icechunk as ic
+from tests.test_ic3_indexes import counting_s3_storage
+
+prefix, counter = sys.argv[2], Path(sys.argv[3])
+
+def table():
+    # each repository has its own caches, so each read fetches from S3
+    repo = ic.Repository.open(counting_s3_storage(prefix, counter))
+    return repo.readonly_session("main").index_table("tile")
+
+def calls():
+    return len(counter.read_text())
+
+t = table()
+polars_before = calls()
+polars_rows = pl.DataFrame(t).height
+polars_after = calls()
+t = table()
+duckdb_before = calls()
+duckdb_rows = duckdb.sql("SELECT count(*) FROM t").fetchall()[0][0]
+duckdb_after = calls()
+print(json.dumps({"polars": polars_rows, "duckdb": duckdb_rows,
+                  "polars_calls": [polars_before, polars_after],
+                  "duckdb_calls": [duckdb_before, duckdb_after]}))
+"""
+
+
+@dataclass
+class CountingCredentials:
+    """Adds one `.` to `path` per call; the credentials expire at once."""
+
+    path: Path
+
+    def __call__(self) -> ic.S3StaticCredentials:
+        with self.path.open("a") as f:
+            f.write(".")
+        return ic.S3StaticCredentials(
+            *Permission.MODIFY.keys(), expires_after=datetime.datetime.now(UTC)
+        )
+
+
+def counting_s3_storage(prefix: str, counter: Path) -> ic.Storage:
+    return ic.s3_storage(
+        region="us-east-1",
+        endpoint_url="http://localhost:4200",
+        allow_http=True,
+        force_path_style=True,
+        bucket="testbucket",
+        prefix=prefix,
+        get_credentials=CountingCredentials(counter),
+    )
+
+
+async def write_raw_granules(store: ic.IcechunkStore, n: int) -> None:
+    proto = default_buffer_prototype()
+
+    def meta(attrs: dict[str, Any]) -> Any:
+        doc = {"zarr_format": 3, "node_type": "group", "attributes": attrs}
+        return proto.buffer.from_bytes(json.dumps(doc).encode())
+
+    days = [f"2025/07/{d:02}" for d in range(1, 29)]
+    items: list[tuple[str, dict[str, Any]]] = [
+        (p, {}) for p in ["2025", "2025/07", *days]
+    ]
+    items += [(granule_path(i).lstrip("/"), granule_attrs(i, i % 101)) for i in range(n)]
+    await store.set("zarr.json", meta({}))
+    for k in range(0, len(items), 500):
+        await asyncio.gather(
+            *(store.set(f"{p}/zarr.json", meta(a)) for p, a in items[k : k + 500])
+        )
+
+
+def test_index_table_refreshable_credentials(tmp_path: Path) -> None:
+    pytest.importorskip("polars")
+    pytest.importorskip("duckdb")
+    prefix = f"index-table-creds-{uuid.uuid4()}"
+    counter = tmp_path / "calls.txt"
+    repo = ic.Repository.create(counting_s3_storage(prefix, counter), spec_version=3)
+    session = repo.writable_session("main")
+    asyncio.run(write_raw_granules(session.store, N_CREDS_GRANULES))
+    session.create_index("tile", "string", "/tile", where=INDEX_WHERE)
+    session.commit("granules")
+
+    script = tmp_path / "read_index_table.py"
+    script.write_text(CREDS_CHILD)
+    tests_parent = str(Path(__file__).parents[1])
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script), tests_parent, prefix, str(counter)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("index table read deadlocked with a Python credential callback")
+    assert result.returncode == 0, result.stderr
+    counts = json.loads(result.stdout)
+    print(counts)
+    assert counts["polars"] == N_CREDS_GRANULES
+    assert counts["duckdb"] == N_CREDS_GRANULES
+    for consumer in ["polars", "duckdb"]:
+        before, after = counts[f"{consumer}_calls"]
+        assert after > before, consumer
 
 
 def test_index_operations_need_v3() -> None:
