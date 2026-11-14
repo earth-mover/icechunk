@@ -8,7 +8,9 @@ use std::{
 };
 
 use async_stream::try_stream;
-use futures::{Stream, StreamExt as _, TryStreamExt as _, future::try_join_all};
+use futures::{
+    Stream, StreamExt as _, TryStreamExt as _, future::try_join_all, stream::BoxStream,
+};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use crate::{
@@ -63,6 +65,50 @@ impl PartialEq for Head {
 
 impl Eq for Head {}
 
+/// The inputs whose entry a `NewestWins::pop` used up, each with its last key.
+type UsedUp = Vec<(usize, Vec<u8>)>;
+
+/// Heap of the current entry of each input; the rules of `merge_newest_wins`.
+struct NewestWins {
+    heap: BinaryHeap<Head>,
+}
+
+impl NewestWins {
+    fn new(inputs: usize) -> Self {
+        Self { heap: BinaryHeap::with_capacity(inputs) }
+    }
+
+    /// Pushes the next entry of input `src`; `prev` is the key it follows, if any.
+    fn push(
+        &mut self,
+        src: usize,
+        entry: Option<DeltaEntry>,
+        prev: Option<&[u8]>,
+    ) -> crate::repository::RepositoryResult<()> {
+        let Some(entry) = entry else { return Ok(()) };
+        if prev.is_some_and(|prev| entry.key.as_slice() <= prev) {
+            return Err(malformed(format!("delta merge input {src}: keys out of order")));
+        }
+        self.heap.push(Head { entry, src });
+        Ok(())
+    }
+
+    /// The winning entry of the smallest key, and the inputs whose entry was used up.
+    fn pop(&mut self) -> Option<(DeltaEntry, UsedUp)> {
+        let Head { entry, src } = self.heap.pop()?;
+        let mut used = vec![(src, entry.key.clone())];
+        // older entries of the same key lose
+        while let Some(top) = self.heap.peek_mut() {
+            if top.entry.key != entry.key {
+                break;
+            }
+            let Head { entry: old, src } = PeekMut::pop(top);
+            used.push((src, old.key));
+        }
+        Some((entry, used))
+    }
+}
+
 /// Newest wins per key; inputs oldest first, each strictly ascending by key (else a
 /// `Malformed` error); keeps tombstones.
 pub fn merge_newest_wins(inputs: Vec<Vec<DeltaEntry>>) -> SessionResult<Vec<DeltaEntry>> {
@@ -73,24 +119,38 @@ pub fn merge_newest_wins(inputs: Vec<Vec<DeltaEntry>>) -> SessionResult<Vec<Delt
     }
     let mut out = Vec::with_capacity(inputs.iter().map(Vec::len).sum());
     let mut iters: Vec<_> = inputs.into_iter().map(Vec::into_iter).collect();
-    let mut heap = BinaryHeap::with_capacity(iters.len());
+    let mut merge = NewestWins::new(iters.len());
     for (src, it) in iters.iter_mut().enumerate() {
-        heap.extend(it.next().map(|entry| Head { entry, src }));
+        merge.push(src, it.next(), None).inject()?;
     }
-    while let Some(Head { entry, src }) = heap.pop() {
-        advance(&mut heap, &mut iters, src, &entry.key).inject()?;
-        // older entries of the same key lose
-        loop {
-            let Some(top) = heap.peek_mut() else { break };
-            if top.entry.key != entry.key {
-                break;
-            }
-            let Head { entry: old, src } = PeekMut::pop(top);
-            advance(&mut heap, &mut iters, src, &old.key).inject()?;
+    while let Some((entry, used)) = merge.pop() {
+        for (src, key) in used {
+            merge.push(src, iters[src].next(), Some(&key)).inject()?;
         }
         out.push(entry);
     }
     Ok(out)
+}
+
+/// `merge_newest_wins` over streams, lazily.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
+pub(crate) fn merge_newest_wins_stream<'a>(
+    mut inputs: Vec<BoxStream<'a, SessionResult<DeltaEntry>>>,
+) -> impl Stream<Item = SessionResult<DeltaEntry>> + Send + 'a {
+    try_stream! {
+        let mut merge = NewestWins::new(inputs.len());
+        let firsts = try_join_all(inputs.iter_mut().map(|s| s.try_next())).await?;
+        for (src, first) in firsts.into_iter().enumerate() {
+            merge.push(src, first, None).inject()?;
+        }
+        while let Some((entry, used)) = merge.pop() {
+            for (src, key) in used {
+                let next = inputs[src].try_next().await?;
+                merge.push(src, next, Some(&key)).inject()?;
+            }
+            yield entry;
+        }
+    }
 }
 
 fn check_ascending(entries: &[DeltaEntry]) -> crate::repository::RepositoryResult<()> {
@@ -98,21 +158,6 @@ fn check_ascending(entries: &[DeltaEntry]) -> crate::repository::RepositoryResul
         Some(i) => Err(malformed(format!("delta entries out of order at {}", i + 1))),
         None => Ok(()),
     }
-}
-
-/// Pushes the entry of input `src` that follows `prev`, if any.
-fn advance(
-    heap: &mut BinaryHeap<Head>,
-    iters: &mut [std::vec::IntoIter<DeltaEntry>],
-    src: usize,
-    prev: &[u8],
-) -> crate::repository::RepositoryResult<()> {
-    let Some(entry) = iters[src].next() else { return Ok(()) };
-    if entry.key.as_slice() <= prev {
-        return Err(malformed(format!("delta merge input {src}: keys out of order")));
-    }
-    heap.push(Head { entry, src });
-    Ok(())
 }
 
 /// What a commit does to the delta list, decided from the base's list alone.
@@ -309,6 +354,46 @@ mod tests {
         assert!(merge_newest_wins(unsorted).is_err());
         assert!(merge_newest_wins(vec![vec![put("b"), put("a")]]).is_err());
         Ok(())
+    }
+
+    fn stream_inputs(
+        inputs: Vec<Vec<DeltaEntry>>,
+    ) -> Vec<BoxStream<'static, SessionResult<DeltaEntry>>> {
+        inputs
+            .into_iter()
+            .map(|i| futures::stream::iter(i.into_iter().map(Ok)).boxed())
+            .collect()
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn stream_merge_matches_vec_merge() -> SessionResult<()> {
+        let cases = vec![
+            vec![
+                vec![put("a"), put("c"), put("e"), del("g")],
+                vec![del("a"), put("b"), put("g")],
+                vec![put("a"), del("c"), del("h")],
+            ],
+            vec![],
+            vec![vec![], vec![]],
+            vec![vec![del("x")]],
+        ];
+        for inputs in cases {
+            let expected = merge_newest_wins(inputs.clone())?;
+            let merged: Vec<_> =
+                merge_newest_wins_stream(stream_inputs(inputs)).try_collect().await?;
+            assert_eq!(merged, expected);
+        }
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn stream_merge_reports_out_of_order() {
+        let unsorted = vec![vec![put("a"), put("d")], vec![put("b"), put("c"), put("c")]];
+        let err = merge_newest_wins_stream(stream_inputs(unsorted))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("keys out of order"), "{err}");
     }
 
     fn delta(tier: u8) -> DeltaData {
