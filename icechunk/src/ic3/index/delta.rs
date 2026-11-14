@@ -68,7 +68,8 @@ impl Eq for Head {}
 /// The inputs whose entry a `NewestWins::pop` used up, each with its last key.
 type UsedUp = Vec<(usize, Vec<u8>)>;
 
-/// Heap of the current entry of each input; the rules of `merge_newest_wins`.
+/// A heap with the current entry of each input.
+/// It applies the rules of `merge_newest_wins`.
 struct NewestWins {
     heap: BinaryHeap<Head>,
 }
@@ -271,10 +272,10 @@ pub(crate) fn overlapping_parts(
     out
 }
 
-/// Entries of an index visible in a snapshot over [lo, hi): index tree merged with
-/// every overlapping delta part, newest wins, tombstones removed. All inputs are read
-/// lazily; the first reads of the parts run concurrently with the start of the
-/// index-tree scan.
+/// Entries of an index visible in a snapshot over [lo, hi).
+/// The stream merges the index tree with each overlapping delta part.
+/// The newest entry wins. The stream drops tombstones. It reads all inputs lazily.
+/// The first part reads run at the same time as the start of the index-tree scan.
 pub fn visible_entries<'a>(
     reader: &'a TreeReader<'a>,
     index: usize,
@@ -296,12 +297,12 @@ pub fn visible_entries<'a>(
         let mut overlay = pin!(merge_newest_wins_stream(parts).peekable());
         let mut leaves =
             pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());
-        // peeking starts both reads; a peeked error stays queued for its turn
+        // Peek both inputs to start their reads. A peeked error stays in the stream.
         futures::join!(overlay.as_mut().peek(), leaves.as_mut().peek());
         while let Some((leaf, range)) = leaves.try_next().await.inject()? {
             for key in leaf.keys_iter(range) {
                 let key = key.inject()?;
-                // an error matches, so `?` reports it here
+                // An error matches the predicate, so `?` returns it here.
                 while let Some(e) = overlay
                     .as_mut()
                     .next_if(|e| e.as_ref().map_or(true, |e| e.key < key))

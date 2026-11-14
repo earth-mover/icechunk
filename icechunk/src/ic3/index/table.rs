@@ -64,7 +64,33 @@ enum ValueColumn {
     Float64(Float64Builder),
     Timestamp(TimestampNanosecondBuilder),
     Bool(BooleanBuilder),
-    String(StringViewBuilder),
+    String(StringRuns),
+}
+
+/// String values. Each run of equal values stores its bytes once.
+struct StringRuns {
+    builder: StringViewBuilder,
+    run: Option<(String, usize)>,
+}
+
+impl StringRuns {
+    fn push(&mut self, value: String) -> SessionResult<()> {
+        match &mut self.run {
+            Some((v, n)) if *v == value => *n += 1,
+            _ => {
+                self.flush()?;
+                self.run = Some((value, 1));
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> SessionResult<()> {
+        if let Some((v, n)) = self.run.take() {
+            self.builder.try_append_value_n(v, n).map_err(malformed).inject()?;
+        }
+        Ok(())
+    }
 }
 
 impl ValueColumn {
@@ -79,9 +105,10 @@ impl ValueColumn {
                     .with_timezone("UTC"),
             ),
             ValueType::Bool => Self::Bool(BooleanBuilder::with_capacity(batch_rows)),
-            ValueType::String => Self::String(
-                StringViewBuilder::with_capacity(batch_rows).with_deduplicate_strings(),
-            ),
+            ValueType::String => Self::String(StringRuns {
+                builder: StringViewBuilder::with_capacity(batch_rows),
+                run: None,
+            }),
         }
     }
 
@@ -100,7 +127,7 @@ impl ValueColumn {
                 b.append_value(nanos);
             }
             (Self::Bool(b), IndexValue::Bool(v)) => b.append_value(v),
-            (Self::String(b), IndexValue::String(v)) => b.append_value(v),
+            (Self::String(b), IndexValue::String(v)) => b.push(v)?,
             (_, v) => {
                 return Err(malformed(format!(
                     "index {index:?}: unexpected value {v:?}"
@@ -111,14 +138,17 @@ impl ValueColumn {
         Ok(())
     }
 
-    fn finish(mut self) -> ArrayRef {
-        match &mut self {
+    fn finish(mut self) -> SessionResult<ArrayRef> {
+        Ok(match &mut self {
             Self::Int64(b) => Arc::new(b.finish()),
             Self::Float64(b) => Arc::new(b.finish()),
             Self::Timestamp(b) => Arc::new(b.finish()),
             Self::Bool(b) => Arc::new(b.finish()),
-            Self::String(b) => Arc::new(b.finish()),
-        }
+            Self::String(b) => {
+                b.flush()?;
+                Arc::new(b.builder.finish())
+            }
+        })
     }
 }
 
@@ -140,7 +170,7 @@ impl RowBuilder {
     }
 
     fn finish(mut self) -> SessionResult<RecordBatch> {
-        let columns = vec![self.values.finish(), Arc::new(self.paths.finish())];
+        let columns = vec![self.values.finish()?, Arc::new(self.paths.finish())];
         RecordBatch::try_new(Arc::clone(&self.schema), columns)
             .map_err(malformed)
             .inject()
@@ -154,22 +184,25 @@ pub fn index_batches<'a>(
     batch_rows: usize,
 ) -> impl Stream<Item = SessionResult<RecordBatch>> + 'a {
     try_stream! {
-        let mut rows = RowBuilder::new(range.vt, batch_rows);
+        // The builder of a batch starts at its first row, after the previous batch yields.
+        let mut rows: Option<RowBuilder> = None;
         let mut keys =
             pin!(visible_entries(reader, range.pos, range.lo.clone(), range.hi.clone()));
         while let Some(key) = keys.try_next().await? {
             let (value, node_key) = split_index_key(range.vt, &key).or_repo().inject()?;
             let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
-            rows.values.push(value, &range.name, &path)?;
-            rows.paths.append_value(path);
-            rows.rows += 1;
-            if rows.rows >= batch_rows {
-                let full = std::mem::replace(&mut rows, RowBuilder::new(range.vt, batch_rows));
+            let b = rows.get_or_insert_with(|| RowBuilder::new(range.vt, batch_rows));
+            b.values.push(value, &range.name, &path)?;
+            b.paths.append_value(path);
+            b.rows += 1;
+            if b.rows >= batch_rows
+                && let Some(full) = rows.take()
+            {
                 yield full.finish()?;
             }
         }
-        if rows.rows > 0 {
-            yield rows.finish()?;
+        if let Some(rest) = rows {
+            yield rest.finish()?;
         }
     }
 }
@@ -193,6 +226,7 @@ impl std::fmt::Debug for IndexTableSource {
 }
 
 impl IndexTableSource {
+    /// A scan of `range` in `snapshot`, in batches of `batch_rows` rows.
     pub fn new(
         asset_manager: Arc<AssetManager>,
         snapshot: Arc<SnapshotV3>,
@@ -202,6 +236,7 @@ impl IndexTableSource {
         Self { asset_manager, snapshot, range, batch_rows }
     }
 
+    /// The schema of each batch.
     pub fn schema(&self) -> SchemaRef {
         index_schema(self.range.vt)
     }

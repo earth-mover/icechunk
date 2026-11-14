@@ -594,7 +594,6 @@ def test_index_table_refreshable_credentials(tmp_path: Path) -> None:
         pytest.fail("index table read deadlocked with a Python credential callback")
     assert result.returncode == 0, result.stderr
     counts = json.loads(result.stdout)
-    print(counts)
     assert counts["polars"] == N_CREDS_GRANULES
     assert counts["duckdb"] == N_CREDS_GRANULES
     for consumer in ["polars", "duckdb"]:

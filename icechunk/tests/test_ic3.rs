@@ -2909,6 +2909,10 @@ async fn index_table_source_ignores_later_commits()
     assert_eq!(table_rows(&before, 7), rows);
     let added = granule_path(9999).to_string();
     assert!(rows.iter().all(|(_, p)| *p != added));
+
+    let tip = repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (_, latest) = tip.index_table_with("tile", None, None, 7).await?;
+    assert!(table_rows(&latest, 7).iter().any(|(_, p)| *p == added));
     Ok(())
 }
 
