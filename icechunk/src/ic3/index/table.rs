@@ -12,16 +12,20 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use async_stream::try_stream;
-use futures::{Stream, TryStreamExt as _};
+use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::delta::visible_entries;
 use crate::{
+    asset_manager::AssetManager,
     format::v3::{
         keys::path_from_node_key,
         values::{IndexValue, ValueType, split_index_key},
     },
-    ic3::{V3ResultExt as _, invalid, malformed, query::IndexRange, tree::TreeReader},
+    ic3::{
+        V3ResultExt as _, invalid, malformed, query::IndexRange, snapshot::SnapshotV3,
+        tree::TreeReader,
+    },
     session::SessionResult,
 };
 
@@ -167,6 +171,52 @@ pub fn index_batches<'a>(
         if rows.rows > 0 {
             yield rows.finish()?;
         }
+    }
+}
+
+/// An owned index scan that restarts on each [`IndexTableSource::stream`] call.
+#[derive(Clone)]
+pub struct IndexTableSource {
+    asset_manager: Arc<AssetManager>,
+    snapshot: Arc<SnapshotV3>,
+    range: IndexRange,
+    batch_rows: usize,
+}
+
+impl std::fmt::Debug for IndexTableSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexTableSource")
+            .field("index", &self.range.name)
+            .field("batch_rows", &self.batch_rows)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IndexTableSource {
+    pub fn new(
+        asset_manager: Arc<AssetManager>,
+        snapshot: Arc<SnapshotV3>,
+        range: IndexRange,
+        batch_rows: usize,
+    ) -> Self {
+        Self { asset_manager, snapshot, range, batch_rows }
+    }
+
+    pub fn schema(&self) -> SchemaRef {
+        index_schema(self.range.vt)
+    }
+
+    /// A new scan on each call.
+    pub fn stream(&self) -> BoxStream<'static, SessionResult<RecordBatch>> {
+        let Self { asset_manager, snapshot, range, batch_rows } = self.clone();
+        try_stream! {
+            let reader = TreeReader::new(asset_manager, &snapshot);
+            let mut batches = pin!(index_batches(&reader, &range, batch_rows));
+            while let Some(batch) = batches.try_next().await? {
+                yield batch;
+            }
+        }
+        .boxed()
     }
 }
 

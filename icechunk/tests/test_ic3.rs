@@ -2844,3 +2844,83 @@ async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(err.kind, SessionErrorKind::Unsupported(_)), "{err}");
     Ok(())
 }
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let source = session.index_table_source_with("tile", None, None, 7).await?;
+    let first: Vec<_> = source.stream().try_collect().await?;
+    let second: Vec<_> = source.stream().try_collect().await?;
+    let (schema, direct) = session.index_table_with("tile", None, None, 7).await?;
+    assert_eq!(source.schema(), schema);
+    assert_eq!(table_rows(&first, 7), table_rows(&second, 7));
+    assert_eq!(table_rows(&first, 7), table_rows(&direct, 7));
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_source_is_static() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let source = session.index_table_source_with("tile", None, None, 7).await?;
+    drop(session);
+    let spawned: Vec<arrow_array::RecordBatch> =
+        tokio::spawn(source.stream().try_collect::<Vec<_>>()).await??;
+    let source_again = source.clone();
+    let direct: Vec<arrow_array::RecordBatch> =
+        source_again.stream().try_collect().await?;
+    assert_eq!(table_rows(&spawned, 7), table_rows(&direct, 7));
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_source_ignores_later_commits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let source = session.index_table_source_with("tile", None, None, 7).await?;
+    let before: Vec<_> = source.stream().try_collect().await?;
+
+    let mut writer = repo.writable_session("main").await?;
+    writer
+        .add_group(
+            granule_path(9999),
+            group_meta(&serde_json::json!({
+                "datetime": granule_datetime(9999),
+                "tile": "T03",
+                "cloud": 5,
+            })),
+        )
+        .await?;
+    writer.commit("later").execute().await?;
+
+    let after: Vec<_> = source.stream().try_collect().await?;
+    let rows = table_rows(&after, 7);
+    assert_eq!(table_rows(&before, 7), rows);
+    let added = granule_path(9999).to_string();
+    assert!(rows.iter().all(|(_, p)| *p != added));
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_source_errors_early() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    assert!(session.index_table_source("nope", None, None).await.is_err());
+    let lo = serde_json::Value::from("x");
+    assert!(session.index_table_source("cloud", Some(&lo), None).await.is_err());
+    Ok(())
+}

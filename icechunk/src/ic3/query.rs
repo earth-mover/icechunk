@@ -208,7 +208,7 @@ fn convert_value(def: &IndexDefinition, v: &Value) -> SessionResult<IndexValue> 
 }
 
 /// A named index with the key bounds of a half-open value range.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IndexRange {
     pub name: String,
     pub pos: usize,
