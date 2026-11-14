@@ -872,7 +872,7 @@ class Session:
 
         The table reads the base snapshot, not uncommitted changes. Rows come in value
         order and then node-key order. A node with many values has one row for each
-        value.
+        value. The method reads the whole table into memory before it returns.
 
         Parameters
         ----------

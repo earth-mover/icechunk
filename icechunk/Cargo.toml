@@ -23,9 +23,9 @@ icechunk-types.workspace = true
 icechunk-s3 = { workspace = true, optional = true }
 icechunk-fs = { workspace = true, optional = true }
 
-async-recursion.workspace = true
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
+async-recursion.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 backon.workspace = true

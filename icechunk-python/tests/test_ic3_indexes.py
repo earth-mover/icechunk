@@ -373,21 +373,11 @@ async def test_index_table_async(granules: Granules) -> None:
     )
 
 
-def index_rows(
-    g: Granules,
-    name: str,
-    lo: Any = None,
-    hi: Any = None,
-) -> list[tuple[Any, str]]:
+def index_rows(g: Granules, name: str) -> list[tuple[Any, str]]:
     def value(v: Any) -> Any:
-        return parse_dt(v) if name == "datetime" and isinstance(v, str) else v
+        return parse_dt(v) if name == "datetime" else v
 
     rows = [(value(a[name]), p) for p, a in g.attrs.items()]
-    rows = [
-        r
-        for r in rows
-        if (lo is None or value(lo) <= r[0]) and (hi is None or r[0] < value(hi))
-    ]
     return sorted(rows, key=lambda r: (r[0], r[1].split("/")))
 
 

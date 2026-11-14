@@ -2511,6 +2511,8 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
 enum Cell {
     Int(i64),
+    Float(f64),
+    Bool(bool),
     Str(String),
 }
 
@@ -2521,7 +2523,8 @@ fn table_rows(
     batch_rows: usize,
 ) -> Vec<(Cell, String)> {
     use arrow_array::{
-        Array as _, Int64Array, StringArray, TimestampNanosecondArray, cast::AsArray as _,
+        Array as _, BooleanArray, Float64Array, Int64Array, StringArray,
+        TimestampNanosecondArray, cast::AsArray as _,
     };
     let mut rows = Vec::new();
     for batch in batches {
@@ -2534,6 +2537,10 @@ fn table_rows(
                 Cell::Str(a.value(i).to_string())
             } else if let Some(a) = value.as_any().downcast_ref::<Int64Array>() {
                 Cell::Int(a.value(i))
+            } else if let Some(a) = value.as_any().downcast_ref::<Float64Array>() {
+                Cell::Float(a.value(i))
+            } else if let Some(a) = value.as_any().downcast_ref::<BooleanArray>() {
+                Cell::Bool(a.value(i))
             } else if let Some(a) =
                 value.as_any().downcast_ref::<TimestampNanosecondArray>()
             {
@@ -2641,6 +2648,8 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_multi_valued() -> Result<(), Box<dyn std::error::Error>> {
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
     let storage = new_in_memory_storage().await?;
     let repo = create_v3(&storage).await?;
     let mut session = repo.writable_session("main").await?;
@@ -2665,11 +2674,91 @@ async fn index_table_multi_valued() -> Result<(), Box<dyn std::error::Error>> {
     let rows =
         async |lo: Option<&serde_json::Value>| -> Result<_, Box<dyn std::error::Error>> {
             let (_, batches) = session.index_table("tags", lo, None).await?;
-            Ok(table_rows(&batches, 8192))
+            Ok(table_rows(&batches, BATCH_ROWS))
         };
     let s = |v: &str, p: &str| (Cell::Str(v.to_string()), p.to_string());
     assert_eq!(rows(None).await?, [s("x", "/a"), s("y", "/a"), s("y", "/b")]);
     assert_eq!(rows(Some(&"y".into())).await?, [s("y", "/a"), s("y", "/b")]);
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_float_and_bool() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_schema::DataType;
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    for (p, f, b) in [("/a", 1.5, true), ("/b", -2.25, false), ("/c", 10.0, true)] {
+        let attrs = serde_json::json!({"f": f, "b": b});
+        session.add_group(path(p), group_meta(&attrs)).await?;
+    }
+    for (name, value_type) in [("f", "float64"), ("b", "bool")] {
+        session
+            .create_index(serde_json::from_value(serde_json::json!({
+                "name": name, "value_type": value_type,
+                "pipeline": {"selector": {"attr": format!("/{name}")}},
+            }))?)
+            .await?;
+    }
+    let id = session.commit("float and bool").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+
+    let (schema, batches) = session.index_table("f", None, None).await?;
+    assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Float64);
+    let f = |v: f64, p: &str| (Cell::Float(v), p.to_string());
+    assert_eq!(
+        table_rows(&batches, BATCH_ROWS),
+        [f(-2.25, "/b"), f(1.5, "/a"), f(10.0, "/c")]
+    );
+    let (schema, batches) = session.index_table("b", None, None).await?;
+    assert_eq!(schema.field_with_name("value")?.data_type(), &DataType::Boolean);
+    let b = |v: bool, p: &str| (Cell::Bool(v), p.to_string());
+    assert_eq!(
+        table_rows(&batches, BATCH_ROWS),
+        [b(false, "/b"), b(true, "/a"), b(true, "/c")]
+    );
+
+    for (index, lo) in [("f", serde_json::json!(0)), ("b", serde_json::json!(true))] {
+        let expr =
+            QueryExpr::Range { index: index.to_string(), lo: Some(lo.clone()), hi: None };
+        let QueryResult::Paths(paths) =
+            session.query(&expr, QueryOutput::Paths, None).await?
+        else {
+            panic!("paths expected");
+        };
+        let expected: BTreeSet<String> = paths.iter().map(ToString::to_string).collect();
+        let (_, batches) = session.index_table(index, Some(&lo), None).await?;
+        let got: BTreeSet<String> =
+            table_rows(&batches, BATCH_ROWS).into_iter().map(|(_, p)| p).collect();
+        assert!(!got.is_empty());
+        assert_eq!(got, expected, "{index}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_timestamp_out_of_range() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    let attrs = serde_json::json!({"t": "1500-01-01T00:00:00Z"});
+    session.add_group(path("/old"), group_meta(&attrs)).await?;
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "t", "value_type": "timestamp",
+            "pipeline": {"selector": {"attr": "/t"}},
+        }))?)
+        .await?;
+    let id = session.commit("old").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let err = session.index_table("t", None, None).await.unwrap_err().to_string();
+    assert!(err.contains(r#"index "t""#) && err.contains("/old"), "{err}");
     Ok(())
 }
 

@@ -28,7 +28,12 @@ use crate::{
 /// Rows in a full batch.
 pub const BATCH_ROWS: usize = 8192;
 
-const NANOS_PER_SEC: i64 = 1_000_000_000;
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// Nanoseconds since the epoch; `None` outside the `i64` range.
+fn timestamp_nanos(secs: i64, nanos: u32) -> Option<i64> {
+    i64::try_from(i128::from(secs) * NANOS_PER_SEC + i128::from(nanos)).ok()
+}
 
 fn value_type(vt: ValueType) -> DataType {
     match vt {
@@ -76,9 +81,7 @@ impl ValueColumn {
             (Self::Int64(b), IndexValue::Int64(v)) => b.append_value(v),
             (Self::Float64(b), IndexValue::Float64(v)) => b.append_value(v),
             (Self::Timestamp(b), IndexValue::Timestamp { secs, nanos }) => {
-                let nanos = secs
-                    .checked_mul(NANOS_PER_SEC)
-                    .and_then(|n| n.checked_add(i64::from(nanos)))
+                let nanos = timestamp_nanos(secs, nanos)
                     .ok_or_else(|| {
                         invalid(format!(
                             "index {index:?}: timestamp at {path} is outside the nanosecond range"
@@ -159,5 +162,19 @@ pub fn index_batches<'a>(
         if rows.rows > 0 {
             yield rows.finish()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_nanos;
+
+    #[test]
+    fn timestamp_nanos_range_edges() {
+        assert_eq!(timestamp_nanos(-9_223_372_037, 145_224_192), Some(i64::MIN));
+        assert_eq!(timestamp_nanos(-9_223_372_037, 145_224_191), None);
+        assert_eq!(timestamp_nanos(9_223_372_036, 854_775_807), Some(i64::MAX));
+        assert_eq!(timestamp_nanos(9_223_372_036, 854_775_808), None);
+        assert_eq!(timestamp_nanos(0, 0), Some(0));
     }
 }

@@ -14,7 +14,7 @@ impl PyIndexTable {
     }
 }
 
-// pyo3-arrow keeps its capsule exports private: call them on the Python object.
+// `PyTable` keeps its dunder methods private, so these call them on the Python object.
 #[pymethods]
 impl PyIndexTable {
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
