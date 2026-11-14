@@ -133,7 +133,6 @@ pub fn merge_newest_wins(inputs: Vec<Vec<DeltaEntry>>) -> SessionResult<Vec<Delt
 }
 
 /// `merge_newest_wins` over streams, lazily.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 pub(crate) fn merge_newest_wins_stream<'a>(
     mut inputs: Vec<BoxStream<'a, SessionResult<DeltaEntry>>>,
 ) -> impl Stream<Item = SessionResult<DeltaEntry>> + Send + 'a {
@@ -273,9 +272,9 @@ pub(crate) fn overlapping_parts(
 }
 
 /// Entries of an index visible in a snapshot over [lo, hi): index tree merged with
-/// every overlapping delta part, newest wins, tombstones removed. The overlapping
-/// parts are read in full before the first entry, concurrently with the start of
-/// the index-tree scan.
+/// every overlapping delta part, newest wins, tombstones removed. All inputs are read
+/// lazily; the first reads of the parts run concurrently with the start of the
+/// index-tree scan.
 pub fn visible_entries<'a>(
     reader: &'a TreeReader<'a>,
     index: usize,
@@ -290,33 +289,41 @@ pub fn visible_entries<'a>(
             .map(|(def, _)| def.id)
             .ok_or_else(|| invalid(format!("no index at position {index}")))
             .inject()?;
-        let parts = overlapping_parts(&data.deltas, &id, &lo, hi.as_deref());
+        let parts = overlapping_parts(&data.deltas, &id, &lo, hi.as_deref())
+            .into_iter()
+            .map(|tree| part_stream(reader, tree, lo.clone(), hi.clone()).boxed())
+            .collect();
+        let mut overlay = pin!(merge_newest_wins_stream(parts).peekable());
         let mut leaves =
             pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());
-        // peeking starts the scan, whose reads then continue in the background
-        let (inputs, _) = futures::join!(
-            try_join_all(
-                parts
-                    .into_iter()
-                    .map(|tree| part_entries(reader, tree, lo.clone(), hi.clone())),
-            ),
-            leaves.as_mut().peek(),
-        );
-        let mut overlay = merge_newest_wins(inputs?)?.into_iter().peekable();
+        // peeking starts both reads; a peeked error stays queued for its turn
+        futures::join!(overlay.as_mut().peek(), leaves.as_mut().peek());
         while let Some((leaf, range)) = leaves.try_next().await.inject()? {
-            for key in leaf.keys_in(range).inject()? {
-                while let Some(e) = overlay.next_if(|e| e.key < key) {
+            for key in leaf.keys_iter(range) {
+                let key = key.inject()?;
+                // an error matches, so `?` reports it here
+                while let Some(e) = overlay
+                    .as_mut()
+                    .next_if(|e| e.as_ref().map_or(true, |e| e.key < key))
+                    .await
+                {
+                    let e = e?;
                     if e.put {
                         yield e.key;
                     }
                 }
-                match overlay.next_if(|e| e.key == key) {
+                match overlay
+                    .as_mut()
+                    .next_if(|e| e.as_ref().map_or(true, |e| e.key == key))
+                    .await
+                    .transpose()?
+                {
                     Some(e) if !e.put => {}
                     _ => yield key,
                 }
             }
         }
-        for e in overlay {
+        while let Some(e) = overlay.try_next().await? {
             if e.put {
                 yield e.key;
             }
