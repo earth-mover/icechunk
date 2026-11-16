@@ -890,23 +890,6 @@ impl PySession {
         })
     }
 
-    #[pyo3(signature = (name, where_json=None, literals=Vec::new(), superset=false))]
-    pub fn index_table_async<'py>(
-        &'py self,
-        py: Python<'py>,
-        name: String,
-        where_json: Option<String>,
-        literals: Vec<Bound<'py, PyAny>>,
-        superset: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let filter = table_filter(where_json, &literals, superset)?;
-        let session = Arc::clone(&self.0);
-        pyo3_async_runtimes::tokio::future_into_py(
-            py,
-            Self::index_table_inner(session, name, filter),
-        )
-    }
-
     pub fn index_stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let session = Arc::clone(&self.0);
         let snap = py.detach(move || {

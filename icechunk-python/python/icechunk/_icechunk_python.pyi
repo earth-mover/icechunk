@@ -2833,13 +2833,6 @@ class PySession:
         literals: list[object] = ...,
         superset: bool = False,
     ) -> IndexTable: ...
-    async def index_table_async(
-        self,
-        name: str,
-        where_json: str | None = None,
-        literals: list[object] = ...,
-        superset: bool = False,
-    ) -> IndexTable: ...
     def index_stats(self) -> dict[str, Any]: ...
     async def index_stats_async(self) -> dict[str, Any]: ...
     def resolve_chunk_refs(

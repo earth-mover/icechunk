@@ -902,16 +902,6 @@ class Session:
         """
         return self._session.index_table(index, *table_filter(where))
 
-    async def index_table_async(
-        self, index: str, *, where: Query | None = None
-    ) -> IndexTable:
-        """
-        An index as an Arrow table (async version of `index_table`).
-
-        Only the index lookup is async. Each read of the table blocks its thread.
-        """
-        return await self._session.index_table_async(index, *table_filter(where))
-
     def index_stats(self) -> dict[str, Any]:
         """
         Statistics of the base snapshot's indexes (spec version 3 repositories only).

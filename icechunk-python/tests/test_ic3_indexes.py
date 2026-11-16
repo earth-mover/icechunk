@@ -395,15 +395,6 @@ async def test_async_variants(granules: Granules) -> None:
     )
 
 
-async def test_index_table_async(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    assert (
-        pl.DataFrame(await session.index_table_async("tile")).rows()
-        == pl.DataFrame(session.index_table("tile")).rows()
-    )
-
-
 def index_rows(g: Granules, name: str) -> list[tuple[Any, str]]:
     def value(v: Any) -> Any:
         return parse_dt(v) if name == "datetime" else v
@@ -479,16 +470,6 @@ def test_index_table_where(granules: Granules) -> None:
     expected = [r for r in index_rows(granules, "cloud") if 20 <= r[0] < 50 or r[0] == 90]
     assert any(v == 90 for v, _ in expected)
     assert pl.DataFrame(session.index_table("cloud", where=where)).rows() == expected
-
-
-async def test_index_table_where_async(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    where = ic.Eq("tile", pl.Series(["T03"]))
-    table = await session.index_table_async("tile", where=where)
-    assert pl.DataFrame(table).rows() == [
-        r for r in index_rows(granules, "tile") if r[0] == "T03"
-    ]
 
 
 def test_index_table_where_arrow_literal(granules: Granules) -> None:
