@@ -881,6 +881,29 @@ impl PySession {
         })
     }
 
+    /// The bounds are JSON stored index values. `None` is unbounded.
+    pub fn index_table_bounded(
+        &self,
+        py: Python<'_>,
+        name: String,
+        lo_json: Option<String>,
+        lo_inclusive: bool,
+        hi_json: Option<String>,
+        hi_inclusive: bool,
+    ) -> PyResult<PyIndexTable> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(
+                Self::index_table_bounded_inner(
+                    session,
+                    name,
+                    (lo_json, lo_inclusive),
+                    (hi_json, hi_inclusive),
+                ),
+            )
+        })
+    }
+
     #[pyo3(signature = (name, lo_json=None, hi_json=None))]
     pub fn index_table_async<'py>(
         &'py self,
@@ -941,6 +964,24 @@ impl PySession {
             Self::resolve_chunk_refs_inner(session, array_path, coords),
         )
     }
+}
+
+fn json_bound(
+    v: Option<&serde_json::Value>,
+    inclusive: bool,
+) -> std::ops::Bound<&serde_json::Value> {
+    match v {
+        None => std::ops::Bound::Unbounded,
+        Some(v) if inclusive => std::ops::Bound::Included(v),
+        Some(v) => std::ops::Bound::Excluded(v),
+    }
+}
+
+fn parse_json(
+    what: &str,
+    json: Option<String>,
+) -> Result<Option<serde_json::Value>, PyIcechunkStoreError> {
+    json.map(|j| serde_json::from_str(&j)).transpose().map_err(|e| invalid_json(what, e))
 }
 
 fn invalid_json(what: &str, e: serde_json::Error) -> PyIcechunkStoreError {
@@ -1172,17 +1213,33 @@ impl PySession {
         lo_json: Option<String>,
         hi_json: Option<String>,
     ) -> PyResult<PyIndexTable> {
-        let parse = |what: &str, json: Option<String>| {
-            json.map(|j| serde_json::from_str::<serde_json::Value>(&j))
-                .transpose()
-                .map_err(|e| invalid_json(what, e))
-        };
-        let lo = parse("lower bound", lo_json)?;
-        let hi = parse("upper bound", hi_json)?;
+        let lo = parse_json("lower bound", lo_json)?;
+        let hi = parse_json("upper bound", hi_json)?;
         let source = session
             .read()
             .await
             .index_table_source(&name, lo.as_ref(), hi.as_ref())
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Ok(PyIndexTable(source))
+    }
+
+    async fn index_table_bounded_inner(
+        session: Arc<RwLock<Session>>,
+        name: String,
+        (lo_json, lo_inclusive): (Option<String>, bool),
+        (hi_json, hi_inclusive): (Option<String>, bool),
+    ) -> PyResult<PyIndexTable> {
+        let lo = parse_json("lower bound", lo_json)?;
+        let hi = parse_json("upper bound", hi_json)?;
+        let source = session
+            .read()
+            .await
+            .index_table_source_raw(
+                &name,
+                json_bound(lo.as_ref(), lo_inclusive),
+                json_bound(hi.as_ref(), hi_inclusive),
+            )
             .await
             .map_err(PyIcechunkStoreError::SessionError)?;
         Ok(PyIndexTable(source))

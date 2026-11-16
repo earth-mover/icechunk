@@ -406,6 +406,29 @@ def test_index_table_matches_query(granules: Granules) -> None:
         assert set(paths) == set(session.query(q)), q
 
 
+def test_index_table_batches(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    table = session.index_table("tile")
+    full = pl.DataFrame(table)
+    for _ in range(2):
+        parts = [pl.DataFrame(b) for b in table.batches()]
+        assert parts
+        assert pl.concat(parts).rows() == full.rows()
+
+
+def test_index_table_bounded(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    table = session._session.index_table_bounded("cloud", "20", False, "50", True)
+    expected = [r for r in index_rows(granules, "cloud") if 20 < r[0] <= 50]
+    assert expected
+    got = pl.concat([pl.DataFrame(b) for b in table.batches()])
+    assert got.rows() == expected
+    empty = session._session.index_table_bounded("cloud", "50", False, "50", True)
+    assert list(empty.batches()) == []
+
+
 def test_index_table_duckdb_join(granules: Granules) -> None:
     duckdb = pytest.importorskip("duckdb")
     pd = pytest.importorskip("pandas")

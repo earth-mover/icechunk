@@ -2823,6 +2823,14 @@ class PySession:
     def index_table(
         self, name: str, lo_json: str | None = None, hi_json: str | None = None
     ) -> IndexTable: ...
+    def index_table_bounded(
+        self,
+        name: str,
+        lo_json: str | None,
+        lo_inclusive: bool,
+        hi_json: str | None,
+        hi_inclusive: bool,
+    ) -> IndexTable: ...
     async def index_table_async(
         self, name: str, lo_json: str | None = None, hi_json: str | None = None
     ) -> IndexTable: ...
@@ -2837,6 +2845,16 @@ class PySession:
 
 @final
 class IndexTable:
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+    def batches(self) -> IndexBatches: ...
+
+@final
+class IndexBatches:
+    def __iter__(self) -> IndexBatches: ...
+    def __next__(self) -> IndexBatch: ...
+
+@final
+class IndexBatch:
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
 
 class PyStore:
