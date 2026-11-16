@@ -91,10 +91,12 @@ impl NewestWins {
         Ok(())
     }
 
-    /// The winning entry of the smallest key, and the inputs whose entry was used up.
-    fn pop(&mut self) -> Option<(DeltaEntry, Vec<usize>)> {
+    /// The winning entry of the smallest key. `used` gets the inputs whose entry was
+    /// used up.
+    fn pop(&mut self, used: &mut Vec<usize>) -> Option<DeltaEntry> {
         let Head { entry, src } = self.heap.pop()?;
-        let mut used = vec![src];
+        used.clear();
+        used.push(src);
         // older entries of the same key lose
         while let Some(top) = self.heap.peek_mut() {
             if top.entry.key != entry.key {
@@ -102,7 +104,7 @@ impl NewestWins {
             }
             used.push(PeekMut::pop(top).src);
         }
-        Some((entry, used))
+        Some(entry)
     }
 }
 
@@ -120,8 +122,9 @@ pub fn merge_newest_wins(inputs: Vec<Vec<DeltaEntry>>) -> SessionResult<Vec<Delt
     for (src, it) in iters.iter_mut().enumerate() {
         merge.push(src, it.next(), None).inject()?;
     }
-    while let Some((entry, used)) = merge.pop() {
-        for src in used {
+    let mut used = Vec::with_capacity(iters.len());
+    while let Some(entry) = merge.pop(&mut used) {
+        for &src in &used {
             merge.push(src, iters[src].next(), Some(&entry.key)).inject()?;
         }
         out.push(entry);
@@ -139,8 +142,9 @@ pub(crate) fn merge_newest_wins_stream<'a>(
         for (src, first) in firsts.into_iter().enumerate() {
             merge.push(src, first, None).inject()?;
         }
-        while let Some((entry, used)) = merge.pop() {
-            for src in used {
+        let mut used = Vec::with_capacity(inputs.len());
+        while let Some(entry) = merge.pop(&mut used) {
+            for &src in &used {
                 let next = inputs[src].try_next().await?;
                 merge.push(src, next, Some(&entry.key)).inject()?;
             }
@@ -293,7 +297,8 @@ pub fn visible_entries<'a>(
         let mut overlay = pin!(merge_newest_wins_stream(parts).peekable());
         let mut leaves =
             pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());
-        // Peek both inputs to start their reads. A peeked error stays in the stream.
+        // Peek both inputs to start their reads, which then continue in the background.
+        // A peeked error stays in the stream.
         futures::join!(overlay.as_mut().peek(), leaves.as_mut().peek());
         while let Some((leaf, range)) = leaves.try_next().await.inject()? {
             for key in leaf.keys_iter(range) {

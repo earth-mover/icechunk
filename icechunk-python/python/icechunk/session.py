@@ -890,7 +890,8 @@ class Session:
             Inclusive lower bound of the values; ``None`` is open.
         hi : Any, optional
             Exclusive upper bound of the values; ``None`` is open. Bounds have the
-            semantics of `Range`.
+            semantics of `Range`. Thus a bound excludes the NaN rows of a float64
+            index. With no bound and no ``where``, the table has every row.
         where : Query, optional
             Keep the rows whose value matches. Every leaf must name ``index``. A
             literal can be an Arrow object (``__arrow_c_stream__``): see `Eq`.
@@ -905,15 +906,21 @@ class Session:
         -------
         IndexTable
             An Arrow table with the columns ``value`` and ``path``. It implements the
-            Arrow PyCapsule interface, so ``polars.DataFrame(table)`` and
-            ``duckdb.sql("SELECT * FROM table")`` read it without ``pyarrow``.
+            Arrow PyCapsule interface. For a table ``t``, ``polars.DataFrame(t)`` and
+            ``duckdb.sql("SELECT * FROM t")`` read it without ``pyarrow``. A timestamp
+            index has nanosecond values. A read fails at a timestamp outside the
+            nanosecond range (years 1677 to 2262).
         """
         return self._session.index_table(*table_args(index, lo, hi, where))
 
     async def index_table_async(
         self, index: str, lo: Any = None, hi: Any = None, *, where: Query | None = None
     ) -> IndexTable:
-        """An index as an Arrow table (async version of `index_table`)."""
+        """
+        An index as an Arrow table (async version of `index_table`).
+
+        Only the index lookup is async. Each read of the table blocks its thread.
+        """
         return await self._session.index_table_async(*table_args(index, lo, hi, where))
 
     def index_stats(self) -> dict[str, Any]:

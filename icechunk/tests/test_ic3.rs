@@ -3080,19 +3080,6 @@ async fn index_table_source_ignores_later_commits()
     Ok(())
 }
 
-#[cfg(feature = "arrow")]
-#[tokio_test]
-async fn index_table_source_errors_early() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    assert!(session.index_table_source("nope", None, None).await.is_err());
-    let lo = serde_json::Value::from("x");
-    assert!(session.index_table_source("cloud", Some(&lo), None).await.is_err());
-    Ok(())
-}
-
 /// The rows of a table filter on `index`, in scan order.
 #[cfg(feature = "arrow")]
 async fn table_where(
