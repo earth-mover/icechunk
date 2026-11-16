@@ -3189,6 +3189,42 @@ async fn table_where_disjoint_ranges() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// A leaf with a null Arrow literal is an error in `Exact` mode and no row in
+/// `Superset` mode; an `Or` with it keeps the other side's rows.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_null_literal() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{ArrayRef, NullArray, StringArray};
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let t03 = eq("tile", "T03".into());
+    let t03_rows = table_where(&session, "tile", &t03, &[], FilterMode::Exact).await?;
+    assert!(!t03_rows.is_empty());
+    let arrow = serde_json::json!({"arrow": 0});
+    let nulls: [ArrayRef; 2] =
+        [Arc::new(StringArray::from(vec![None::<&str>])), Arc::new(NullArray::new(1))];
+    for null in nulls {
+        let null = [null];
+        for leaf in [eq("tile", arrow.clone()), range("tile", Some(arrow.clone()), None)]
+        {
+            let exact = table_where(&session, "tile", &leaf, &null, FilterMode::Exact);
+            assert!(exact.await.is_err());
+            let rows =
+                table_where(&session, "tile", &leaf, &null, FilterMode::Superset).await?;
+            assert!(rows.is_empty(), "{leaf:?}");
+            let or = QueryExpr::Or(vec![leaf, t03.clone()]);
+            assert_eq!(
+                table_where(&session, "tile", &or, &null, FilterMode::Superset).await?,
+                t03_rows
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A leaf with an Arrow literal of another type is an error in `Exact` mode and all
 /// rows in `Superset` mode; an `And` with it keeps the other side's rows.
 #[cfg(feature = "arrow")]

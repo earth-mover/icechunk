@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -549,6 +550,22 @@ def test_arrow_literal_two_chunks(granules: Granules) -> None:
     assert pl.DataFrame(session.index_table("tile", where=ic.Eq("tile", one))).rows() == [
         r for r in index_rows(granules, "tile") if r[0] == "T03"
     ]
+
+
+def test_arrow_literal_read_stops_at_second_row(granules: Granules) -> None:
+    pa = pytest.importorskip("pyarrow")
+    session = granules.repo.readonly_session("main")
+    pulled: list[int] = []
+
+    def batches() -> Iterator[Any]:
+        for i in range(100):
+            pulled.append(i)
+            yield pa.record_batch({"v": ["T03"]})
+
+    literal = pa.RecordBatchReader.from_batches(pa.schema({"v": pa.string()}), batches())
+    with pytest.raises(ic.IcechunkError, match="Arrow literal"):
+        session.index_table("tile", where=ic.Eq("tile", literal))
+    assert len(pulled) == 2
 
 
 @pytest.mark.parametrize("bound", ["lo", "hi"])

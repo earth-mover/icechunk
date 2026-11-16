@@ -48,9 +48,8 @@ use crate::{
 /// convert is an error. `Eq(NaN)` matches NaN entries; `Range` never matches NaN, even
 /// with an open upper bound.
 ///
-/// A literal `{"arrow": i}` is entry `i` of a separate list of Arrow literals: a stored
-/// value, with no pipeline (see [`arrow_value`]) and no NaN rule. A leaf can't mix
-/// JSON and Arrow literals.
+/// `{"arrow": i}` is entry `i` of a separate list of Arrow literals: a stored value with
+/// no pipeline ([`arrow_value`]) and no NaN rule. A leaf can't mix JSON and Arrow values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryExpr {
@@ -91,7 +90,8 @@ pub enum FilterMode {
     /// An error that names the leaf.
     #[default]
     Exact,
-    /// All rows: with no negation in `QueryExpr`, the result is a superset.
+    /// All rows, or no row for a null Arrow literal. With no negation in `QueryExpr`,
+    /// the result is a superset.
     Superset,
 }
 
@@ -186,7 +186,7 @@ pub async fn run_query_with(
     limit: Option<u64>,
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
-    let pred = compile(reader.snap, expr, literals, FilterMode::Exact)?;
+    let pred = compile(reader.snap, expr, literals)?;
     // Entry counts are node counts only where a node has at most one entry in range:
     // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
     // single-valued flag would allow `Range` too.
@@ -229,13 +229,6 @@ fn resolve_index(
     match snap.index_by_name(name) {
         Some((pos, d)) => Ok((pos, d.id, IndexDefinition::from_data(d)?)),
         None => invalid_query(format!("unknown index {name:?}")),
-    }
-}
-
-fn convert_value(def: &IndexDefinition, v: &Value) -> SessionResult<IndexValue> {
-    match def.pipeline.convert(def.value_type, v)? {
-        Some(converted) => Ok(converted),
-        None => invalid_query(not_converted(def, v)),
     }
 }
 
@@ -305,10 +298,9 @@ impl KeyRanges {
         Self(out)
     }
 
-    /// The keys in either; touching ranges merge.
-    pub fn unite(self, other: Self) -> Self {
-        let mut all = self.0;
-        all.extend(other.0);
+    /// The keys in any of `parts`; touching ranges merge.
+    pub fn union(parts: impl IntoIterator<Item = Self>) -> Self {
+        let mut all: Vec<_> = parts.into_iter().flat_map(|p| p.0).collect();
         all.sort_by(|x, y| x.0.cmp(&y.0));
         let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(all.len());
         for (lo, hi) in all {
@@ -325,51 +317,49 @@ impl KeyRanges {
     }
 }
 
-/// Resolves `name` in `snap` and compiles the bounds `[lo, hi)` to index keys.
-/// With no bounds, this range has no NaN cap. JSON bounds use the `Range` NaN rules
-/// through `range_keys`.
+/// The table scan of index `name` in `snap` with JSON bounds `[lo, hi)`.
 pub fn index_range(
     snap: &SnapshotV3,
     name: &str,
     lo: Option<&Value>,
     hi: Option<&Value>,
 ) -> SessionResult<IndexRange> {
-    let (pos, _, def) = resolve_index(snap, name)?;
-    let lo = lo.map(|v| convert_value(&def, v)).transpose()?;
-    let hi = hi.map(|v| convert_value(&def, v)).transpose()?;
-    let (lo, hi) = table_bounds(def.value_type, lo.as_ref(), hi.as_ref());
-    let ranges = KeyRanges::range(lo, hi);
+    let (pos, id, def) = resolve_index(snap, name)?;
+    let ranges = table_ranges(pos, id, &def, lo, hi)?;
     Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
 }
 
-/// Key bounds for a full table scan: unbounded when both bounds are absent.
-/// Unlike `compile_leaf`, absent bounds add no NaN cap.
-fn table_bounds(
-    vt: ValueType,
-    lo: Option<&IndexValue>,
-    hi: Option<&IndexValue>,
-) -> (Vec<u8>, Option<Vec<u8>>) {
+/// Key ranges of a table scan with JSON bounds `[lo, hi)`: every key, NaN entries
+/// included, when both bounds are absent, else the keys of that `Range` leaf.
+fn table_ranges(
+    pos: usize,
+    id: IndexId,
+    def: &IndexDefinition,
+    lo: Option<&Value>,
+    hi: Option<&Value>,
+) -> SessionResult<KeyRanges> {
     if lo.is_none() && hi.is_none() {
-        return (Vec::new(), None);
+        return Ok(KeyRanges::all());
     }
-    range_keys(
-        vt,
-        lo.map_or(Bound::Unbounded, Bound::Included),
-        hi.map_or(Bound::Unbounded, Bound::Excluded),
-    )
-    .unwrap_or_else(|| (Vec::new(), Some(Vec::new())))
+    let bounds = QueryExpr::Range {
+        index: def.name.clone(),
+        lo: lo.cloned(),
+        hi: hi.cloned(),
+        lo_inclusive: true,
+        hi_inclusive: false,
+    };
+    expr_ranges(pos, id, def, &bounds, &[], FilterMode::Exact)
 }
 
 fn compile(
     snap: &SnapshotV3,
     e: &QueryExpr,
     literals: &[ArrowLiteral],
-    mode: FilterMode,
 ) -> SessionResult<Pred> {
     match e {
         QueryExpr::Eq { index: name, .. } | QueryExpr::Range { index: name, .. } => {
             let (pos, id, def) = resolve_index(snap, name)?;
-            compile_leaf(pos, id, &def, e, literals, mode).map(Pred::Leaf)
+            compile_leaf(pos, id, &def, e, literals, FilterMode::Exact).map(Pred::Leaf)
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -377,7 +367,7 @@ fn compile(
             }
             let children = children
                 .iter()
-                .map(|c| compile(snap, c, literals, mode))
+                .map(|c| compile(snap, c, literals))
                 .collect::<SessionResult<Vec<_>>>()?;
             Ok(match e {
                 QueryExpr::And(_) => Pred::And(children),
@@ -423,16 +413,18 @@ fn expr_ranges(
             Ok(KeyRanges::range(l.lo, l.hi))
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
-            let mut ranges =
-                children.iter().map(|c| expr_ranges(pos, id, def, c, literals, mode));
-            let Some(first) = ranges.next() else {
+            if children.is_empty() {
                 return invalid_query("an empty and/or");
-            };
-            ranges.try_fold(first?, |acc, r| {
-                Ok(match e {
-                    QueryExpr::And(_) => acc.intersect(&r?),
-                    _ => acc.unite(r?),
-                })
+            }
+            let ranges = children
+                .iter()
+                .map(|c| expr_ranges(pos, id, def, c, literals, mode))
+                .collect::<SessionResult<Vec<_>>>()?;
+            Ok(match e {
+                QueryExpr::And(_) => {
+                    ranges.iter().fold(KeyRanges::all(), |acc, r| acc.intersect(r))
+                }
+                _ => KeyRanges::union(ranges),
             })
         }
     }
@@ -455,16 +447,20 @@ fn compile_leaf(
         }
         QueryExpr::And(_) | QueryExpr::Or(_) => return invalid_query("not a leaf"),
     };
-    let Some((values, arrow)) = stored_values(def, e, &raw, literals, mode)? else {
-        return Ok(Leaf {
-            pos,
-            id,
-            vt,
-            lo: Vec::new(),
-            hi: None,
-            values: None,
-            eq: false,
-        });
+    let (values, arrow) = match stored_values(def, e, &raw, literals, mode)? {
+        LeafValues::Stored { values, arrow } => (values, arrow),
+        LeafValues::All => {
+            return Ok(Leaf {
+                pos,
+                id,
+                vt,
+                lo: Vec::new(),
+                hi: None,
+                values: None,
+                eq: false,
+            });
+        }
+        LeafValues::Empty => return Ok(empty_leaf(pos, id, vt)),
     };
     match (values.as_slice(), flags) {
         ([Some(v)], None) => {
@@ -506,6 +502,29 @@ enum Literal<'a> {
     Arrow(&'a ArrowLiteral),
 }
 
+impl Literal<'_> {
+    /// An Arrow literal of one null row.
+    fn is_null(self) -> bool {
+        match self {
+            Literal::Json(_) => false,
+            #[cfg(feature = "arrow")]
+            Literal::Arrow(a) => a.len() == 1 && a.logical_null_count() == 1,
+            #[cfg(not(feature = "arrow"))]
+            Literal::Arrow(a) => match *a {},
+        }
+    }
+}
+
+/// What the literals of a leaf give.
+enum LeafValues {
+    /// The stored values (`None`: absent), and whether they are Arrow literals.
+    Stored { values: Vec<Option<IndexValue>>, arrow: bool },
+    /// `Superset` mode and a literal that doesn't apply: all rows.
+    All,
+    /// `Superset` mode and a null Arrow literal: no row.
+    Empty,
+}
+
 /// `v`, or the Arrow literal it refers to as `{"arrow": i}`.
 fn literal<'a>(v: &'a Value, literals: &'a [ArrowLiteral]) -> SessionResult<Literal<'a>> {
     let Some(i) = v.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("arrow"))
@@ -521,16 +540,15 @@ fn literal<'a>(v: &'a Value, literals: &'a [ArrowLiteral]) -> SessionResult<Lite
     }
 }
 
-/// The stored values of a leaf's literals (`None`: absent), and whether they are Arrow
-/// literals. A literal that doesn't apply gives an error in `Exact` mode, `None` in
-/// `Superset` mode.
+/// The stored values of a leaf's literals. A literal that doesn't apply is an error in
+/// `Exact` mode.
 fn stored_values(
     def: &IndexDefinition,
     leaf: &QueryExpr,
     raw: &[Option<&Value>],
     literals: &[ArrowLiteral],
     mode: FilterMode,
-) -> SessionResult<Option<(Vec<Option<IndexValue>>, bool)>> {
+) -> SessionResult<LeafValues> {
     let lits = raw
         .iter()
         .map(|v| v.map(|v| literal(v, literals)).transpose())
@@ -541,6 +559,10 @@ fn stored_values(
             "{} mixes JSON and Arrow literals",
             leaf_json(leaf)
         ));
+    }
+    // a comparison with null keeps no row
+    if mode == FilterMode::Superset && lits.iter().flatten().any(|l| l.is_null()) {
+        return Ok(LeafValues::Empty);
     }
     let vt = def.value_type;
     let mut out = Vec::with_capacity(lits.len());
@@ -561,16 +583,20 @@ fn stored_values(
             continue;
         }
         if mode == FilterMode::Superset {
-            return Ok(None);
+            return Ok(LeafValues::All);
         }
         let reason = match lit {
             Literal::Json(v) => not_converted(def, v),
             #[cfg(feature = "arrow")]
             Literal::Arrow(a) => format!(
-                "an Arrow literal of type {} ({} values) doesn't give one {vt:?} value \
+                "an Arrow literal of type {} with {} doesn't give one {vt:?} value \
                  for index {:?}",
                 a.data_type(),
-                a.len(),
+                match a.len() {
+                    0 => "no row",
+                    1 => "one row",
+                    _ => "more than one row",
+                },
                 def.name
             ),
             #[cfg(not(feature = "arrow"))]
@@ -578,7 +604,7 @@ fn stored_values(
         };
         return invalid_query(format!("{}: {reason}", leaf_json(leaf)));
     }
-    Ok(Some((out, arrow)))
+    Ok(LeafValues::Stored { values: out, arrow })
 }
 
 /// The stored value of an Arrow literal for `vt`; `None`: not applicable. It must hold
@@ -707,6 +733,19 @@ pub(crate) fn key_bounds(
     Some((lo_enc, hi_enc))
 }
 
+/// A leaf that no key matches.
+fn empty_leaf(pos: usize, id: IndexId, vt: ValueType) -> Leaf {
+    Leaf {
+        pos,
+        id,
+        vt,
+        lo: Vec::new(),
+        hi: Some(Vec::new()),
+        values: Some(Vec::new()),
+        eq: false,
+    }
+}
+
 /// A `Range` leaf; `nan_rule`: with the `Range` NaN rules of [`range_keys`].
 fn range_leaf(
     pos: usize,
@@ -718,15 +757,7 @@ fn range_leaf(
 ) -> Leaf {
     let keys = if nan_rule { range_keys(vt, lo, hi) } else { key_bounds(lo, hi) };
     let Some((lo_enc, hi_enc)) = keys else {
-        return Leaf {
-            pos,
-            id,
-            vt,
-            lo: Vec::new(),
-            hi: Some(Vec::new()),
-            values: Some(Vec::new()),
-            eq: false,
-        };
+        return empty_leaf(pos, id, vt);
     };
     // the int64 values in `[start, end)`; an inclusive upper end at `i64::MAX` is
     // scanned
@@ -1038,22 +1069,32 @@ mod tests {
     }
 
     #[icechunk_macros::test]
-    fn table_bounds_cover_the_range() {
+    fn table_ranges_cover_the_range() -> SessionResult<()> {
+        use serde_json::json;
         let e = |v: IndexValue| encode(&v);
-        assert_eq!(table_bounds(ValueType::Int64, None, None), (vec![], None));
-        assert_eq!(table_bounds(ValueType::Float64, None, None), (vec![], None));
+        let ranges = |vt: &str, lo: Option<Value>, hi: Option<Value>| {
+            let def: IndexDefinition = serde_json::from_value(json!({
+                "name": "i", "value_type": vt, "pipeline": {"selector": {"attr": "/i"}},
+            }))
+            .unwrap();
+            table_ranges(0, IndexId([1; 16]), &def, lo.as_ref(), hi.as_ref())
+        };
+        assert_eq!(ranges("int64", None, None)?, KeyRanges::all());
+        assert_eq!(ranges("float64", None, None)?, KeyRanges::all());
         assert_eq!(
-            table_bounds(ValueType::Float64, float(1.0).as_ref(), None),
-            (e(IndexValue::Float64(1.0)), Some(e(IndexValue::Float64(f64::NAN))))
+            ranges("float64", Some(json!(1.0)), None)?,
+            KeyRanges::range(
+                e(IndexValue::Float64(1.0)),
+                Some(e(IndexValue::Float64(f64::NAN)))
+            )
         );
         assert_eq!(
-            table_bounds(ValueType::Int64, int(1).as_ref(), int(9).as_ref()),
-            (e(IndexValue::Int64(1)), Some(e(IndexValue::Int64(9))))
+            ranges("int64", Some(json!(1)), Some(json!(9)))?,
+            KeyRanges::range(e(IndexValue::Int64(1)), Some(e(IndexValue::Int64(9))))
         );
-        assert_eq!(
-            table_bounds(ValueType::Int64, int(5).as_ref(), int(5).as_ref()),
-            (vec![], Some(vec![]))
-        );
+        assert_eq!(ranges("int64", Some(json!(5)), Some(json!(5)))?, KeyRanges::empty());
+        assert!(ranges("int64", Some(json!("x")), None).is_err());
+        Ok(())
     }
 
     #[icechunk_macros::test]
@@ -1157,12 +1198,12 @@ mod tests {
             KeyRanges::range(lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
         };
         let (a, b, c, d) = (Some("a"), Some("b"), Some("c"), Some("d"));
-        assert_eq!(r("a", c).unite(r("b", d)), r("a", d));
-        assert_eq!(r("b", d).unite(r("a", c)), r("a", d));
-        assert_eq!(r("a", b).unite(r("b", c)), r("a", c));
-        let gap = r("a", b).unite(r("c", d));
+        assert_eq!(KeyRanges::union([r("a", c), r("b", d)]), r("a", d));
+        assert_eq!(KeyRanges::union([r("b", d), r("a", c)]), r("a", d));
+        assert_eq!(KeyRanges::union([r("a", b), r("b", c)]), r("a", c));
+        let gap = KeyRanges::union([r("a", b), r("c", d)]);
         assert_eq!(gap.ranges().len(), 2);
-        assert_eq!(gap.clone().unite(r("b", c)), r("a", d));
+        assert_eq!(KeyRanges::union([gap.clone(), r("b", c)]), r("a", d));
         assert_eq!(r("a", b).intersect(&r("c", d)), KeyRanges::empty());
         assert_eq!(r("a", b).intersect(&r("b", c)), KeyRanges::empty());
         assert_eq!(r("a", c).intersect(&r("b", d)), r("b", c));
@@ -1170,13 +1211,15 @@ mod tests {
         assert_eq!(KeyRanges::all().intersect(&gap), gap);
         assert_eq!(gap.intersect(&r("a", None)), gap);
         // an unbounded `hi` is +inf
-        assert_eq!(r("c", None).unite(r("a", d)), r("a", None));
+        assert_eq!(KeyRanges::union([r("c", None), r("a", d)]), r("a", None));
         assert_eq!(r("c", None).intersect(&r("a", d)), r("c", d));
         assert_eq!(r("", None), KeyRanges::all());
         assert_eq!(r("b", b), KeyRanges::empty());
         assert_eq!(r("c", a), KeyRanges::empty());
-        assert_eq!(KeyRanges::empty().unite(gap.clone()), gap);
-        assert_eq!(gap.clone().unite(KeyRanges::all()), KeyRanges::all());
+        assert_eq!(KeyRanges::union([KeyRanges::empty(), gap.clone()]), gap);
+        assert_eq!(KeyRanges::union([gap.clone(), KeyRanges::all()]), KeyRanges::all());
+        assert_eq!(KeyRanges::union([r("c", d), r("a", b), r("b", c)]), r("a", d));
+        assert_eq!(KeyRanges::union([]), KeyRanges::empty());
     }
 
     #[icechunk_macros::test]

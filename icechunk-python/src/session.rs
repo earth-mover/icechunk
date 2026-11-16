@@ -983,8 +983,8 @@ fn import_literals(literals: &[Bound<'_, PyAny>]) -> PyResult<Vec<ArrayRef>> {
     literals.iter().map(import_literal).collect()
 }
 
-/// The array of an object with `__arrow_c_stream__`. A stream with more or less than one
-/// row gives a null array of that length; Rust treats it as not applicable.
+/// The array of an object with `__arrow_c_stream__`. A stream with no row, or with more
+/// than one, gives a null array, which is not applicable. The read stops at row two.
 fn import_literal(obj: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
     let capsule = obj.call_method0("__arrow_c_stream__")?.cast_into::<PyCapsule>()?;
     let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
@@ -994,13 +994,21 @@ fn import_literal(obj: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
     let reader = unsafe { ArrayStreamReader::from_raw(stream.cast().as_ptr()) }
         .map_err(|e| PyValueError::new_err(format!("Arrow literal: {e}")))?;
     let data_type = reader.field().data_type().clone();
-    let chunks = reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| PyValueError::new_err(format!("Arrow literal: {e}")))?;
-    let len: usize = chunks.iter().map(|a| a.len()).sum();
-    match chunks.into_iter().find(|a| !a.is_empty()) {
+    let (mut one, mut len) = (None, 0);
+    for chunk in reader {
+        let chunk =
+            chunk.map_err(|e| PyValueError::new_err(format!("Arrow literal: {e}")))?;
+        len += chunk.len();
+        if len > 1 {
+            break;
+        }
+        if !chunk.is_empty() {
+            one = Some(chunk);
+        }
+    }
+    match one {
         Some(one) if len == 1 => Ok(one),
-        _ => Ok(new_null_array(&data_type, len)),
+        _ => Ok(new_null_array(&data_type, len.min(2))),
     }
 }
 

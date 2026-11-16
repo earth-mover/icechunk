@@ -272,10 +272,8 @@ pub(crate) fn overlapping_parts(
     out
 }
 
-/// Entries of an index visible in a snapshot over [lo, hi).
-/// The stream merges the index tree with each overlapping delta part.
-/// The newest entry wins. The stream drops tombstones. It reads all inputs lazily.
-/// The first part reads run at the same time as the start of the index-tree scan.
+/// Entries of an index visible in a snapshot over [lo, hi): a lazy newest-wins merge of
+/// the index tree and overlapping delta parts, no tombstones. First reads run together.
 pub fn visible_entries<'a>(
     reader: &'a TreeReader<'a>,
     index: usize,

@@ -15,6 +15,7 @@ from polars.testing import assert_frame_equal
 import icechunk as ic
 import zarr
 from icechunk.polars import _to_query, scan_index
+from icechunk.query import to_wire
 from tests.test_ic3_indexes import Granules, granules  # noqa: F401
 
 UTC = datetime.UTC
@@ -204,6 +205,21 @@ def test_scan_index_empty_is_in_unsimplified(granules: Granules) -> None:  # noq
         got = lf.filter(pred).collect(optimizations=opts)
         assert got.height == 0, pred
         assert got.equals(full.filter(pred)), pred
+
+
+def test_scan_index_is_in_null_item(granules: Granules) -> None:  # noqa: F811
+    session = granules.repo.readonly_session("main")
+    pred = v.is_in([3, None])
+    expected = pl.DataFrame(session.index_table("cloud")).filter(v == 3)
+    assert expected.height > 0
+    query = _to_query(pred, "cloud")
+    assert query is not None
+    where_json, literals = to_wire(query)
+    pushed = session._session.index_table(
+        "cloud", None, None, where_json, literals, superset=True
+    )
+    assert pl.DataFrame(pushed).equals(expected)
+    assert scan_index(session, "cloud").filter(pred).collect().equals(expected)
 
 
 def test_scan_index_or_with_untranslatable(granules: Granules) -> None:  # noqa: F811
