@@ -1950,7 +1950,13 @@ fn range(
     lo: Option<serde_json::Value>,
     hi: Option<serde_json::Value>,
 ) -> QueryExpr {
-    QueryExpr::Range { index: index.to_string(), lo, hi }
+    QueryExpr::Range {
+        index: index.to_string(),
+        lo,
+        hi,
+        lo_inclusive: true,
+        hi_inclusive: false,
+    }
 }
 
 fn tile(t: u32) -> QueryExpr {
@@ -2060,10 +2066,15 @@ fn granule_matches(e: &QueryExpr, i: u32, cloud: u32) -> bool {
         QueryExpr::Eq { index, value } => {
             granule_value(index, i, cloud) == query_value(index, value)
         }
-        QueryExpr::Range { index, lo, hi } => {
+        QueryExpr::Range { index, lo, hi, lo_inclusive, hi_inclusive } => {
             let v = granule_value(index, i, cloud);
-            lo.as_ref().is_none_or(|lo| query_value(index, lo) <= v)
-                && hi.as_ref().is_none_or(|hi| v < query_value(index, hi))
+            lo.as_ref().is_none_or(|lo| {
+                let lo = query_value(index, lo);
+                if *lo_inclusive { lo <= v } else { lo < v }
+            }) && hi.as_ref().is_none_or(|hi| {
+                let hi = query_value(index, hi);
+                if *hi_inclusive { v <= hi } else { v < hi }
+            })
         }
         QueryExpr::And(children) => children.iter().all(|c| granule_matches(c, i, cloud)),
         QueryExpr::Or(children) => children.iter().any(|c| granule_matches(c, i, cloud)),
@@ -2112,6 +2123,125 @@ async fn check_query(
     let records: Vec<(Path, serde_json::Value)> =
         records.into_iter().map(|(p, zarr_json)| (p, json(&zarr_json))).collect();
     assert_eq!(records, expected, "{e:?}");
+    Ok(())
+}
+
+/// Live granule → its cloud after `indexed_granules`.
+fn indexed_granules_live() -> BTreeMap<u32, u32> {
+    let mut live: BTreeMap<u32, u32> = (0..100).map(|i| (i, i % 101)).collect();
+    for commit in 1..6u32 {
+        live.extend((commit * 100..commit * 100 + 50).map(|i| (i, i % 101)));
+        live.extend(
+            ((commit - 1) * 100..(commit - 1) * 100 + 10).map(|i| (i, 100 - i % 101)),
+        );
+        live.remove(&((commit - 1) * 100 + 20));
+    }
+    live
+}
+
+/// `Range` with each pair of inclusive flags gives the brute-force answer, alone and
+/// in an `And`, by scan and by probe, with JSON and with Arrow literals.
+#[tokio_test]
+async fn query_range_flags() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let live = indexed_granules_live();
+    for (lo_inclusive, hi_inclusive) in
+        [(false, true), (true, false), (true, true), (false, false)]
+    {
+        let r = QueryExpr::Range {
+            index: "cloud".to_string(),
+            lo: Some(20.into()),
+            hi: Some(50.into()),
+            lo_inclusive,
+            hi_inclusive,
+        };
+        let queries = [
+            r.clone(),
+            QueryExpr::And(vec![tile(3), r.clone()]),
+            QueryExpr::And(vec![r.clone(), QueryExpr::Or(vec![tile(1), tile(2)])]),
+        ];
+        for q in &queries {
+            let expected = brute_force_query(&live, q);
+            assert!(!expected.is_empty(), "{q:?}");
+            check_query(&session, q, &expected).await?;
+        }
+        let expected = brute_force_query(&live, &r);
+        if (lo_inclusive, hi_inclusive) == (false, true) {
+            let n = live.values().filter(|c| 20 < **c && **c <= 50).count();
+            assert_eq!(expected.len(), n);
+        }
+
+        #[cfg(feature = "arrow")]
+        {
+            use arrow_array::{ArrayRef, Int32Array, Int64Array};
+            let arrow = QueryExpr::Range {
+                index: "cloud".to_string(),
+                lo: Some(serde_json::json!({"arrow": 0})),
+                hi: Some(serde_json::json!({"arrow": 1})),
+                lo_inclusive,
+                hi_inclusive,
+            };
+            let literals: [ArrayRef; 2] = [
+                Arc::new(Int32Array::from(vec![20])),
+                Arc::new(Int64Array::from(vec![50])),
+            ];
+            let got = session
+                .query_with_literals(&arrow, &literals, QueryOutput::Paths, None)
+                .await?;
+            let paths: Vec<Path> = expected.iter().map(|(p, _)| p.clone()).collect();
+            assert_eq!(got, QueryResult::Paths(paths), "{arrow:?}");
+        }
+    }
+    Ok(())
+}
+
+/// An Arrow literal is a stored value of the index's type; another type, a mix with
+/// JSON literals or a missing literal is an error.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn query_with_arrow_literal() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{ArrayRef, Int32Array, StringViewArray};
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let arrow_eq = eq("tile", serde_json::json!({"arrow": 0}));
+    let t03: [ArrayRef; 1] = [Arc::new(StringViewArray::from(vec!["T03"]))];
+    for output in [QueryOutput::Paths, QueryOutput::Count] {
+        let expected = session.query(&eq("tile", "T03".into()), output, None).await?;
+        let got = session.query_with_literals(&arrow_eq, &t03, output, None).await?;
+        assert_eq!(got, expected);
+    }
+    let QueryResult::Count(n) =
+        session.query_with_literals(&arrow_eq, &t03, QueryOutput::Count, None).await?
+    else {
+        panic!("count expected");
+    };
+    assert!(n > 0);
+
+    let int: [ArrayRef; 1] = [Arc::new(Int32Array::from(vec![3]))];
+    let err = session
+        .query_with_literals(&arrow_eq, &int, QueryOutput::Paths, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("tile") && err.contains("Int32"), "{err}");
+
+    let mixed = range("tile", Some(serde_json::json!({"arrow": 0})), Some("T09".into()));
+    let err = session
+        .query_with_literals(&mixed, &t03, QueryOutput::Paths, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mixes"), "{err}");
+
+    let err =
+        session.query(&arrow_eq, QueryOutput::Paths, None).await.unwrap_err().to_string();
+    assert!(err.contains("Arrow literal 0"), "{err}");
     Ok(())
 }
 
@@ -2584,8 +2714,7 @@ async fn index_tables_match_queries() -> Result<(), Box<dyn std::error::Error>> 
         ("cloud", Some(50.into()), Some(50.into())),
     ];
     for (index, lo, hi) in cases {
-        let expr =
-            QueryExpr::Range { index: index.to_string(), lo: lo.clone(), hi: hi.clone() };
+        let expr = range(index, lo.clone(), hi.clone());
         let QueryResult::Paths(paths) =
             session.query(&expr, QueryOutput::Paths, None).await?
         else {
@@ -2809,8 +2938,7 @@ async fn index_table_float_and_bool() -> Result<(), Box<dyn std::error::Error>> 
     );
 
     for (index, lo) in [("f", serde_json::json!(0)), ("b", serde_json::json!(true))] {
-        let expr =
-            QueryExpr::Range { index: index.to_string(), lo: Some(lo.clone()), hi: None };
+        let expr = range(index, Some(lo.clone()), None);
         let QueryResult::Paths(paths) =
             session.query(&expr, QueryOutput::Paths, None).await?
         else {

@@ -39,13 +39,18 @@ use crate::{
 
 /// A query over named indexes. JSON form: `{"eq": {"index": "tile", "value": "T01"}}`,
 /// `{"range": {"index": "cloud", "lo": 0, "hi": 10}}` (`lo ≤ v < hi`, an absent
-/// bound is open), `{"and": [..]}`, `{"or": [..]}`.
+/// bound is open; `lo_inclusive` and `hi_inclusive` change `≤` and `<`),
+/// `{"and": [..]}`, `{"or": [..]}`.
 ///
-/// Query values go through the index's value pipeline, lossy transforms included, so
-/// they compare in the index's value space: on an index with `round(floor)`,
+/// JSON query values go through the index's value pipeline, lossy transforms included,
+/// so they compare in the index's value space: on an index with `round(floor)`,
 /// `Range { hi: 10.5 }` becomes `hi = 10` and excludes 10. A value the pipeline can't
 /// convert is an error. `Eq(NaN)` matches NaN entries; `Range` never matches NaN, even
 /// with an open upper bound.
+///
+/// A literal `{"arrow": i}` is entry `i` of a separate list of Arrow literals: a stored
+/// value, with no pipeline (see [`arrow_value`]) and no NaN rule. A leaf can't mix
+/// JSON and Arrow literals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryExpr {
@@ -59,9 +64,35 @@ pub enum QueryExpr {
         lo: Option<Value>,
         #[serde(default)]
         hi: Option<Value>,
+        #[serde(default = "yes")]
+        lo_inclusive: bool,
+        #[serde(default)]
+        hi_inclusive: bool,
     },
     And(Vec<QueryExpr>),
     Or(Vec<QueryExpr>),
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// An Arrow literal of a query: one non-null value.
+#[cfg(feature = "arrow")]
+pub type ArrowLiteral = arrow_array::ArrayRef;
+/// Without feature `arrow` no Arrow literal exists.
+#[cfg(not(feature = "arrow"))]
+pub type ArrowLiteral = std::convert::Infallible;
+
+/// What a leaf that doesn't apply to its index gives: an Arrow literal of another type,
+/// an Arrow NaN, or a JSON value the pipeline can't convert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    /// An error that names the leaf.
+    #[default]
+    Exact,
+    /// All rows: with no negation in `QueryExpr`, the result is a superset.
+    Superset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +173,7 @@ pub async fn run_query(
     output: QueryOutput,
     limit: Option<u64>,
 ) -> SessionResult<QueryResult> {
-    run_query_with(reader, expr, output, limit, QueryStrategy::Auto).await
+    run_query_with(reader, expr, &[], output, limit, QueryStrategy::Auto).await
 }
 
 /// [`run_query`] with a strategy for a top-level `And`.
@@ -150,11 +181,12 @@ pub async fn run_query(
 pub async fn run_query_with(
     reader: &TreeReader<'_>,
     expr: &QueryExpr,
+    literals: &[ArrowLiteral],
     output: QueryOutput,
     limit: Option<u64>,
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
-    let pred = compile(reader.snap, expr)?;
+    let pred = compile(reader.snap, expr, literals, FilterMode::Exact)?;
     // Entry counts are node counts only where a node has at most one entry in range:
     // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
     // single-valued flag would allow `Range` too.
@@ -203,11 +235,12 @@ fn resolve_index(
 fn convert_value(def: &IndexDefinition, v: &Value) -> SessionResult<IndexValue> {
     match def.pipeline.convert(def.value_type, v)? {
         Some(converted) => Ok(converted),
-        None => invalid_query(format!(
-            "value {v} doesn't convert to {:?} for index {:?}",
-            def.value_type, def.name
-        )),
+        None => invalid_query(not_converted(def, v)),
     }
+}
+
+fn not_converted(def: &IndexDefinition, v: &Value) -> String {
+    format!("value {v} doesn't convert to {:?} for index {:?}", def.value_type, def.name)
 }
 
 /// A named index with the key bounds of a half-open value range.
@@ -287,29 +320,24 @@ fn table_bounds(
     if lo.is_none() && hi.is_none() {
         return (Vec::new(), None);
     }
-    range_keys(vt, lo, hi).unwrap_or_else(|| (Vec::new(), Some(Vec::new())))
+    range_keys(
+        vt,
+        lo.map_or(Bound::Unbounded, Bound::Included),
+        hi.map_or(Bound::Unbounded, Bound::Excluded),
+    )
+    .unwrap_or_else(|| (Vec::new(), Some(Vec::new())))
 }
 
-fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
+fn compile(
+    snap: &SnapshotV3,
+    e: &QueryExpr,
+    literals: &[ArrowLiteral],
+    mode: FilterMode,
+) -> SessionResult<Pred> {
     match e {
-        QueryExpr::Eq { index: name, value } => {
+        QueryExpr::Eq { index: name, .. } | QueryExpr::Range { index: name, .. } => {
             let (pos, id, def) = resolve_index(snap, name)?;
-            let enc = encode(&convert_value(&def, value)?);
-            Ok(Pred::Leaf(Leaf {
-                pos,
-                id,
-                vt: def.value_type,
-                hi: prefix_successor(&enc),
-                lo: enc.clone(),
-                values: Some(vec![enc]),
-                eq: true,
-            }))
-        }
-        QueryExpr::Range { index: name, lo, hi } => {
-            let (pos, id, def) = resolve_index(snap, name)?;
-            let lo = lo.as_ref().map(|v| convert_value(&def, v)).transpose()?;
-            let hi = hi.as_ref().map(|v| convert_value(&def, v)).transpose()?;
-            Ok(Pred::Leaf(range_leaf(pos, id, def.value_type, lo.as_ref(), hi.as_ref())))
+            compile_leaf(pos, id, &def, e, literals, mode).map(Pred::Leaf)
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -317,7 +345,7 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
             }
             let children = children
                 .iter()
-                .map(|c| compile(snap, c))
+                .map(|c| compile(snap, c, literals, mode))
                 .collect::<SessionResult<Vec<_>>>()?;
             Ok(match e {
                 QueryExpr::And(_) => Pred::And(children),
@@ -327,14 +355,241 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
     }
 }
 
-/// Encoded `[lo, hi)` key bounds of a value range. `None`: the range is empty.
+/// A leaf `Eq` or `Range` on index `def`.
+fn compile_leaf(
+    pos: usize,
+    id: IndexId,
+    def: &IndexDefinition,
+    e: &QueryExpr,
+    literals: &[ArrowLiteral],
+    mode: FilterMode,
+) -> SessionResult<Leaf> {
+    let vt = def.value_type;
+    let (raw, flags) = match e {
+        QueryExpr::Eq { value, .. } => (vec![Some(value)], None),
+        QueryExpr::Range { lo, hi, lo_inclusive, hi_inclusive, .. } => {
+            (vec![lo.as_ref(), hi.as_ref()], Some((*lo_inclusive, *hi_inclusive)))
+        }
+        QueryExpr::And(_) | QueryExpr::Or(_) => return invalid_query("not a leaf"),
+    };
+    let Some((values, arrow)) = stored_values(def, e, &raw, literals, mode)? else {
+        return Ok(Leaf {
+            pos,
+            id,
+            vt,
+            lo: Vec::new(),
+            hi: None,
+            values: None,
+            eq: false,
+        });
+    };
+    match (values.as_slice(), flags) {
+        ([Some(v)], None) => {
+            let enc = encode(v);
+            Ok(Leaf {
+                pos,
+                id,
+                vt,
+                hi: prefix_successor(&enc),
+                lo: enc.clone(),
+                values: Some(vec![enc]),
+                eq: true,
+            })
+        }
+        ([lo, hi], Some((lo_inclusive, hi_inclusive))) => {
+            fn bound(v: Option<&IndexValue>, inclusive: bool) -> Bound<&IndexValue> {
+                match v {
+                    None => Bound::Unbounded,
+                    Some(v) if inclusive => Bound::Included(v),
+                    Some(v) => Bound::Excluded(v),
+                }
+            }
+            let (lo, hi) =
+                (bound(lo.as_ref(), lo_inclusive), bound(hi.as_ref(), hi_inclusive));
+            Ok(range_leaf(pos, id, vt, lo, hi, !arrow))
+        }
+        _ => invalid_query(format!("{}: malformed leaf", leaf_json(e))),
+    }
+}
+
+fn leaf_json(e: &QueryExpr) -> String {
+    serde_json::to_string(e).unwrap_or_else(|_| format!("{e:?}"))
+}
+
+/// A query literal: a JSON value or an Arrow literal.
+#[derive(Clone, Copy)]
+enum Literal<'a> {
+    Json(&'a Value),
+    Arrow(&'a ArrowLiteral),
+}
+
+/// `v`, or the Arrow literal it refers to as `{"arrow": i}`.
+fn literal<'a>(v: &'a Value, literals: &'a [ArrowLiteral]) -> SessionResult<Literal<'a>> {
+    let Some(i) = v.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("arrow"))
+    else {
+        return Ok(Literal::Json(v));
+    };
+    match i.as_u64().and_then(|i| literals.get(usize::try_from(i).ok()?)) {
+        Some(a) => Ok(Literal::Arrow(a)),
+        None if cfg!(feature = "arrow") => {
+            invalid_query(format!("Arrow literal {i} is not in the literal list"))
+        }
+        None => invalid_query(format!("Arrow literal {i} needs feature arrow")),
+    }
+}
+
+/// The stored values of a leaf's literals (`None`: absent), and whether they are Arrow
+/// literals. A literal that doesn't apply gives an error in `Exact` mode, `None` in
+/// `Superset` mode.
+fn stored_values(
+    def: &IndexDefinition,
+    leaf: &QueryExpr,
+    raw: &[Option<&Value>],
+    literals: &[ArrowLiteral],
+    mode: FilterMode,
+) -> SessionResult<Option<(Vec<Option<IndexValue>>, bool)>> {
+    let lits = raw
+        .iter()
+        .map(|v| v.map(|v| literal(v, literals)).transpose())
+        .collect::<SessionResult<Vec<_>>>()?;
+    let arrow = lits.iter().flatten().any(|l| matches!(l, Literal::Arrow(_)));
+    if arrow && lits.iter().flatten().any(|l| matches!(l, Literal::Json(_))) {
+        return invalid_query(format!(
+            "{} mixes JSON and Arrow literals",
+            leaf_json(leaf)
+        ));
+    }
+    let vt = def.value_type;
+    let mut out = Vec::with_capacity(lits.len());
+    for lit in lits {
+        let Some(lit) = lit else {
+            out.push(None);
+            continue;
+        };
+        let value = match lit {
+            Literal::Json(v) => def.pipeline.convert(vt, v)?,
+            #[cfg(feature = "arrow")]
+            Literal::Arrow(a) => arrow_value(vt, a.as_ref()),
+            #[cfg(not(feature = "arrow"))]
+            Literal::Arrow(a) => match *a {},
+        };
+        if value.is_some() {
+            out.push(value);
+            continue;
+        }
+        if mode == FilterMode::Superset {
+            return Ok(None);
+        }
+        let reason = match lit {
+            Literal::Json(v) => not_converted(def, v),
+            #[cfg(feature = "arrow")]
+            Literal::Arrow(a) => format!(
+                "an Arrow literal of type {} ({} values) doesn't give one {vt:?} value \
+                 for index {:?}",
+                a.data_type(),
+                a.len(),
+                def.name
+            ),
+            #[cfg(not(feature = "arrow"))]
+            Literal::Arrow(a) => match *a {},
+        };
+        return invalid_query(format!("{}: {reason}", leaf_json(leaf)));
+    }
+    Ok(Some((out, arrow)))
+}
+
+/// The stored value of an Arrow literal for `vt`; `None`: not applicable. It must hold
+/// exactly one non-null value of a type that converts exactly; a NaN never applies.
+#[cfg(feature = "arrow")]
+pub fn arrow_value(
+    vt: ValueType,
+    literal: &dyn arrow_array::Array,
+) -> Option<IndexValue> {
+    use arrow_array::cast::AsArray as _;
+    use arrow_schema::{DataType, TimeUnit};
+
+    if literal.len() != 1 || literal.is_null(0) {
+        return None;
+    }
+    match (vt, literal.data_type()) {
+        (ValueType::Int64, _) => {
+            arrow_int(literal).and_then(|n| i64::try_from(n).ok()).map(IndexValue::Int64)
+        }
+        (ValueType::Float64, DataType::Float16) => Some(
+            literal.as_primitive::<arrow_array::types::Float16Type>().value(0).to_f64(),
+        )
+        .filter(|f| !f.is_nan())
+        .map(IndexValue::Float64),
+        (ValueType::Float64, DataType::Float32) => Some(f64::from(
+            literal.as_primitive::<arrow_array::types::Float32Type>().value(0),
+        ))
+        .filter(|f| !f.is_nan())
+        .map(IndexValue::Float64),
+        (ValueType::Float64, DataType::Float64) => {
+            Some(literal.as_primitive::<arrow_array::types::Float64Type>().value(0))
+                .filter(|f| !f.is_nan())
+                .map(IndexValue::Float64)
+        }
+        // integers to 2^53 are exact in f64
+        (ValueType::Float64, _) => arrow_int(literal)
+            .filter(|n| n.unsigned_abs() <= 1 << 53)
+            .map(|n| IndexValue::Float64(n as f64)),
+        (ValueType::Timestamp, DataType::Timestamp(TimeUnit::Nanosecond, Some(_))) => {
+            let ns = literal
+                .as_primitive::<arrow_array::types::TimestampNanosecondType>()
+                .value(0);
+            Some(IndexValue::Timestamp {
+                secs: ns.div_euclid(1_000_000_000),
+                nanos: u32::try_from(ns.rem_euclid(1_000_000_000)).ok()?,
+            })
+        }
+        (ValueType::Bool, DataType::Boolean) => {
+            Some(IndexValue::Bool(literal.as_boolean().value(0)))
+        }
+        (ValueType::String, DataType::Utf8) => {
+            Some(IndexValue::String(literal.as_string::<i32>().value(0).to_string()))
+        }
+        (ValueType::String, DataType::LargeUtf8) => {
+            Some(IndexValue::String(literal.as_string::<i64>().value(0).to_string()))
+        }
+        (ValueType::String, DataType::Utf8View) => {
+            Some(IndexValue::String(literal.as_string_view().value(0).to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The first value of an integer array.
+#[cfg(feature = "arrow")]
+fn arrow_int(a: &dyn arrow_array::Array) -> Option<i128> {
+    use arrow_array::{cast::AsArray as _, types::*};
+    use arrow_schema::DataType;
+
+    Some(match a.data_type() {
+        DataType::Int8 => a.as_primitive::<Int8Type>().value(0).into(),
+        DataType::Int16 => a.as_primitive::<Int16Type>().value(0).into(),
+        DataType::Int32 => a.as_primitive::<Int32Type>().value(0).into(),
+        DataType::Int64 => a.as_primitive::<Int64Type>().value(0).into(),
+        DataType::UInt8 => a.as_primitive::<UInt8Type>().value(0).into(),
+        DataType::UInt16 => a.as_primitive::<UInt16Type>().value(0).into(),
+        DataType::UInt32 => a.as_primitive::<UInt32Type>().value(0).into(),
+        DataType::UInt64 => a.as_primitive::<UInt64Type>().value(0).into(),
+        _ => return None,
+    })
+}
+
+/// Encoded key bounds of a value range with the `Range` NaN rules: a NaN bound gives
+/// an empty range, an open float64 upper end stops below the canonical NaN.
 fn range_keys(
     vt: ValueType,
-    lo: Option<&IndexValue>,
-    hi: Option<&IndexValue>,
+    lo: Bound<&IndexValue>,
+    hi: Bound<&IndexValue>,
 ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let is_nan =
-        |v: Option<&IndexValue>| matches!(v, Some(IndexValue::Float64(f)) if f.is_nan());
+    let is_nan = |b: Bound<&IndexValue>| match b {
+        Bound::Included(IndexValue::Float64(f))
+        | Bound::Excluded(IndexValue::Float64(f)) => f.is_nan(),
+        _ => false,
+    };
     // no value compares with NaN
     if is_nan(lo) || is_nan(hi) {
         return None;
@@ -342,11 +597,10 @@ fn range_keys(
     // canonical NaN sorts after every other float64
     let nan = IndexValue::Float64(f64::NAN);
     let hi = match (hi, vt) {
-        (Some(v), _) => Bound::Excluded(v),
-        (None, ValueType::Float64) => Bound::Excluded(&nan),
-        (None, _) => Bound::Unbounded,
+        (Bound::Unbounded, ValueType::Float64) => Bound::Excluded(&nan),
+        (hi, _) => hi,
     };
-    key_bounds(lo.map_or(Bound::Unbounded, Bound::Included), hi)
+    key_bounds(lo, hi)
 }
 
 /// Encoded key bounds; `None`: the range is empty.
@@ -370,14 +624,17 @@ pub(crate) fn key_bounds(
     Some((lo_enc, hi_enc))
 }
 
+/// A `Range` leaf; `nan_rule`: with the `Range` NaN rules of [`range_keys`].
 fn range_leaf(
     pos: usize,
     id: IndexId,
     vt: ValueType,
-    lo: Option<&IndexValue>,
-    hi: Option<&IndexValue>,
+    lo: Bound<&IndexValue>,
+    hi: Bound<&IndexValue>,
+    nan_rule: bool,
 ) -> Leaf {
-    let Some((lo_enc, hi_enc)) = range_keys(vt, lo, hi) else {
+    let keys = if nan_rule { range_keys(vt, lo, hi) } else { key_bounds(lo, hi) };
+    let Some((lo_enc, hi_enc)) = keys else {
         return Leaf {
             pos,
             id,
@@ -388,12 +645,27 @@ fn range_leaf(
             eq: false,
         };
     };
-    let values = match (lo, hi) {
-        (Some(IndexValue::Int64(a)), Some(IndexValue::Int64(b)))
-            if i128::from(*b) - i128::from(*a) <= MAX_PROBE_VALUES =>
-        {
-            Some((*a..*b).map(|v| encode(&IndexValue::Int64(v))).collect())
+    // the int64 values in `[start, end)`; an inclusive upper end at `i64::MAX` is
+    // scanned
+    let start = match lo {
+        Bound::Included(IndexValue::Int64(a)) => Some(i128::from(*a)),
+        Bound::Excluded(IndexValue::Int64(a)) => Some(i128::from(*a) + 1),
+        _ => None,
+    };
+    let end = match hi {
+        Bound::Excluded(IndexValue::Int64(b)) => Some(i128::from(*b)),
+        Bound::Included(IndexValue::Int64(b)) if *b < i64::MAX => {
+            Some(i128::from(*b) + 1)
         }
+        _ => None,
+    };
+    let values = match (start, end) {
+        (Some(a), Some(b)) if b - a <= MAX_PROBE_VALUES => Some(
+            (a..b)
+                .filter_map(|v| i64::try_from(v).ok())
+                .map(|v| encode(&IndexValue::Int64(v)))
+                .collect(),
+        ),
         _ if vt == ValueType::Bool => Some(
             [false, true]
                 .map(|b| encode(&IndexValue::Bool(b)))
@@ -724,7 +996,7 @@ mod tests {
             };
             assert_eq!(
                 key_bounds(lo_bound, hi_bound),
-                range_keys(vt, lo.as_ref(), hi.as_ref()),
+                range_keys(vt, lo_bound, hi.as_ref().map_or(Unbounded, Excluded)),
                 "{lo:?} {hi:?}"
             );
         }
@@ -756,7 +1028,15 @@ mod tests {
     fn ranges_and_enumerable_values() {
         let id = IndexId([1; 16]);
         let leaf = |vt, lo: Option<IndexValue>, hi: Option<IndexValue>| {
-            range_leaf(0, id, vt, lo.as_ref(), hi.as_ref())
+            let lo = lo.as_ref().map_or(Bound::Unbounded, Bound::Included);
+            range_leaf(
+                0,
+                id,
+                vt,
+                lo,
+                hi.as_ref().map_or(Bound::Unbounded, Bound::Excluded),
+                true,
+            )
         };
 
         let l = leaf(ValueType::Int64, int(-2), int(3));
@@ -821,8 +1101,183 @@ mod tests {
             e,
             QueryExpr::And(vec![
                 QueryExpr::Eq { index: "tile".into(), value: "T01".into() },
-                QueryExpr::Range { index: "cloud".into(), lo: None, hi: Some(10.into()) },
+                QueryExpr::Range {
+                    index: "cloud".into(),
+                    lo: None,
+                    hi: Some(10.into()),
+                    lo_inclusive: true,
+                    hi_inclusive: false,
+                },
             ])
         );
+    }
+
+    #[icechunk_macros::test]
+    fn range_flags_round_trip() {
+        use serde_json::json;
+        let e: QueryExpr =
+            serde_json::from_value(json!({"range": {"index": "a", "lo": 1}})).unwrap();
+        assert_eq!(
+            e,
+            QueryExpr::Range {
+                index: "a".into(),
+                lo: Some(1.into()),
+                hi: None,
+                lo_inclusive: true,
+                hi_inclusive: false,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            json!({"range": {"index": "a", "lo": 1, "hi": null,
+                "lo_inclusive": true, "hi_inclusive": false}})
+        );
+        let flipped = json!({"range": {"index": "a", "lo": 1, "hi": 2,
+            "lo_inclusive": false, "hi_inclusive": true}});
+        let e: QueryExpr = serde_json::from_value(flipped.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&e).unwrap(), flipped);
+    }
+
+    #[icechunk_macros::test]
+    fn range_flags_probe_values() {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let id = IndexId([1; 16]);
+        let (a, b) = (IndexValue::Int64(2), IndexValue::Int64(5));
+        let ints = |r: Range<i64>| -> Option<Vec<Vec<u8>>> {
+            Some(r.map(|v| encode(&IndexValue::Int64(v))).collect())
+        };
+        let values = |lo, hi| range_leaf(0, id, ValueType::Int64, lo, hi, true).values;
+        assert_eq!(values(Included(&a), Excluded(&b)), ints(2..5));
+        assert_eq!(values(Excluded(&a), Excluded(&b)), ints(3..5));
+        assert_eq!(values(Included(&a), Included(&b)), ints(2..6));
+        assert_eq!(values(Excluded(&a), Included(&b)), ints(3..6));
+        assert_eq!(values(Excluded(&a), Excluded(&IndexValue::Int64(3))), ints(0..0));
+
+        // extremes: an exclusive lower bound at the maximum is empty, an inclusive
+        // upper bound at the maximum is scanned
+        let (max, near) = (IndexValue::Int64(i64::MAX), IndexValue::Int64(i64::MAX - 3));
+        let l = range_leaf(0, id, ValueType::Int64, Excluded(&max), Unbounded, true);
+        assert_eq!((l.hi, l.values), (Some(vec![]), Some(vec![])));
+        let l =
+            range_leaf(0, id, ValueType::Int64, Included(&near), Included(&max), true);
+        assert_eq!(l.values, None);
+        assert!(in_range(&l, &max) && in_range(&l, &near));
+        assert_eq!(values(Included(&near), Excluded(&max)), ints(i64::MAX - 3..i64::MAX));
+
+        // an Arrow leaf has no NaN rule: an open float64 upper end includes NaN
+        let nan = IndexValue::Float64(f64::NAN);
+        let one = IndexValue::Float64(1.0);
+        let l = range_leaf(0, id, ValueType::Float64, Included(&one), Unbounded, false);
+        assert!(in_range(&l, &nan));
+        let l = range_leaf(0, id, ValueType::Float64, Included(&one), Unbounded, true);
+        assert!(!in_range(&l, &nan));
+        let l =
+            range_leaf(0, id, ValueType::Float64, Excluded(&one), Included(&one), true);
+        assert_eq!(l.hi, Some(vec![]));
+    }
+
+    #[cfg(feature = "arrow")]
+    #[icechunk_macros::test]
+    fn arrow_literal_type_table() {
+        use std::sync::Arc;
+
+        use arrow_array::{
+            ArrayRef, ArrowNativeTypeOp, BooleanArray, Date32Array, DictionaryArray,
+            Float16Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+            Int64Array, LargeStringArray, StringArray, StringViewArray,
+            TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+            UInt32Array, UInt64Array, types::UInt32Type,
+        };
+
+        use ValueType::{Bool, Float64, Int64, String, Timestamp};
+        let v = |vt, a: ArrayRef| arrow_value(vt, a.as_ref());
+        let s = |x: &str| Some(IndexValue::String(x.into()));
+        let two53 = 1_i64 << 53;
+
+        // int64
+        assert_eq!(v(Int64, Arc::new(Int8Array::from(vec![-3]))), int(-3));
+        assert_eq!(v(Int64, Arc::new(Int16Array::from(vec![-3]))), int(-3));
+        assert_eq!(v(Int64, Arc::new(Int32Array::from(vec![3]))), int(3));
+        assert_eq!(v(Int64, Arc::new(Int64Array::from(vec![i64::MIN]))), int(i64::MIN));
+        assert_eq!(v(Int64, Arc::new(UInt8Array::from(vec![3]))), int(3));
+        assert_eq!(v(Int64, Arc::new(UInt16Array::from(vec![3]))), int(3));
+        assert_eq!(
+            v(Int64, Arc::new(UInt32Array::from(vec![u32::MAX]))),
+            int(u32::MAX.into())
+        );
+        assert_eq!(
+            v(Int64, Arc::new(UInt64Array::from(vec![1_u64 << 62]))),
+            int(1 << 62)
+        );
+        assert_eq!(v(Int64, Arc::new(UInt64Array::from(vec![1_u64 << 63]))), None);
+        assert_eq!(v(Int64, Arc::new(Float64Array::from(vec![3.0]))), None);
+        assert_eq!(v(Int64, Arc::new(StringArray::from(vec!["3"]))), None);
+
+        // float64
+        assert_eq!(
+            v(
+                Float64,
+                Arc::new(Float16Array::from_iter_values([ArrowNativeTypeOp::ONE]))
+            ),
+            float(1.0)
+        );
+        assert_eq!(
+            v(Float64, Arc::new(Float32Array::from(vec![0.1_f32]))),
+            float(f64::from(0.1_f32))
+        );
+        assert_eq!(v(Float64, Arc::new(Float64Array::from(vec![-0.5]))), float(-0.5));
+        assert_eq!(v(Float64, Arc::new(Float64Array::from(vec![f64::NAN]))), None);
+        assert_eq!(v(Float64, Arc::new(Int32Array::from(vec![-7]))), float(-7.0));
+        assert_eq!(
+            v(Float64, Arc::new(Int64Array::from(vec![-two53]))),
+            float(-(2f64.powi(53)))
+        );
+        assert_eq!(v(Float64, Arc::new(Int64Array::from(vec![two53 + 1]))), None);
+        assert_eq!(
+            v(Float64, Arc::new(UInt64Array::from(vec![1_u64 << 53]))),
+            float(2f64.powi(53))
+        );
+        assert_eq!(v(Float64, Arc::new(UInt64Array::from(vec![u64::MAX]))), None);
+
+        // timestamp
+        let ns = TimestampNanosecondArray::from(vec![1]).with_timezone("UTC");
+        assert_eq!(
+            v(Timestamp, Arc::new(ns)),
+            Some(IndexValue::Timestamp { secs: 0, nanos: 1 })
+        );
+        let ns = TimestampNanosecondArray::from(vec![-1]).with_timezone("+01:00");
+        assert_eq!(
+            v(Timestamp, Arc::new(ns)),
+            Some(IndexValue::Timestamp { secs: -1, nanos: 999_999_999 })
+        );
+        assert_eq!(v(Timestamp, Arc::new(TimestampNanosecondArray::from(vec![1]))), None);
+        let us = TimestampMicrosecondArray::from(vec![1]).with_timezone("UTC");
+        assert_eq!(v(Timestamp, Arc::new(us)), None);
+        assert_eq!(v(Timestamp, Arc::new(Date32Array::from(vec![1]))), None);
+        assert_eq!(v(Timestamp, Arc::new(Int64Array::from(vec![1]))), None);
+
+        // bool
+        assert_eq!(
+            v(Bool, Arc::new(BooleanArray::from(vec![true]))),
+            Some(IndexValue::Bool(true))
+        );
+        assert_eq!(v(Bool, Arc::new(Int8Array::from(vec![1]))), None);
+
+        // string
+        assert_eq!(v(String, Arc::new(StringArray::from(vec!["a"]))), s("a"));
+        assert_eq!(v(String, Arc::new(LargeStringArray::from(vec!["a"]))), s("a"));
+        assert_eq!(v(String, Arc::new(StringViewArray::from(vec!["b"]))), s("b"));
+        let dict: DictionaryArray<UInt32Type> = DictionaryArray::new(
+            vec![0_u32].into(),
+            Arc::new(StringViewArray::from(vec!["b"])),
+        );
+        assert_eq!(v(String, Arc::new(dict)), None);
+        assert_eq!(v(String, Arc::new(Int32Array::from(vec![1]))), None);
+
+        // one non-null value only
+        assert_eq!(v(Int64, Arc::new(Int64Array::from(vec![1, 2]))), None);
+        assert_eq!(v(Int64, Arc::new(Int64Array::from(Vec::<i64>::new()))), None);
+        assert_eq!(v(Int64, Arc::new(Int64Array::from(vec![None::<i64>]))), None);
+        assert_eq!(v(String, Arc::new(StringViewArray::from(vec![None::<&str>]))), None);
     }
 }
