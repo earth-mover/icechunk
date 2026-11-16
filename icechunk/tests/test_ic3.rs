@@ -3239,6 +3239,61 @@ async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A literal that the index pipeline cannot convert is an error in exact mode; superset
+/// mode keeps every row.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_unconvertible_literal() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{ArrayRef, Float64Array};
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let bad = range("cloud", Some("x".into()), None);
+    let every = table_where(
+        &session,
+        "cloud",
+        &range("cloud", None, None),
+        &[],
+        FilterMode::Exact,
+    )
+    .await?;
+    assert!(!every.is_empty());
+    assert!(table_where(&session, "cloud", &bad, &[], FilterMode::Exact).await.is_err());
+    assert_eq!(
+        table_where(&session, "cloud", &bad, &[], FilterMode::Superset).await?,
+        every
+    );
+
+    let repo = create_v3(&new_in_memory_storage().await?).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    for (p, f) in [("/a", 1.5), ("/b", -2.25)] {
+        session.add_group(path(p), group_meta(&serde_json::json!({"f": f}))).await?;
+    }
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "f", "value_type": "float64",
+            "pipeline": {"selector": {"attr": "/f"}},
+        }))?)
+        .await?;
+    let id = session.commit("f").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let nan: [ArrayRef; 1] = [Arc::new(Float64Array::from(vec![f64::NAN]))];
+    let leaf = eq("f", serde_json::json!({"arrow": 0}));
+    let every =
+        table_where(&session, "f", &range("f", None, None), &[], FilterMode::Exact)
+            .await?;
+    assert_eq!(every.len(), 2);
+    assert!(table_where(&session, "f", &leaf, &nan, FilterMode::Exact).await.is_err());
+    assert_eq!(
+        table_where(&session, "f", &leaf, &nan, FilterMode::Superset).await?,
+        every
+    );
+    Ok(())
+}
+
 /// A leaf on another index is an error in both modes.
 #[cfg(feature = "arrow")]
 #[tokio_test]

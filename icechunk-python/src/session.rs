@@ -983,8 +983,8 @@ fn import_literals(literals: &[Bound<'_, PyAny>]) -> PyResult<Vec<ArrayRef>> {
     literals.iter().map(import_literal).collect()
 }
 
-/// The array of an object with `__arrow_c_stream__`. Chunks with more or less than one
-/// row in total give a null array of that length: it is not applicable, as a concat is.
+/// The array of an object with `__arrow_c_stream__`. A stream with more or less than one
+/// row gives a null array of that length; Rust treats it as not applicable.
 fn import_literal(obj: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
     let capsule = obj.call_method0("__arrow_c_stream__")?.cast_into::<PyCapsule>()?;
     let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?;

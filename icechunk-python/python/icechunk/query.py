@@ -21,7 +21,7 @@ type ValueType = Literal["int64", "float64", "timestamp", "bool", "string"]
 
 @dataclass(frozen=True)
 class ArrowLiteral:
-    """Placeholder for an object with `__arrow_c_stream__`; `to_wire` sends it apart."""
+    """Placeholder for an object with `__arrow_c_stream__`; `to_wire` puts it in the literal list."""
 
     value: Any
 
@@ -63,7 +63,13 @@ def or_items(q: Any) -> tuple["Query", ...]:
 
 @dataclass(frozen=True)
 class Eq(QueryOps):
-    """Nodes with `value` among the index's values."""
+    """Nodes with `value` among the index's values.
+
+    A `value` with `__arrow_c_stream__` is an Arrow literal. The index stores it as is,
+    with no index pipeline. It must hold exactly one non-null value of a type that fits
+    the index. The NaN rule of JSON floats does not apply.
+    A query with an Arrow literal object is not hashable and has no reliable `==`.
+    """
 
     index: str
     value: Any
@@ -75,7 +81,13 @@ class Eq(QueryOps):
 @dataclass(frozen=True)
 class Range(QueryOps):
     """Nodes with a value `v` of the index in `lo <= v < hi`; a `None` bound is open.
-    `lo_inclusive` and `hi_inclusive` change `<=` and `<`."""
+
+    `lo_inclusive=False` changes `lo <=` to `lo <`. `hi_inclusive=True` changes
+    `< hi` to `<= hi`. In `Session.query`, the range selects nodes. In a table filter,
+    it selects rows. A bound with `__arrow_c_stream__` is an Arrow literal: see `Eq`.
+    One leaf cannot mix JSON and Arrow literals.
+    A query with an Arrow literal object is not hashable and has no reliable `==`.
+    """
 
     index: str
     lo: Any = None
@@ -89,9 +101,9 @@ class Range(QueryOps):
             r["lo"] = query_value(self.lo)
         if self.hi is not None:
             r["hi"] = query_value(self.hi)
-        if not self.lo_inclusive:
+        if self.lo is not None and not self.lo_inclusive:
             r["lo_inclusive"] = False
-        if self.hi_inclusive:
+        if self.hi is not None and self.hi_inclusive:
             r["hi_inclusive"] = True
         return {"range": r}
 

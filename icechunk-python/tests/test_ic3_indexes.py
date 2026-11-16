@@ -227,6 +227,8 @@ def test_query_classes() -> None:
     assert ic.Range("t", hi=naive).to_json() == {
         "range": {"index": "t", "hi": "2025-07-01T12:30:00"}
     }
+    open_flags = ic.Range("t", lo_inclusive=False, hi_inclusive=True)
+    assert open_flags.to_json() == {"range": {"index": "t"}}
     assert ic.Eq("t", datetime.date(2025, 7, 1)).to_json() == {
         "eq": {"index": "t", "value": "2025-07-01"}
     }
@@ -547,6 +549,14 @@ def test_arrow_literal_two_chunks(granules: Granules) -> None:
     assert pl.DataFrame(session.index_table("tile", where=ic.Eq("tile", one))).rows() == [
         r for r in index_rows(granules, "tile") if r[0] == "T03"
     ]
+
+
+@pytest.mark.parametrize("bound", ["lo", "hi"])
+def test_index_table_arrow_bound(granules: Granules, bound: str) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    with pytest.raises(TypeError, match="where="):
+        session.index_table("tile", **{bound: pl.Series(["T03"])})
 
 
 def test_index_table_superset(granules: Granules) -> None:

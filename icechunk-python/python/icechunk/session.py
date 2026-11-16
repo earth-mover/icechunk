@@ -831,7 +831,9 @@ class Session:
         ----------
         q : Query
             ``Eq``, ``Range``, ``And`` or ``Or`` over index names; combine them with
-            ``&`` and ``|``.
+            ``&`` and ``|``. A literal with ``__arrow_c_stream__`` is an Arrow literal:
+            see `Eq`. A failing producer or a bad capsule raises the producer's own
+            error (``ValueError``, ``TypeError``, ...), not ``IcechunkError``.
         output : "paths" | "count" | "records"
             Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
         limit : int, optional
@@ -888,8 +890,13 @@ class Session:
             semantics of `Range`.
         where : Query, optional
             Keep the rows whose value matches. Every leaf must name ``index``. A
-            literal can be an Arrow object (``__arrow_c_stream__``). It must hold
-            one value of a type that converts exactly, else the call fails.
+            literal can be an Arrow object (``__arrow_c_stream__``): see `Eq`.
+            Each ``(value, path)`` row is tested alone. ``Range(n, 1, 2) &
+            Range(n, 4, 6)`` gives no row, even if one node holds both values, but
+            `query` matches that node. ``lo``, ``hi`` and ``where`` combine as ``And``.
+            A leaf on another index is an error. A failing producer or a bad capsule
+            raises the producer's own error (``ValueError``, ``TypeError``, ...), not
+            ``IcechunkError``.
 
         Returns
         -------
@@ -998,14 +1005,20 @@ class ForkSession(Session):
         self._session = PySession.from_bytes(state["_session"])
 
 
+def table_bound(name: str, bound: Any) -> str | None:
+    if hasattr(bound, "__arrow_c_stream__"):
+        raise TypeError(f"`{name}` cannot be an Arrow object: use `where=` instead")
+    return None if bound is None else json.dumps(query_value(bound))
+
+
 def table_args(
     index: str, lo: Any, hi: Any, where: Query | None
 ) -> tuple[str, str | None, str | None, str | None, list[object]]:
     where_json, literals = (None, []) if where is None else to_wire(where)
     return (
         index,
-        None if lo is None else json.dumps(query_value(lo)),
-        None if hi is None else json.dumps(query_value(hi)),
+        table_bound("lo", lo),
+        table_bound("hi", hi),
         where_json,
         literals,
     )

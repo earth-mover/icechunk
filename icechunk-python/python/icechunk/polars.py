@@ -34,6 +34,7 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
     `<=`, `==`, `is_between`, `is_in`, and `&` and `|` of these) narrow the scan to
     key ranges. The scan applies the full predicate to each batch, so the result is
     always `index_table` filtered by the predicate. It needs `polars` to be installed.
+    Tested with Polars 2.1.
 
     Parameters
     ----------
