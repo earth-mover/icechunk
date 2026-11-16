@@ -837,47 +837,41 @@ impl PySession {
         pyo3_async_runtimes::tokio::future_into_py(py, Self::list_indexes_inner(session))
     }
 
-    /// A literal `{"arrow": i}` in `query_json` is `literals[i]`, an object with
-    /// `__arrow_c_stream__`.
-    #[pyo3(signature = (query_json, literals, output, limit=None))]
+    #[pyo3(signature = (query_json, output, limit=None))]
     pub fn query(
         &self,
         py: Python<'_>,
         query_json: String,
-        literals: Vec<Bound<'_, PyAny>>,
         output: &str,
         limit: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
         let output = parse_query_output(output)?;
-        let literals = import_literals(&literals)?;
         let session = Arc::clone(&self.0);
         let res = py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(Self::query_inner(session, query_json, literals, output, limit))
+                .block_on(Self::query_inner(session, query_json, output, limit))
         })?;
         query_result_to_py(py, res)
     }
 
-    #[pyo3(signature = (query_json, literals, output, limit=None))]
+    #[pyo3(signature = (query_json, output, limit=None))]
     pub fn query_async<'py>(
         &'py self,
         py: Python<'py>,
         query_json: String,
-        literals: Vec<Bound<'py, PyAny>>,
         output: &str,
         limit: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let output = parse_query_output(output)?;
-        let literals = import_literals(&literals)?;
         let session = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let res =
-                Self::query_inner(session, query_json, literals, output, limit).await?;
+            let res = Self::query_inner(session, query_json, output, limit).await?;
             Python::attach(|py| query_result_to_py(py, res))
         })
     }
 
-    /// `where_json` keeps the rows it matches; its literals are as in `query`.
+    /// `where_json` keeps the rows it matches. A literal `{"arrow": i}` in it is
+    /// `literals[i]`, an object with `__arrow_c_stream__`.
     /// `superset` makes a leaf that doesn't apply "all rows", not an error.
     #[pyo3(signature = (name, where_json=None, literals=Vec::new(), superset=false))]
     pub fn index_table(
@@ -1215,7 +1209,6 @@ impl PySession {
     async fn query_inner(
         session: Arc<RwLock<Session>>,
         query_json: String,
-        literals: Vec<ArrayRef>,
         output: QueryOutput,
         limit: Option<u64>,
     ) -> PyResult<QueryResult> {
@@ -1224,7 +1217,7 @@ impl PySession {
         Ok(session
             .read()
             .await
-            .query_with_literals(&expr, &literals, output, limit)
+            .query(&expr, output, limit)
             .await
             .map_err(PyIcechunkStoreError::SessionError)?)
     }

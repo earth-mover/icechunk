@@ -211,12 +211,11 @@ def test_range_flags_query(granules: Granules) -> None:
     assert session.query(q) == expected
 
 
-def test_query_arrow_literal(granules: Granules) -> None:
+def test_query_rejects_arrow_literal(granules: Granules) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
-    expected = session.query(ic.Eq("tile", "T03"))
-    assert expected
-    assert session.query(ic.Eq("tile", pl.Series(["T03"]))) == expected
+    with pytest.raises(TypeError, match="ArrowLiteral"):
+        session.query(ic.Eq("tile", pl.Series(["T03"])))
 
 
 def test_query_classes() -> None:

@@ -2817,14 +2817,12 @@ class PySession:
     def query(
         self,
         query_json: str,
-        literals: list[object],
         output: str,
         limit: int | None = None,
     ) -> int | list[str] | list[tuple[str, bytes]]: ...
     async def query_async(
         self,
         query_json: str,
-        literals: list[object],
         output: str,
         limit: int | None = None,
     ) -> int | list[str] | list[tuple[str, bytes]]: ...

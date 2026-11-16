@@ -68,9 +68,10 @@ def or_items(q: Any) -> tuple["Query", ...]:
 class Eq(QueryOps):
     """Nodes with `value` among the index's values.
 
-    A `value` with `__arrow_c_stream__` is an Arrow literal. The index uses the stored
-    value with no index pipeline. It must hold exactly one non-null value of a type that fits
-    the index. The NaN rule of JSON floats does not apply.
+    In `Session.index_table(where=...)` only, a `value` with `__arrow_c_stream__` is an
+    Arrow literal. `Session.query` raises `TypeError` for it. The index uses the stored
+    value with no index pipeline. It must hold exactly one non-null value of a type
+    that fits the index. The NaN rule of JSON floats does not apply.
     A query with an Arrow literal is not hashable. Its `==` can raise an error.
     """
 
@@ -87,7 +88,8 @@ class Range(QueryOps):
 
     `lo_inclusive=False` changes `lo <=` to `lo <`. `hi_inclusive=True` changes
     `< hi` to `<= hi`. In `Session.query`, the range selects nodes. In a table filter,
-    it selects rows. A bound with `__arrow_c_stream__` is an Arrow literal: see `Eq`.
+    it selects rows. In a table filter only, a bound with `__arrow_c_stream__` is an
+    Arrow literal: see `Eq`.
     One leaf cannot mix JSON and Arrow literals.
     A query with an Arrow literal is not hashable. Its `==` can raise an error.
     """

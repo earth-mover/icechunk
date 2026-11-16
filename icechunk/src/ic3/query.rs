@@ -48,8 +48,9 @@ use crate::{
 /// convert is an error. `Eq(NaN)` matches NaN entries; `Range` never matches NaN, even
 /// with an open upper bound.
 ///
-/// `{"arrow": i}` is entry `i` of a separate list of Arrow literals: a stored value with
-/// no pipeline ([`arrow_value`]) and no NaN rule. A leaf can't mix JSON and Arrow values.
+/// In a table filter, `{"arrow": i}` is entry `i` of a separate list of Arrow literals:
+/// a stored value with no pipeline and no NaN rule. A leaf can't mix JSON and Arrow
+/// values. A query has no Arrow literals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryExpr {
@@ -173,7 +174,7 @@ pub async fn run_query(
     output: QueryOutput,
     limit: Option<u64>,
 ) -> SessionResult<QueryResult> {
-    run_query_with(reader, expr, &[], output, limit, QueryStrategy::Auto).await
+    run_query_with(reader, expr, output, limit, QueryStrategy::Auto).await
 }
 
 /// [`run_query`] with a strategy for a top-level `And`.
@@ -181,12 +182,11 @@ pub async fn run_query(
 pub async fn run_query_with(
     reader: &TreeReader<'_>,
     expr: &QueryExpr,
-    literals: &[ArrowLiteral],
     output: QueryOutput,
     limit: Option<u64>,
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
-    let pred = compile(reader.snap, expr, literals)?;
+    let pred = compile(reader.snap, expr)?;
     // Entry counts are node counts only where a node has at most one entry in range:
     // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
     // single-valued flag would allow `Range` too.
@@ -317,15 +317,11 @@ impl KeyRanges {
     }
 }
 
-fn compile(
-    snap: &SnapshotV3,
-    e: &QueryExpr,
-    literals: &[ArrowLiteral],
-) -> SessionResult<Pred> {
+fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
     match e {
         QueryExpr::Eq { index: name, .. } | QueryExpr::Range { index: name, .. } => {
             let (pos, id, def) = resolve_index(snap, name)?;
-            compile_leaf(pos, id, &def, e, literals, FilterMode::Exact).map(Pred::Leaf)
+            compile_leaf(pos, id, &def, e, &[], FilterMode::Exact).map(Pred::Leaf)
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -333,7 +329,7 @@ fn compile(
             }
             let children = children
                 .iter()
-                .map(|c| compile(snap, c, literals))
+                .map(|c| compile(snap, c))
                 .collect::<SessionResult<Vec<_>>>()?;
             Ok(match e {
                 QueryExpr::And(_) => Pred::And(children),

@@ -1895,36 +1895,12 @@ impl Session {
         limit: Option<u64>,
         strategy: QueryStrategy,
     ) -> SessionResult<QueryResult> {
-        self.run_query(expr, &[], output, limit, strategy).await
-    }
-
-    /// [`Session::query`] where a literal `{"arrow": i}` is `literals[i]`.
-    #[cfg(feature = "arrow")]
-    #[instrument(skip(self, literals))]
-    pub async fn query_with_literals(
-        &self,
-        expr: &QueryExpr,
-        literals: &[arrow_array::ArrayRef],
-        output: QueryOutput,
-        limit: Option<u64>,
-    ) -> SessionResult<QueryResult> {
-        self.run_query(expr, literals, output, limit, QueryStrategy::Auto).await
-    }
-
-    async fn run_query(
-        &self,
-        expr: &QueryExpr,
-        literals: &[ic3::query::ArrowLiteral],
-        output: QueryOutput,
-        limit: Option<u64>,
-        strategy: QueryStrategy,
-    ) -> SessionResult<QueryResult> {
         self.require_indexes("query")?;
         // FIXME(ic3): uncommitted changes of a writable session are not reflected
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
         let reader = TreeReader::new(Arc::clone(&self.asset_manager), &snap);
-        ic3::query::run_query_with(&reader, expr, literals, output, limit, strategy).await
+        ic3::query::run_query_with(&reader, expr, output, limit, strategy).await
     }
 
     /// A restartable scan of index `index` as Arrow record batches (spec version 3),

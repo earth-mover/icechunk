@@ -830,9 +830,7 @@ class Session:
         ----------
         q : Query
             ``Eq``, ``Range``, ``And`` or ``Or`` over index names; combine them with
-            ``&`` and ``|``. A literal with ``__arrow_c_stream__`` is an Arrow literal:
-            see `Eq`. A failing literal producer raises its own error. A bad capsule
-            raises ``TypeError`` or ``ValueError``. Neither is an ``IcechunkError``.
+            ``&`` and ``|``.
         output : "paths" | "count" | "records"
             Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
         limit : int, optional
@@ -843,7 +841,7 @@ class Session:
         Paths and records come in node-key order: a group's children, by name, come
         before the nodes deeper below it, so ``/a/c`` comes before ``/a/b/c``.
         """
-        res = self._session.query(*to_wire(q), output, limit)
+        res = self._session.query(json.dumps(q.to_json()), output, limit)
         return query_output(output, res)
 
     @overload
@@ -865,7 +863,7 @@ class Session:
         limit: int | None = None,
     ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
         """Query the indexes (async version of `query`)."""
-        res = await self._session.query_async(*to_wire(q), output, limit)
+        res = await self._session.query_async(json.dumps(q.to_json()), output, limit)
         return query_output(output, res)
 
     def index_table(self, index: str, *, where: Query | None = None) -> IndexTable:

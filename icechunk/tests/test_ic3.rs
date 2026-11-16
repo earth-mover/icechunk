@@ -2142,7 +2142,7 @@ fn indexed_granules_live() -> BTreeMap<u32, u32> {
 }
 
 /// `Range` with each pair of inclusive flags gives the brute-force answer, alone and
-/// in an `And`, by scan and by probe, with JSON and with Arrow literals.
+/// in an `And`, by scan and by probe. A query takes no Arrow literal.
 #[tokio_test]
 async fn query_range_flags() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
@@ -2175,72 +2175,8 @@ async fn query_range_flags() -> Result<(), Box<dyn std::error::Error>> {
             let n = live.values().filter(|c| 20 < **c && **c <= 50).count();
             assert_eq!(expected.len(), n);
         }
-
-        #[cfg(feature = "arrow")]
-        {
-            use arrow_array::{ArrayRef, Int32Array, Int64Array};
-            let arrow = QueryExpr::Range {
-                index: "cloud".to_string(),
-                lo: Some(serde_json::json!({"arrow": 0})),
-                hi: Some(serde_json::json!({"arrow": 1})),
-                lo_inclusive,
-                hi_inclusive,
-            };
-            let literals: [ArrayRef; 2] = [
-                Arc::new(Int32Array::from(vec![20])),
-                Arc::new(Int64Array::from(vec![50])),
-            ];
-            let got = session
-                .query_with_literals(&arrow, &literals, QueryOutput::Paths, None)
-                .await?;
-            let paths: Vec<Path> = expected.iter().map(|(p, _)| p.clone()).collect();
-            assert_eq!(got, QueryResult::Paths(paths), "{arrow:?}");
-        }
     }
-    Ok(())
-}
-
-/// An Arrow literal is a stored value of the index's type; another type, a mix with
-/// JSON literals or a missing literal is an error.
-#[cfg(feature = "arrow")]
-#[tokio_test]
-async fn query_with_arrow_literal() -> Result<(), Box<dyn std::error::Error>> {
-    use arrow_array::{ArrayRef, Int32Array, StringViewArray};
-
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
     let arrow_eq = eq("tile", serde_json::json!({"arrow": 0}));
-    let t03: [ArrayRef; 1] = [Arc::new(StringViewArray::from(vec!["T03"]))];
-    for output in [QueryOutput::Paths, QueryOutput::Count] {
-        let expected = session.query(&eq("tile", "T03".into()), output, None).await?;
-        let got = session.query_with_literals(&arrow_eq, &t03, output, None).await?;
-        assert_eq!(got, expected);
-    }
-    let QueryResult::Count(n) =
-        session.query_with_literals(&arrow_eq, &t03, QueryOutput::Count, None).await?
-    else {
-        panic!("count expected");
-    };
-    assert!(n > 0);
-
-    let int: [ArrayRef; 1] = [Arc::new(Int32Array::from(vec![3]))];
-    let err = session
-        .query_with_literals(&arrow_eq, &int, QueryOutput::Paths, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("tile") && err.contains("Int32"), "{err}");
-
-    let mixed = range("tile", Some(serde_json::json!({"arrow": 0})), Some("T09".into()));
-    let err = session
-        .query_with_literals(&mixed, &t03, QueryOutput::Paths, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("mixes"), "{err}");
-
     let err =
         session.query(&arrow_eq, QueryOutput::Paths, None).await.unwrap_err().to_string();
     assert!(err.contains("Arrow literal 0"), "{err}");
@@ -3263,8 +3199,9 @@ async fn table_where_null_literal() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A leaf with an Arrow literal of another type is an error in `Exact` mode and all
-/// rows in `Superset` mode; an `And` with it keeps the other side's rows.
+/// A leaf with an Arrow literal of another type, or with JSON and Arrow literals, is an
+/// error in `Exact` mode. The first is all rows in `Superset` mode; an `And` with it
+/// keeps the other side's rows.
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
@@ -3281,6 +3218,12 @@ async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_err()
         .to_string();
     assert!(err.contains("tile") && err.contains("Int32"), "{err}");
+    let mixed = range("tile", Some(serde_json::json!({"arrow": 0})), Some("T09".into()));
+    let err = table_where(&session, "tile", &mixed, &int, FilterMode::Exact)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mixes"), "{err}");
 
     let every =
         table_where(&session, "tile", &range("tile", None, None), &[], FilterMode::Exact)
