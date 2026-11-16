@@ -317,40 +317,6 @@ impl KeyRanges {
     }
 }
 
-/// The table scan of index `name` in `snap` with JSON bounds `[lo, hi)`.
-pub fn index_range(
-    snap: &SnapshotV3,
-    name: &str,
-    lo: Option<&Value>,
-    hi: Option<&Value>,
-) -> SessionResult<IndexRange> {
-    let (pos, id, def) = resolve_index(snap, name)?;
-    let ranges = table_ranges(pos, id, &def, lo, hi)?;
-    Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
-}
-
-/// Key ranges of a table scan with JSON bounds `[lo, hi)`: every key, NaN entries
-/// included, when both bounds are absent, else the keys of that `Range` leaf.
-fn table_ranges(
-    pos: usize,
-    id: IndexId,
-    def: &IndexDefinition,
-    lo: Option<&Value>,
-    hi: Option<&Value>,
-) -> SessionResult<KeyRanges> {
-    if lo.is_none() && hi.is_none() {
-        return Ok(KeyRanges::all());
-    }
-    let bounds = QueryExpr::Range {
-        index: def.name.clone(),
-        lo: lo.cloned(),
-        hi: hi.cloned(),
-        lo_inclusive: true,
-        hi_inclusive: false,
-    };
-    expr_ranges(pos, id, def, &bounds, &[], FilterMode::Exact)
-}
-
 fn compile(
     snap: &SnapshotV3,
     e: &QueryExpr,
@@ -377,18 +343,21 @@ fn compile(
     }
 }
 
-/// The key ranges of the rows of index `index` that `expr` matches, with the index's
-/// position and value type. Each leaf must be on `index`.
-pub fn index_ranges(
+/// The table scan of index `index`: the key ranges of the rows that `filter` matches,
+/// or every key when `filter` is `None`. Each leaf must be on `index`.
+pub(crate) fn index_ranges(
     snap: &SnapshotV3,
     index: &str,
-    expr: &QueryExpr,
+    filter: Option<&QueryExpr>,
     literals: &[ArrowLiteral],
     mode: FilterMode,
-) -> SessionResult<(usize, ValueType, KeyRanges)> {
+) -> SessionResult<IndexRange> {
     let (pos, id, def) = resolve_index(snap, index)?;
-    let ranges = expr_ranges(pos, id, &def, expr, literals, mode)?;
-    Ok((pos, def.value_type, ranges))
+    let ranges = match filter {
+        None => KeyRanges::all(),
+        Some(e) => expr_ranges(pos, id, &def, e, literals, mode)?,
+    };
+    Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
 }
 
 /// A leaf is one range, `And` intersects, `Or` unites.
@@ -1066,35 +1035,6 @@ mod tests {
     fn in_range(l: &Leaf, v: &IndexValue) -> bool {
         let k = encode(v);
         k >= l.lo && l.hi.as_ref().is_none_or(|hi| k < *hi)
-    }
-
-    #[icechunk_macros::test]
-    fn table_ranges_cover_the_range() -> SessionResult<()> {
-        use serde_json::json;
-        let e = |v: IndexValue| encode(&v);
-        let ranges = |vt: &str, lo: Option<Value>, hi: Option<Value>| {
-            let def: IndexDefinition = serde_json::from_value(json!({
-                "name": "i", "value_type": vt, "pipeline": {"selector": {"attr": "/i"}},
-            }))
-            .unwrap();
-            table_ranges(0, IndexId([1; 16]), &def, lo.as_ref(), hi.as_ref())
-        };
-        assert_eq!(ranges("int64", None, None)?, KeyRanges::all());
-        assert_eq!(ranges("float64", None, None)?, KeyRanges::all());
-        assert_eq!(
-            ranges("float64", Some(json!(1.0)), None)?,
-            KeyRanges::range(
-                e(IndexValue::Float64(1.0)),
-                Some(e(IndexValue::Float64(f64::NAN)))
-            )
-        );
-        assert_eq!(
-            ranges("int64", Some(json!(1)), Some(json!(9)))?,
-            KeyRanges::range(e(IndexValue::Int64(1)), Some(e(IndexValue::Int64(9))))
-        );
-        assert_eq!(ranges("int64", Some(json!(5)), Some(json!(5)))?, KeyRanges::empty());
-        assert!(ranges("int64", Some(json!("x")), None).is_err());
-        Ok(())
     }
 
     #[icechunk_macros::test]

@@ -8,8 +8,8 @@ from typing import Any
 import polars as pl
 from polars.io.plugins import register_io_source
 
-from icechunk.query import Eq, Or, Query, Range, to_wire
-from icechunk.session import Session
+from icechunk.query import Eq, Or, Query, Range
+from icechunk.session import Session, table_filter
 
 __all__ = ["scan_index"]
 
@@ -65,10 +65,7 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
         batch_size: int | None,
     ) -> Iterator[pl.DataFrame]:
         query = None if predicate is None else _to_query(predicate, index)
-        where_json, literals = (None, []) if query is None else to_wire(query)
-        table = session._session.index_table(
-            index, None, None, where_json, literals, superset=True
-        )
+        table = session._session.index_table(index, *table_filter(query), superset=True)
         remaining = n_rows
         for batch in table.batches():
             df = pl.DataFrame(batch)

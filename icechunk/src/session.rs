@@ -1927,50 +1927,24 @@ impl Session {
         ic3::query::run_query_with(&reader, expr, literals, output, limit, strategy).await
     }
 
-    /// A restartable scan of an index as Arrow record batches (spec version 3), over
-    /// the values in `[lo, hi)` of the base snapshot, in key order. It holds no rows.
-    #[cfg(feature = "arrow")]
-    #[instrument(skip(self))]
-    pub async fn index_table_source(
-        &self,
-        name: &str,
-        lo: Option<&serde_json::Value>,
-        hi: Option<&serde_json::Value>,
-    ) -> SessionResult<ic3::index::table::IndexTableSource> {
-        self.index_table_source_from(|snap| ic3::query::index_range(snap, name, lo, hi))
-            .await
-    }
-
-    /// A restartable scan of index `index` as Arrow record batches, over the rows that
-    /// `expr` matches with row meaning; a literal `{"arrow": i}` is `literals[i]`.
+    /// A restartable scan of index `index` as Arrow record batches (spec version 3),
+    /// over the base snapshot in key order. It holds no rows.
+    ///
+    /// `filter` keeps the rows it matches; `None` keeps every row. A literal
+    /// `{"arrow": i}` in `filter` is `literals[i]`.
     #[cfg(feature = "arrow")]
     #[instrument(skip(self, literals))]
-    pub async fn index_table_where(
+    pub async fn index_table_source(
         &self,
         index: &str,
-        expr: &QueryExpr,
-        literals: &[arrow_array::ArrayRef],
+        filter: Option<&QueryExpr>,
+        literals: &[ic3::query::ArrowLiteral],
         mode: ic3::query::FilterMode,
-    ) -> SessionResult<ic3::index::table::IndexTableSource> {
-        self.index_table_source_from(|snap| {
-            let (pos, vt, ranges) =
-                ic3::query::index_ranges(snap, index, expr, literals, mode)?;
-            Ok(ic3::query::IndexRange { name: index.to_string(), pos, vt, ranges })
-        })
-        .await
-    }
-
-    #[cfg(feature = "arrow")]
-    async fn index_table_source_from(
-        &self,
-        range: impl FnOnce(
-            &ic3::snapshot::SnapshotV3,
-        ) -> SessionResult<ic3::query::IndexRange>,
     ) -> SessionResult<ic3::index::table::IndexTableSource> {
         self.require_indexes("index_table")?;
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
-        let range = range(&snap)?;
+        let range = ic3::query::index_ranges(&snap, index, filter, literals, mode)?;
         Ok(ic3::index::table::IndexTableSource {
             asset_manager: Arc::clone(&self.asset_manager),
             snapshot: snap,

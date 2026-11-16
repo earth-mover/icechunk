@@ -215,9 +215,7 @@ def test_scan_index_is_in_null_item(granules: Granules) -> None:  # noqa: F811
     query = _to_query(pred, "cloud")
     assert query is not None
     where_json, literals = to_wire(query)
-    pushed = session._session.index_table(
-        "cloud", None, None, where_json, literals, superset=True
-    )
+    pushed = session._session.index_table("cloud", where_json, literals, superset=True)
     assert pl.DataFrame(pushed).equals(expected)
     assert scan_index(session, "cloud").filter(pred).collect().equals(expected)
 
@@ -231,7 +229,7 @@ def test_scan_index_or_with_untranslatable(granules: Granules) -> None:  # noqa:
     assert got.sort("value", "path").equals(expected.sort("value", "path"))
 
 
-TABLE_ARGS = ["name", "lo_json", "hi_json", "where_json", "literals", "superset"]
+TABLE_ARGS = ["name", "where_json", "literals", "superset"]
 
 
 class TableSpy:
@@ -290,7 +288,7 @@ def test_scan_index_pushes_where(granules: Granules) -> None:  # noqa: F811
         got = lf.filter(pred).collect().sort("value", "path")
         assert len(spy.calls) == 1, pred
         call = spy.calls[0]
-        assert (call["name"], call["lo_json"], call["hi_json"]) == (index, None, None)
+        assert call["name"] == index
         assert json.loads(call["where_json"]) == where, pred
         assert all(isinstance(lit, pl.Series) for lit in call["literals"]), pred
         assert call["superset"] is True, pred
@@ -315,12 +313,12 @@ class CountingBatches:
 def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
     real = session._session
-    batch = next(iter(real.index_table("tile", None, None).batches()))
+    batch = next(iter(real.index_table("tile").batches()))
     counter = CountingBatches(batch)
 
     class Table:
         def __arrow_c_schema__(self) -> object:
-            return real.index_table("tile", None, None).__arrow_c_schema__()
+            return real.index_table("tile").__arrow_c_schema__()
 
         def batches(self) -> Any:
             return iter(counter)

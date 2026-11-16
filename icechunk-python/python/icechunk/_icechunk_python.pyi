@@ -2831,8 +2831,6 @@ class PySession:
     def index_table(
         self,
         name: str,
-        lo_json: str | None,
-        hi_json: str | None,
         where_json: str | None = None,
         literals: list[object] = ...,
         superset: bool = False,
@@ -2840,8 +2838,6 @@ class PySession:
     async def index_table_async(
         self,
         name: str,
-        lo_json: str | None,
-        hi_json: str | None,
         where_json: str | None = None,
         literals: list[object] = ...,
         superset: bool = False,

@@ -11,7 +11,6 @@ from icechunk.query import (
     ValueType,
     definition_from_json,
     definition_json,
-    query_value,
     to_wire,
 )
 from icechunk.snapshots import Diff
@@ -869,9 +868,7 @@ class Session:
         res = await self._session.query_async(*to_wire(q), output, limit)
         return query_output(output, res)
 
-    def index_table(
-        self, index: str, lo: Any = None, hi: Any = None, *, where: Query | None = None
-    ) -> IndexTable:
+    def index_table(self, index: str, *, where: Query | None = None) -> IndexTable:
         """
         An index as an Arrow table, for joins in DuckDB or Polars.
 
@@ -886,19 +883,13 @@ class Session:
         ----------
         index : str
             The name of the index.
-        lo : Any, optional
-            Inclusive lower bound of the values; ``None`` is open.
-        hi : Any, optional
-            Exclusive upper bound of the values; ``None`` is open. Bounds have the
-            semantics of `Range`. Thus a bound excludes the NaN rows of a float64
-            index. With no bound and no ``where``, the table has every row.
         where : Query, optional
-            Keep the rows whose value matches. Every leaf must name ``index``. A
-            literal can be an Arrow object (``__arrow_c_stream__``): see `Eq`.
-            Each ``(value, path)`` row is tested alone. Thus ``Range(n, 1, 2) &
-            Range(n, 4, 6)`` gives no row here. `query` tests nodes, so it matches a
-            node that holds both values. ``lo``, ``hi`` and ``where`` combine as
-            ``And``. A leaf on another index is an error. A failing literal producer
+            Keep the rows whose value matches. With no ``where``, the table has
+            every row. Every leaf must name ``index``. A literal can be an Arrow
+            object (``__arrow_c_stream__``): see `Eq`. Each ``(value, path)`` row is
+            tested alone. Thus ``Range(n, 1, 2) & Range(n, 4, 6)`` gives no row
+            here. `query` tests nodes, so it matches a node that holds both values.
+            A leaf on another index is an error. A failing literal producer
             raises its own error. A bad capsule raises ``TypeError`` or
             ``ValueError``. Neither is an ``IcechunkError``.
 
@@ -911,17 +902,17 @@ class Session:
             index has nanosecond values. A read fails at a timestamp outside the
             nanosecond range (years 1677 to 2262).
         """
-        return self._session.index_table(*table_args(index, lo, hi, where))
+        return self._session.index_table(index, *table_filter(where))
 
     async def index_table_async(
-        self, index: str, lo: Any = None, hi: Any = None, *, where: Query | None = None
+        self, index: str, *, where: Query | None = None
     ) -> IndexTable:
         """
         An index as an Arrow table (async version of `index_table`).
 
         Only the index lookup is async. Each read of the table blocks its thread.
         """
-        return await self._session.index_table_async(*table_args(index, lo, hi, where))
+        return await self._session.index_table_async(index, *table_filter(where))
 
     def index_stats(self) -> dict[str, Any]:
         """
@@ -1015,20 +1006,5 @@ class ForkSession(Session):
         self._session = PySession.from_bytes(state["_session"])
 
 
-def table_bound(name: str, bound: Any) -> str | None:
-    if hasattr(bound, "__arrow_c_stream__"):
-        raise TypeError(f"`{name}` cannot be an Arrow object: use `where=` instead")
-    return None if bound is None else json.dumps(query_value(bound))
-
-
-def table_args(
-    index: str, lo: Any, hi: Any, where: Query | None
-) -> tuple[str, str | None, str | None, str | None, list[object]]:
-    where_json, literals = (None, []) if where is None else to_wire(where)
-    return (
-        index,
-        table_bound("lo", lo),
-        table_bound("hi", hi),
-        where_json,
-        literals,
-    )
+def table_filter(where: Query | None) -> tuple[str | None, list[object]]:
+    return (None, []) if where is None else to_wire(where)

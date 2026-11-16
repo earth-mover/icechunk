@@ -420,17 +420,6 @@ def test_index_table_rows(granules: Granules, name: str) -> None:
     assert pl.DataFrame(session.index_table(name)).rows() == index_rows(granules, name)
 
 
-def test_index_table_matches_query(granules: Granules) -> None:
-    session = granules.repo.readonly_session("main")
-    ranges = [q for q in QUERIES if isinstance(q, ic.Range)]
-    # naive bound
-    ranges.append(ic.Range("datetime", lo=datetime.datetime(2025, 7, 10)))  # noqa: DTZ001
-    for q in ranges:
-        table = session.index_table(q.index, q.lo, q.hi)
-        paths = pytest.importorskip("polars").DataFrame(table)["path"].to_list()
-        assert set(paths) == set(session.query(q)), q
-
-
 def test_index_table_batches(granules: Granules) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
@@ -473,7 +462,7 @@ def test_index_table_where_open_sides(granules: Granules) -> None:
 def test_index_table_where_invalid_json(granules: Granules) -> None:
     session = granules.repo.readonly_session("main")
     with pytest.raises(ic.IcechunkError, match="where"):
-        session._session.index_table("cloud", None, None, "{")
+        session._session.index_table("cloud", "{")
 
 
 def test_index_table_schema(granules: Granules) -> None:
@@ -501,19 +490,6 @@ async def test_index_table_where_async(granules: Granules) -> None:
     assert pl.DataFrame(table).rows() == [
         r for r in index_rows(granules, "tile") if r[0] == "T03"
     ]
-
-
-def test_index_table_where_and_bounds(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    where = ic.Range("cloud", lo=20, hi=50) | ic.Eq("cloud", 90)
-    table = session.index_table("cloud", lo=30, hi=95, where=where)
-    expected = [
-        r
-        for r in index_rows(granules, "cloud")
-        if 30 <= r[0] < 95 and (20 <= r[0] < 50 or r[0] == 90)
-    ]
-    assert pl.DataFrame(table).rows() == expected
 
 
 def test_index_table_where_arrow_literal(granules: Granules) -> None:
@@ -568,19 +544,11 @@ def test_arrow_literal_read_stops_at_second_row(granules: Granules) -> None:
     assert len(pulled) == 2
 
 
-@pytest.mark.parametrize("bound", ["lo", "hi"])
-def test_index_table_arrow_bound(granules: Granules, bound: str) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    with pytest.raises(TypeError, match="where="):
-        session.index_table("tile", **{bound: pl.Series(["T03"])})
-
-
 def test_index_table_superset(granules: Granules) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
     where_json, literals = to_wire(ic.Eq("tile", pl.Series([1])))
-    table = session._session.index_table("tile", None, None, where_json, literals, True)
+    table = session._session.index_table("tile", where_json, literals, True)
     assert pl.DataFrame(table).rows() == index_rows(granules, "tile")
 
 
@@ -641,7 +609,9 @@ def test_index_table_reads_twice(granules: Granules) -> None:
 def test_index_table_empty(granules: Granules) -> None:
     duckdb = pytest.importorskip("duckdb")
     pl = pytest.importorskip("polars")
-    t = granules.repo.readonly_session("main").index_table("cloud", lo=50, hi=50)
+    t = granules.repo.readonly_session("main").index_table(
+        "cloud", where=ic.Range("cloud", 50, 50)
+    )
     df = pl.DataFrame(t)
     assert df.columns == ["value", "path"]
     assert df.height == 0
@@ -654,7 +624,10 @@ def test_index_table_ignores_uncommitted(granules: Granules) -> None:
     granules.write(session, N_GRANULES)
     group = zarr.open_group(session.store, path=granule_path(N_GRANULES).lstrip("/"))
     group.attrs["tile"] = "T99"
-    assert pl.DataFrame(session.index_table("tile", lo="T99")).height == 0
+    assert (
+        pl.DataFrame(session.index_table("tile", where=ic.Range("tile", lo="T99"))).height
+        == 0
+    )
 
 
 def test_index_table_errors(granules: Granules) -> None:
@@ -662,7 +635,7 @@ def test_index_table_errors(granules: Granules) -> None:
     with pytest.raises(ic.IcechunkError):
         session.index_table("nope")
     with pytest.raises(ic.IcechunkError):
-        session.index_table("cloud", lo="x")
+        session.index_table("cloud", where=ic.Range("cloud", lo="x"))
     v2 = ic.Repository.create(ic.in_memory_storage(), spec_version=2)
     with pytest.raises(ic.IcechunkError):
         v2.readonly_session("main").index_table("x")

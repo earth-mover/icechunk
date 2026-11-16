@@ -366,7 +366,8 @@ async fn table_reads_start_the_next_ranges_early()
     let expr = QueryExpr::Or(
         values.map(|v| QueryExpr::Eq { index: "n".into(), value: v.into() }).collect(),
     );
-    let source = session.index_table_where("n", &expr, &[], FilterMode::Exact).await?;
+    let source =
+        session.index_table_source("n", Some(&expr), &[], FilterMode::Exact).await?;
     recorder.read_delay_ms.store(20, Ordering::SeqCst);
     recorder.reset_reads();
     let batches: Vec<_> = source.stream().try_collect().await?;

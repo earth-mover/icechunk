@@ -877,16 +877,13 @@ impl PySession {
         })
     }
 
-    /// `where_json` keeps the rows it matches, within the bounds; its literals are as
-    /// in `query`. `superset` makes a leaf that doesn't apply "all rows", not an error.
-    #[pyo3(signature = (name, lo_json, hi_json, where_json=None, literals=Vec::new(), superset=false))]
-    #[expect(clippy::too_many_arguments)]
+    /// `where_json` keeps the rows it matches; its literals are as in `query`.
+    /// `superset` makes a leaf that doesn't apply "all rows", not an error.
+    #[pyo3(signature = (name, where_json=None, literals=Vec::new(), superset=false))]
     pub fn index_table(
         &self,
         py: Python<'_>,
         name: String,
-        lo_json: Option<String>,
-        hi_json: Option<String>,
         where_json: Option<String>,
         literals: Vec<Bound<'_, PyAny>>,
         superset: bool,
@@ -894,20 +891,16 @@ impl PySession {
         let filter = table_filter(where_json, &literals, superset)?;
         let session = Arc::clone(&self.0);
         py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(Self::index_table_inner(
-                session, name, lo_json, hi_json, filter,
-            ))
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::index_table_inner(session, name, filter))
         })
     }
 
-    #[pyo3(signature = (name, lo_json, hi_json, where_json=None, literals=Vec::new(), superset=false))]
-    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (name, where_json=None, literals=Vec::new(), superset=false))]
     pub fn index_table_async<'py>(
         &'py self,
         py: Python<'py>,
         name: String,
-        lo_json: Option<String>,
-        hi_json: Option<String>,
         where_json: Option<String>,
         literals: Vec<Bound<'py, PyAny>>,
         superset: bool,
@@ -916,7 +909,7 @@ impl PySession {
         let session = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(
             py,
-            Self::index_table_inner(session, name, lo_json, hi_json, filter),
+            Self::index_table_inner(session, name, filter),
         )
     }
 
@@ -1010,13 +1003,6 @@ fn import_literal(obj: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
         Some(one) if len == 1 => Ok(one),
         _ => Ok(new_null_array(&data_type, len.min(2))),
     }
-}
-
-fn parse_json(
-    what: &str,
-    json: Option<String>,
-) -> Result<Option<serde_json::Value>, PyIcechunkStoreError> {
-    json.map(|j| serde_json::from_str(&j)).transpose().map_err(|e| invalid_json(what, e))
 }
 
 fn invalid_json(what: &str, e: serde_json::Error) -> PyIcechunkStoreError {
@@ -1246,34 +1232,22 @@ impl PySession {
     async fn index_table_inner(
         session: Arc<RwLock<Session>>,
         name: String,
-        lo_json: Option<String>,
-        hi_json: Option<String>,
         filter: Option<TableFilter>,
     ) -> PyResult<PyIndexTable> {
-        let lo = parse_json("lower bound", lo_json)?;
-        let hi = parse_json("upper bound", hi_json)?;
-        let session = session.read().await;
-        let source = match filter {
-            None => session.index_table_source(&name, lo.as_ref(), hi.as_ref()).await,
+        let (expr, literals, mode) = match filter {
+            None => (None, Vec::new(), FilterMode::Exact),
             Some((where_json, literals, mode)) => {
                 let expr: QueryExpr = serde_json::from_str(&where_json)
                     .map_err(|e| invalid_json("where", e))?;
-                let expr = if lo.is_none() && hi.is_none() {
-                    expr
-                } else {
-                    let bounds = QueryExpr::Range {
-                        index: name.clone(),
-                        lo,
-                        hi,
-                        lo_inclusive: true,
-                        hi_inclusive: false,
-                    };
-                    QueryExpr::And(vec![bounds, expr])
-                };
-                session.index_table_where(&name, &expr, &literals, mode).await
+                (Some(expr), literals, mode)
             }
-        }
-        .map_err(PyIcechunkStoreError::SessionError)?;
+        };
+        let source = session
+            .read()
+            .await
+            .index_table_source(&name, expr.as_ref(), &literals, mode)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
         Ok(PyIndexTable(source))
     }
 
