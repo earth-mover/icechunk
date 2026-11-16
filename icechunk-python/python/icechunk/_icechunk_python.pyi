@@ -2815,13 +2815,27 @@ class PySession:
     def list_indexes(self) -> list[tuple[str, str]]: ...
     async def list_indexes_async(self) -> list[tuple[str, str]]: ...
     def query(
-        self, query_json: str, output: str, limit: int | None = None
+        self,
+        query_json: str,
+        literals: list[object],
+        output: str,
+        limit: int | None = None,
     ) -> int | list[str] | list[tuple[str, bytes]]: ...
     async def query_async(
-        self, query_json: str, output: str, limit: int | None = None
+        self,
+        query_json: str,
+        literals: list[object],
+        output: str,
+        limit: int | None = None,
     ) -> int | list[str] | list[tuple[str, bytes]]: ...
     def index_table(
-        self, name: str, lo_json: str | None = None, hi_json: str | None = None
+        self,
+        name: str,
+        lo_json: str | None,
+        hi_json: str | None,
+        where_json: str | None = None,
+        literals: list[object] = ...,
+        superset: bool = False,
     ) -> IndexTable: ...
     def index_table_bounded(
         self,
@@ -2832,7 +2846,13 @@ class PySession:
         hi_inclusive: bool,
     ) -> IndexTable: ...
     async def index_table_async(
-        self, name: str, lo_json: str | None = None, hi_json: str | None = None
+        self,
+        name: str,
+        lo_json: str | None,
+        hi_json: str | None,
+        where_json: str | None = None,
+        literals: list[object] = ...,
+        superset: bool = False,
     ) -> IndexTable: ...
     def index_stats(self) -> dict[str, Any]: ...
     async def index_stats_async(self) -> dict[str, Any]: ...

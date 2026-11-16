@@ -1,5 +1,8 @@
 use std::{borrow::Cow, ops::Deref as _, sync::Arc};
 
+use arrow_array::{
+    ArrayReader as _, ArrayRef, ffi_stream::ArrayStreamReader, new_null_array,
+};
 use async_stream::try_stream;
 use futures::{StreamExt as _, TryStreamExt as _};
 use icechunk::{
@@ -15,7 +18,7 @@ use icechunk::{
     },
     ic3::{
         index::IndexDefinition,
-        query::{QueryExpr, QueryOutput, QueryResult},
+        query::{FilterMode, QueryExpr, QueryOutput, QueryResult},
         snapshot::SnapshotV3,
     },
     session::{
@@ -26,8 +29,9 @@ use icechunk::{
 };
 use pyo3::{
     IntoPyObjectExt as _,
+    exceptions::PyValueError,
     prelude::*,
-    types::{PyBytes, PyDict, PyFunction, PyList, PyType},
+    types::{PyBytes, PyCapsule, PyDict, PyFunction, PyList, PyType},
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -833,51 +837,66 @@ impl PySession {
         pyo3_async_runtimes::tokio::future_into_py(py, Self::list_indexes_inner(session))
     }
 
-    #[pyo3(signature = (query_json, output, limit=None))]
+    /// A literal `{"arrow": i}` in `query_json` is `literals[i]`, an object with
+    /// `__arrow_c_stream__`.
+    #[pyo3(signature = (query_json, literals, output, limit=None))]
     pub fn query(
         &self,
         py: Python<'_>,
         query_json: String,
+        literals: Vec<Bound<'_, PyAny>>,
         output: &str,
         limit: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
         let output = parse_query_output(output)?;
+        let literals = import_literals(&literals)?;
         let session = Arc::clone(&self.0);
         let res = py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(Self::query_inner(session, query_json, output, limit))
+                .block_on(Self::query_inner(session, query_json, literals, output, limit))
         })?;
         query_result_to_py(py, res)
     }
 
-    #[pyo3(signature = (query_json, output, limit=None))]
+    #[pyo3(signature = (query_json, literals, output, limit=None))]
     pub fn query_async<'py>(
         &'py self,
         py: Python<'py>,
         query_json: String,
+        literals: Vec<Bound<'py, PyAny>>,
         output: &str,
         limit: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let output = parse_query_output(output)?;
+        let literals = import_literals(&literals)?;
         let session = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let res = Self::query_inner(session, query_json, output, limit).await?;
+            let res =
+                Self::query_inner(session, query_json, literals, output, limit).await?;
             Python::attach(|py| query_result_to_py(py, res))
         })
     }
 
-    #[pyo3(signature = (name, lo_json=None, hi_json=None))]
+    /// `where_json` keeps the rows it matches, within the bounds; its literals are as
+    /// in `query`. `superset` makes a leaf that doesn't apply "all rows", not an error.
+    #[pyo3(signature = (name, lo_json, hi_json, where_json=None, literals=Vec::new(), superset=false))]
+    #[expect(clippy::too_many_arguments)]
     pub fn index_table(
         &self,
         py: Python<'_>,
         name: String,
         lo_json: Option<String>,
         hi_json: Option<String>,
+        where_json: Option<String>,
+        literals: Vec<Bound<'_, PyAny>>,
+        superset: bool,
     ) -> PyResult<PyIndexTable> {
+        let filter = table_filter(where_json, &literals, superset)?;
         let session = Arc::clone(&self.0);
         py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(Self::index_table_inner(session, name, lo_json, hi_json))
+            pyo3_async_runtimes::tokio::get_runtime().block_on(Self::index_table_inner(
+                session, name, lo_json, hi_json, filter,
+            ))
         })
     }
 
@@ -904,18 +923,23 @@ impl PySession {
         })
     }
 
-    #[pyo3(signature = (name, lo_json=None, hi_json=None))]
+    #[pyo3(signature = (name, lo_json, hi_json, where_json=None, literals=Vec::new(), superset=false))]
+    #[expect(clippy::too_many_arguments)]
     pub fn index_table_async<'py>(
         &'py self,
         py: Python<'py>,
         name: String,
         lo_json: Option<String>,
         hi_json: Option<String>,
+        where_json: Option<String>,
+        literals: Vec<Bound<'py, PyAny>>,
+        superset: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let filter = table_filter(where_json, &literals, superset)?;
         let session = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(
             py,
-            Self::index_table_inner(session, name, lo_json, hi_json),
+            Self::index_table_inner(session, name, lo_json, hi_json, filter),
         )
     }
 
@@ -974,6 +998,43 @@ fn json_bound(
         None => std::ops::Bound::Unbounded,
         Some(v) if inclusive => std::ops::Bound::Included(v),
         Some(v) => std::ops::Bound::Excluded(v),
+    }
+}
+
+/// A table filter: `where` JSON, its Arrow literals, and the mode.
+type TableFilter = (String, Vec<ArrayRef>, FilterMode);
+
+fn table_filter(
+    where_json: Option<String>,
+    literals: &[Bound<'_, PyAny>],
+    superset: bool,
+) -> PyResult<Option<TableFilter>> {
+    let mode = if superset { FilterMode::Superset } else { FilterMode::Exact };
+    where_json.map(|w| Ok((w, import_literals(literals)?, mode))).transpose()
+}
+
+fn import_literals(literals: &[Bound<'_, PyAny>]) -> PyResult<Vec<ArrayRef>> {
+    literals.iter().map(import_literal).collect()
+}
+
+/// The array of an object with `__arrow_c_stream__`. Chunks with more or less than one
+/// row in total give a null array of that length: it is not applicable, as a concat is.
+fn import_literal(obj: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
+    let capsule = obj.call_method0("__arrow_c_stream__")?.cast_into::<PyCapsule>()?;
+    let stream = capsule.pointer_checked(Some(c"arrow_array_stream"))?;
+    // SAFETY: the capsule name gives the type; `from_raw` moves the stream out and
+    // leaves a released one for the capsule destructor.
+    #[expect(unsafe_code)]
+    let reader = unsafe { ArrayStreamReader::from_raw(stream.cast().as_ptr()) }
+        .map_err(|e| PyValueError::new_err(format!("Arrow literal: {e}")))?;
+    let data_type = reader.field().data_type().clone();
+    let chunks = reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PyValueError::new_err(format!("Arrow literal: {e}")))?;
+    let len: usize = chunks.iter().map(|a| a.len()).sum();
+    match chunks.into_iter().find(|a| !a.is_empty()) {
+        Some(one) if len == 1 => Ok(one),
+        _ => Ok(new_null_array(&data_type, len)),
     }
 }
 
@@ -1194,6 +1255,7 @@ impl PySession {
     async fn query_inner(
         session: Arc<RwLock<Session>>,
         query_json: String,
+        literals: Vec<ArrayRef>,
         output: QueryOutput,
         limit: Option<u64>,
     ) -> PyResult<QueryResult> {
@@ -1202,7 +1264,7 @@ impl PySession {
         Ok(session
             .read()
             .await
-            .query(&expr, output, limit)
+            .query_with_literals(&expr, &literals, output, limit)
             .await
             .map_err(PyIcechunkStoreError::SessionError)?)
     }
@@ -1212,15 +1274,32 @@ impl PySession {
         name: String,
         lo_json: Option<String>,
         hi_json: Option<String>,
+        filter: Option<TableFilter>,
     ) -> PyResult<PyIndexTable> {
         let lo = parse_json("lower bound", lo_json)?;
         let hi = parse_json("upper bound", hi_json)?;
-        let source = session
-            .read()
-            .await
-            .index_table_source(&name, lo.as_ref(), hi.as_ref())
-            .await
-            .map_err(PyIcechunkStoreError::SessionError)?;
+        let session = session.read().await;
+        let source = match filter {
+            None => session.index_table_source(&name, lo.as_ref(), hi.as_ref()).await,
+            Some((where_json, literals, mode)) => {
+                let expr: QueryExpr = serde_json::from_str(&where_json)
+                    .map_err(|e| invalid_json("where", e))?;
+                let expr = if lo.is_none() && hi.is_none() {
+                    expr
+                } else {
+                    let bounds = QueryExpr::Range {
+                        index: name.clone(),
+                        lo,
+                        hi,
+                        lo_inclusive: true,
+                        hi_inclusive: false,
+                    };
+                    QueryExpr::And(vec![bounds, expr])
+                };
+                session.index_table_where(&name, &expr, &literals, mode).await
+            }
+        }
+        .map_err(PyIcechunkStoreError::SessionError)?;
         Ok(PyIndexTable(source))
     }
 

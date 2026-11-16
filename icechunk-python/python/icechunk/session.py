@@ -12,6 +12,7 @@ from icechunk.query import (
     definition_from_json,
     definition_json,
     query_value,
+    to_wire,
 )
 from icechunk.snapshots import Diff
 from icechunk.store import IcechunkStore
@@ -841,7 +842,7 @@ class Session:
         Paths and records come in node-key order: a group's children, by name, come
         before the nodes deeper below it, so ``/a/c`` comes before ``/a/b/c``.
         """
-        res = self._session.query(json.dumps(q.to_json()), output, limit)
+        res = self._session.query(*to_wire(q), output, limit)
         return query_output(output, res)
 
     @overload
@@ -863,10 +864,12 @@ class Session:
         limit: int | None = None,
     ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
         """Query the indexes (async version of `query`)."""
-        res = await self._session.query_async(json.dumps(q.to_json()), output, limit)
+        res = await self._session.query_async(*to_wire(q), output, limit)
         return query_output(output, res)
 
-    def index_table(self, index: str, lo: Any = None, hi: Any = None) -> IndexTable:
+    def index_table(
+        self, index: str, lo: Any = None, hi: Any = None, *, where: Query | None = None
+    ) -> IndexTable:
         """
         An index as an Arrow table, for joins in DuckDB or Polars.
 
@@ -883,6 +886,10 @@ class Session:
         hi : Any, optional
             Exclusive upper bound of the values; ``None`` is open. Bounds have the
             semantics of `Range`.
+        where : Query, optional
+            Keep the rows whose value matches. Every leaf must name ``index``. A
+            literal can be an Arrow object (``__arrow_c_stream__``). It must hold
+            one value of a type that converts exactly, else the call fails.
 
         Returns
         -------
@@ -891,13 +898,13 @@ class Session:
             Arrow PyCapsule interface, so ``polars.DataFrame(table)`` and
             ``duckdb.sql("SELECT * FROM table")`` read it without ``pyarrow``.
         """
-        return self._session.index_table(*bound_json(index, lo, hi))
+        return self._session.index_table(*table_args(index, lo, hi, where))
 
     async def index_table_async(
-        self, index: str, lo: Any = None, hi: Any = None
+        self, index: str, lo: Any = None, hi: Any = None, *, where: Query | None = None
     ) -> IndexTable:
         """An index as an Arrow table (async version of `index_table`)."""
-        return await self._session.index_table_async(*bound_json(index, lo, hi))
+        return await self._session.index_table_async(*table_args(index, lo, hi, where))
 
     def index_stats(self) -> dict[str, Any]:
         """
@@ -991,9 +998,14 @@ class ForkSession(Session):
         self._session = PySession.from_bytes(state["_session"])
 
 
-def bound_json(index: str, lo: Any, hi: Any) -> tuple[str, str | None, str | None]:
+def table_args(
+    index: str, lo: Any, hi: Any, where: Query | None
+) -> tuple[str, str | None, str | None, str | None, list[object]]:
+    where_json, literals = (None, []) if where is None else to_wire(where)
     return (
         index,
         None if lo is None else json.dumps(query_value(lo)),
         None if hi is None else json.dumps(query_value(hi)),
+        where_json,
+        literals,
     )

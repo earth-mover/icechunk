@@ -16,6 +16,7 @@ import pytest
 import icechunk as ic
 import xarray as xr
 import zarr
+from icechunk.query import to_wire
 from icechunk.xarray import to_icechunk
 from tests.conftest import Permission
 from zarr.core.buffer import default_buffer_prototype
@@ -111,11 +112,15 @@ def matches(q: ic.Query, attrs: dict[str, Any]) -> bool:
     match q:
         case ic.Eq(index, v):
             return bool(value(index, attrs[index]) == value(index, v))
-        case ic.Range(index, lo, hi):
+        case ic.Range(index, lo, hi, lo_inclusive, hi_inclusive):
             x = value(index, attrs[index])
-            return (lo is None or bool(value(index, lo) <= x)) and (
-                hi is None or bool(x < value(index, hi))
+            lo_ok = lo is None or bool(
+                value(index, lo) <= x if lo_inclusive else value(index, lo) < x
             )
+            hi_ok = hi is None or bool(
+                x <= value(index, hi) if hi_inclusive else x < value(index, hi)
+            )
+            return lo_ok and hi_ok
         case ic.And(items):
             return all(matches(i, attrs) for i in items)
         case ic.Or(items):
@@ -194,6 +199,23 @@ def test_query_values(granules: Granules) -> None:
         session.query(ic.Eq("unknown", 1))
     with pytest.raises(ValueError):
         session.query(ic.Eq("tile", "T01"), output="nope")  # type: ignore[call-overload]
+
+
+def test_range_flags_query(granules: Granules) -> None:
+    session = granules.repo.readonly_session("main")
+    q = ic.Range("cloud", lo=20, hi=50, lo_inclusive=False, hi_inclusive=True)
+    expected = oracle(granules, q)
+    assert expected
+    assert expected != oracle(granules, ic.Range("cloud", lo=20, hi=50))
+    assert session.query(q) == expected
+
+
+def test_query_arrow_literal(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    expected = session.query(ic.Eq("tile", "T03"))
+    assert expected
+    assert session.query(ic.Eq("tile", pl.Series(["T03"]))) == expected
 
 
 def test_query_classes() -> None:
@@ -447,6 +469,107 @@ def test_index_table_bounded_invalid_json(granules: Granules) -> None:
     session = granules.repo.readonly_session("main")
     with pytest.raises(ic.IcechunkError):
         session._session.index_table_bounded("cloud", "{", True, None, True)
+
+
+def test_index_table_where(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    where = ic.Range("cloud", lo=20, hi=50) | ic.Eq("cloud", 90)
+    expected = [r for r in index_rows(granules, "cloud") if 20 <= r[0] < 50 or r[0] == 90]
+    assert any(v == 90 for v, _ in expected)
+    assert pl.DataFrame(session.index_table("cloud", where=where)).rows() == expected
+
+
+async def test_index_table_where_async(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    where = ic.Eq("tile", pl.Series(["T03"]))
+    table = await session.index_table_async("tile", where=where)
+    assert pl.DataFrame(table).rows() == [
+        r for r in index_rows(granules, "tile") if r[0] == "T03"
+    ]
+
+
+def test_index_table_where_and_bounds(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    where = ic.Range("cloud", lo=20, hi=50) | ic.Eq("cloud", 90)
+    table = session.index_table("cloud", lo=30, hi=95, where=where)
+    expected = [
+        r
+        for r in index_rows(granules, "cloud")
+        if 30 <= r[0] < 95 and (20 <= r[0] < 50 or r[0] == 90)
+    ]
+    assert pl.DataFrame(table).rows() == expected
+
+
+def test_index_table_where_arrow_literal(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    table = session.index_table("tile", where=ic.Eq("tile", pl.Series(["T03"])))
+    expected = [r for r in index_rows(granules, "tile") if r[0] == "T03"]
+    assert expected
+    assert pl.DataFrame(table).rows() == expected
+    enum = pl.Series(["T03"], dtype=pl.Enum(["T03"]))
+    with pytest.raises(ic.IcechunkError, match="Arrow literal"):
+        session.index_table("tile", where=ic.Eq("tile", enum))
+
+
+@pytest.mark.parametrize(
+    "rows", [["T03", "T04"], [], [None]], ids=["two", "empty", "null"]
+)
+def test_arrow_literal_shape(granules: Granules, rows: list[str | None]) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    literal = pl.Series(rows, dtype=pl.String)
+    with pytest.raises(ic.IcechunkError, match="Arrow literal"):
+        session.index_table("tile", where=ic.Eq("tile", literal))
+
+
+def test_arrow_literal_two_chunks(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    literal = pl.concat([pl.Series(["T03"]), pl.Series(["T04"])], rechunk=False)
+    assert literal.n_chunks() == 2
+    with pytest.raises(ic.IcechunkError, match="Arrow literal"):
+        session.index_table("tile", where=ic.Eq("tile", literal))
+    one = pl.concat([pl.Series(["T03"]), pl.Series([], dtype=pl.String)], rechunk=False)
+    assert pl.DataFrame(session.index_table("tile", where=ic.Eq("tile", one))).rows() == [
+        r for r in index_rows(granules, "tile") if r[0] == "T03"
+    ]
+
+
+def test_index_table_superset(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    where_json, literals = to_wire(ic.Eq("tile", pl.Series([1])))
+    table = session._session.index_table("tile", None, None, where_json, literals, True)
+    assert pl.DataFrame(table).rows() == index_rows(granules, "tile")
+
+
+class StreamStub:
+    def __arrow_c_stream__(self) -> None: ...
+
+
+def test_to_wire() -> None:
+    lit = StreamStub()
+    q = ic.Range("x", lo=lit, hi=lit, hi_inclusive=True) | ic.Eq("y", 2)
+    query_json, literals = to_wire(q)
+    assert json.loads(query_json) == {
+        "or": [
+            {
+                "range": {
+                    "index": "x",
+                    "lo": {"arrow": 0},
+                    "hi": {"arrow": 1},
+                    "hi_inclusive": True,
+                }
+            },
+            {"eq": {"index": "y", "value": 2}},
+        ]
+    }
+    assert literals == [lit, lit]
+    assert to_wire(ic.Eq("y", 2)) == ('{"eq": {"index": "y", "value": 2}}', [])
 
 
 def test_index_table_duckdb_join(granules: Granules) -> None:

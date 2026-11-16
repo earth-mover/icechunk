@@ -1,6 +1,7 @@
 """Index queries and index definitions (spec version 3 repositories)."""
 
 import datetime
+import json
 import numbers
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -18,9 +19,19 @@ __all__ = [
 type ValueType = Literal["int64", "float64", "timestamp", "bool", "string"]
 
 
+@dataclass(frozen=True)
+class ArrowLiteral:
+    """Placeholder for an object with `__arrow_c_stream__`; `to_wire` sends it apart."""
+
+    value: Any
+
+
 def query_value(value: Any) -> Any:
     """A query value as JSON: datetimes and dates as ISO 8601 strings (a naive
-    datetime stays naive), numpy scalars as Python numbers."""
+    datetime stays naive), numpy scalars as Python numbers, an Arrow object as an
+    `ArrowLiteral`."""
+    if hasattr(value, "__arrow_c_stream__"):
+        return ArrowLiteral(value)
     match value:
         case datetime.datetime() | datetime.date():
             return value.isoformat()
@@ -63,11 +74,14 @@ class Eq(QueryOps):
 
 @dataclass(frozen=True)
 class Range(QueryOps):
-    """Nodes with a value `v` of the index in `lo <= v < hi`; a `None` bound is open."""
+    """Nodes with a value `v` of the index in `lo <= v < hi`; a `None` bound is open.
+    `lo_inclusive` and `hi_inclusive` change `<=` and `<`."""
 
     index: str
     lo: Any = None
     hi: Any = None
+    lo_inclusive: bool = True
+    hi_inclusive: bool = False
 
     def to_json(self) -> dict[str, Any]:
         r: dict[str, Any] = {"index": self.index}
@@ -75,6 +89,10 @@ class Range(QueryOps):
             r["lo"] = query_value(self.lo)
         if self.hi is not None:
             r["hi"] = query_value(self.hi)
+        if not self.lo_inclusive:
+            r["lo_inclusive"] = False
+        if self.hi_inclusive:
+            r["hi_inclusive"] = True
         return {"range": r}
 
 
@@ -99,6 +117,19 @@ class Or(QueryOps):
 
 
 type Query = Eq | Range | And | Or
+
+
+def to_wire(q: Query) -> tuple[str, list[object]]:
+    """The JSON of `q` with each Arrow literal as `{"arrow": i}`, and the literals."""
+    literals: list[object] = []
+
+    def arrow(v: object) -> dict[str, int]:
+        if not isinstance(v, ArrowLiteral):
+            raise TypeError(f"not JSON serializable: {type(v).__name__}")
+        literals.append(v.value)
+        return {"arrow": len(literals) - 1}
+
+    return json.dumps(q.to_json(), default=arrow), literals
 
 
 @dataclass(frozen=True)
