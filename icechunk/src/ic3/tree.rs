@@ -24,6 +24,18 @@ use crate::{
     repository::RepositoryResult,
 };
 
+/// The keys in `[lo, hi)`; `hi` `None`: unbounded.
+pub type KeyRange = (Vec<u8>, Option<Vec<u8>>);
+
+/// `[lo, hi)` as the range list of a scan: no range when it is empty.
+pub fn one_range(lo: Vec<u8>, hi: Option<Vec<u8>>) -> Arc<[KeyRange]> {
+    if hi.as_ref().is_some_and(|hi| *hi <= lo) {
+        Arc::from([])
+    } else {
+        Arc::from([(lo, hi)])
+    }
+}
+
 /// Holds the asset manager by `Arc`, so that scans can fetch ahead in tasks.
 #[derive(Clone, Debug)]
 pub struct TreeReader<'a> {
@@ -275,6 +287,27 @@ impl Inner<'_> {
     }
 }
 
+/// The children of `node` that meet `ranges[span]`, in key order, each with the part of
+/// `span` that meets it. The ranges are in key order and disjoint.
+fn children_in(
+    node: &Inner<'_>,
+    ranges: &[KeyRange],
+    span: Range<usize>,
+) -> RepositoryResult<Vec<(PageId, Range<usize>)>> {
+    let mut out: Vec<(usize, Range<usize>)> = Vec::new();
+    for i in span {
+        let (lo, hi) = &ranges[i];
+        for c in node.overlapping(lo, hi.as_deref())? {
+            match out.last_mut() {
+                // one child holds the end of a range and the start of the next
+                Some((last, met)) if *last == c => met.end = i + 1,
+                _ => out.push((c, i..i + 1)),
+            }
+        }
+    }
+    out.into_iter().map(|(c, met)| Ok((node.child(c)?.id, met))).collect()
+}
+
 /// A tree node reached by a descent.
 #[derive(Clone, Debug)]
 pub(crate) enum Visit<'a> {
@@ -310,26 +343,24 @@ async fn fetch_internal(
     Ok(page)
 }
 
-/// Walks the subtrees of `ids`, children at `level` of a scan's root, in key order,
-/// and starts a fetch of each leaf that meets `[lo, hi)` as soon as `window` has a
-/// permit for it. Runs in its own task, so the scan's reads progress while its
-/// reader holds a leaf.
-#[expect(clippy::too_many_arguments)]
+/// Walks the subtrees of `children`, children at `level` of a scan's root with the
+/// ranges that meet each, in key order, and starts a fetch of each leaf that meets
+/// `ranges` as soon as `window` has a permit for it. Runs in its own task, so the
+/// scan's reads progress while its reader holds a leaf.
 async fn drive_scan(
     am: Arc<AssetManager>,
     tree: TreeSel,
-    lo: Arc<[u8]>,
-    hi: Option<Arc<[u8]>>,
+    ranges: Arc<[KeyRange]>,
     level: u8,
-    ids: Vec<PageId>,
+    children: Vec<(PageId, Range<usize>)>,
     window: Arc<Semaphore>,
     leaves: mpsc::UnboundedSender<RepositoryResult<LeafFetch>>,
 ) {
     let walk = async {
-        let mut stack = vec![(level, ids.into_iter())];
-        while let Some((level, mut ids)) = stack.pop() {
-            let Some(id) = ids.next() else { continue };
-            stack.push((level, ids));
+        let mut stack = vec![(level, children.into_iter())];
+        while let Some((level, mut children)) = stack.pop() {
+            let Some((id, met)) = children.next() else { continue };
+            stack.push((level, children));
             if level == 1 {
                 let permit = Arc::clone(&window)
                     .acquire_owned()
@@ -346,17 +377,36 @@ async fn drive_scan(
                 continue;
             }
             let sub = Inner::Page(fetch_internal(&am, tree, level - 1, &id).await?);
-            let ids = sub
-                .overlapping(&lo, hi.as_deref())?
-                .map(|c| sub.child(c).map(|child| child.id))
-                .collect::<RepositoryResult<Vec<_>>>()?;
-            stack.push((level - 1, ids.into_iter()));
+            stack.push((level - 1, children_in(&sub, &ranges, met)?.into_iter()));
         }
         Ok(())
     };
     if let Err(err) = walk.await {
         let _gone = leaves.send(Err(err));
     }
+}
+
+/// The entries of `leaf` in each range of `ranges[*next..]` that meets it. Moves `next`
+/// past the ranges that end in `leaf`.
+fn entries_in_ranges(
+    leaf: &LeafRef<'_>,
+    ranges: &[KeyRange],
+    next: &mut usize,
+) -> RepositoryResult<Vec<Range<usize>>> {
+    let mut out = Vec::new();
+    while let Some((lo, hi)) = ranges.get(*next) {
+        let entries = entries_in(leaf, lo, hi.as_deref())?;
+        // a range that reaches the end of the leaf can continue in the next leaf
+        let ends_here = entries.end < leaf.len();
+        if !entries.is_empty() {
+            out.push(entries);
+        }
+        if !ends_here {
+            break;
+        }
+        *next += 1;
+    }
+    Ok(out)
 }
 
 /// The entries of `leaf` in `[lo, hi)`.
@@ -479,56 +529,60 @@ impl<'a> TreeReader<'a> {
     }
 
     /// Leaves overlapping `[lo, hi)` in key order, with the entry range inside each
-    /// leaf; hi None = unbounded. Leaves without entries in range are skipped. Once
-    /// polled, a task walks the tree and keeps up to `scan_read_ahead` leaf fetches in
-    /// flight ahead of the caller, whether or not the caller polls.
+    /// leaf; hi None = unbounded. See [`TreeReader::scan_ranges`].
     pub fn scan<'b>(
         &'b self,
         tree: TreeSel,
         lo: Vec<u8>,
         hi: Option<Vec<u8>>,
     ) -> impl Stream<Item = RepositoryResult<(LeafRef<'a>, Range<usize>)>> + 'b {
-        let (lo, hi): (Arc<[u8]>, Option<Arc<[u8]>>) = (lo.into(), hi.map(Arc::from));
-        let empty = hi.as_deref().is_some_and(|hi| hi <= &*lo);
+        self.scan_ranges(tree, one_range(lo, hi))
+    }
+
+    /// Leaves overlapping `ranges` (in key order, disjoint, not empty) in key order, with
+    /// the entry range of each range inside each leaf. Leaves without entries in range
+    /// are skipped. Once polled, a task walks the tree and keeps up to `scan_read_ahead`
+    /// leaf fetches in flight ahead of the caller, whether or not the caller polls.
+    pub fn scan_ranges<'b>(
+        &'b self,
+        tree: TreeSel,
+        ranges: Arc<[KeyRange]>,
+    ) -> impl Stream<Item = RepositoryResult<(LeafRef<'a>, Range<usize>)>> + 'b {
         try_stream! {
-            if !empty {
+            if !ranges.is_empty() {
+                // the first range that can have entries in the next leaf
+                let mut next = 0;
                 match self.root(tree)? {
                     Visit::Leaf(LeafRef::Embedded(e)) => {
                         let leaf = LeafRef::Embedded(e);
-                        let range = entries_in(&leaf, &lo, hi.as_deref())?;
-                        if !range.is_empty() {
-                            yield (leaf, range);
+                        for entries in entries_in_ranges(&leaf, &ranges, &mut next)? {
+                            yield (leaf.clone(), entries);
                         }
                     }
                     Visit::Leaf(LeafRef::Page(_)) => {
                         Err::<(), _>(malformed("a fetched page as a tree root"))?;
                     }
                     Visit::Inner(root) => {
-                        let ids = root
-                            .overlapping(&lo, hi.as_deref())?
-                            .map(|c| root.child(c).map(|child| child.id))
-                            .collect::<RepositoryResult<Vec<_>>>()?;
+                        let children = children_in(&root, &ranges, 0..ranges.len())?;
                         let window =
                             Arc::new(Semaphore::new(self.am.ic3_config().scan_read_ahead()));
                         let (tx, mut leaves) = mpsc::unbounded_channel();
                         let mut driver = AbortOnDrop(tokio::spawn(drive_scan(
                             Arc::clone(&self.am),
                             tree,
-                            Arc::clone(&lo),
-                            hi.clone(),
+                            Arc::clone(&ranges),
                             root.level(),
-                            ids,
+                            children,
                             window,
                             tx,
                         )));
-                        while let Some(next) = leaves.recv().await {
-                            let (permit, mut fetch) = next?;
+                        while let Some(fetched) = leaves.recv().await {
+                            let (permit, mut fetch) = fetched?;
                             let page = (&mut fetch.0).await.capture()??;
                             drop(permit);
                             let leaf = LeafRef::Page(page);
-                            let range = entries_in(&leaf, &lo, hi.as_deref())?;
-                            if !range.is_empty() {
-                                yield (leaf, range);
+                            for entries in entries_in_ranges(&leaf, &ranges, &mut next)? {
+                                yield (leaf.clone(), entries);
                             }
                         }
                         // all leaves were sent, unless the walk panicked
@@ -708,6 +762,40 @@ mod tests {
 
         let mut ranges = ranges;
         ranges.push((vec![0], None));
+
+        // Range lists in key order from the bounds of `ranges`: with gaps, and touching.
+        let mut cuts: Vec<Key> = ranges
+            .iter()
+            .flat_map(|(lo, hi)| [Some(lo.clone()), hi.clone()])
+            .flatten()
+            .collect();
+        cuts.sort();
+        cuts.dedup();
+        let apart: Vec<KeyRange> =
+            cuts.chunks(2).map(|c| (c[0].clone(), c.get(1).cloned())).collect();
+        let touching: Vec<KeyRange> =
+            cuts.windows(2).map(|w| (w[0].clone(), Some(w[1].clone()))).collect();
+        for list in [apart, touching, Vec::new()] {
+            let expected: Vec<Key> = list
+                .iter()
+                .flat_map(|(lo, hi)| model_range(&keys, lo, hi.as_deref()))
+                .cloned()
+                .collect();
+            let leaves: Vec<_> = reader
+                .scan_ranges(tree, list.clone().into())
+                .try_collect()
+                .await
+                .map_err(fail)?;
+            let mut scanned = Vec::new();
+            for (leaf, range) in leaves {
+                prop_assert!(!range.is_empty());
+                for i in range {
+                    scanned.push(leaf.key(i).map_err(fail)?);
+                }
+            }
+            prop_assert_eq!(&scanned, &expected, "scan_ranges {:?}", list);
+        }
+
         for (lo, hi) in ranges {
             let expected = model_range(&keys, &lo, hi.as_deref());
             let leaves: Vec<_> = reader

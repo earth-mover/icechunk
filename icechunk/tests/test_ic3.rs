@@ -34,7 +34,7 @@ use icechunk::{
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
         read::{existing_descendants, existing_record},
         snapshot::SnapshotV3,
-        tree::TreeReader,
+        tree::{TreeReader, one_range},
     },
     new_in_memory_storage, new_local_filesystem_storage,
     ops::{
@@ -1547,7 +1547,9 @@ async fn visible(
     let mut out = BTreeMap::new();
     for (pos, (def, _)) in snap.data.indexes.iter().enumerate() {
         let entries: Vec<Vec<u8>> =
-            visible_entries(&reader, pos, Vec::new(), None).try_collect().await?;
+            visible_entries(&reader, pos, one_range(Vec::new(), None))
+                .try_collect()
+                .await?;
         out.insert(def.name.clone(), (def.id, entries));
     }
     Ok(out)

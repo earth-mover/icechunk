@@ -5,6 +5,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap, binary_heap::PeekMut},
     pin::pin,
+    sync::Arc,
 };
 
 use async_stream::try_stream;
@@ -26,7 +27,7 @@ use crate::{
         invalid, malformed,
         pack::{TreePolicy, build_tree},
         snapshot::TreeSel,
-        tree::TreeReader,
+        tree::{KeyRange, TreeReader, one_range},
     },
     session::SessionResult,
 };
@@ -232,18 +233,17 @@ pub(crate) async fn part_entries(
     lo: Vec<u8>,
     hi: Option<Vec<u8>>,
 ) -> SessionResult<Vec<DeltaEntry>> {
-    part_stream(reader, tree, lo, hi).try_collect().await
+    part_stream(reader, tree, one_range(lo, hi)).try_collect().await
 }
 
-/// The entries of delta part `tree` in `[lo, hi)`, read lazily.
+/// The entries of delta part `tree` in `ranges`, read lazily.
 pub(crate) fn part_stream<'a>(
     reader: &'a TreeReader<'a>,
     tree: TreeSel,
-    lo: Vec<u8>,
-    hi: Option<Vec<u8>>,
+    ranges: Arc<[KeyRange]>,
 ) -> impl Stream<Item = SessionResult<DeltaEntry>> + Send + 'a {
     try_stream! {
-        let mut leaves = pin!(reader.scan(tree, lo, hi));
+        let mut leaves = pin!(reader.scan_ranges(tree, ranges));
         while let Some((leaf, range)) = leaves.try_next().await.inject()? {
             for (key, i) in leaf.keys_iter(range.clone()).zip(range) {
                 yield DeltaEntry { key: key.inject()?, put: leaf.delta_put(i).inject()? };
@@ -272,13 +272,12 @@ pub(crate) fn overlapping_parts(
     out
 }
 
-/// Entries of an index visible in a snapshot over [lo, hi): a lazy newest-wins merge of
-/// the index tree and overlapping delta parts, no tombstones. First reads run together.
+/// Entries of an index visible in a snapshot over `ranges`, a `scan_ranges` list: a lazy
+/// newest-wins merge of tree and delta parts, no tombstones. First reads run together.
 pub fn visible_entries<'a>(
     reader: &'a TreeReader<'a>,
     index: usize,
-    lo: Vec<u8>,
-    hi: Option<Vec<u8>>,
+    ranges: Arc<[KeyRange]>,
 ) -> impl Stream<Item = SessionResult<Vec<u8>>> + 'a {
     try_stream! {
         let data = &reader.snap.data;
@@ -288,13 +287,20 @@ pub fn visible_entries<'a>(
             .map(|(def, _)| def.id)
             .ok_or_else(|| invalid(format!("no index at position {index}")))
             .inject()?;
-        let parts = overlapping_parts(&data.deltas, &id, &lo, hi.as_deref())
+        // The parts that meet the span of the ranges. Each part scan selects its leaves.
+        let parts = match (ranges.first(), ranges.last()) {
+            (Some((lo, _)), Some((_, hi))) => {
+                overlapping_parts(&data.deltas, &id, lo, hi.as_deref())
+            }
+            _ => Vec::new(),
+        };
+        let parts = parts
             .into_iter()
-            .map(|tree| part_stream(reader, tree, lo.clone(), hi.clone()).boxed())
+            .map(|tree| part_stream(reader, tree, Arc::clone(&ranges)).boxed())
             .collect();
         let mut overlay = pin!(merge_newest_wins_stream(parts).peekable());
         let mut leaves =
-            pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());
+            pin!(reader.scan_ranges(TreeSel::Index(index), ranges).peekable());
         // Peek both inputs to start their reads, which then continue in the background.
         // A peeked error stays in the stream.
         futures::join!(overlay.as_mut().peek(), leaves.as_mut().peek());
