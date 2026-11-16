@@ -21,6 +21,8 @@ CLOSED = ["both", "left", "right", "none"]
 v = pl.col("value")
 # 2025-07-01T00:00:00Z plus sub-microsecond digits
 NS = 1_751_328_000_000_000_000
+# Enum order differs from string order
+ENUM = pl.Enum(["zz", "b", "a", "0"])
 
 
 def ns_lit(ns: int) -> Any:
@@ -74,7 +76,11 @@ def test_bounds_from_predicate() -> None:
         (v == True, "bool", ((True, True), (True, True))),  # noqa: E712
         (v == 1, "bool", (None, None)),
         (v >= ns_lit(NS + 123), "timestamp", ((NS + 123, True), None)),
-        (v < datetime.datetime(2025, 7, 1, tzinfo=UTC), "timestamp", (None, (NS, False))),
+        (v < datetime.datetime(2025, 7, 1, tzinfo=UTC), "timestamp", (None, None)),
+        (v < ns_lit(NS), "timestamp", (None, (NS, False))),
+        (v >= pl.lit("b").cast(ENUM), "string", (None, None)),
+        (v >= pl.lit(3, dtype=pl.UInt8), "int64", ((3, True), None)),
+        (v >= pl.lit(2.5, dtype=pl.Float32), "float64", ((2.5, True), None)),
         (v < datetime.datetime(2025, 7, 1), "timestamp", (None, None)),  # noqa: DTZ001
         (v >= 3, "timestamp", (None, None)),
     ]
@@ -149,6 +155,55 @@ def test_scan_index_float() -> None:
     ]:
         got = lf.filter(pred).collect().sort("value", "path")
         assert got.equals(full.filter(pred).sort("value", "path")), pred
+
+
+def test_scan_index_enum_literal() -> None:
+    repo = ic.Repository.create(ic.in_memory_storage(), spec_version=3)
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    for i, x in enumerate(["0", "a", "b", "zz"]):
+        root.create_group(f"g{i}").attrs["s"] = x
+    session.create_index("s", "string", "/s")
+    session.commit("strings")
+    session = repo.readonly_session("main")
+    full = pl.DataFrame(session.index_table("s"))
+    lf = scan_index(session, "s")
+    for pred in [
+        v >= pl.lit("b").cast(ENUM),
+        v <= pl.lit("b").cast(ENUM),
+        v.is_between(pl.lit("zz").cast(ENUM), pl.lit("b").cast(ENUM)),
+    ]:
+        expected = full.filter(pred).sort("value", "path")
+        assert expected.height >= 2, pred
+        got = lf.filter(pred).collect().sort("value", "path")
+        assert got.equals(expected), pred
+
+
+class BoundsSpy:
+    """Records the arguments of `index_table_bounded` on a binding session."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.calls: list[tuple[Any, ...]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def index_table_bounded(self, *args: Any) -> Any:
+        self.calls.append(args)
+        return self.inner.index_table_bounded(*args)
+
+
+def test_scan_index_pushes_bounds(granules: Granules) -> None:  # noqa: F811
+    session = granules.repo.readonly_session("main")
+    spy = BoundsSpy(session._session)
+    session._session = spy  # type: ignore[assignment]
+    pred = v >= 95
+    got = scan_index(session, "cloud").filter(pred).collect().sort("value", "path")
+    assert spy.calls == [("cloud", "95", True, None, True)]
+    expected = pl.DataFrame(session.index_table("cloud")).filter(pred)
+    assert expected.height > 0
+    assert got.equals(expected.sort("value", "path"))
 
 
 def test_scan_index_join(granules: Granules) -> None:  # noqa: F811

@@ -25,7 +25,8 @@ DTYPES: dict[ValueType, pl.DataType] = {
     "string": pl.String(),
 }
 I64_MIN, I64_MAX = -(2**63), 2**63 - 1
-# op with the operands swapped
+# op with the operands swapped; Polars moves the literal right before the source runs,
+# so flipped literals and literal casts have unit tests only
 FLIPPED = {"GtEq": "LtEq", "Gt": "Lt", "LtEq": "GtEq", "Lt": "Gt", "Eq": "Eq"}
 # is_between `closed` mode to (lower inclusive, upper inclusive)
 CLOSED = {
@@ -157,26 +158,43 @@ def _literal(node: Any, value_type: ValueType) -> Any:
         series = pl.select(expr).to_series()
     except pl.exceptions.PolarsError:
         return None
-    if series.len() != 1 or series.null_count() > 0:
+    if (
+        series.len() != 1
+        or series.null_count() > 0
+        or not _fits(series.dtype, value_type)
+    ):
         return None
     if value_type == "timestamp":
         # a Python datetime keeps only microseconds
-        dtype = series.dtype
-        if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
-            return series.dt.epoch("ns").item()
-        return None
+        return series.dt.epoch("ns").item()
     value = series.item()
     match value_type, value:
-        case "bool", bool():
-            return value
-        case _, bool():
-            return None
         case "int64", int() if I64_MIN <= value <= I64_MAX:
             return value
         case "float64", float() if math.isfinite(value):
             return value
         case "float64", int() if abs(value) <= 2**53:
             return float(value)
-        case "string", str():
+        case "bool" | "string", _:
             return value
     return None
+
+
+def _fits(dtype: pl.DataType, value_type: ValueType) -> bool:
+    """Polars compares a literal of this dtype with the column by value, as the scan does."""
+    match value_type:
+        case "int64":
+            return dtype.is_integer()
+        case "float64":
+            return dtype.is_float() or dtype.is_integer()
+        case "timestamp":
+            # a coarser unit compares by truncation, so only ns gives an exact bound
+            return (
+                isinstance(dtype, pl.Datetime)
+                and dtype.time_unit == "ns"
+                and dtype.time_zone is not None
+            )
+        case "bool":
+            return dtype == pl.Boolean
+        case "string":
+            return dtype == pl.String
