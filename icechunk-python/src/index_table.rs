@@ -4,13 +4,17 @@ use crate::errors::PyIcechunkStoreError;
 use arrow_array::{
     RecordBatch, RecordBatchIterator, RecordBatchReader, ffi_stream::FFI_ArrowArrayStream,
 };
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, SchemaRef, ffi::FFI_ArrowSchema};
 use futures::{StreamExt as _, stream::BoxStream};
 use icechunk::{
     ic3::index::table::IndexTableSource,
     session::{SessionError, SessionErrorKind, SessionResult},
 };
-use pyo3::{exceptions::PyStopIteration, prelude::*, types::PyCapsule};
+use pyo3::{
+    exceptions::{PyStopIteration, PyValueError},
+    prelude::*,
+    types::PyCapsule,
+};
 
 /// An index as an Arrow table with the columns `value` and `path`.
 /// It exports through the Arrow `PyCapsule` stream interface.
@@ -20,6 +24,16 @@ pub struct PyIndexTable(pub IndexTableSource);
 
 #[pymethods]
 impl PyIndexTable {
+    /// The table schema, with no scan.
+    fn __arrow_c_schema__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let schema = FFI_ArrowSchema::try_from(self.0.schema().as_ref())
+            .map_err(|e| PyValueError::new_err(format!("Arrow schema: {e}")))?;
+        PyCapsule::new_with_value(py, schema, c"arrow_schema")
+    }
+
     /// Each call starts a new scan. The producer ignores `requested_schema`.
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__<'py>(

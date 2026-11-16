@@ -900,29 +900,6 @@ impl PySession {
         })
     }
 
-    /// The bounds are JSON stored index values. `None` is unbounded.
-    pub fn index_table_bounded(
-        &self,
-        py: Python<'_>,
-        name: String,
-        lo_json: Option<String>,
-        lo_inclusive: bool,
-        hi_json: Option<String>,
-        hi_inclusive: bool,
-    ) -> PyResult<PyIndexTable> {
-        let session = Arc::clone(&self.0);
-        py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(
-                Self::index_table_bounded_inner(
-                    session,
-                    name,
-                    (lo_json, lo_inclusive),
-                    (hi_json, hi_inclusive),
-                ),
-            )
-        })
-    }
-
     #[pyo3(signature = (name, lo_json, hi_json, where_json=None, literals=Vec::new(), superset=false))]
     #[expect(clippy::too_many_arguments)]
     pub fn index_table_async<'py>(
@@ -987,17 +964,6 @@ impl PySession {
             py,
             Self::resolve_chunk_refs_inner(session, array_path, coords),
         )
-    }
-}
-
-fn json_bound(
-    v: Option<&serde_json::Value>,
-    inclusive: bool,
-) -> std::ops::Bound<&serde_json::Value> {
-    match v {
-        None => std::ops::Bound::Unbounded,
-        Some(v) if inclusive => std::ops::Bound::Included(v),
-        Some(v) => std::ops::Bound::Excluded(v),
     }
 }
 
@@ -1300,27 +1266,6 @@ impl PySession {
             }
         }
         .map_err(PyIcechunkStoreError::SessionError)?;
-        Ok(PyIndexTable(source))
-    }
-
-    async fn index_table_bounded_inner(
-        session: Arc<RwLock<Session>>,
-        name: String,
-        (lo_json, lo_inclusive): (Option<String>, bool),
-        (hi_json, hi_inclusive): (Option<String>, bool),
-    ) -> PyResult<PyIndexTable> {
-        let lo = parse_json("lower bound", lo_json)?;
-        let hi = parse_json("upper bound", hi_json)?;
-        let source = session
-            .read()
-            .await
-            .index_table_source_raw(
-                &name,
-                json_bound(lo.as_ref(), lo_inclusive),
-                json_bound(hi.as_ref(), hi_inclusive),
-            )
-            .await
-            .map_err(PyIcechunkStoreError::SessionError)?;
         Ok(PyIndexTable(source))
     }
 

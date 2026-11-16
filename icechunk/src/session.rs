@@ -1960,22 +1960,6 @@ impl Session {
         .await
     }
 
-    /// Like `index_table_source`, over stored values with inclusive or exclusive
-    /// bounds and no index pipeline.
-    #[cfg(feature = "arrow")]
-    #[instrument(skip(self))]
-    pub async fn index_table_source_raw(
-        &self,
-        name: &str,
-        lo: std::ops::Bound<&serde_json::Value>,
-        hi: std::ops::Bound<&serde_json::Value>,
-    ) -> SessionResult<ic3::index::table::IndexTableSource> {
-        self.index_table_source_from(|snap| {
-            ic3::query::index_range_raw(snap, name, lo, hi)
-        })
-        .await
-    }
-
     #[cfg(feature = "arrow")]
     async fn index_table_source_from(
         &self,

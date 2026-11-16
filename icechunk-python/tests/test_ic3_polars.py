@@ -1,6 +1,8 @@
-"""`icechunk.polars.scan_index`: predicate bounds and results against `index_table`."""
+"""`icechunk.polars.scan_index`: predicate translation and results against `index_table`."""
 
+import dataclasses
 import datetime
+import json
 import subprocess
 import sys
 from typing import Any
@@ -12,8 +14,7 @@ from polars.testing import assert_frame_equal
 
 import icechunk as ic
 import zarr
-from icechunk.polars import _bounds, scan_index
-from icechunk.query import ValueType
+from icechunk.polars import _to_query, scan_index
 from tests.test_ic3_indexes import Granules, granules  # noqa: F401
 
 UTC = datetime.UTC
@@ -30,63 +31,73 @@ def ns_lit(ns: int) -> Any:
     return pl.lit(ns, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
 
 
-def test_bounds_from_predicate() -> None:
-    cases: list[tuple[Any, ValueType, Any]] = [
-        (v >= 3, "int64", ((3, True), None)),
-        (v > 3, "int64", ((3, False), None)),
-        (v < 3, "int64", (None, (3, False))),
-        (v <= 3, "int64", (None, (3, True))),
-        (v == 3, "int64", ((3, True), (3, True))),
-        (v != 3, "int64", (None, None)),
-        (pl.lit(3) <= v, "int64", ((3, True), None)),
-        (pl.lit(3) > v, "int64", (None, (3, False))),
-        (v.is_between(pl.lit(1), pl.lit(5)), "int64", ((1, True), (5, True))),
+def plain(q: Any) -> Any:
+    """`q` with each literal as the list of its values; a literal must be a Series."""
+    match q:
+        case ic.And() | ic.Or():
+            return type(q)(tuple(plain(i) for i in q.items))
+        case ic.Eq():
+            return ic.Eq(q.index, plain(q.value))
+        case ic.Range():
+            return dataclasses.replace(q, lo=plain(q.lo), hi=plain(q.hi))
+        case None:
+            return None
+    assert isinstance(q, pl.Series), q
+    return q.to_list()
+
+
+def test_to_query() -> None:
+    path = pl.col("path") == "/a"
+    ge1, lt5 = ic.Range("x", lo=[1]), ic.Range("x", hi=[5])
+    cases: list[tuple[Any, Any]] = [
+        (v >= 3, ic.Range("x", lo=[3])),
+        (v > 3, ic.Range("x", lo=[3], lo_inclusive=False)),
+        (v < 3, ic.Range("x", hi=[3])),
+        (v <= 3, ic.Range("x", hi=[3], hi_inclusive=True)),
+        (v == 3, ic.Eq("x", [3])),
+        (pl.lit(3) <= v, ic.Range("x", lo=[3])),
+        (pl.lit(3) > v, ic.Range("x", hi=[3])),
+        (v >= 2.5, ic.Range("x", lo=[2.5])),
+        (v >= "T03", ic.Range("x", lo=["T03"])),
+        (v.is_between(pl.lit(1), pl.lit(5)), ic.Range("x", [1], [5], True, True)),
         (
             v.is_between(pl.lit(1), pl.lit(5), closed="left"),
-            "int64",
-            ((1, True), (5, False)),
+            ic.Range("x", [1], [5], True, False),
         ),
         (
             v.is_between(pl.lit(1), pl.lit(5), closed="right"),
-            "int64",
-            ((1, False), (5, True)),
+            ic.Range("x", [1], [5], False, True),
         ),
         (
             v.is_between(pl.lit(1), pl.lit(5), closed="none"),
-            "int64",
-            ((1, False), (5, False)),
+            ic.Range("x", [1], [5], False, False),
         ),
-        ((v >= 1) & (v < 5) & (v > 2), "int64", ((2, False), (5, False))),
-        ((v >= 2) & (v > 2) & (v <= 5) & (v < 5), "int64", ((2, False), (5, False))),
-        ((v >= 2) & (pl.col("path") == "/a"), "int64", ((2, True), None)),
-        (v >= 2.5, "int64", (None, None)),
-        (v >= 2**63, "int64", (None, None)),
-        (v >= True, "int64", (None, None)),
-        (v >= 2, "float64", ((2, True), None)),
-        (v >= 2.5, "float64", ((2.5, True), None)),
-        (v >= 2**60, "float64", (None, None)),
-        (v >= pl.lit(float("nan")), "float64", (None, None)),
-        (v == pl.lit(float("nan")), "float64", (None, None)),
-        (v <= float("inf"), "float64", (None, None)),
-        ((v < 1) | (v > 5), "int64", (None, None)),
-        (~(v < 1), "int64", (None, None)),
-        (v.is_in([1, 2]), "int64", (None, None)),
-        (v >= pl.col("value"), "int64", (None, None)),
-        (pl.col("path") == "/a", "string", (None, None)),
-        (v >= "T03", "string", (("T03", True), None)),
-        (v == True, "bool", ((True, True), (True, True))),  # noqa: E712
-        (v == 1, "bool", (None, None)),
-        (v >= ns_lit(NS + 123), "timestamp", ((NS + 123, True), None)),
-        (v < datetime.datetime(2025, 7, 1, tzinfo=UTC), "timestamp", (None, None)),
-        (v < ns_lit(NS), "timestamp", (None, (NS, False))),
-        (v >= pl.lit("b").cast(ENUM), "string", (None, None)),
-        (v >= pl.lit(3, dtype=pl.UInt8), "int64", ((3, True), None)),
-        (v >= pl.lit(2.5, dtype=pl.Float32), "float64", ((2.5, True), None)),
-        (v < datetime.datetime(2025, 7, 1), "timestamp", (None, None)),  # noqa: DTZ001
-        (v >= 3, "timestamp", (None, None)),
+        ((v >= 1) & (v < 5), ic.And((ge1, lt5))),
+        ((v < 5) | (v >= 1), ic.Or((lt5, ge1))),
+        (v.is_in([1, 2]), ic.Or((ic.Eq("x", [1]), ic.Eq("x", [2])))),
+        (v.is_in(pl.Series([1, 2])), ic.Or((ic.Eq("x", [1]), ic.Eq("x", [2])))),
+        (v.is_in([]), ic.Or(())),
+        (path, None),
+        ((v >= 1) & path, ge1),
+        (path & (v >= 1), ge1),
+        ((v < 1) | path, None),
+        (((v < 1) | path) & (v >= 1), ge1),
+        (v != 3, None),
+        (~(v < 1), None),
+        (v >= pl.col("value"), None),
     ]
-    for pred, value_type, expected in cases:
-        assert _bounds(pred, value_type) == expected, (pred, value_type)
+    for pred, expected in cases:
+        assert plain(_to_query(pred, "x")) == expected, pred
+
+
+def test_to_query_exports_polars_literals() -> None:
+    q = _to_query(v >= pl.lit("b").cast(ENUM), "x")
+    assert isinstance(q, ic.Range)
+    assert isinstance(q.lo, pl.Series)
+    assert q.lo.dtype == ENUM
+    q = _to_query(v >= ns_lit(NS + 123), "x")
+    assert isinstance(q, ic.Range)
+    assert q.lo.dt.epoch("ns").to_list() == [NS + 123]
 
 
 def granule_predicates(name: str) -> list[Any]:
@@ -114,6 +125,8 @@ def granule_predicates(name: str) -> list[Any]:
         *(v.is_between(pl.lit(a), pl.lit(b), closed=c) for c in CLOSED),
         (v >= pl.lit(a)) & (v < pl.lit(b)) & (v > lit),
         (v < pl.lit(a)) | (v > pl.lit(b)),
+        v.is_in([a, b]),
+        v.is_in([]),
         path,
         *extra,
     ]
@@ -180,44 +193,78 @@ def test_scan_index_enum_literal() -> None:
         assert got.equals(expected), pred
 
 
-class BoundsSpy:
-    """Records the arguments of `index_table_bounded` on a binding session."""
+def test_scan_index_or_with_untranslatable(granules: Granules) -> None:  # noqa: F811
+    session = granules.repo.readonly_session("main")
+    pred = (v < 10) | pl.col("path").str.contains("G00")
+    expected = pl.DataFrame(session.index_table("cloud")).filter(pred)
+    assert expected.height > 0
+    got = scan_index(session, "cloud").filter(pred).collect()
+    assert got.sort("value", "path").equals(expected.sort("value", "path"))
+
+
+TABLE_ARGS = ["name", "lo_json", "hi_json", "where_json", "literals", "superset"]
+
+
+class TableSpy:
+    """Records the arguments of `index_table` on a binding session, by name."""
 
     def __init__(self, inner: Any) -> None:
         self.inner = inner
-        self.calls: list[tuple[Any, ...]] = []
+        self.calls: list[dict[str, Any]] = []
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
 
-    def index_table_bounded(self, *args: Any) -> Any:
-        self.calls.append(args)
-        return self.inner.index_table_bounded(*args)
+    def index_table(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append(dict(zip(TABLE_ARGS, args, strict=False)) | kwargs)
+        return self.inner.index_table(*args, **kwargs)
 
 
-def test_scan_index_pushes_bounds(granules: Granules) -> None:  # noqa: F811
+def test_scan_index_pushes_where(granules: Granules) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
-    spy = BoundsSpy(session._session)
+    spy = TableSpy(session._session)
     session._session = spy  # type: ignore[assignment]
-    cases: list[tuple[str, Any, tuple[Any, ...]]] = [
-        ("cloud", v >= 95, ("cloud", "95", True, None, True)),
+
+    def eq(i: int) -> Any:
+        return {"eq": {"index": "cloud", "value": {"arrow": i}}}
+
+    cases: list[tuple[str, Any, Any]] = [
+        ("cloud", v >= 95, {"range": {"index": "cloud", "lo": {"arrow": 0}}}),
+        ("cloud", v.is_in([3, 90]), {"or": [eq(0), eq(1)]}),
         (
             "tile",
             v.is_between(pl.lit("T03"), pl.lit("T07")),
-            ("tile", '"T03"', True, '"T07"', True),
+            {
+                "range": {
+                    "index": "tile",
+                    "lo": {"arrow": 0},
+                    "hi": {"arrow": 1},
+                    "hi_inclusive": True,
+                }
+            },
         ),
-        ("cloud", (v >= 20) & (v < 50), ("cloud", "20", True, "50", False)),
         (
             "datetime",
             v > datetime.datetime(2025, 7, 10, tzinfo=UTC),
-            # Polars compares a microsecond literal by truncation
-            ("datetime", str(DAY_NS + 999), False, None, True),
+            {
+                "range": {
+                    "index": "datetime",
+                    "lo": {"arrow": 0},
+                    "lo_inclusive": False,
+                }
+            },
         ),
     ]
-    for index, pred, call in cases:
+    for index, pred, where in cases:
+        lf = scan_index(session, index)
         spy.calls.clear()
-        got = scan_index(session, index).filter(pred).collect().sort("value", "path")
-        assert spy.calls == [call], pred
+        got = lf.filter(pred).collect().sort("value", "path")
+        assert len(spy.calls) == 1, pred
+        call = spy.calls[0]
+        assert (call["name"], call["lo_json"], call["hi_json"]) == (index, None, None)
+        assert json.loads(call["where_json"]) == where, pred
+        assert all(isinstance(lit, pl.Series) for lit in call["literals"]), pred
+        assert call["superset"] is True, pred
         expected = pl.DataFrame(session.index_table(index)).filter(pred)
         assert expected.height > 0, pred
         assert got.equals(expected.sort("value", "path")), pred
@@ -239,10 +286,13 @@ class CountingBatches:
 def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
     real = session._session
-    batch = next(iter(real.index_table_bounded("tile", None, True, None, True).batches()))
+    batch = next(iter(real.index_table("tile", None, None).batches()))
     counter = CountingBatches(batch)
 
     class Table:
+        def __arrow_c_schema__(self) -> object:
+            return real.index_table("tile", None, None).__arrow_c_schema__()
+
         def batches(self) -> Any:
             return iter(counter)
 
@@ -250,7 +300,7 @@ def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F
         def __getattr__(self, name: str) -> Any:
             return getattr(real, name)
 
-        def index_table_bounded(self, *args: Any) -> Any:
+        def index_table(self, *args: Any, **kwargs: Any) -> Any:
             return Table()
 
     session._session = Inner()  # type: ignore[assignment]

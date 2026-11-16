@@ -439,36 +439,46 @@ def test_index_table_batches(granules: Granules) -> None:
         assert pl.concat(parts).rows() == full.rows()
 
 
-def test_index_table_bounded(granules: Granules) -> None:
+def test_index_table_where_flags(granules: Granules) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
-    table = session._session.index_table_bounded("cloud", "20", False, "50", True)
+    lo, hi = pl.Series([20]), pl.Series([50])
+    flags = {"lo_inclusive": False, "hi_inclusive": True}
+    table = session.index_table("cloud", where=ic.Range("cloud", lo, hi, **flags))
     expected = [r for r in index_rows(granules, "cloud") if 20 < r[0] <= 50]
     assert expected
     got = pl.concat([pl.DataFrame(b) for b in table.batches()])
     assert got.rows() == expected
-    empty = session._session.index_table_bounded("cloud", "50", False, "50", True)
+    empty = session.index_table("cloud", where=ic.Range("cloud", hi, hi, **flags))
     assert list(empty.batches()) == []
 
 
-def test_index_table_bounded_open_sides(granules: Granules) -> None:
+def test_index_table_where_open_sides(granules: Granules) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
     rows = index_rows(granules, "cloud")
     for lo, hi, expected in [
-        ("20", None, [r for r in rows if r[0] >= 20]),
-        (None, "50", [r for r in rows if r[0] < 50]),
+        (pl.Series([20]), None, [r for r in rows if r[0] >= 20]),
+        (None, pl.Series([50]), [r for r in rows if r[0] < 50]),
         (None, None, rows),
     ]:
-        table = session._session.index_table_bounded("cloud", lo, True, hi, False)
+        table = session.index_table("cloud", where=ic.Range("cloud", lo, hi))
         got = pl.concat([pl.DataFrame(b) for b in table.batches()])
         assert got.rows() == expected
 
 
-def test_index_table_bounded_invalid_json(granules: Granules) -> None:
+def test_index_table_where_invalid_json(granules: Granules) -> None:
     session = granules.repo.readonly_session("main")
-    with pytest.raises(ic.IcechunkError):
-        session._session.index_table_bounded("cloud", "{", True, None, True)
+    with pytest.raises(ic.IcechunkError, match="where"):
+        session._session.index_table("cloud", None, None, "{")
+
+
+def test_index_table_schema(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    for name in ["tile", "cloud", "datetime"]:
+        table = session.index_table(name)
+        assert pl.Schema(table) == pl.DataFrame(table).schema
 
 
 def test_index_table_where(granules: Granules) -> None:

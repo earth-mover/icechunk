@@ -2837,14 +2837,6 @@ class PySession:
         literals: list[object] = ...,
         superset: bool = False,
     ) -> IndexTable: ...
-    def index_table_bounded(
-        self,
-        name: str,
-        lo_json: str | None,
-        lo_inclusive: bool,
-        hi_json: str | None,
-        hi_inclusive: bool,
-    ) -> IndexTable: ...
     async def index_table_async(
         self,
         name: str,
@@ -2865,6 +2857,7 @@ class PySession:
 
 @final
 class IndexTable:
+    def __arrow_c_schema__(self) -> object: ...
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
     def batches(self) -> IndexBatches: ...
 

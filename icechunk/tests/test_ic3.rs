@@ -3287,10 +3287,17 @@ async fn key_bounds_inclusive_and_exclusive() -> Result<(), Box<dyn std::error::
     let rows = async |lo: std::ops::Bound<i64>,
                       hi: std::ops::Bound<i64>|
            -> Result<_, Box<dyn std::error::Error>> {
-        let json = |b: std::ops::Bound<i64>| b.map(serde_json::Value::from);
-        let (lo, hi) = (json(lo), json(hi));
+        // A bound as (JSON value, inclusive); `Unbounded` is an open side.
+        let side = |b: std::ops::Bound<i64>| match b {
+            Included(v) => (Some(v.into()), true),
+            Excluded(v) => (Some(v.into()), false),
+            Unbounded => (None, true),
+        };
+        let ((lo, lo_inclusive), (hi, hi_inclusive)) = (side(lo), side(hi));
+        let expr =
+            QueryExpr::Range { index: "n".into(), lo, hi, lo_inclusive, hi_inclusive };
         let source =
-            session.index_table_source_raw("n", lo.as_ref(), hi.as_ref()).await?;
+            session.index_table_where("n", &expr, &[], FilterMode::Exact).await?;
         let (_, batches) = read_table(source).await?;
         Ok(table_rows(&batches, BATCH_ROWS))
     };

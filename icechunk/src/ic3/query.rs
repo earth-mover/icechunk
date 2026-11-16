@@ -340,49 +340,6 @@ pub fn index_range(
     Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
 }
 
-/// Like `index_range`, over stored values with no pipeline.
-/// No `Range` NaN rule applies.
-pub fn index_range_raw(
-    snap: &SnapshotV3,
-    name: &str,
-    lo: Bound<&Value>,
-    hi: Bound<&Value>,
-) -> SessionResult<IndexRange> {
-    let (pos, _, def) = resolve_index(snap, name)?;
-    let vt = def.value_type;
-    let raw = |b: Bound<&Value>| match b {
-        Bound::Included(v) => raw_value(vt, v).map(Bound::Included),
-        Bound::Excluded(v) => raw_value(vt, v).map(Bound::Excluded),
-        Bound::Unbounded => Ok(Bound::Unbounded),
-    };
-    let (lo, hi) = (raw(lo)?, raw(hi)?);
-    let ranges = key_bounds(lo.as_ref(), hi.as_ref())
-        .map_or_else(KeyRanges::empty, |(lo, hi)| KeyRanges::range(lo, hi));
-    Ok(IndexRange { name: def.name, pos, vt, ranges })
-}
-
-/// The stored value of type `vt` for a JSON value: timestamps are integer
-/// nanoseconds since the epoch.
-pub fn raw_value(vt: ValueType, v: &Value) -> SessionResult<IndexValue> {
-    let value = match (vt, v) {
-        (ValueType::Int64, Value::Number(n)) => n.as_i64().map(IndexValue::Int64),
-        (ValueType::Float64, Value::Number(n)) => n.as_f64().map(IndexValue::Float64),
-        (ValueType::Timestamp, Value::Number(n)) => {
-            n.as_i64().map(|ns| IndexValue::Timestamp {
-                secs: ns.div_euclid(1_000_000_000),
-                nanos: ns.rem_euclid(1_000_000_000) as u32,
-            })
-        }
-        (ValueType::Bool, Value::Bool(b)) => Some(IndexValue::Bool(*b)),
-        (ValueType::String, Value::String(s)) => Some(IndexValue::String(s.clone())),
-        _ => None,
-    };
-    match value {
-        Some(value) => Ok(value),
-        None => invalid_query(format!("value {v} is not a stored {vt:?} value")),
-    }
-}
-
 /// Key bounds for a full table scan: unbounded when both bounds are absent.
 fn table_bounds(
     vt: ValueType,
@@ -1123,28 +1080,6 @@ mod tests {
                 "{lo:?} {hi:?}"
             );
         }
-    }
-
-    #[icechunk_macros::test]
-    fn raw_value_types() {
-        use serde_json::json;
-        let raw = |vt, v: Value| raw_value(vt, &v).ok();
-        assert_eq!(raw(ValueType::Int64, json!(3)), int(3));
-        assert_eq!(raw(ValueType::Float64, json!(2)), float(2.0));
-        assert_eq!(
-            raw(ValueType::Timestamp, json!(1751414400000000001_i64)),
-            Some(IndexValue::Timestamp { secs: 1751414400, nanos: 1 })
-        );
-        assert_eq!(
-            raw(ValueType::Timestamp, json!(-1)),
-            Some(IndexValue::Timestamp { secs: -1, nanos: 999_999_999 })
-        );
-        assert_eq!(raw(ValueType::Bool, json!(true)), Some(IndexValue::Bool(true)));
-        assert_eq!(
-            raw(ValueType::String, json!("x")),
-            Some(IndexValue::String("x".into()))
-        );
-        assert!(raw_value(ValueType::Int64, &json!("x")).is_err());
     }
 
     #[icechunk_macros::test]
