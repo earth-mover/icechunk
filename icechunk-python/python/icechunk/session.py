@@ -879,6 +879,9 @@ class Session:
         order and then node-key order. A node with many values has one row for each
         value. Each read of the table scans the index again; the table holds no rows.
 
+        DuckDB cannot push a ``WHERE`` into this table. Use ``where=``, or use
+        `icechunk.polars.scan_index` with ``pyarrow`` installed.
+
         Parameters
         ----------
         index : str

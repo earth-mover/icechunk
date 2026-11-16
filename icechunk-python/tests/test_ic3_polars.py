@@ -332,6 +332,81 @@ def test_scan_index_join(granules: Granules) -> None:  # noqa: F811
     assert_frame_equal(got.collect().sort("path"), expected.sort("path"))
 
 
+def test_duckdb_where_through_scan_index(granules: Granules) -> None:  # noqa: F811
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("pyarrow")
+    session = granules.repo.readonly_session("main")
+    spy = TableSpy(session._session)
+    session._session = spy  # type: ignore[assignment]
+    t = scan_index(session, "tile")  # noqa: F841
+    spy.calls.clear()
+    rows = duckdb.sql(
+        "SELECT value, path FROM t WHERE value >= 'T02' AND value < 'T03'"
+    ).fetchall()
+    got = pl.DataFrame(rows, schema=["value", "path"], orient="row")
+    expected = pl.DataFrame(session.index_table("tile")).filter(
+        (v >= "T02") & (v < "T03")
+    )
+    assert expected.height > 0
+    assert got.sort("value", "path").equals(expected.sort("value", "path"))
+    wheres = [json.loads(c["where_json"]) for c in spy.calls if c.get("where_json")]
+    assert len(wheres) == 1
+    leaves = wheres[0]["and"]
+    assert all(leaf["range"]["index"] == "tile" for leaf in leaves)
+    assert sorted(k for leaf in leaves for k in leaf["range"] if k in ("lo", "hi")) == [
+        "hi",
+        "lo",
+    ]
+    assert all(
+        isinstance(v_, dict) and "arrow" in v_
+        for leaf in leaves
+        for k, v_ in leaf["range"].items()
+        if k in ("lo", "hi")
+    )
+    assert all(c["superset"] is True for c in spy.calls if c.get("where_json"))
+
+
+READERS_WITHOUT_PYARROW = """
+import sys
+sys.modules["pyarrow"] = None
+import duckdb, pandas as pd, polars as pl
+import icechunk as ic, zarr
+from icechunk.polars import scan_index
+
+repo = ic.Repository.create(ic.in_memory_storage(), spec_version=3)
+session = repo.writable_session("main")
+for i, tile in enumerate(["T01", "T02", "T02"]):
+    group = zarr.open_group(session.store, path=f"2025/07/01/G{i}", mode="a")
+    group.attrs["tile"] = tile
+session.create_index(
+    "tile",
+    "string",
+    "/tile",
+    where={"and": [{"node_type": "group"}, {"path_glob": "/2025/*/*/*"}]},
+)
+session.commit("init")
+session = repo.readonly_session("main")
+mine = pd.DataFrame({"tile": ["T02", "T09"], "label": ["a", "b"]})
+tiles = session.index_table("tile")
+print("duckdb", len(duckdb.sql("SELECT * FROM mine JOIN tiles ON mine.tile = tiles.value").fetchall()))
+print("polars", scan_index(session, "tile").collect().height)
+"""
+
+
+def test_index_table_readers_without_pyarrow() -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pandas")
+    result = subprocess.run(
+        [sys.executable, "-c", READERS_WITHOUT_PYARROW],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["duckdb", "2", "polars", "3"]
+
+
 def test_scan_index_collect_twice(granules: Granules) -> None:  # noqa: F811
     lf = scan_index(granules.repo.readonly_session("main"), "cloud").filter(v >= 30)
     first = lf.collect()

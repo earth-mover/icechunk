@@ -36,6 +36,13 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
     always `index_table` filtered by the predicate. It needs `polars` to be installed.
     Tested with Polars 2.1.
 
+    DuckDB pushes a ``WHERE`` into the lazy frame, and the scan applies it. This
+    needs ``pyarrow``, because DuckDB reads the schema through it. DuckDB collects
+    the filtered rows once for each scan.
+
+    >>> tiles = scan_index(session, "tile")  # doctest: +SKIP
+    >>> duckdb.sql("SELECT * FROM tiles WHERE value >= 'T02'")  # doctest: +SKIP
+
     Parameters
     ----------
     session : Session

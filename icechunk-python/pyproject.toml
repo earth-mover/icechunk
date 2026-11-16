@@ -56,6 +56,7 @@ test = [
   "zstandard",
   "duckdb; python_version < '3.15'",
   "polars; python_version < '3.15'",
+  "pyarrow; python_version < '3.15'",
 ]
 benchmark = [
   "pytest-benchmark[histogram]",
