@@ -52,12 +52,12 @@ impl PyIndexBatches {
 
     fn __next__(&self, py: Python<'_>) -> PyResult<PyIndexBatch> {
         let next = py.detach(|| {
-            let mut stream = self.0.lock().unwrap_or_else(|poisoned| {
-                // A panic left the stream in an unknown state: end the scan.
-                let mut stream = poisoned.into_inner();
-                *stream = futures::stream::empty().boxed();
-                stream
-            });
+            // A panic left the stream in an unknown state.
+            let Ok(mut stream) = self.0.lock() else {
+                return Some(Err(SessionError::capture(SessionErrorKind::Other(
+                    "index batch iterator is poisoned by an earlier panic".into(),
+                ))));
+            };
             next_batch(&mut stream)
         });
         match next {

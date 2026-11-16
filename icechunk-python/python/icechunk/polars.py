@@ -26,7 +26,7 @@ DTYPES: dict[ValueType, pl.DataType] = {
 }
 I64_MIN, I64_MAX = -(2**63), 2**63 - 1
 # op with the operands swapped; Polars moves the literal right before the source runs,
-# so flipped literals and literal casts have unit tests only
+# so flipped operands have unit tests only
 FLIPPED = {"GtEq": "LtEq", "Gt": "Lt", "LtEq": "GtEq", "Lt": "Gt", "Eq": "Eq"}
 # is_between `closed` mode to (lower inclusive, upper inclusive)
 CLOSED = {
@@ -41,10 +41,23 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
     """
     An index as a Polars `LazyFrame` with the schema of `Session.index_table`.
 
-    Comparisons on `value` (`>=`, `>`, `<`, `<=`, `==`, `is_between`, and `&` of
-    these) narrow the scan to a key range. Polars applies the full predicate to
-    each batch, so the result is always `index_table` filtered by the predicate.
-    Each `collect` reads the session's base snapshot again.
+    Reads the base snapshot of the session: uncommitted changes are not visible.
+    Each `collect` scans the index again. Comparisons on `value` (`>=`, `>`, `<`,
+    `<=`, `==`, `is_between`, and `&` of these) narrow the scan to a key range.
+    Polars applies the full predicate to each batch, so the result is always
+    `index_table` filtered by the predicate. It needs `polars` to be installed.
+
+    Parameters
+    ----------
+    session : Session
+        The session to read the index from.
+    index : str
+        The name of the index.
+
+    Returns
+    -------
+    polars.LazyFrame
+        A lazy frame with the columns `value` and `path`.
     """
     # raises the index_table error for an unknown index
     session.index_table(index)
@@ -60,8 +73,6 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
         table = session._session.index_table_bounded(index, *_side(lo), *_side(hi))
         remaining = n_rows
         for batch in table.batches():
-            if remaining is not None and remaining <= 0:
-                return
             df = pl.DataFrame(batch)
             if predicate is not None:
                 df = df.filter(predicate)
@@ -71,6 +82,8 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
                 df = df.head(remaining)
                 remaining -= df.height
             yield df
+            if remaining is not None and remaining <= 0:
+                return
 
     return register_io_source(
         source, schema={"value": DTYPES[value_type], "path": pl.String()}

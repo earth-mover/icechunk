@@ -235,9 +235,8 @@ pub fn index_range(
     Ok(IndexRange { name: def.name, pos, vt: def.value_type, lo, hi })
 }
 
-/// Resolves `name` in `snap` and compiles the bounds to index keys; the values are
-/// the stored ones, with no index pipeline. An open upper bound includes NaN rows:
-/// no `Range` NaN rule applies.
+/// Like `index_range`, over stored values with no pipeline.
+/// No `Range` NaN rule applies.
 pub fn index_range_raw(
     snap: &SnapshotV3,
     name: &str,

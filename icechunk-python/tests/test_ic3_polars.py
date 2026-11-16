@@ -22,6 +22,7 @@ v = pl.col("value")
 # 2025-07-01T00:00:00Z plus sub-microsecond digits
 NS = 1_751_328_000_000_000_000
 # Enum order differs from string order
+DAY_NS = int(datetime.datetime(2025, 7, 10, tzinfo=UTC).timestamp()) * 10**9
 ENUM = pl.Enum(["zz", "b", "a", "0"])
 
 
@@ -198,12 +199,63 @@ def test_scan_index_pushes_bounds(granules: Granules) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
     spy = BoundsSpy(session._session)
     session._session = spy  # type: ignore[assignment]
-    pred = v >= 95
-    got = scan_index(session, "cloud").filter(pred).collect().sort("value", "path")
-    assert spy.calls == [("cloud", "95", True, None, True)]
-    expected = pl.DataFrame(session.index_table("cloud")).filter(pred)
-    assert expected.height > 0
-    assert got.equals(expected.sort("value", "path"))
+    cases: list[tuple[str, Any, tuple[Any, ...]]] = [
+        ("cloud", v >= 95, ("cloud", "95", True, None, True)),
+        (
+            "tile",
+            v.is_between(pl.lit("T03"), pl.lit("T07")),
+            ("tile", '"T03"', True, '"T07"', True),
+        ),
+        ("cloud", (v >= 20) & (v < 50), ("cloud", "20", True, "50", False)),
+        (
+            "datetime",
+            v > datetime.datetime(2025, 7, 10, tzinfo=UTC),
+            # Polars compares a microsecond literal by truncation
+            ("datetime", str(DAY_NS + 999), False, None, True),
+        ),
+    ]
+    for index, pred, call in cases:
+        spy.calls.clear()
+        got = scan_index(session, index).filter(pred).collect().sort("value", "path")
+        assert spy.calls == [call], pred
+        expected = pl.DataFrame(session.index_table(index)).filter(pred)
+        assert expected.height > 0, pred
+        assert got.equals(expected.sort("value", "path")), pred
+
+
+class CountingBatches:
+    """Repeats one batch and counts how many the consumer pulls."""
+
+    def __init__(self, batch: Any) -> None:
+        self.batch = batch
+        self.pulled = 0
+
+    def __iter__(self) -> Any:
+        while True:
+            self.pulled += 1
+            yield self.batch
+
+
+def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F811
+    session = granules.repo.readonly_session("main")
+    real = session._session
+    batch = next(iter(real.index_table_bounded("tile", None, True, None, True).batches()))
+    counter = CountingBatches(batch)
+
+    class Table:
+        def batches(self) -> Any:
+            return iter(counter)
+
+    class Inner:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def index_table_bounded(self, *args: Any) -> Any:
+            return Table()
+
+    session._session = Inner()  # type: ignore[assignment]
+    assert scan_index(session, "tile").head(3).collect().height == 3
+    assert counter.pulled == 1
 
 
 def test_scan_index_join(granules: Granules) -> None:  # noqa: F811
