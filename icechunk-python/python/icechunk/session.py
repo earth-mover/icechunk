@@ -832,8 +832,8 @@ class Session:
         q : Query
             ``Eq``, ``Range``, ``And`` or ``Or`` over index names; combine them with
             ``&`` and ``|``. A literal with ``__arrow_c_stream__`` is an Arrow literal:
-            see `Eq`. A failing producer or a bad capsule raises the producer's own
-            error (``ValueError``, ``TypeError``, ...), not ``IcechunkError``.
+            see `Eq`. A failing literal producer raises its own error. A bad capsule
+            raises ``TypeError`` or ``ValueError``. Neither is an ``IcechunkError``.
         output : "paths" | "count" | "records"
             Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
         limit : int, optional
@@ -891,12 +891,12 @@ class Session:
         where : Query, optional
             Keep the rows whose value matches. Every leaf must name ``index``. A
             literal can be an Arrow object (``__arrow_c_stream__``): see `Eq`.
-            Each ``(value, path)`` row is tested alone. ``Range(n, 1, 2) &
-            Range(n, 4, 6)`` gives no row, even if one node holds both values, but
-            `query` matches that node. ``lo``, ``hi`` and ``where`` combine as ``And``.
-            A leaf on another index is an error. A failing producer or a bad capsule
-            raises the producer's own error (``ValueError``, ``TypeError``, ...), not
-            ``IcechunkError``.
+            Each ``(value, path)`` row is tested alone. Thus ``Range(n, 1, 2) &
+            Range(n, 4, 6)`` gives no row here. `query` tests nodes, so it matches a
+            node that holds both values. ``lo``, ``hi`` and ``where`` combine as
+            ``And``. A leaf on another index is an error. A failing literal producer
+            raises its own error. A bad capsule raises ``TypeError`` or
+            ``ValueError``. Neither is an ``IcechunkError``.
 
         Returns
         -------

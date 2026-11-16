@@ -3239,8 +3239,8 @@ async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A literal that the index pipeline cannot convert is an error in exact mode; superset
-/// mode keeps every row.
+/// A literal that the index pipeline cannot convert is an error in exact mode.
+/// Superset mode keeps every row.
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn table_where_unconvertible_literal() -> Result<(), Box<dyn std::error::Error>> {

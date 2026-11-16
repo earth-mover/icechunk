@@ -326,8 +326,8 @@ impl KeyRanges {
 }
 
 /// Resolves `name` in `snap` and compiles the bounds `[lo, hi)` to index keys.
-/// Unlike `compile_leaf`, no bounds add no NaN cap, and JSON bounds skip the `Range`
-/// NaN rules.
+/// With no bounds, this range has no NaN cap. JSON bounds use the `Range` NaN rules
+/// through `range_keys`.
 pub fn index_range(
     snap: &SnapshotV3,
     name: &str,

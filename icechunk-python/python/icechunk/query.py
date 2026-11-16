@@ -21,7 +21,10 @@ type ValueType = Literal["int64", "float64", "timestamp", "bool", "string"]
 
 @dataclass(frozen=True)
 class ArrowLiteral:
-    """Placeholder for an object with `__arrow_c_stream__`; `to_wire` puts it in the literal list."""
+    """Placeholder for an object with `__arrow_c_stream__`.
+
+    `to_wire` puts it in the literal list.
+    """
 
     value: Any
 
@@ -65,10 +68,10 @@ def or_items(q: Any) -> tuple["Query", ...]:
 class Eq(QueryOps):
     """Nodes with `value` among the index's values.
 
-    A `value` with `__arrow_c_stream__` is an Arrow literal. The index stores it as is,
-    with no index pipeline. It must hold exactly one non-null value of a type that fits
+    A `value` with `__arrow_c_stream__` is an Arrow literal. The index uses the stored
+    value with no index pipeline. It must hold exactly one non-null value of a type that fits
     the index. The NaN rule of JSON floats does not apply.
-    A query with an Arrow literal object is not hashable and has no reliable `==`.
+    A query with an Arrow literal is not hashable. Its `==` can raise an error.
     """
 
     index: str
@@ -86,7 +89,7 @@ class Range(QueryOps):
     `< hi` to `<= hi`. In `Session.query`, the range selects nodes. In a table filter,
     it selects rows. A bound with `__arrow_c_stream__` is an Arrow literal: see `Eq`.
     One leaf cannot mix JSON and Arrow literals.
-    A query with an Arrow literal object is not hashable and has no reliable `==`.
+    A query with an Arrow literal is not hashable. Its `==` can raise an error.
     """
 
     index: str
