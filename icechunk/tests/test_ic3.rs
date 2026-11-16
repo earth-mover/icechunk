@@ -3164,6 +3164,44 @@ async fn table_where_or_overlap() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// An `Or` of disjoint ranges scans each range in key order; a batch can span both.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_disjoint_ranges() -> Result<(), Box<dyn std::error::Error>> {
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let or = QueryExpr::Or(vec![cloud(Some(10), Some(20)), cloud(Some(50), Some(60))]);
+    let mut expected = Vec::new();
+    for (lo, hi) in [(10, 20), (50, 60)] {
+        let (lo, hi) = (serde_json::json!(lo), serde_json::json!(hi));
+        let source = session.index_table_source("cloud", Some(&lo), Some(&hi)).await?;
+        let (_, batches) = read_table(source).await?;
+        let rows = table_rows(&batches, BATCH_ROWS);
+        assert!(!rows.is_empty());
+        expected.extend(rows);
+    }
+    assert!(expected.windows(2).all(|w| w[0] < w[1]), "rows not in key order");
+    for batch_rows in [3, BATCH_ROWS] {
+        let source = session
+            .index_table_where("cloud", &or, &[], FilterMode::Exact)
+            .await?
+            .with_batch_rows(batch_rows);
+        let (_, batches) = read_table(source).await?;
+        assert_eq!(table_rows(&batches, batch_rows), expected, "{batch_rows}");
+        let spans = batches.iter().any(|b| {
+            let rows = table_rows(std::slice::from_ref(b), batch_rows);
+            rows.iter().any(|(v, _)| *v < Cell::Int(20))
+                && rows.iter().any(|(v, _)| *v >= Cell::Int(50))
+        });
+        assert!(spans, "no batch of {batch_rows} rows spans both ranges");
+    }
+    Ok(())
+}
+
 /// A leaf with an Arrow literal of another type is an error in `Exact` mode and all
 /// rows in `Superset` mode; an `And` with it keeps the other side's rows.
 #[cfg(feature = "arrow")]
