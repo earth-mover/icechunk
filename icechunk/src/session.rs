@@ -1906,7 +1906,7 @@ impl Session {
     /// A restartable scan of index `index` as Arrow record batches (spec version 3),
     /// over the base snapshot in key order. It holds no rows.
     ///
-    /// `filter` keeps the rows it matches; `None` keeps every row. A literal
+    /// `filter` keeps the rows it matches. `None` keeps every row. A literal
     /// `{"arrow": i}` in `filter` is `literals[i]`.
     #[cfg(feature = "arrow")]
     #[instrument(skip(self, literals))]

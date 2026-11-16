@@ -214,7 +214,7 @@ def test_range_flags_query(granules: Granules) -> None:
 def test_query_rejects_arrow_literal(granules: Granules) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
-    with pytest.raises(TypeError, match="ArrowLiteral"):
+    with pytest.raises(TypeError, match="index_table"):
         session.query(ic.Eq("tile", pl.Series(["T03"])))
 
 

@@ -48,9 +48,9 @@ use crate::{
 /// convert is an error. `Eq(NaN)` matches NaN entries; `Range` never matches NaN, even
 /// with an open upper bound.
 ///
-/// In a table filter, `{"arrow": i}` is entry `i` of a separate list of Arrow literals:
-/// a stored value with no pipeline and no NaN rule. A leaf can't mix JSON and Arrow
-/// values. A query has no Arrow literals.
+/// In a table filter, `{"arrow": i}` is entry `i` of a separate list of Arrow literals.
+/// It is a stored value with no pipeline and no NaN rule. A leaf can't mix JSON and
+/// Arrow values. A query has no Arrow literals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryExpr {
@@ -344,8 +344,8 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
 }
 
 #[cfg(feature = "arrow")]
-/// The table scan of index `index`: the key ranges of the rows that `filter` matches,
-/// or every key when `filter` is `None`. Each leaf must be on `index`.
+/// The table scan of index `index`. It has the key ranges of the rows that `filter`
+/// matches, or every key when `filter` is `None`. Each leaf must be on `index`.
 pub(crate) fn index_ranges(
     snap: &SnapshotV3,
     index: &str,

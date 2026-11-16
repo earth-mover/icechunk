@@ -219,6 +219,7 @@ def test_scan_index_is_in_null_item(granules: Granules) -> None:  # noqa: F811
     where_json, literals = to_wire(query)
     pushed = session._session.index_table("cloud", where_json, literals, superset=True)
     assert pl.DataFrame(pushed).equals(expected)
+    assert scan_index(session, "cloud").filter(pred).collect().equals(expected)
     assert_scan_matches(session, "cloud", [pred])
 
 
@@ -279,7 +280,7 @@ def test_scan_index_pushes_where(granules: Granules) -> None:  # noqa: F811
         spy.calls.clear()
         [expected] = assert_scan_matches(session, index, [pred])
         assert expected.height > 0, pred
-        # the source passes `superset`; Session.index_table does not
+        # The source passes `superset`. Session.index_table does not.
         [call] = [c for c in spy.calls if c.get("superset")]
         assert call["name"] == index
         assert json.loads(call["where_json"]) == where, pred

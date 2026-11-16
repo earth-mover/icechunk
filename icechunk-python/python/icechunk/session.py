@@ -841,7 +841,7 @@ class Session:
         Paths and records come in node-key order: a group's children, by name, come
         before the nodes deeper below it, so ``/a/c`` comes before ``/a/b/c``.
         """
-        res = self._session.query(json.dumps(q.to_json()), output, limit)
+        res = self._session.query(query_json(q), output, limit)
         return query_output(output, res)
 
     @overload
@@ -863,7 +863,7 @@ class Session:
         limit: int | None = None,
     ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
         """Query the indexes (async version of `query`)."""
-        res = await self._session.query_async(json.dumps(q.to_json()), output, limit)
+        res = await self._session.query_async(query_json(q), output, limit)
         return query_output(output, res)
 
     def index_table(self, index: str, *, where: Query | None = None) -> IndexTable:
@@ -992,6 +992,15 @@ class ForkSession(Session):
         if not isinstance(state, dict):
             raise ValueError("Invalid state")  # noqa: TRY004
         self._session = PySession.from_bytes(state["_session"])
+
+
+def query_json(q: Query) -> str:
+    text, literals = to_wire(q)
+    if literals:
+        raise TypeError(
+            "Session.query takes no Arrow literal: use Session.index_table(where=...)"
+        )
+    return text
 
 
 def table_filter(where: Query | None) -> tuple[str | None, list[object]]:

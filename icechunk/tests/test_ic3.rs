@@ -2934,8 +2934,8 @@ async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A source restarts on each stream, outlives its session, streams on another task, and
-/// its clone gives the same rows.
+/// A source outlives its session and streams on another task. It and its clone give the
+/// same rows as a direct read.
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>> {
@@ -3127,7 +3127,7 @@ async fn table_where_null_literal() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// A leaf with an Arrow literal of another type, or with JSON and Arrow literals, is an
-/// error in `Exact` mode. The first is all rows in `Superset` mode; an `And` with it
+/// error in `Exact` mode. The first is all rows in `Superset` mode. An `And` with it
 /// keeps the other side's rows.
 #[cfg(feature = "arrow")]
 #[tokio_test]
