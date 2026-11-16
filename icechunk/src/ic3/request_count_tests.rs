@@ -315,3 +315,62 @@ async fn scans_keep_their_window_of_leaf_reads_in_flight()
     }
     Ok(())
 }
+
+/// A table read over many disjoint ranges keeps the scans of `RANGE_READ_AHEAD` ranges
+/// in flight, and gives every row.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_reads_start_the_next_ranges_early()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::ic3::{
+        index::table::RANGE_READ_AHEAD,
+        query::{FilterMode, QueryExpr},
+    };
+    const ROWS: i64 = 4_000;
+    const RANGES: i64 = 12;
+
+    let (storage, recorder) = recorded_storage().await;
+    let ic3 = Ic3Config {
+        index_leaf_target_bytes: Some(1 << 10),
+        root_budget_bytes: Some(8 << 10),
+        ..Ic3Config::default()
+    };
+    let repo = create_v3(&storage, ic3).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(Path::root(), group_meta()).await?;
+    for i in 0..ROWS {
+        let meta = format!(
+            r#"{{"zarr_format": 3, "node_type": "group", "attributes": {{"n": {i}}}}}"#
+        );
+        session.add_group(path(&format!("/g{i:05}")), Bytes::from(meta)).await?;
+    }
+    session.commit("groups").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "n", "value_type": "int64",
+            "pipeline": {"selector": {"attr": "/n"}},
+        }))?)
+        .await?;
+    let snap = session.commit("index").execute().await?;
+    let tree =
+        repo.asset_manager().fetch_snapshot_v3(&snap).await?.data.indexes[0].1.clone();
+    // only leaves to fetch, and more leaves than ranges
+    assert_eq!(tree.height, 1);
+    assert!(tree.object_count >= RANGES as u64, "{}", tree.object_count);
+
+    // a new repository instance reads through cold caches
+    let repo = Repository::open(Arc::clone(&storage)).execute().await?;
+    let session = repo.readonly_session(&main_tip()).await?;
+    let values = (0..RANGES).map(|j| j * (ROWS / RANGES));
+    let expr = QueryExpr::Or(
+        values.map(|v| QueryExpr::Eq { index: "n".into(), value: v.into() }).collect(),
+    );
+    let source = session.index_table_where("n", &expr, &[], FilterMode::Exact).await?;
+    recorder.read_delay_ms.store(20, Ordering::SeqCst);
+    recorder.reset_reads();
+    let batches: Vec<_> = source.stream().try_collect().await?;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), RANGES as usize);
+    assert_eq!(recorder.max_in_flight.load(Ordering::SeqCst), RANGE_READ_AHEAD);
+    Ok(())
+}

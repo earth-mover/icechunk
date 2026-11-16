@@ -32,6 +32,10 @@ use crate::{
 /// Rows in a full batch.
 pub const BATCH_ROWS: usize = 8192;
 
+/// The key ranges of a table read whose scans run at one time: the range that the
+/// reader consumes, and the next ranges.
+pub const RANGE_READ_AHEAD: usize = 4;
+
 const NANOS_PER_SEC: i128 = 1_000_000_000;
 
 /// Nanoseconds since the epoch; `None` outside the `i64` range.
@@ -203,10 +207,20 @@ impl IndexTableSource {
             let reader = TreeReader::new(asset_manager, &snapshot);
             // The builder of a batch starts at its first row, after the previous batch yields.
             let mut rows: Option<RowBuilder> = None;
+            // A peek starts the scan of a range. Its reads continue in the background.
+            let scans = futures::stream::iter(range.ranges.ranges().iter().cloned())
+                .map(|(lo, hi)| {
+                    let keys = visible_entries(&reader, range.pos, lo, hi).peekable();
+                    let mut keys = Box::pin(keys);
+                    async move {
+                        keys.as_mut().peek().await;
+                        keys
+                    }
+                })
+                .buffered(RANGE_READ_AHEAD);
+            let mut scans = pin!(scans);
             // disjoint ranges in key order keep rows in key order, each once
-            for (lo, hi) in range.ranges.ranges() {
-                let mut keys =
-                    pin!(visible_entries(&reader, range.pos, lo.clone(), hi.clone()));
+            while let Some(mut keys) = scans.next().await {
                 while let Some(key) = keys.try_next().await? {
                     let (value, node_key) =
                         split_index_key(range.vt, &key).or_repo().inject()?;
