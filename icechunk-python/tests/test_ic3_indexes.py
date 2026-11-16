@@ -678,7 +678,7 @@ N_CREDS_GRANULES = 20_000
 # Reads the index table of a repository with a Python credential callback.
 # Args: icechunk-python dir, repo prefix, counter file.
 CREDS_CHILD = """
-import json, sys
+import ctypes, json, sys
 sys.path.insert(0, sys.argv[1])
 from pathlib import Path
 import duckdb, polars as pl
@@ -695,6 +695,35 @@ def table():
 def calls():
     return len(counter.read_text())
 
+class Stream(ctypes.Structure):
+    _fields_ = [(f, ctypes.c_void_p) for f in
+                ["get_schema", "get_next", "get_last_error", "release", "private_data"]]
+
+class Batch(ctypes.Structure):
+    _fields_ = [(f, ctypes.c_int64) for f in
+                ["length", "null_count", "offset", "n_buffers", "n_children"]]
+    _fields_ += [(f, ctypes.c_void_p) for f in
+                 ["buffers", "children", "dictionary", "release", "private_data"]]
+
+def gil_holder_rows(table):
+    # a `PYFUNCTYPE` call keeps the GIL, as an Arrow consumer in an extension can
+    capsule = table.__arrow_c_stream__()
+    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_pointer.restype = ctypes.c_void_p
+    get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    stream = Stream.from_address(get_pointer(capsule, b"arrow_array_stream"))
+    get_next = ctypes.PYFUNCTYPE(
+        ctypes.c_int, ctypes.POINTER(Stream), ctypes.POINTER(Batch)
+    )(stream.get_next)
+    rows = 0
+    while True:
+        batch = Batch()
+        assert get_next(ctypes.byref(stream), ctypes.byref(batch)) == 0
+        if not batch.release:
+            return rows
+        rows += batch.length
+        ctypes.PYFUNCTYPE(None, ctypes.POINTER(Batch))(batch.release)(ctypes.byref(batch))
+
 t = table()
 polars_before = calls()
 polars_rows = pl.DataFrame(t).height
@@ -703,9 +732,15 @@ t = table()
 duckdb_before = calls()
 duckdb_rows = duckdb.sql("SELECT count(*) FROM t").fetchall()[0][0]
 duckdb_after = calls()
+t = table()
+gil_holder_before = calls()
+gil_holder_rows = gil_holder_rows(t)
+gil_holder_after = calls()
 print(json.dumps({"polars": polars_rows, "duckdb": duckdb_rows,
+                  "gil_holder": gil_holder_rows,
                   "polars_calls": [polars_before, polars_after],
-                  "duckdb_calls": [duckdb_before, duckdb_after]}))
+                  "duckdb_calls": [duckdb_before, duckdb_after],
+                  "gil_holder_calls": [gil_holder_before, gil_holder_after]}))
 """
 
 
@@ -782,7 +817,8 @@ def test_index_table_refreshable_credentials(tmp_path: Path) -> None:
     counts = json.loads(result.stdout)
     assert counts["polars"] == N_CREDS_GRANULES
     assert counts["duckdb"] == N_CREDS_GRANULES
-    for consumer in ["polars", "duckdb"]:
+    assert counts["gil_holder"] == N_CREDS_GRANULES
+    for consumer in ["polars", "duckdb", "gil_holder"]:
         before, after = counts[f"{consumer}_calls"]
         assert after > before, consumer
 

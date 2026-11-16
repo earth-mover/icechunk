@@ -135,7 +135,10 @@ impl Iterator for IndexBatchReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        next_batch(&mut self.stream)
+        // A consumer can hold the GIL here, and the scan can call Python for credentials.
+        // `try_attach` gives `None` at interpreter shutdown. The read then keeps its state.
+        Python::try_attach(|py| py.detach(|| next_batch(&mut self.stream)))
+            .unwrap_or_else(|| next_batch(&mut self.stream))
             .map(|r| r.map_err(|e| ArrowError::ExternalError(Box::new(e))))
     }
 }
