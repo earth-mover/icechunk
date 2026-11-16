@@ -22,7 +22,7 @@ use super::{
     },
     invalid, malformed,
     snapshot::{SnapshotV3, TreeSel},
-    tree::TreeReader,
+    tree::{TreeReader, one_range},
 };
 use crate::{
     format::{
@@ -836,7 +836,8 @@ fn scan<'a>(
 /// The node keys of the visible index entries in the predicate's range.
 async fn scan_leaf(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Keys> {
     let mut out = Vec::new();
-    let mut entries = pin!(visible_entries(reader, l.pos, l.lo.clone(), l.hi.clone()));
+    let range = one_range(l.lo.clone(), l.hi.clone());
+    let mut entries = pin!(visible_entries(reader, l.pos, range));
     while let Some(key) = entries.try_next().await? {
         let (_, node_key) = split_index_key(l.vt, &key).or_repo().inject()?;
         out.push(node_key.to_vec());

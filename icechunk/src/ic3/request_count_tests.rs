@@ -316,18 +316,14 @@ async fn scans_keep_their_window_of_leaf_reads_in_flight()
     Ok(())
 }
 
-/// A table read over many disjoint ranges keeps the scans of `RANGE_READ_AHEAD` ranges
-/// in flight, and gives every row.
+/// A table read over many disjoint ranges is one scan: it reads each leaf once and
+/// keeps `scan_read_ahead` leaf reads in flight, also with many ranges in one leaf.
 #[cfg(feature = "arrow")]
 #[tokio_test]
-async fn table_reads_start_the_next_ranges_early()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::ic3::{
-        index::table::RANGE_READ_AHEAD,
-        query::{FilterMode, QueryExpr},
-    };
-    const ROWS: i64 = 4_000;
-    const RANGES: i64 = 12;
+async fn table_reads_scan_all_ranges_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::ic3::query::{FilterMode, QueryExpr};
+    const ROWS: i64 = 8_000;
+    const WINDOW: usize = 16;
 
     let (storage, recorder) = recorded_storage().await;
     let ic3 = Ic3Config {
@@ -355,23 +351,37 @@ async fn table_reads_start_the_next_ranges_early()
     let snap = session.commit("index").execute().await?;
     let tree =
         repo.asset_manager().fetch_snapshot_v3(&snap).await?.data.indexes[0].1.clone();
-    // only leaves to fetch, and more leaves than ranges
+    // only leaves to fetch, enough to fill the window
     assert_eq!(tree.height, 1);
-    assert!(tree.object_count >= RANGES as u64, "{}", tree.object_count);
+    assert!(tree.object_count > WINDOW as u64, "{}", tree.object_count);
 
-    // a new repository instance reads through cold caches
-    let repo = Repository::open(Arc::clone(&storage)).execute().await?;
-    let session = repo.readonly_session(&main_tip()).await?;
-    let values = (0..RANGES).map(|j| j * (ROWS / RANGES));
-    let expr = QueryExpr::Or(
-        values.map(|v| QueryExpr::Eq { index: "n".into(), value: v.into() }).collect(),
-    );
-    let source =
-        session.index_table_source("n", Some(&expr), &[], FilterMode::Exact).await?;
-    recorder.read_delay_ms.store(20, Ordering::SeqCst);
-    recorder.reset_reads();
-    let batches: Vec<_> = source.stream().try_collect().await?;
-    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), RANGES as usize);
-    assert_eq!(recorder.max_in_flight.load(Ordering::SeqCst), RANGE_READ_AHEAD);
+    // (ranges, storage reads): many ranges in each leaf, then fewer ranges than leaves
+    let leaves = tree.object_count as usize;
+    for (step, reads) in [(10, leaves), (2_000, 4)] {
+        // a new repository instance reads through cold caches
+        let repo = Repository::open(Arc::clone(&storage)).execute().await?;
+        let session = repo.readonly_session(&main_tip()).await?;
+        let values: Vec<i64> = (0..ROWS).step_by(step).collect();
+        let expr = QueryExpr::Or(
+            values
+                .iter()
+                .map(|v| QueryExpr::Eq { index: "n".into(), value: (*v).into() })
+                .collect(),
+        );
+        let source =
+            session.index_table_source("n", Some(&expr), &[], FilterMode::Exact).await?;
+        recorder.read_delay_ms.store(20, Ordering::SeqCst);
+        recorder.reset_reads();
+        let batches: Vec<_> = source.stream().try_collect().await?;
+        recorder.read_delay_ms.store(0, Ordering::SeqCst);
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, values.len(), "{step}");
+        assert_eq!(recorder.reads.load(Ordering::SeqCst), reads, "{step}");
+        assert_eq!(
+            recorder.max_in_flight.load(Ordering::SeqCst),
+            reads.min(WINDOW),
+            "{step}"
+        );
+    }
     Ok(())
 }
