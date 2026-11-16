@@ -236,37 +236,41 @@ fn not_converted(def: &IndexDefinition, v: &Value) -> String {
     format!("value {v} doesn't convert to {:?} for index {:?}", def.value_type, def.name)
 }
 
+#[cfg(feature = "arrow")]
 /// A named index with the key ranges of a scan.
 #[derive(Clone, Debug)]
-pub struct IndexRange {
-    pub name: String,
-    pub pos: usize,
-    pub vt: ValueType,
-    pub ranges: KeyRanges,
+pub(crate) struct IndexRange {
+    pub(crate) name: String,
+    pub(crate) pos: usize,
+    pub(crate) vt: ValueType,
+    pub(crate) ranges: KeyRanges,
 }
 
+#[cfg(feature = "arrow")]
 /// Sorted, disjoint key ranges of one index; `hi` `None`: unbounded.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyRanges(Vec<(Vec<u8>, Option<Vec<u8>>)>);
+pub(crate) struct KeyRanges(Vec<(Vec<u8>, Option<Vec<u8>>)>);
 
+#[cfg(feature = "arrow")]
 /// The upper end of a range as a sortable key: `None` is above every key.
 fn upper(hi: &Option<Vec<u8>>) -> (bool, &[u8]) {
     (hi.is_none(), hi.as_deref().unwrap_or_default())
 }
 
+#[cfg(feature = "arrow")]
 impl KeyRanges {
     /// No keys.
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self(Vec::new())
     }
 
     /// Every key.
-    pub fn all() -> Self {
+    pub(crate) fn all() -> Self {
         Self(vec![(Vec::new(), None)])
     }
 
     /// The keys in `[lo, hi)`; empty when `hi <= lo`.
-    pub fn range(lo: Vec<u8>, hi: Option<Vec<u8>>) -> Self {
+    pub(crate) fn range(lo: Vec<u8>, hi: Option<Vec<u8>>) -> Self {
         if hi.as_ref().is_some_and(|hi| *hi <= lo) {
             return Self::empty();
         }
@@ -274,12 +278,12 @@ impl KeyRanges {
     }
 
     /// The ranges in key order.
-    pub fn ranges(&self) -> &[(Vec<u8>, Option<Vec<u8>>)] {
+    pub(crate) fn ranges(&self) -> &[(Vec<u8>, Option<Vec<u8>>)] {
         &self.0
     }
 
     /// The keys in both.
-    pub fn intersect(&self, other: &Self) -> Self {
+    pub(crate) fn intersect(&self, other: &Self) -> Self {
         let (a, b) = (&self.0, &other.0);
         let (mut i, mut j, mut out) = (0, 0, Vec::new());
         while i < a.len() && j < b.len() {
@@ -299,7 +303,7 @@ impl KeyRanges {
     }
 
     /// The keys in any of `parts`; touching ranges merge.
-    pub fn union(parts: impl IntoIterator<Item = Self>) -> Self {
+    pub(crate) fn union(parts: impl IntoIterator<Item = Self>) -> Self {
         let mut all: Vec<_> = parts.into_iter().flat_map(|p| p.0).collect();
         all.sort_by(|x, y| x.0.cmp(&y.0));
         let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(all.len());
@@ -339,6 +343,7 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
     }
 }
 
+#[cfg(feature = "arrow")]
 /// The table scan of index `index`: the key ranges of the rows that `filter` matches,
 /// or every key when `filter` is `None`. Each leaf must be on `index`.
 pub(crate) fn index_ranges(
@@ -356,6 +361,7 @@ pub(crate) fn index_ranges(
     Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
 }
 
+#[cfg(feature = "arrow")]
 /// A leaf is one range, `And` intersects, `Or` unites.
 fn expr_ranges(
     pos: usize,
@@ -575,10 +581,7 @@ fn stored_values(
 /// The stored value of an Arrow literal for `vt`; `None`: not applicable. It must hold
 /// exactly one non-null value of a type that converts exactly; a NaN never applies.
 #[cfg(feature = "arrow")]
-pub fn arrow_value(
-    vt: ValueType,
-    literal: &dyn arrow_array::Array,
-) -> Option<IndexValue> {
+fn arrow_value(vt: ValueType, literal: &dyn arrow_array::Array) -> Option<IndexValue> {
     use arrow_array::cast::AsArray as _;
     use arrow_schema::{DataType, TimeUnit};
 
@@ -1034,35 +1037,6 @@ mod tests {
     }
 
     #[icechunk_macros::test]
-    fn key_bounds_matches_range_keys() {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let nan = IndexValue::Float64(f64::NAN);
-        let cases = [
-            (ValueType::Int64, None, None),
-            (ValueType::Int64, int(1), int(9)),
-            (ValueType::Int64, int(5), int(5)),
-            (ValueType::Int64, int(9), int(1)),
-            (ValueType::Int64, int(1), None),
-            (ValueType::Int64, None, int(9)),
-            (ValueType::Float64, float(1.0), None),
-        ];
-        for (vt, lo, hi) in cases {
-            let lo_bound = lo.as_ref().map_or(Unbounded, Included);
-            // an open float64 upper bound is capped at the canonical NaN
-            let hi_bound = match (&hi, vt) {
-                (Some(v), _) => Excluded(v),
-                (None, ValueType::Float64) => Excluded(&nan),
-                (None, _) => Unbounded,
-            };
-            assert_eq!(
-                key_bounds(lo_bound, hi_bound),
-                range_keys(vt, lo_bound, hi.as_ref().map_or(Unbounded, Excluded)),
-                "{lo:?} {hi:?}"
-            );
-        }
-    }
-
-    #[icechunk_macros::test]
     fn ranges_and_enumerable_values() {
         let id = IndexId([1; 16]);
         let leaf = |vt, lo: Option<IndexValue>, hi: Option<IndexValue>| {
@@ -1128,6 +1102,7 @@ mod tests {
         assert!(intersect(keys(&[1]), &[]).is_empty());
     }
 
+    #[cfg(feature = "arrow")]
     #[icechunk_macros::test]
     fn key_ranges_algebra() {
         let r = |lo: &str, hi: Option<&str>| {

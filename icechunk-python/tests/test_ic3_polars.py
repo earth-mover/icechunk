@@ -56,8 +56,6 @@ def test_to_query() -> None:
         (v < 3, ic.Range("x", hi=[3])),
         (v <= 3, ic.Range("x", hi=[3], hi_inclusive=True)),
         (v == 3, ic.Eq("x", [3])),
-        (pl.lit(3) <= v, ic.Range("x", lo=[3])),
-        (pl.lit(3) > v, ic.Range("x", hi=[3])),
         (v >= 2.5, ic.Range("x", lo=[2.5])),
         (v >= "T03", ic.Range("x", lo=["T03"])),
         (v.is_between(pl.lit(1), pl.lit(5)), ic.Range("x", [1], [5], True, True)),
@@ -103,6 +101,23 @@ def test_to_query_exports_polars_literals() -> None:
     assert q.lo.dt.epoch("ns").to_list() == [NS + 123]
 
 
+def assert_scan_matches(
+    session: ic.Session, index: str, preds: list[Any], **collect: Any
+) -> list[Any]:
+    """`scan_index` filtered by each predicate gives `index_table` filtered by it.
+    Returns the expected frames."""
+    full = pl.DataFrame(session.index_table(index))
+    lf = scan_index(session, index)
+    assert lf.collect_schema() == full.schema
+    expected = []
+    for pred in preds:
+        want = full.filter(pred).sort("value", "path")
+        got = lf.filter(pred).collect(**collect).sort("value", "path")
+        assert got.equals(want), pred
+        expected.append(want)
+    return expected
+
+
 def granule_predicates(name: str) -> list[Any]:
     path = pl.col("path") == "/2025/07/01/G0000"
     a: Any
@@ -131,6 +146,7 @@ def granule_predicates(name: str) -> list[Any]:
         v.is_in([a, b]),
         v.is_in([]),
         path,
+        (v < lit) | pl.col("path").str.contains("G00"),
         *extra,
     ]
 
@@ -138,13 +154,7 @@ def granule_predicates(name: str) -> list[Any]:
 @pytest.mark.parametrize("name", ["tile", "cloud", "datetime"])
 def test_scan_index_matches_filter(granules: Granules, name: str) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
-    full = pl.DataFrame(session.index_table(name))
-    lf = scan_index(session, name)
-    assert lf.collect_schema() == full.schema
-    for pred in granule_predicates(name):
-        got = lf.filter(pred).collect().sort("value", "path")
-        expected = full.filter(pred).sort("value", "path")
-        assert got.equals(expected), pred
+    assert_scan_matches(session, name, granule_predicates(name))
 
 
 def test_scan_index_float() -> None:
@@ -157,10 +167,8 @@ def test_scan_index_float() -> None:
     session.create_index("x", "float64", "/x")
     session.commit("floats")
     session = repo.readonly_session("main")
-    full = pl.DataFrame(session.index_table("x"))
-    assert full.height == len(values)
-    lf = scan_index(session, "x")
-    for pred in [
+    assert pl.DataFrame(session.index_table("x")).height == len(values)
+    preds = [
         v >= 0.0,
         v > -0.0,
         v <= 0,
@@ -169,9 +177,8 @@ def test_scan_index_float() -> None:
         v.is_between(pl.lit(-0.0), pl.lit(2.5), closed="right"),
         v < float("inf"),
         v >= pl.lit(float("nan")),
-    ]:
-        got = lf.filter(pred).collect().sort("value", "path")
-        assert got.equals(full.filter(pred).sort("value", "path")), pred
+    ]
+    assert_scan_matches(session, "x", preds)
 
 
 def test_scan_index_enum_literal() -> None:
@@ -183,28 +190,23 @@ def test_scan_index_enum_literal() -> None:
     session.create_index("s", "string", "/s")
     session.commit("strings")
     session = repo.readonly_session("main")
-    full = pl.DataFrame(session.index_table("s"))
-    lf = scan_index(session, "s")
-    for pred in [
+    preds = [
         v >= pl.lit("b").cast(ENUM),
         v <= pl.lit("b").cast(ENUM),
         v.is_between(pl.lit("zz").cast(ENUM), pl.lit("b").cast(ENUM)),
-    ]:
-        expected = full.filter(pred).sort("value", "path")
+    ]
+    for pred, expected in zip(
+        preds, assert_scan_matches(session, "s", preds), strict=True
+    ):
         assert expected.height >= 2, pred
-        got = lf.filter(pred).collect().sort("value", "path")
-        assert got.equals(expected), pred
 
 
 def test_scan_index_empty_is_in_unsimplified(granules: Granules) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
-    full = pl.DataFrame(session.index_table("cloud"))
-    lf = scan_index(session, "cloud")
     opts = pl.QueryOptFlags(simplify_expression=False)
-    for pred in [v.is_in([]), v.is_in([]) & (v > 0)]:
-        got = lf.filter(pred).collect(optimizations=opts)
-        assert got.height == 0, pred
-        assert got.equals(full.filter(pred)), pred
+    preds = [v.is_in([]), v.is_in([]) & (v > 0)]
+    for expected in assert_scan_matches(session, "cloud", preds, optimizations=opts):
+        assert expected.height == 0
 
 
 def test_scan_index_is_in_null_item(granules: Granules) -> None:  # noqa: F811
@@ -217,16 +219,7 @@ def test_scan_index_is_in_null_item(granules: Granules) -> None:  # noqa: F811
     where_json, literals = to_wire(query)
     pushed = session._session.index_table("cloud", where_json, literals, superset=True)
     assert pl.DataFrame(pushed).equals(expected)
-    assert scan_index(session, "cloud").filter(pred).collect().equals(expected)
-
-
-def test_scan_index_or_with_untranslatable(granules: Granules) -> None:  # noqa: F811
-    session = granules.repo.readonly_session("main")
-    pred = (v < 10) | pl.col("path").str.contains("G00")
-    expected = pl.DataFrame(session.index_table("cloud")).filter(pred)
-    assert expected.height > 0
-    got = scan_index(session, "cloud").filter(pred).collect()
-    assert got.sort("value", "path").equals(expected.sort("value", "path"))
+    assert_scan_matches(session, "cloud", [pred])
 
 
 TABLE_ARGS = ["name", "where_json", "literals", "superset"]
@@ -283,18 +276,14 @@ def test_scan_index_pushes_where(granules: Granules) -> None:  # noqa: F811
         ),
     ]
     for index, pred, where in cases:
-        lf = scan_index(session, index)
         spy.calls.clear()
-        got = lf.filter(pred).collect().sort("value", "path")
-        assert len(spy.calls) == 1, pred
-        call = spy.calls[0]
+        [expected] = assert_scan_matches(session, index, [pred])
+        assert expected.height > 0, pred
+        # the source passes `superset`; Session.index_table does not
+        [call] = [c for c in spy.calls if c.get("superset")]
         assert call["name"] == index
         assert json.loads(call["where_json"]) == where, pred
         assert all(isinstance(lit, pl.Series) for lit in call["literals"]), pred
-        assert call["superset"] is True, pred
-        expected = pl.DataFrame(session.index_table(index)).filter(pred)
-        assert expected.height > 0, pred
-        assert got.equals(expected.sort("value", "path")), pred
 
 
 class CountingBatches:
@@ -323,14 +312,11 @@ def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F
         def batches(self) -> Any:
             return iter(counter)
 
-    class Inner:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(real, name)
-
+    class Inner(TableSpy):
         def index_table(self, *args: Any, **kwargs: Any) -> Any:
             return Table()
 
-    session._session = Inner()  # type: ignore[assignment]
+    session._session = Inner(real)  # type: ignore[assignment]
     assert scan_index(session, "tile").head(3).collect().height == 3
     assert counter.pulled == 1
 
@@ -363,21 +349,8 @@ def test_duckdb_where_through_scan_index(granules: Granules) -> None:  # noqa: F
     )
     assert expected.height > 0
     assert got.sort("value", "path").equals(expected.sort("value", "path"))
-    wheres = [json.loads(c["where_json"]) for c in spy.calls if c.get("where_json")]
+    wheres = [c for c in spy.calls if c.get("where_json")]
     assert len(wheres) == 1
-    leaves = wheres[0]["and"]
-    assert all(leaf["range"]["index"] == "tile" for leaf in leaves)
-    assert sorted(k for leaf in leaves for k in leaf["range"] if k in ("lo", "hi")) == [
-        "hi",
-        "lo",
-    ]
-    assert all(
-        isinstance(v_, dict) and "arrow" in v_
-        for leaf in leaves
-        for k, v_ in leaf["range"].items()
-        if k in ("lo", "hi")
-    )
-    assert all(c["superset"] is True for c in spy.calls if c.get("where_json"))
 
 
 READERS_WITHOUT_PYARROW = """

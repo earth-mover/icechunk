@@ -30,6 +30,7 @@ use crate::{
 };
 
 /// Rows in a full batch.
+#[doc(hidden)]
 pub const BATCH_ROWS: usize = 8192;
 
 /// The key ranges of a table read whose scans run at one time: the range that the
@@ -56,7 +57,7 @@ fn value_type(vt: ValueType) -> DataType {
 }
 
 /// The schema of an index with values of type `vt`: `value` and `path`, both not null.
-pub fn index_schema(vt: ValueType) -> SchemaRef {
+fn index_schema(vt: ValueType) -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("value", value_type(vt), false),
         Field::new("path", DataType::Utf8View, false),
@@ -190,6 +191,7 @@ pub struct IndexTableSource {
 
 impl IndexTableSource {
     /// The same scan in batches of `batch_rows` rows.
+    #[doc(hidden)]
     pub fn with_batch_rows(self, batch_rows: usize) -> Self {
         Self { batch_rows, ..self }
     }

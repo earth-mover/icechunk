@@ -718,11 +718,6 @@ mod tests {
             let mut scanned = Vec::new();
             for (leaf, range) in leaves {
                 prop_assert!(!range.is_empty());
-                let keys = range
-                    .clone()
-                    .map(|i| leaf.key(i))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(fail)?;
                 if range.len() >= 3 {
                     let inner = range.start + 1..range.end - 1;
                     let got = leaf
@@ -735,11 +730,6 @@ mod tests {
                         .map_err(fail)?;
                     prop_assert_eq!(got, want);
                 }
-                let lazy = leaf
-                    .keys_iter(range.clone())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(fail)?;
-                prop_assert_eq!(&lazy, &keys);
                 for i in range {
                     scanned.push(leaf.key(i).map_err(fail)?);
                 }

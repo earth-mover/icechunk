@@ -13,9 +13,6 @@ from icechunk.session import Session, table_filter
 
 __all__ = ["scan_index"]
 
-# op with the operands swapped; Polars moves the literal right before the source runs,
-# so flipped operands have unit tests only
-FLIPPED = {"GtEq": "LtEq", "Gt": "Lt", "LtEq": "GtEq", "Lt": "Gt", "Eq": "Eq"}
 # is_between `closed` mode to (lower inclusive, upper inclusive)
 CLOSED = {
     "Both": (True, True),
@@ -104,8 +101,6 @@ def _node_query(node: Any, index: str) -> Query | None:
             return None if a is None or b is None else a | b
         case {"BinaryExpr": {"left": {"Column": "value"}, "op": op, "right": lit}}:
             return _compare(op, _evaluate(lit), index)
-        case {"BinaryExpr": {"left": lit, "op": op, "right": {"Column": "value"}}}:
-            return _compare(FLIPPED.get(op), _evaluate(lit), index)
         case {
             "Function": {
                 "input": [{"Column": "value"}, lo, hi],
@@ -122,7 +117,8 @@ def _node_query(node: Any, index: str) -> Query | None:
                 "function": {"Boolean": {"IsIn": _}},
             }
         }:
-            items = _elements(values)
+            # a list scalar explodes, a Series literal does not
+            items = _evaluate(values, explode=_literal_kind(values) != "series")
             # an empty `Or` is invalid; no leaf keeps all rows
             if items is None or items.len() == 0:
                 return None
@@ -130,7 +126,7 @@ def _node_query(node: Any, index: str) -> Query | None:
     return None
 
 
-def _compare(op: str | None, lit: pl.Series | None, index: str) -> Query | None:
+def _compare(op: str, lit: pl.Series | None, index: str) -> Query | None:
     if lit is None:
         return None
     match op:
@@ -143,36 +139,26 @@ def _compare(op: str | None, lit: pl.Series | None, index: str) -> Query | None:
     return None
 
 
-def _is_constant(node: Any) -> bool:
+def _literal_kind(node: Any) -> str | None:
+    """The kind of a literal node under any casts: `"series"` or `"scalar"`.
+    None for another node."""
     match node:
-        case {"Literal": {"Scalar": _} | {"Dyn": _} | {"Series": _}}:
-            return True
+        case {"Literal": {"Series": _}}:
+            return "series"
+        case {"Literal": {"Scalar": _} | {"Dyn": _}}:
+            return "scalar"
         case {"Cast": {"expr": expr}}:
-            return _is_constant(expr)
-    return False
+            return _literal_kind(expr)
+    return None
 
 
 def _evaluate(node: Any, explode: bool = False) -> pl.Series | None:
     """The values of a constant node as a Series in their Polars type; None if not constant.
     The Rust filter takes a Series of one non-null value as a comparison literal."""
-    if not _is_constant(node):
+    if _literal_kind(node) is None:
         return None
     try:
         expr = pl.Expr.deserialize(io.StringIO(json.dumps(node)), format="json")
         return pl.select(expr.explode() if explode else expr).to_series()
     except pl.exceptions.PolarsError:
         return None
-
-
-def _is_series(node: Any) -> bool:
-    match node:
-        case {"Literal": {"Series": _}}:
-            return True
-        case {"Cast": {"expr": expr}}:
-            return _is_series(expr)
-    return False
-
-
-def _elements(node: Any) -> pl.Series | None:
-    """The values of an `is_in` list: a list scalar explodes, a Series literal does not."""
-    return _evaluate(node, explode=not _is_series(node))

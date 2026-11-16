@@ -1728,10 +1728,11 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// Commits of granules with indexes, over enough commits to merge deltas.
+/// Commits of granules with indexes, over enough commits to merge deltas, and each
+/// live granule's cloud.
 async fn indexed_granules(
     storage: &Arc<dyn Storage + Send + Sync>,
-) -> Result<(Repository, SnapshotId), Box<dyn std::error::Error>> {
+) -> Result<(Repository, SnapshotId, BTreeMap<u32, u32>), Box<dyn std::error::Error>> {
     let repo = create_v3_with(
         storage,
         Ic3Config {
@@ -1756,10 +1757,12 @@ async fn indexed_granules(
             )
             .await?;
     }
+    let mut live = BTreeMap::new();
     for i in 0..100 {
         session
             .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
             .await?;
+        live.insert(i, i % 101);
     }
     for def in granule_indexes() {
         session.create_index(def).await?;
@@ -1771,6 +1774,7 @@ async fn indexed_granules(
             session
                 .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
                 .await?;
+            live.insert(i, i % 101);
         }
         for i in (commit - 1) * 100..(commit - 1) * 100 + 10 {
             session
@@ -1779,11 +1783,46 @@ async fn indexed_granules(
                     group_meta(&granule_attrs(i, 100 - i % 101)),
                 )
                 .await?;
+            live.insert(i, 100 - i % 101);
         }
-        session.delete_group(granule_path((commit - 1) * 100 + 20)).await?;
+        let deleted = (commit - 1) * 100 + 20;
+        session.delete_group(granule_path(deleted)).await?;
+        live.remove(&deleted);
         id = session.commit(format!("commit {commit}")).execute().await?;
     }
-    Ok((repo, id))
+    Ok((repo, id, live))
+}
+
+/// The tip session of `indexed_granules` and each live granule's cloud.
+async fn granules_tip()
+-> Result<(Session, BTreeMap<u32, u32>), Box<dyn std::error::Error>> {
+    let (repo, _, live) = indexed_granules(&new_in_memory_storage().await?).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    Ok((session, live))
+}
+
+/// The session of a commit with groups `groups` (path, attributes) and one index
+/// `name` on attribute `/name`.
+#[cfg(feature = "arrow")]
+async fn one_index_session(
+    name: &str,
+    value_type: &str,
+    groups: &[(&str, serde_json::Value)],
+) -> Result<Session, Box<dyn std::error::Error>> {
+    let repo = create_v3(&new_in_memory_storage().await?).await?;
+    let mut session = repo.writable_session("main").await?;
+    for (p, attrs) in groups {
+        session.add_group(path(p), group_meta(attrs)).await?;
+    }
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": value_type,
+            "pipeline": {"selector": {"attr": format!("/{name}")}},
+        }))?)
+        .await?;
+    let id = session.commit(name).execute().await?;
+    Ok(repo.readonly_session(&VersionInfo::SnapshotId(id)).await?)
 }
 
 /// A dropped index loses its tree and its delta parts, the others keep their
@@ -1791,7 +1830,7 @@ async fn indexed_granules(
 #[tokio_test]
 async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let (repo, id) = indexed_granules(&storage).await?;
+    let (repo, id, _) = indexed_granules(&storage).await?;
     let before_snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
     let before = visible(&repo, &before_snap).await?;
     assert_eq!(before, brute_force(&repo, &before_snap).await?);
@@ -2128,28 +2167,11 @@ async fn check_query(
     Ok(())
 }
 
-/// Live granule → its cloud after `indexed_granules`.
-fn indexed_granules_live() -> BTreeMap<u32, u32> {
-    let mut live: BTreeMap<u32, u32> = (0..100).map(|i| (i, i % 101)).collect();
-    for commit in 1..6u32 {
-        live.extend((commit * 100..commit * 100 + 50).map(|i| (i, i % 101)));
-        live.extend(
-            ((commit - 1) * 100..(commit - 1) * 100 + 10).map(|i| (i, 100 - i % 101)),
-        );
-        live.remove(&((commit - 1) * 100 + 20));
-    }
-    live
-}
-
 /// `Range` with each pair of inclusive flags gives the brute-force answer, alone and
 /// in an `And`, by scan and by probe. A query takes no Arrow literal.
 #[tokio_test]
 async fn query_range_flags() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let live = indexed_granules_live();
+    let (session, live) = granules_tip().await?;
     for (lo_inclusive, hi_inclusive) in
         [(false, true), (true, false), (true, true), (false, false)]
     {
@@ -2354,7 +2376,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
+    let (repo, _, _) = indexed_granules(&storage).await?;
     let mut cloud = 0;
     let mut update =
         async |repo: &Repository| -> Result<Session, Box<dyn std::error::Error>> {
@@ -2638,10 +2660,7 @@ fn table_rows(
 async fn index_tables_match_queries() -> Result<(), Box<dyn std::error::Error>> {
     use icechunk::ic3::index::table::BATCH_ROWS;
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let cases: [(&str, Option<serde_json::Value>, Option<serde_json::Value>); 7] = [
         ("tile", None, None),
         ("tile", Some("T03".into()), Some("T07".into())),
@@ -2688,13 +2707,10 @@ async fn index_tables_match_queries() -> Result<(), Box<dyn std::error::Error>> 
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
-    use arrow_array::{TimestampNanosecondArray, cast::AsArray as _};
     use arrow_schema::{DataType, TimeUnit};
+    use icechunk::ic3::index::table::BATCH_ROWS;
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
 
     let (schema, batches) = read_table(
         session.index_table_source("datetime", None, &[], FilterMode::Exact).await?,
@@ -2710,18 +2726,11 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
         .expect("in range");
     let wanted = granule_path(0).to_string();
     assert!(wanted.starts_with('/'));
-    let mut found = Vec::new();
-    for batch in &batches {
-        let values: &TimestampNanosecondArray =
-            batch.column_by_name("value").unwrap().as_primitive();
-        let paths = batch.column_by_name("path").unwrap().as_string_view();
-        found.extend(
-            (0..batch.num_rows())
-                .filter(|&i| paths.value(i) == wanted)
-                .map(|i| values.value(i)),
-        );
-    }
-    assert_eq!(found, [expected]);
+    let found: Vec<_> = table_rows(&batches, BATCH_ROWS)
+        .into_iter()
+        .filter_map(|(v, p)| (p == wanted).then_some(v))
+        .collect();
+    assert_eq!(found, [Cell::Int(expected)]);
 
     let (schema, _) = read_table(
         session.index_table_source("tile", None, &[], FilterMode::Exact).await?,
@@ -2742,21 +2751,8 @@ async fn index_table_dedups_long_values() -> Result<(), Box<dyn std::error::Erro
     use arrow_array::{Array as _, StringViewArray, cast::AsArray as _};
 
     const LONG: &str = "a-value-longer-than-twelve-bytes";
-    let storage = new_in_memory_storage().await?;
-    let repo = create_v3(&storage).await?;
-    let mut session = repo.writable_session("main").await?;
-    for p in ["/", "/a", "/b", "/c"] {
-        let attrs = serde_json::json!({"kind": LONG});
-        session.add_group(path(p), group_meta(&attrs)).await?;
-    }
-    session
-        .create_index(serde_json::from_value(serde_json::json!({
-            "name": "kind", "value_type": "string",
-            "pipeline": {"selector": {"attr": "/kind"}},
-        }))?)
-        .await?;
-    let id = session.commit("kind").execute().await?;
-    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let groups = ["/", "/a", "/b", "/c"].map(|p| (p, serde_json::json!({"kind": LONG})));
+    let session = one_index_session("kind", "string", &groups).await?;
     let (_, batches) = read_table(
         session.index_table_source("kind", None, &[], FilterMode::Exact).await?,
     )
@@ -2774,10 +2770,7 @@ async fn index_table_dedups_long_values() -> Result<(), Box<dyn std::error::Erro
 async fn index_table_builders_fit_the_batch() -> Result<(), Box<dyn std::error::Error>> {
     use arrow_array::{Int64Array, StringViewArray, cast::AsArray as _};
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let fits = |capacity: usize, len: usize| capacity <= len * 11 / 10;
     for index in ["cloud", "tile"] {
         let (_, batches) = read_table(
@@ -2811,27 +2804,13 @@ async fn index_table_builders_fit_the_batch() -> Result<(), Box<dyn std::error::
 async fn index_table_multi_valued() -> Result<(), Box<dyn std::error::Error>> {
     use icechunk::ic3::index::table::BATCH_ROWS;
 
-    let storage = new_in_memory_storage().await?;
-    let repo = create_v3(&storage).await?;
-    let mut session = repo.writable_session("main").await?;
-    for (p, tags) in [
-        ("/", None),
-        ("/a", Some(serde_json::json!(["x", "y"]))),
-        ("/b", Some(serde_json::json!(["y"]))),
-        ("/c", Some(serde_json::json!([]))),
-    ] {
-        let attrs =
-            tags.map_or(serde_json::json!({}), |t| serde_json::json!({"tags": t}));
-        session.add_group(path(p), group_meta(&attrs)).await?;
-    }
-    session
-        .create_index(serde_json::from_value(serde_json::json!({
-            "name": "tags", "value_type": "string",
-            "pipeline": {"selector": {"attr": "/tags"}},
-        }))?)
-        .await?;
-    let id = session.commit("tags").execute().await?;
-    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let groups = [
+        ("/", serde_json::json!({})),
+        ("/a", serde_json::json!({"tags": ["x", "y"]})),
+        ("/b", serde_json::json!({"tags": ["y"]})),
+        ("/c", serde_json::json!({"tags": []})),
+    ];
+    let session = one_index_session("tags", "string", &groups).await?;
     let rows =
         async |filter: Option<&QueryExpr>| -> Result<_, Box<dyn std::error::Error>> {
             let source = session
@@ -2914,20 +2893,11 @@ async fn index_table_float_and_bool() -> Result<(), Box<dyn std::error::Error>> 
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_timestamp_out_of_range() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let repo = create_v3(&storage).await?;
-    let mut session = repo.writable_session("main").await?;
-    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
-    let attrs = serde_json::json!({"t": "1500-01-01T00:00:00Z"});
-    session.add_group(path("/old"), group_meta(&attrs)).await?;
-    session
-        .create_index(serde_json::from_value(serde_json::json!({
-            "name": "t", "value_type": "timestamp",
-            "pipeline": {"selector": {"attr": "/t"}},
-        }))?)
-        .await?;
-    let id = session.commit("old").execute().await?;
-    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let groups = [
+        ("/", serde_json::json!({})),
+        ("/old", serde_json::json!({"t": "1500-01-01T00:00:00Z"})),
+    ];
+    let session = one_index_session("t", "timestamp", &groups).await?;
     let err =
         read_table(session.index_table_source("t", None, &[], FilterMode::Exact).await?)
             .await
@@ -2940,10 +2910,7 @@ async fn index_table_timestamp_out_of_range() -> Result<(), Box<dyn std::error::
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let err = session
         .index_table_source("nope", None, &[], FilterMode::Exact)
         .await
@@ -2967,19 +2934,16 @@ async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A source restarts on each stream, outlives its session, streams on another task, and
+/// its clone gives the same rows.
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let source = session
         .index_table_source("tile", None, &[], FilterMode::Exact)
         .await?
         .with_batch_rows(7);
-    let first: Vec<_> = source.stream().try_collect().await?;
-    let second: Vec<_> = source.stream().try_collect().await?;
     let (schema, direct) = read_table(
         session
             .index_table_source("tile", None, &[], FilterMode::Exact)
@@ -2987,6 +2951,10 @@ async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>>
             .with_batch_rows(7),
     )
     .await?;
+    drop(session);
+    let first: Vec<arrow_array::RecordBatch> =
+        tokio::spawn(source.stream().try_collect::<Vec<_>>()).await??;
+    let second: Vec<_> = source.clone().stream().try_collect().await?;
     assert_eq!(source.schema(), schema);
     assert_eq!(table_rows(&first, 7), table_rows(&second, 7));
     assert_eq!(table_rows(&first, 7), table_rows(&direct, 7));
@@ -2995,31 +2963,10 @@ async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>>
 
 #[cfg(feature = "arrow")]
 #[tokio_test]
-async fn index_table_source_is_static() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
-    let source = session
-        .index_table_source("tile", None, &[], FilterMode::Exact)
-        .await?
-        .with_batch_rows(7);
-    drop(session);
-    let spawned: Vec<arrow_array::RecordBatch> =
-        tokio::spawn(source.stream().try_collect::<Vec<_>>()).await??;
-    let source_again = source.clone();
-    let direct: Vec<arrow_array::RecordBatch> =
-        source_again.stream().try_collect().await?;
-    assert_eq!(table_rows(&spawned, 7), table_rows(&direct, 7));
-    Ok(())
-}
-
-#[cfg(feature = "arrow")]
-#[tokio_test]
 async fn index_table_source_ignores_later_commits()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
+    let (repo, _, _) = indexed_granules(&storage).await?;
     let session =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
     let source = session
@@ -3078,20 +3025,9 @@ async fn table_where(
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn table_where_row_and() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let repo = create_v3(&storage).await?;
-    let mut session = repo.writable_session("main").await?;
-    for (p, n) in [("/x", serde_json::json!([1, 5])), ("/y", serde_json::json!([1]))] {
-        session.add_group(path(p), group_meta(&serde_json::json!({"n": n}))).await?;
-    }
-    session
-        .create_index(serde_json::from_value(serde_json::json!({
-            "name": "n", "value_type": "int64",
-            "pipeline": {"selector": {"attr": "/n"}},
-        }))?)
-        .await?;
-    let id = session.commit("n").execute().await?;
-    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let groups =
+        [("/x", serde_json::json!({"n": [1, 5]})), ("/y", serde_json::json!({"n": [1]}))];
+    let session = one_index_session("n", "int64", &groups).await?;
     let both = QueryExpr::And(vec![
         range("n", Some(1.into()), Some(2.into())),
         range("n", Some(4.into()), Some(6.into())),
@@ -3110,10 +3046,7 @@ async fn table_where_row_and() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn table_where_or_overlap() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, live) = granules_tip().await?;
     let or = QueryExpr::Or(vec![cloud(Some(10), Some(50)), cloud(Some(30), Some(70))]);
     let rows = table_where(&session, "cloud", &or, &[], FilterMode::Exact).await?;
     let union = cloud(Some(10), Some(70));
@@ -3121,7 +3054,7 @@ async fn table_where_or_overlap() -> Result<(), Box<dyn std::error::Error>> {
         rows,
         table_where(&session, "cloud", &union, &[], FilterMode::Exact).await?
     );
-    let n = indexed_granules_live().values().filter(|c| (10..70).contains(*c)).count();
+    let n = live.values().filter(|c| (10..70).contains(*c)).count();
     assert_eq!(rows.len(), n);
     assert!(rows.windows(2).all(|w| w[0] < w[1]), "rows not in key order");
     Ok(())
@@ -3133,10 +3066,7 @@ async fn table_where_or_overlap() -> Result<(), Box<dyn std::error::Error>> {
 async fn table_where_disjoint_ranges() -> Result<(), Box<dyn std::error::Error>> {
     use icechunk::ic3::index::table::BATCH_ROWS;
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let or = QueryExpr::Or(vec![cloud(Some(10), Some(20)), cloud(Some(50), Some(60))]);
     let mut expected = Vec::new();
     for (lo, hi) in [(10, 20), (50, 60)] {
@@ -3170,10 +3100,7 @@ async fn table_where_disjoint_ranges() -> Result<(), Box<dyn std::error::Error>>
 async fn table_where_null_literal() -> Result<(), Box<dyn std::error::Error>> {
     use arrow_array::{ArrayRef, NullArray, StringArray};
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let t03 = eq("tile", "T03".into());
     let t03_rows = table_where(&session, "tile", &t03, &[], FilterMode::Exact).await?;
     assert!(!t03_rows.is_empty());
@@ -3207,10 +3134,7 @@ async fn table_where_null_literal() -> Result<(), Box<dyn std::error::Error>> {
 async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
     use arrow_array::{ArrayRef, Int32Array};
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let int: [ArrayRef; 1] = [Arc::new(Int32Array::from(vec![3]))];
     let leaf = range("tile", Some(serde_json::json!({"arrow": 0})), None);
     let err = table_where(&session, "tile", &leaf, &int, FilterMode::Exact)
@@ -3250,10 +3174,7 @@ async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
 async fn table_where_unconvertible_literal() -> Result<(), Box<dyn std::error::Error>> {
     use arrow_array::{ArrayRef, Float64Array};
 
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     let bad = range("cloud", Some("x".into()), None);
     let every = table_where(
         &session,
@@ -3270,20 +3191,12 @@ async fn table_where_unconvertible_literal() -> Result<(), Box<dyn std::error::E
         every
     );
 
-    let repo = create_v3(&new_in_memory_storage().await?).await?;
-    let mut session = repo.writable_session("main").await?;
-    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
-    for (p, f) in [("/a", 1.5), ("/b", -2.25)] {
-        session.add_group(path(p), group_meta(&serde_json::json!({"f": f}))).await?;
-    }
-    session
-        .create_index(serde_json::from_value(serde_json::json!({
-            "name": "f", "value_type": "float64",
-            "pipeline": {"selector": {"attr": "/f"}},
-        }))?)
-        .await?;
-    let id = session.commit("f").execute().await?;
-    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let groups = [
+        ("/", serde_json::json!({})),
+        ("/a", serde_json::json!({"f": 1.5})),
+        ("/b", serde_json::json!({"f": -2.25})),
+    ];
+    let session = one_index_session("f", "float64", &groups).await?;
     let nan: [ArrayRef; 1] = [Arc::new(Float64Array::from(vec![f64::NAN]))];
     let leaf = eq("f", serde_json::json!({"arrow": 0}));
     let every =
@@ -3302,10 +3215,7 @@ async fn table_where_unconvertible_literal() -> Result<(), Box<dyn std::error::E
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn table_where_other_index() -> Result<(), Box<dyn std::error::Error>> {
-    let storage = new_in_memory_storage().await?;
-    let (repo, _) = indexed_granules(&storage).await?;
-    let session =
-        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let (session, _) = granules_tip().await?;
     for expr in
         [cloud(Some(10), None), QueryExpr::Or(vec![tile(3), cloud(Some(10), None)])]
     {
@@ -3326,23 +3236,12 @@ async fn table_where_other_index() -> Result<(), Box<dyn std::error::Error>> {
 async fn key_bounds_inclusive_and_exclusive() -> Result<(), Box<dyn std::error::Error>> {
     use std::ops::Bound::{Excluded, Included, Unbounded};
 
-    use icechunk::ic3::index::table::BATCH_ROWS;
-
-    let storage = new_in_memory_storage().await?;
-    let repo = create_v3(&storage).await?;
-    let mut session = repo.writable_session("main").await?;
-    for (p, n) in [("/a", serde_json::json!([1, 2])), ("/b", 2.into()), ("/c", 3.into())]
-    {
-        session.add_group(path(p), group_meta(&serde_json::json!({"n": n}))).await?;
-    }
-    session
-        .create_index(serde_json::from_value(serde_json::json!({
-            "name": "n", "value_type": "int64",
-            "pipeline": {"selector": {"attr": "/n"}},
-        }))?)
-        .await?;
-    let id = session.commit("n").execute().await?;
-    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let groups = [
+        ("/a", serde_json::json!({"n": [1, 2]})),
+        ("/b", serde_json::json!({"n": 2})),
+        ("/c", serde_json::json!({"n": 3})),
+    ];
+    let session = one_index_session("n", "int64", &groups).await?;
     let rows = async |lo: std::ops::Bound<i64>,
                       hi: std::ops::Bound<i64>|
            -> Result<_, Box<dyn std::error::Error>> {
@@ -3355,10 +3254,7 @@ async fn key_bounds_inclusive_and_exclusive() -> Result<(), Box<dyn std::error::
         let ((lo, lo_inclusive), (hi, hi_inclusive)) = (side(lo), side(hi));
         let expr =
             QueryExpr::Range { index: "n".into(), lo, hi, lo_inclusive, hi_inclusive };
-        let source =
-            session.index_table_source("n", Some(&expr), &[], FilterMode::Exact).await?;
-        let (_, batches) = read_table(source).await?;
-        Ok(table_rows(&batches, BATCH_ROWS))
+        Ok(table_where(&session, "n", &expr, &[], FilterMode::Exact).await?)
     };
     let r = |v: i64, p: &str| (Cell::Int(v), p.to_string());
     assert_eq!(rows(Excluded(1), Unbounded).await?, [r(2, "/a"), r(2, "/b"), r(3, "/c")]);

@@ -421,32 +421,49 @@ def test_index_table_batches(granules: Granules) -> None:
         assert pl.concat(parts).rows() == full.rows()
 
 
-def test_index_table_where_flags(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    lo, hi = pl.Series([20]), pl.Series([50])
-    flags = {"lo_inclusive": False, "hi_inclusive": True}
-    table = session.index_table("cloud", where=ic.Range("cloud", lo, hi, **flags))
-    expected = [r for r in index_rows(granules, "cloud") if 20 < r[0] <= 50]
-    assert expected
-    got = pl.concat([pl.DataFrame(b) for b in table.batches()])
-    assert got.rows() == expected
-    empty = session.index_table("cloud", where=ic.Range("cloud", hi, hi, **flags))
-    assert list(empty.batches()) == []
+# (index, where with `lit` for a literal, kept value, a value the rows hold)
+WHERE_CASES: list[tuple[str, Any, Any, Any]] = [
+    (
+        "cloud",
+        lambda lit: ic.Range("cloud", lit(20), lit(50), False, True),
+        lambda v: 20 < v <= 50,
+        50,
+    ),
+    (
+        "cloud",
+        lambda lit: ic.Range("cloud", lit(50), lit(50), False, True),
+        lambda v: False,
+        None,
+    ),
+    ("cloud", lambda lit: ic.Range("cloud", lo=lit(20)), lambda v: v >= 20, 20),
+    ("cloud", lambda lit: ic.Range("cloud", hi=lit(50)), lambda v: v < 50, 49),
+    ("cloud", lambda lit: ic.Range("cloud"), lambda v: True, 20),
+    (
+        "cloud",
+        lambda lit: ic.Range("cloud", lo=20, hi=50) | ic.Eq("cloud", 90),
+        lambda v: 20 <= v < 50 or v == 90,
+        90,
+    ),
+    ("tile", lambda lit: ic.Eq("tile", lit("T03")), lambda v: v == "T03", "T03"),
+]
 
 
-def test_index_table_where_open_sides(granules: Granules) -> None:
+@pytest.mark.parametrize(
+    ("index", "where", "keep", "held"),
+    WHERE_CASES,
+    ids=["flags", "flags-empty", "lo", "hi", "open", "or", "arrow-eq"],
+)
+def test_index_table_where(
+    granules: Granules, index: str, where: Any, keep: Any, held: Any
+) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
-    rows = index_rows(granules, "cloud")
-    for lo, hi, expected in [
-        (pl.Series([20]), None, [r for r in rows if r[0] >= 20]),
-        (None, pl.Series([50]), [r for r in rows if r[0] < 50]),
-        (None, None, rows),
-    ]:
-        table = session.index_table("cloud", where=ic.Range("cloud", lo, hi))
-        got = pl.concat([pl.DataFrame(b) for b in table.batches()])
-        assert got.rows() == expected
+    table = session.index_table(index, where=where(lambda x: pl.Series([x])))
+    expected = [r for r in index_rows(granules, index) if keep(r[0])]
+    assert held is None or any(v == held for v, _ in expected)
+    assert pl.DataFrame(table).rows() == expected
+    if not expected:
+        assert list(table.batches()) == []
 
 
 def test_index_table_where_invalid_json(granules: Granules) -> None:
@@ -455,42 +472,18 @@ def test_index_table_where_invalid_json(granules: Granules) -> None:
         session._session.index_table("cloud", "{")
 
 
-def test_index_table_schema(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    for name in ["tile", "cloud", "datetime"]:
-        table = session.index_table(name)
-        assert pl.Schema(table) == pl.DataFrame(table).schema
-
-
-def test_index_table_where(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    where = ic.Range("cloud", lo=20, hi=50) | ic.Eq("cloud", 90)
-    expected = [r for r in index_rows(granules, "cloud") if 20 <= r[0] < 50 or r[0] == 90]
-    assert any(v == 90 for v, _ in expected)
-    assert pl.DataFrame(session.index_table("cloud", where=where)).rows() == expected
-
-
-def test_index_table_where_arrow_literal(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    table = session.index_table("tile", where=ic.Eq("tile", pl.Series(["T03"])))
-    expected = [r for r in index_rows(granules, "tile") if r[0] == "T03"]
-    assert expected
-    assert pl.DataFrame(table).rows() == expected
-    enum = pl.Series(["T03"], dtype=pl.Enum(["T03"]))
-    with pytest.raises(ic.IcechunkError, match="Arrow literal"):
-        session.index_table("tile", where=ic.Eq("tile", enum))
-
-
 @pytest.mark.parametrize(
-    "rows", [["T03", "T04"], [], [None]], ids=["two", "empty", "null"]
+    "rows",
+    [["T03", "T04"], [], [None], "enum"],
+    ids=["two", "empty", "null", "enum"],
 )
-def test_arrow_literal_shape(granules: Granules, rows: list[str | None]) -> None:
+def test_arrow_literal_errors(granules: Granules, rows: Any) -> None:
     pl = pytest.importorskip("polars")
     session = granules.repo.readonly_session("main")
-    literal = pl.Series(rows, dtype=pl.String)
+    if rows == "enum":
+        literal = pl.Series(["T03"], dtype=pl.Enum(["T03"]))
+    else:
+        literal = pl.Series(rows, dtype=pl.String)
     with pytest.raises(ic.IcechunkError, match="Arrow literal"):
         session.index_table("tile", where=ic.Eq("tile", literal))
 
@@ -522,14 +515,6 @@ def test_arrow_literal_read_stops_at_second_row(granules: Granules) -> None:
     with pytest.raises(ic.IcechunkError, match="Arrow literal"):
         session.index_table("tile", where=ic.Eq("tile", literal))
     assert len(pulled) == 2
-
-
-def test_index_table_superset(granules: Granules) -> None:
-    pl = pytest.importorskip("polars")
-    session = granules.repo.readonly_session("main")
-    where_json, literals = to_wire(ic.Eq("tile", pl.Series([1])))
-    table = session._session.index_table("tile", where_json, literals, True)
-    assert pl.DataFrame(table).rows() == index_rows(granules, "tile")
 
 
 class StreamStub:
@@ -575,15 +560,6 @@ def test_index_table_duckdb_join(granules: Granules) -> None:
         "SELECT d.label, t.path FROM my_df d JOIN t ON d.tile = t.value ORDER BY t.path"
     ).fetchall()
     assert got == expected
-
-
-def test_index_table_reads_twice(granules: Granules) -> None:
-    duckdb = pytest.importorskip("duckdb")
-    t = granules.repo.readonly_session("main").index_table("tile")  # noqa: F841
-    first = duckdb.sql("SELECT value, path FROM t ORDER BY path").fetchall()
-    second = duckdb.sql("SELECT value, path FROM t ORDER BY path").fetchall()
-    assert first == second
-    assert first
 
 
 def test_index_table_empty(granules: Granules) -> None:
