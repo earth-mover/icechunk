@@ -203,18 +203,23 @@ impl IndexTableSource {
             let reader = TreeReader::new(asset_manager, &snapshot);
             // The builder of a batch starts at its first row, after the previous batch yields.
             let mut rows: Option<RowBuilder> = None;
-            let mut keys =
-                pin!(visible_entries(&reader, range.pos, range.lo.clone(), range.hi.clone()));
-            while let Some(key) = keys.try_next().await? {
-                let (value, node_key) = split_index_key(range.vt, &key).or_repo().inject()?;
-                let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
-                let b = rows.get_or_insert_with(|| RowBuilder::new(range.vt, batch_rows));
-                b.values.push(value, &range.name, &path)?;
-                b.paths.append_value(path);
-                if b.paths.len() >= batch_rows
-                    && let Some(full) = rows.take()
-                {
-                    yield full.finish()?;
+            // disjoint ranges in key order keep rows in key order, each once
+            for (lo, hi) in range.ranges.ranges() {
+                let mut keys =
+                    pin!(visible_entries(&reader, range.pos, lo.clone(), hi.clone()));
+                while let Some(key) = keys.try_next().await? {
+                    let (value, node_key) =
+                        split_index_key(range.vt, &key).or_repo().inject()?;
+                    let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
+                    let b =
+                        rows.get_or_insert_with(|| RowBuilder::new(range.vt, batch_rows));
+                    b.values.push(value, &range.name, &path)?;
+                    b.paths.append_value(path);
+                    if b.paths.len() >= batch_rows
+                        && let Some(full) = rows.take()
+                    {
+                        yield full.finish()?;
+                    }
                 }
             }
             if let Some(rest) = rows {

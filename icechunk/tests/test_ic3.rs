@@ -8,6 +8,8 @@ use std::{
 
 use bytes::Bytes;
 use futures::TryStreamExt as _;
+#[cfg(feature = "arrow")]
+use icechunk::ic3::query::FilterMode;
 use icechunk::{
     Repository, RepositoryConfig, Storage,
     config::Ic3Config,
@@ -3088,6 +3090,137 @@ async fn index_table_source_errors_early() -> Result<(), Box<dyn std::error::Err
     assert!(session.index_table_source("nope", None, None).await.is_err());
     let lo = serde_json::Value::from("x");
     assert!(session.index_table_source("cloud", Some(&lo), None).await.is_err());
+    Ok(())
+}
+
+/// The rows of a table filter on `index`, in scan order.
+#[cfg(feature = "arrow")]
+async fn table_where(
+    session: &Session,
+    index: &str,
+    expr: &QueryExpr,
+    literals: &[arrow_array::ArrayRef],
+    mode: FilterMode,
+) -> icechunk::session::SessionResult<Vec<(Cell, String)>> {
+    use icechunk::ic3::index::table::BATCH_ROWS;
+    let source = session.index_table_where(index, expr, literals, mode).await?;
+    let (_, batches) = read_table(source).await?;
+    Ok(table_rows(&batches, BATCH_ROWS))
+}
+
+/// A table filter has row meaning: an `And` of two ranges that one node matches with
+/// two entries gives no rows, while `query` gives that node.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_row_and() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    for (p, n) in [("/x", serde_json::json!([1, 5])), ("/y", serde_json::json!([1]))] {
+        session.add_group(path(p), group_meta(&serde_json::json!({"n": n}))).await?;
+    }
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "n", "value_type": "int64",
+            "pipeline": {"selector": {"attr": "/n"}},
+        }))?)
+        .await?;
+    let id = session.commit("n").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let both = QueryExpr::And(vec![
+        range("n", Some(1.into()), Some(2.into())),
+        range("n", Some(4.into()), Some(6.into())),
+    ]);
+    for mode in [FilterMode::Exact, FilterMode::Superset] {
+        assert_eq!(table_where(&session, "n", &both, &[], mode).await?, []);
+    }
+    assert_eq!(
+        session.query(&both, QueryOutput::Paths, None).await?,
+        QueryResult::Paths(vec![path("/x")])
+    );
+    Ok(())
+}
+
+/// An `Or` of overlapping ranges gives each row of their union once, in key order.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_or_overlap() -> Result<(), Box<dyn std::error::Error>> {
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let or = QueryExpr::Or(vec![cloud(Some(10), Some(50)), cloud(Some(30), Some(70))]);
+    let rows = table_where(&session, "cloud", &or, &[], FilterMode::Exact).await?;
+    let (lo, hi) = (serde_json::json!(10), serde_json::json!(70));
+    let (_, batches) =
+        read_table(session.index_table_source("cloud", Some(&lo), Some(&hi)).await?)
+            .await?;
+    assert_eq!(rows, table_rows(&batches, BATCH_ROWS));
+    let n = indexed_granules_live().values().filter(|c| (10..70).contains(*c)).count();
+    assert_eq!(rows.len(), n);
+    assert!(rows.windows(2).all(|w| w[0] < w[1]), "rows not in key order");
+    Ok(())
+}
+
+/// A leaf with an Arrow literal of another type is an error in `Exact` mode and all
+/// rows in `Superset` mode; an `And` with it keeps the other side's rows.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_modes() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{ArrayRef, Int32Array};
+
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    let int: [ArrayRef; 1] = [Arc::new(Int32Array::from(vec![3]))];
+    let leaf = range("tile", Some(serde_json::json!({"arrow": 0})), None);
+    let err = table_where(&session, "tile", &leaf, &int, FilterMode::Exact)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("tile") && err.contains("Int32"), "{err}");
+
+    let every =
+        table_where(&session, "tile", &range("tile", None, None), &[], FilterMode::Exact)
+            .await?;
+    assert!(!every.is_empty());
+    assert_eq!(
+        table_where(&session, "tile", &leaf, &int, FilterMode::Superset).await?,
+        every
+    );
+
+    let and = QueryExpr::And(vec![leaf, tile(3)]);
+    let rows = table_where(&session, "tile", &and, &int, FilterMode::Superset).await?;
+    let t03: Vec<_> =
+        every.into_iter().filter(|(v, _)| *v == Cell::Str("T03".into())).collect();
+    assert!(!t03.is_empty());
+    assert_eq!(rows, t03);
+    Ok(())
+}
+
+/// A leaf on another index is an error in both modes.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn table_where_other_index() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, _) = indexed_granules(&storage).await?;
+    let session =
+        repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+    for expr in
+        [cloud(Some(10), None), QueryExpr::Or(vec![tile(3), cloud(Some(10), None)])]
+    {
+        for mode in [FilterMode::Exact, FilterMode::Superset] {
+            let err = session
+                .index_table_where("tile", &expr, &[], mode)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("cloud") && err.contains("tile"), "{err}");
+        }
+    }
     Ok(())
 }
 

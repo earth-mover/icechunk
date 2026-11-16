@@ -1941,6 +1941,25 @@ impl Session {
             .await
     }
 
+    /// A restartable scan of index `index` as Arrow record batches, over the rows that
+    /// `expr` matches with row meaning; a literal `{"arrow": i}` is `literals[i]`.
+    #[cfg(feature = "arrow")]
+    #[instrument(skip(self, literals))]
+    pub async fn index_table_where(
+        &self,
+        index: &str,
+        expr: &QueryExpr,
+        literals: &[arrow_array::ArrayRef],
+        mode: ic3::query::FilterMode,
+    ) -> SessionResult<ic3::index::table::IndexTableSource> {
+        self.index_table_source_from(|snap| {
+            let (pos, vt, ranges) =
+                ic3::query::index_ranges(snap, index, expr, literals, mode)?;
+            Ok(ic3::query::IndexRange { name: index.to_string(), pos, vt, ranges })
+        })
+        .await
+    }
+
     /// Like `index_table_source`, over stored values with inclusive or exclusive
     /// bounds and no index pipeline.
     #[cfg(feature = "arrow")]

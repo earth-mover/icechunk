@@ -243,15 +243,86 @@ fn not_converted(def: &IndexDefinition, v: &Value) -> String {
     format!("value {v} doesn't convert to {:?} for index {:?}", def.value_type, def.name)
 }
 
-/// A named index with the key bounds of a half-open value range.
+/// A named index with the key ranges of a scan.
 #[derive(Clone, Debug)]
 pub struct IndexRange {
     pub name: String,
     pub pos: usize,
     pub vt: ValueType,
-    pub lo: Vec<u8>,
-    /// `None`: unbounded. `Some(empty)`: an empty range.
-    pub hi: Option<Vec<u8>>,
+    pub ranges: KeyRanges,
+}
+
+/// Sorted, disjoint key ranges of one index; `hi` `None`: unbounded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRanges(Vec<(Vec<u8>, Option<Vec<u8>>)>);
+
+/// The upper end of a range as a sortable key: `None` is above every key.
+fn upper(hi: &Option<Vec<u8>>) -> (bool, &[u8]) {
+    (hi.is_none(), hi.as_deref().unwrap_or_default())
+}
+
+impl KeyRanges {
+    /// No keys.
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Every key.
+    pub fn all() -> Self {
+        Self(vec![(Vec::new(), None)])
+    }
+
+    /// The keys in `[lo, hi)`; empty when `hi <= lo`.
+    pub fn range(lo: Vec<u8>, hi: Option<Vec<u8>>) -> Self {
+        if hi.as_ref().is_some_and(|hi| *hi <= lo) {
+            return Self::empty();
+        }
+        Self(vec![(lo, hi)])
+    }
+
+    /// The ranges in key order.
+    pub fn ranges(&self) -> &[(Vec<u8>, Option<Vec<u8>>)] {
+        &self.0
+    }
+
+    /// The keys in both.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let (a, b) = (&self.0, &other.0);
+        let (mut i, mut j, mut out) = (0, 0, Vec::new());
+        while i < a.len() && j < b.len() {
+            let lo = a[i].0.as_slice().max(b[j].0.as_slice()).to_vec();
+            let a_first = upper(&a[i].1) <= upper(&b[j].1);
+            let hi = if a_first { a[i].1.clone() } else { b[j].1.clone() };
+            if hi.as_ref().is_none_or(|hi| lo < *hi) {
+                out.push((lo, hi));
+            }
+            if a_first {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Self(out)
+    }
+
+    /// The keys in either; touching ranges merge.
+    pub fn unite(self, other: Self) -> Self {
+        let mut all = self.0;
+        all.extend(other.0);
+        all.sort_by(|x, y| x.0.cmp(&y.0));
+        let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(all.len());
+        for (lo, hi) in all {
+            match out.last_mut() {
+                Some(last) if last.1.as_ref().is_none_or(|end| lo <= *end) => {
+                    if upper(&hi) > upper(&last.1) {
+                        last.1 = hi;
+                    }
+                }
+                _ => out.push((lo, hi)),
+            }
+        }
+        Self(out)
+    }
 }
 
 /// Resolves `name` in `snap` and compiles the bounds `[lo, hi)` to index keys.
@@ -265,7 +336,8 @@ pub fn index_range(
     let lo = lo.map(|v| convert_value(&def, v)).transpose()?;
     let hi = hi.map(|v| convert_value(&def, v)).transpose()?;
     let (lo, hi) = table_bounds(def.value_type, lo.as_ref(), hi.as_ref());
-    Ok(IndexRange { name: def.name, pos, vt: def.value_type, lo, hi })
+    let ranges = KeyRanges::range(lo, hi);
+    Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
 }
 
 /// Like `index_range`, over stored values with no pipeline.
@@ -284,9 +356,9 @@ pub fn index_range_raw(
         Bound::Unbounded => Ok(Bound::Unbounded),
     };
     let (lo, hi) = (raw(lo)?, raw(hi)?);
-    let (lo, hi) = key_bounds(lo.as_ref(), hi.as_ref())
-        .unwrap_or_else(|| (Vec::new(), Some(Vec::new())));
-    Ok(IndexRange { name: def.name, pos, vt, lo, hi })
+    let ranges = key_bounds(lo.as_ref(), hi.as_ref())
+        .map_or_else(KeyRanges::empty, |(lo, hi)| KeyRanges::range(lo, hi));
+    Ok(IndexRange { name: def.name, pos, vt, ranges })
 }
 
 /// The stored value of type `vt` for a JSON value: timestamps are integer
@@ -350,6 +422,57 @@ fn compile(
             Ok(match e {
                 QueryExpr::And(_) => Pred::And(children),
                 _ => Pred::Or(children),
+            })
+        }
+    }
+}
+
+/// The key ranges of the rows of index `index` that `expr` matches, with the index's
+/// position and value type. Each leaf must be on `index`.
+pub fn index_ranges(
+    snap: &SnapshotV3,
+    index: &str,
+    expr: &QueryExpr,
+    literals: &[ArrowLiteral],
+    mode: FilterMode,
+) -> SessionResult<(usize, ValueType, KeyRanges)> {
+    let (pos, id, def) = resolve_index(snap, index)?;
+    let ranges = expr_ranges(pos, id, &def, expr, literals, mode)?;
+    Ok((pos, def.value_type, ranges))
+}
+
+/// A leaf is one range, `And` intersects, `Or` unites.
+fn expr_ranges(
+    pos: usize,
+    id: IndexId,
+    def: &IndexDefinition,
+    e: &QueryExpr,
+    literals: &[ArrowLiteral],
+    mode: FilterMode,
+) -> SessionResult<KeyRanges> {
+    match e {
+        QueryExpr::Eq { index, .. } | QueryExpr::Range { index, .. } => {
+            if *index != def.name {
+                return invalid_query(format!(
+                    "{}: a leaf on index {index:?} in a filter of index {:?}",
+                    leaf_json(e),
+                    def.name
+                ));
+            }
+            let l = compile_leaf(pos, id, def, e, literals, mode)?;
+            Ok(KeyRanges::range(l.lo, l.hi))
+        }
+        QueryExpr::And(children) | QueryExpr::Or(children) => {
+            let mut ranges =
+                children.iter().map(|c| expr_ranges(pos, id, def, c, literals, mode));
+            let Some(first) = ranges.next() else {
+                return invalid_query("an empty and/or");
+            };
+            ranges.try_fold(first?, |acc, r| {
+                Ok(match e {
+                    QueryExpr::And(_) => acc.intersect(&r?),
+                    _ => acc.unite(r?),
+                })
             })
         }
     }
@@ -1088,6 +1211,34 @@ mod tests {
             keys(&[2, 4])
         );
         assert!(intersect(keys(&[1]), &[]).is_empty());
+    }
+
+    #[icechunk_macros::test]
+    fn key_ranges_algebra() {
+        let r = |lo: &str, hi: Option<&str>| {
+            KeyRanges::range(lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
+        };
+        let (a, b, c, d) = (Some("a"), Some("b"), Some("c"), Some("d"));
+        assert_eq!(r("a", c).unite(r("b", d)), r("a", d));
+        assert_eq!(r("b", d).unite(r("a", c)), r("a", d));
+        assert_eq!(r("a", b).unite(r("b", c)), r("a", c));
+        let gap = r("a", b).unite(r("c", d));
+        assert_eq!(gap.ranges().len(), 2);
+        assert_eq!(gap.clone().unite(r("b", c)), r("a", d));
+        assert_eq!(r("a", b).intersect(&r("c", d)), KeyRanges::empty());
+        assert_eq!(r("a", b).intersect(&r("b", c)), KeyRanges::empty());
+        assert_eq!(r("a", c).intersect(&r("b", d)), r("b", c));
+        assert_eq!(gap.intersect(&KeyRanges::all()), gap);
+        assert_eq!(KeyRanges::all().intersect(&gap), gap);
+        assert_eq!(gap.intersect(&r("a", None)), gap);
+        // an unbounded `hi` is +inf
+        assert_eq!(r("c", None).unite(r("a", d)), r("a", None));
+        assert_eq!(r("c", None).intersect(&r("a", d)), r("c", d));
+        assert_eq!(r("", None), KeyRanges::all());
+        assert_eq!(r("b", b), KeyRanges::empty());
+        assert_eq!(r("c", a), KeyRanges::empty());
+        assert_eq!(KeyRanges::empty().unite(gap.clone()), gap);
+        assert_eq!(gap.clone().unite(KeyRanges::all()), KeyRanges::all());
     }
 
     #[icechunk_macros::test]
