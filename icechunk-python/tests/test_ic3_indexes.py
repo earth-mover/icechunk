@@ -429,6 +429,26 @@ def test_index_table_bounded(granules: Granules) -> None:
     assert list(empty.batches()) == []
 
 
+def test_index_table_bounded_open_sides(granules: Granules) -> None:
+    pl = pytest.importorskip("polars")
+    session = granules.repo.readonly_session("main")
+    rows = index_rows(granules, "cloud")
+    for lo, hi, expected in [
+        ("20", None, [r for r in rows if r[0] >= 20]),
+        (None, "50", [r for r in rows if r[0] < 50]),
+        (None, None, rows),
+    ]:
+        table = session._session.index_table_bounded("cloud", lo, True, hi, False)
+        got = pl.concat([pl.DataFrame(b) for b in table.batches()])
+        assert got.rows() == expected
+
+
+def test_index_table_bounded_invalid_json(granules: Granules) -> None:
+    session = granules.repo.readonly_session("main")
+    with pytest.raises(ic.IcechunkError):
+        session._session.index_table_bounded("cloud", "{", True, None, True)
+
+
 def test_index_table_duckdb_join(granules: Granules) -> None:
     duckdb = pytest.importorskip("duckdb")
     pd = pytest.importorskip("pandas")

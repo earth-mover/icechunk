@@ -1,16 +1,16 @@
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
+use crate::errors::PyIcechunkStoreError;
 use arrow_array::{
     RecordBatch, RecordBatchIterator, RecordBatchReader, ffi_stream::FFI_ArrowArrayStream,
 };
 use arrow_schema::{ArrowError, SchemaRef};
 use futures::{StreamExt as _, stream::BoxStream};
-use icechunk::{ic3::index::table::IndexTableSource, session::SessionResult};
-use pyo3::{
-    exceptions::{PyRuntimeError, PyStopIteration},
-    prelude::*,
-    types::PyCapsule,
+use icechunk::{
+    ic3::index::table::IndexTableSource,
+    session::{SessionError, SessionErrorKind, SessionResult},
 };
+use pyo3::{exceptions::PyStopIteration, prelude::*, types::PyCapsule};
 
 /// An index as an Arrow table with the columns `value` and `path`.
 /// It exports through the Arrow `PyCapsule` stream interface.
@@ -52,12 +52,17 @@ impl PyIndexBatches {
 
     fn __next__(&self, py: Python<'_>) -> PyResult<PyIndexBatch> {
         let next = py.detach(|| {
-            let mut stream = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut stream = self.0.lock().unwrap_or_else(|poisoned| {
+                // A panic left the stream in an unknown state: end the scan.
+                let mut stream = poisoned.into_inner();
+                *stream = futures::stream::empty().boxed();
+                stream
+            });
             next_batch(&mut stream)
         });
         match next {
             Some(Ok(batch)) => Ok(PyIndexBatch(batch)),
-            Some(Err(e)) => Err(PyRuntimeError::new_err(e.to_string())),
+            Some(Err(e)) => Err(PyIcechunkStoreError::SessionError(e).into()),
             None => Err(PyStopIteration::new_err(())),
         }
     }
@@ -95,16 +100,14 @@ fn stream_capsule<'py>(
 /// Blocks on the shared tokio runtime for the next batch. It never touches the GIL.
 fn next_batch(
     stream: &mut BoxStream<'static, SessionResult<RecordBatch>>,
-) -> Option<Result<RecordBatch, ArrowError>> {
+) -> Option<SessionResult<RecordBatch>> {
     // `block_on` panics on a thread that runs a tokio runtime.
     if tokio::runtime::Handle::try_current().is_ok() {
-        Some(Err(ArrowError::ExternalError(
+        Some(Err(SessionError::capture(SessionErrorKind::Other(
             "index table read from inside a tokio runtime".into(),
-        )))
+        ))))
     } else {
-        pyo3_async_runtimes::tokio::get_runtime()
-            .block_on(stream.next())
-            .map(|r| r.map_err(|e| ArrowError::ExternalError(Box::new(e))))
+        pyo3_async_runtimes::tokio::get_runtime().block_on(stream.next())
     }
 }
 
@@ -119,6 +122,7 @@ impl Iterator for IndexBatchReader {
 
     fn next(&mut self) -> Option<Self::Item> {
         next_batch(&mut self.stream)
+            .map(|r| r.map_err(|e| ArrowError::ExternalError(Box::new(e))))
     }
 }
 
