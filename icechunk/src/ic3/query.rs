@@ -2,7 +2,10 @@
 //! index trees, evaluated by scan or probe into sorted, distinct node keys, then
 //! counted, turned into paths, or into records read from the node tree.
 
-use std::{ops::Range, pin::pin};
+use std::{
+    ops::{Bound, Range},
+    pin::pin,
+};
 
 use bytes::Bytes;
 use futures::{TryStreamExt as _, future::BoxFuture, future::try_join_all};
@@ -232,6 +235,50 @@ pub fn index_range(
     Ok(IndexRange { name: def.name, pos, vt: def.value_type, lo, hi })
 }
 
+/// Resolves `name` in `snap` and compiles the bounds to index keys; the values are
+/// the stored ones, with no index pipeline. An open upper bound includes NaN rows:
+/// no `Range` NaN rule applies.
+pub fn index_range_raw(
+    snap: &SnapshotV3,
+    name: &str,
+    lo: Bound<&Value>,
+    hi: Bound<&Value>,
+) -> SessionResult<IndexRange> {
+    let (pos, _, def) = resolve_index(snap, name)?;
+    let vt = def.value_type;
+    let raw = |b: Bound<&Value>| match b {
+        Bound::Included(v) => raw_value(vt, v).map(Bound::Included),
+        Bound::Excluded(v) => raw_value(vt, v).map(Bound::Excluded),
+        Bound::Unbounded => Ok(Bound::Unbounded),
+    };
+    let (lo, hi) = (raw(lo)?, raw(hi)?);
+    let (lo, hi) = key_bounds(lo.as_ref(), hi.as_ref())
+        .unwrap_or_else(|| (Vec::new(), Some(Vec::new())));
+    Ok(IndexRange { name: def.name, pos, vt, lo, hi })
+}
+
+/// The stored value of type `vt` for a JSON value: timestamps are integer
+/// nanoseconds since the epoch.
+pub fn raw_value(vt: ValueType, v: &Value) -> SessionResult<IndexValue> {
+    let value = match (vt, v) {
+        (ValueType::Int64, Value::Number(n)) => n.as_i64().map(IndexValue::Int64),
+        (ValueType::Float64, Value::Number(n)) => n.as_f64().map(IndexValue::Float64),
+        (ValueType::Timestamp, Value::Number(n)) => {
+            n.as_i64().map(|ns| IndexValue::Timestamp {
+                secs: ns.div_euclid(1_000_000_000),
+                nanos: ns.rem_euclid(1_000_000_000) as u32,
+            })
+        }
+        (ValueType::Bool, Value::Bool(b)) => Some(IndexValue::Bool(*b)),
+        (ValueType::String, Value::String(s)) => Some(IndexValue::String(s.clone())),
+        _ => None,
+    };
+    match value {
+        Some(value) => Ok(value),
+        None => invalid_query(format!("value {v} is not a stored {vt:?} value")),
+    }
+}
+
 /// Key bounds for a full table scan: unbounded when both bounds are absent.
 fn table_bounds(
     vt: ValueType,
@@ -293,12 +340,30 @@ fn range_keys(
     if is_nan(lo) || is_nan(hi) {
         return None;
     }
-    let lo_enc = lo.map(encode).unwrap_or_default();
-    let hi_enc = match (hi, vt) {
-        (Some(v), _) => Some(encode(v)),
-        // canonical NaN sorts after every other float64
-        (None, ValueType::Float64) => Some(encode(&IndexValue::Float64(f64::NAN))),
-        (None, _) => None,
+    // canonical NaN sorts after every other float64
+    let nan = IndexValue::Float64(f64::NAN);
+    let hi = match (hi, vt) {
+        (Some(v), _) => Bound::Excluded(v),
+        (None, ValueType::Float64) => Bound::Excluded(&nan),
+        (None, _) => Bound::Unbounded,
+    };
+    key_bounds(lo.map_or(Bound::Unbounded, Bound::Included), hi)
+}
+
+/// Encoded key bounds; `None`: the range is empty.
+pub(crate) fn key_bounds(
+    lo: Bound<&IndexValue>,
+    hi: Bound<&IndexValue>,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let lo_enc = match lo {
+        Bound::Included(v) => encode(v),
+        Bound::Excluded(v) => prefix_successor(&encode(v))?,
+        Bound::Unbounded => Vec::new(),
+    };
+    let hi_enc = match hi {
+        Bound::Excluded(v) => Some(encode(v)),
+        Bound::Included(v) => prefix_successor(&encode(v)),
+        Bound::Unbounded => None,
     };
     if hi_enc.as_ref().is_some_and(|hi| *hi <= lo_enc) {
         return None;
@@ -635,6 +700,57 @@ mod tests {
             table_bounds(ValueType::Int64, int(5).as_ref(), int(5).as_ref()),
             (vec![], Some(vec![]))
         );
+    }
+
+    #[icechunk_macros::test]
+    fn key_bounds_matches_range_keys() {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let nan = IndexValue::Float64(f64::NAN);
+        let cases = [
+            (ValueType::Int64, None, None),
+            (ValueType::Int64, int(1), int(9)),
+            (ValueType::Int64, int(5), int(5)),
+            (ValueType::Int64, int(9), int(1)),
+            (ValueType::Int64, int(1), None),
+            (ValueType::Int64, None, int(9)),
+            (ValueType::Float64, float(1.0), None),
+        ];
+        for (vt, lo, hi) in cases {
+            let lo_bound = lo.as_ref().map_or(Unbounded, Included);
+            // an open float64 upper bound is capped at the canonical NaN
+            let hi_bound = match (&hi, vt) {
+                (Some(v), _) => Excluded(v),
+                (None, ValueType::Float64) => Excluded(&nan),
+                (None, _) => Unbounded,
+            };
+            assert_eq!(
+                key_bounds(lo_bound, hi_bound),
+                range_keys(vt, lo.as_ref(), hi.as_ref()),
+                "{lo:?} {hi:?}"
+            );
+        }
+    }
+
+    #[icechunk_macros::test]
+    fn raw_value_types() {
+        use serde_json::json;
+        let raw = |vt, v: Value| raw_value(vt, &v).ok();
+        assert_eq!(raw(ValueType::Int64, json!(3)), int(3));
+        assert_eq!(raw(ValueType::Float64, json!(2)), float(2.0));
+        assert_eq!(
+            raw(ValueType::Timestamp, json!(1751414400000000001_i64)),
+            Some(IndexValue::Timestamp { secs: 1751414400, nanos: 1 })
+        );
+        assert_eq!(
+            raw(ValueType::Timestamp, json!(-1)),
+            Some(IndexValue::Timestamp { secs: -1, nanos: 999_999_999 })
+        );
+        assert_eq!(raw(ValueType::Bool, json!(true)), Some(IndexValue::Bool(true)));
+        assert_eq!(
+            raw(ValueType::String, json!("x")),
+            Some(IndexValue::String("x".into()))
+        );
+        assert!(raw_value(ValueType::Int64, &json!("x")).is_err());
     }
 
     #[icechunk_macros::test]

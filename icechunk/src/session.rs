@@ -1913,10 +1913,37 @@ impl Session {
         lo: Option<&serde_json::Value>,
         hi: Option<&serde_json::Value>,
     ) -> SessionResult<ic3::index::table::IndexTableSource> {
+        self.index_table_source_from(|snap| ic3::query::index_range(snap, name, lo, hi))
+            .await
+    }
+
+    /// Like `index_table_source`, over stored values with inclusive or exclusive
+    /// bounds and no index pipeline.
+    #[cfg(feature = "arrow")]
+    #[instrument(skip(self))]
+    pub async fn index_table_source_raw(
+        &self,
+        name: &str,
+        lo: std::ops::Bound<&serde_json::Value>,
+        hi: std::ops::Bound<&serde_json::Value>,
+    ) -> SessionResult<ic3::index::table::IndexTableSource> {
+        self.index_table_source_from(|snap| {
+            ic3::query::index_range_raw(snap, name, lo, hi)
+        })
+        .await
+    }
+
+    #[cfg(feature = "arrow")]
+    async fn index_table_source_from(
+        &self,
+        range: impl FnOnce(
+            &ic3::snapshot::SnapshotV3,
+        ) -> SessionResult<ic3::query::IndexRange>,
+    ) -> SessionResult<ic3::index::table::IndexTableSource> {
         self.require_indexes("index_table")?;
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
-        let range = ic3::query::index_range(&snap, name, lo, hi)?;
+        let range = range(&snap)?;
         Ok(ic3::index::table::IndexTableSource {
             asset_manager: Arc::clone(&self.asset_manager),
             snapshot: snap,

@@ -2962,3 +2962,43 @@ async fn index_table_source_errors_early() -> Result<(), Box<dyn std::error::Err
     assert!(session.index_table_source("cloud", Some(&lo), None).await.is_err());
     Ok(())
 }
+
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn key_bounds_inclusive_and_exclusive() -> Result<(), Box<dyn std::error::Error>> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    for (p, n) in [("/a", serde_json::json!([1, 2])), ("/b", 2.into()), ("/c", 3.into())]
+    {
+        session.add_group(path(p), group_meta(&serde_json::json!({"n": n}))).await?;
+    }
+    session
+        .create_index(serde_json::from_value(serde_json::json!({
+            "name": "n", "value_type": "int64",
+            "pipeline": {"selector": {"attr": "/n"}},
+        }))?)
+        .await?;
+    let id = session.commit("n").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let rows = async |lo: std::ops::Bound<i64>,
+                      hi: std::ops::Bound<i64>|
+           -> Result<_, Box<dyn std::error::Error>> {
+        let json = |b: std::ops::Bound<i64>| b.map(serde_json::Value::from);
+        let (lo, hi) = (json(lo), json(hi));
+        let source =
+            session.index_table_source_raw("n", lo.as_ref(), hi.as_ref()).await?;
+        let (_, batches) = read_table(source).await?;
+        Ok(table_rows(&batches, BATCH_ROWS))
+    };
+    let r = |v: i64, p: &str| (Cell::Int(v), p.to_string());
+    assert_eq!(rows(Excluded(1), Unbounded).await?, [r(2, "/a"), r(2, "/b"), r(3, "/c")]);
+    assert_eq!(rows(Unbounded, Included(2)).await?, [r(1, "/a"), r(2, "/a"), r(2, "/b")]);
+    assert_eq!(rows(Excluded(2), Excluded(3)).await?, []);
+    assert_eq!(rows(Included(3), Included(1)).await?, []);
+    Ok(())
+}
