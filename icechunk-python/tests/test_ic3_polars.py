@@ -76,7 +76,9 @@ def test_to_query() -> None:
         ((v < 5) | (v >= 1), ic.Or((lt5, ge1))),
         (v.is_in([1, 2]), ic.Or((ic.Eq("x", [1]), ic.Eq("x", [2])))),
         (v.is_in(pl.Series([1, 2])), ic.Or((ic.Eq("x", [1]), ic.Eq("x", [2])))),
-        (v.is_in([]), ic.Or(())),
+        (v.is_in([]), None),
+        (v.is_in([]) & (v >= 1), ge1),
+        (v.is_in([]) | (v >= 1), None),
         (path, None),
         ((v >= 1) & path, ge1),
         (path & (v >= 1), ge1),
@@ -191,6 +193,17 @@ def test_scan_index_enum_literal() -> None:
         assert expected.height >= 2, pred
         got = lf.filter(pred).collect().sort("value", "path")
         assert got.equals(expected), pred
+
+
+def test_scan_index_empty_is_in_unsimplified(granules: Granules) -> None:  # noqa: F811
+    session = granules.repo.readonly_session("main")
+    full = pl.DataFrame(session.index_table("cloud"))
+    lf = scan_index(session, "cloud")
+    opts = pl.QueryOptFlags(simplify_expression=False)
+    for pred in [v.is_in([]), v.is_in([]) & (v > 0)]:
+        got = lf.filter(pred).collect(optimizations=opts)
+        assert got.height == 0, pred
+        assert got.equals(full.filter(pred)), pred
 
 
 def test_scan_index_or_with_untranslatable(granules: Granules) -> None:  # noqa: F811

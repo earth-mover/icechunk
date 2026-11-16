@@ -32,7 +32,7 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
     Reads the base snapshot of the session: uncommitted changes are not visible.
     Each `collect` scans the index again. Comparisons on `value` (`>=`, `>`, `<`,
     `<=`, `==`, `is_between`, `is_in`, and `&` and `|` of these) narrow the scan to
-    key ranges. Polars applies the full predicate to each batch, so the result is
+    key ranges. The scan applies the full predicate to each batch, so the result is
     always `index_table` filtered by the predicate. It needs `polars` to be installed.
 
     Parameters
@@ -118,7 +118,8 @@ def _node_query(node: Any, index: str) -> Query | None:
             }
         }:
             items = _elements(values)
-            if items is None:
+            # an empty `Or` is invalid; no leaf keeps all rows
+            if items is None or items.len() == 0:
                 return None
             return Or(tuple(Eq(index, items.slice(i, 1)) for i in range(items.len())))
     return None
