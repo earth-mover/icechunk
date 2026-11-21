@@ -76,7 +76,7 @@ impl DiffBuilder {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Diff {
     pub new_groups: BTreeSet<Path>,
     pub new_arrays: BTreeSet<Path>,

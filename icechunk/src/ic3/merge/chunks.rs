@@ -19,7 +19,7 @@ use futures::{
 
 use super::{
     SessionResultExt as _, Snapshots,
-    nodes::{NodeAction, Planned, RefsJob, Triple, in_tree, same_stamp},
+    nodes::{NodeAction, Planned, RefsJob, Triple},
     resolve::Resolving,
     resolver::{
         ArrayRef, Cause, ChunkCollision, ChunkConflicts, ChunkResolution, ChunksConflict,
@@ -35,10 +35,7 @@ use crate::{
         snapshot::ArrayShape,
         v3::{
             ids::CommitStamp,
-            keys::{
-                chunk_refs_key, chunk_refs_range, path_from_node_key,
-                split_chunk_refs_key,
-            },
+            keys::{chunk_refs_key, chunk_refs_range, path_from_node_key},
             page::TreeRootData,
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
         },
@@ -47,147 +44,15 @@ use crate::{
         V3ResultExt as _,
         commit::{Placed, in_key_order, place, shrinks},
         cow::{self, Mutation},
-        diff::{Changed, diff_trees},
         invalid,
+        logical::{RefChange, array_meta, in_tree, ref_changes, same_stamp},
         pack::TreePolicy,
-        read::{self, in_grid, key_order_coords, record_refs},
+        read::{self, in_grid, record_refs},
         snapshot::{SnapshotV3, TreeSel},
         tree::TreeReader,
     },
-    repository::{
-        RepositoryError, RepositoryResult, ic3_unsupported_error,
-        session_to_repository_error,
-    },
+    repository::{RepositoryError, RepositoryResult},
 };
-
-/// The coordinates of a chunk, its old ref and its new ref.
-pub(super) type RefChange = (Vec<u32>, Option<ChunkPayload>, Option<ChunkPayload>);
-
-fn array_meta(rec: &NodeRecord) -> RepositoryResult<&ArrayMeta> {
-    match &rec.body {
-        RecordBody::Array(meta) => Ok(meta),
-        RecordBody::Group => Err(invalid(format!("chunk refs of group {}", rec.id))),
-    }
-}
-
-/// The logical ref of an in-tree entry of an array: `None` for a key of another
-/// number of dimensions or outside the grid.
-fn logical(
-    key: &[u8],
-    payload: Option<ChunkPayload>,
-    rec: &NodeRecord,
-    meta: &ArrayMeta,
-) -> RepositoryResult<Option<(Vec<u32>, ChunkPayload)>> {
-    let Some(payload) = payload else { return Ok(None) };
-    let ndim = meta.shape.len();
-    if Some(key.len()) != ndim.checked_mul(4).and_then(|n| n.checked_add(rec.id.0.len()))
-    {
-        return Ok(None);
-    }
-    let (_, coords) =
-        split_chunk_refs_key(key, ndim, meta.key_order.as_deref()).or_repo()?;
-    Ok(in_grid(&meta.shape, &coords).then_some((coords, payload)))
-}
-
-/// Changes of one array's logical refs from `(old_snap, old_rec)` to `(new_snap,
-/// new_rec)`, in key order. A `None` record is an array without refs. Both in-tree
-/// with the same id: a tree diff of the id's range (committed in-tree arrays have no
-/// keys outside their grid). Otherwise a merge-join of `read::existing_chunks` on both
-/// sides.
-pub(super) fn ref_changes<'a>(
-    am: &'a Arc<AssetManager>,
-    old: (&'a SnapshotV3, Option<&'a NodeRecord>),
-    new: (&'a SnapshotV3, Option<&'a NodeRecord>),
-) -> BoxStream<'a, RepositoryResult<RefChange>> {
-    try_stream! {
-        let ((old_snap, old_rec), (new_snap, new_rec)) = (old, new);
-        let old_meta = old_rec.map(array_meta).transpose()?;
-        let new_meta = new_rec.map(array_meta).transpose()?;
-        if let (Some(o), Some(n)) = (old_meta, new_meta)
-            && o.key_order != n.key_order
-        {
-            // FIXME(ic3): M19, no API sets a key order yet
-            Err::<(), _>(ic3_unsupported_error("merging arrays whose chunk key orders differ"))?;
-        }
-        let order = old_meta.or(new_meta).and_then(|m| m.key_order.clone());
-        match (old_rec.zip(old_meta), new_rec.zip(new_meta)) {
-            (Some((o, om)), Some((n, nm)))
-                if o.id == n.id && in_tree(o) && in_tree(n) =>
-            {
-                let (lo, hi) = chunk_refs_range(&o.id);
-                let mut diff = pin!(diff_trees::<ChunkPayload>(
-                    am,
-                    old_snap,
-                    new_snap,
-                    TreeSel::ChunkRefs,
-                    lo,
-                    Some(hi)
-                ));
-                while let Some(Changed { key, old, new }) = diff.try_next().await? {
-                    match (logical(&key, old, o, om)?, logical(&key, new, n, nm)?) {
-                        (None, None) => {}
-                        (Some((c, p)), None) => yield (c, Some(p), None),
-                        (None, Some((c, p))) => yield (c, None, Some(p)),
-                        (Some((c, po)), Some((_, pn))) => {
-                            if po != pn {
-                                yield (c, Some(po), Some(pn));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                let chunks = |snap: &'a SnapshotV3, rec: Option<&'a NodeRecord>| match rec {
-                    Some(rec) => read::existing_chunks(am, snap, rec.clone())
-                        .map_ok(|(c, p)| (c.0, p))
-                        .map_err(session_to_repository_error)
-                        .left_stream(),
-                    None => stream::empty().right_stream(),
-                };
-                let mut olds = pin!(chunks(old_snap, old_rec));
-                let mut news = pin!(chunks(new_snap, new_rec));
-                let (mut o, mut n) = (olds.try_next().await?, news.try_next().await?);
-                loop {
-                    match (o.take(), n.take()) {
-                        (None, None) => break,
-                        (Some((c, p)), None) => {
-                            o = olds.try_next().await?;
-                            yield (c, Some(p), None);
-                        }
-                        (None, Some((c, p))) => {
-                            n = news.try_next().await?;
-                            yield (c, None, Some(p));
-                        }
-                        (Some((co, po)), Some((cn, pn))) => {
-                            let ko = key_order_coords(&co, order.as_deref());
-                            let kn = key_order_coords(&cn, order.as_deref());
-                            match ko.cmp(&kn) {
-                                std::cmp::Ordering::Less => {
-                                    n = Some((cn, pn));
-                                    o = olds.try_next().await?;
-                                    yield (co, Some(po), None);
-                                }
-                                std::cmp::Ordering::Greater => {
-                                    o = Some((co, po));
-                                    n = news.try_next().await?;
-                                    yield (cn, None, Some(pn));
-                                }
-                                std::cmp::Ordering::Equal => {
-                                    o = olds.try_next().await?;
-                                    n = news.try_next().await?;
-                                    if po != pn {
-                                        yield (co, Some(po), Some(pn));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    .boxed()
-}
 
 /// Whether the logical refs of two records differ, stopping at the first difference
 /// (M6 as revised in merge plan Task 13). Groups have no refs. Both in-tree with the

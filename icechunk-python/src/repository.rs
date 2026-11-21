@@ -368,17 +368,90 @@ impl PyRepr for PyDiff {
     fn cls_name() -> &'static str {
         "icechunk.snapshots.Diff"
     }
-    fn fields(&self, _mode: ReprMode) -> Vec<(&str, String)> {
-        vec![
-            ("new_groups", format!("{:?}", self.new_groups)),
-            ("new_arrays", format!("{:?}", self.new_arrays)),
-            ("deleted_groups", format!("{:?}", self.deleted_groups)),
-            ("deleted_arrays", format!("{:?}", self.deleted_arrays)),
-            ("updated_groups", format!("{:?}", self.updated_groups)),
-            ("updated_arrays", format!("{:?}", self.updated_arrays)),
-            ("updated_chunks", format!("{:?}", self.updated_chunks)),
-            ("moved_nodes", format!("{:?}", self.moved_nodes)),
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+        match mode {
+            ReprMode::Html => self.html_fields(),
+            ReprMode::Str | ReprMode::Repr => vec![
+                ("new_groups", format!("{:?}", self.new_groups)),
+                ("new_arrays", format!("{:?}", self.new_arrays)),
+                ("deleted_groups", format!("{:?}", self.deleted_groups)),
+                ("deleted_arrays", format!("{:?}", self.deleted_arrays)),
+                ("updated_groups", format!("{:?}", self.updated_groups)),
+                ("updated_arrays", format!("{:?}", self.updated_arrays)),
+                ("updated_chunks", format!("{:?}", self.updated_chunks)),
+                ("moved_nodes", format!("{:?}", self.moved_nodes)),
+            ],
+        }
+    }
+}
+
+/// Chunk coordinates shown per array, as in `PyDiff::__str__`.
+const DIFF_CHUNKS_SHOWN: usize = 10;
+
+/// Escapes a node path for HTML. The result holds no `<div`, so
+/// `dataclass_html_repr` shows it as a plain value.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
+impl PyDiff {
+    /// The sections of `__str__` that hold changes; the changed chunks of each array
+    /// in a nested block.
+    fn html_fields(&self) -> Vec<(&'static str, String)> {
+        let mut fields: Vec<(&'static str, String)> = [
+            ("Groups created", &self.new_groups),
+            ("Arrays created", &self.new_arrays),
+            ("Group definitions updated", &self.updated_groups),
+            ("Array definitions updated", &self.updated_arrays),
+            ("Groups deleted", &self.deleted_groups),
+            ("Arrays deleted", &self.deleted_arrays),
         ]
+        .into_iter()
+        .filter(|(_, paths)| !paths.is_empty())
+        .map(|(label, paths)| (label, paths.iter().map(|p| html_escape(p)).join(", ")))
+        .collect();
+        if !self.updated_chunks.is_empty() {
+            let arrays: Vec<(String, String)> = self
+                .updated_chunks
+                .iter()
+                .map(|(path, chunks)| {
+                    let shown = chunks
+                        .iter()
+                        .take(DIFF_CHUNKS_SHOWN)
+                        .map(|c| format!("[{}]", c.iter().join(", ")))
+                        .join(" ");
+                    let more = chunks.len().saturating_sub(DIFF_CHUNKS_SHOWN);
+                    let coords =
+                        if more > 0 { format!("{shown} ... {more} more") } else { shown };
+                    (html_escape(path), coords)
+                })
+                .collect();
+            let refs: Vec<(&str, &str)> =
+                arrays.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let total = self.updated_chunks.values().map(Vec::len).sum();
+            let header = format!(
+                "{} in {}",
+                plural(total, "chunk"),
+                plural(self.updated_chunks.len(), "array")
+            );
+            fields.push((
+                "Chunks updated",
+                crate::display::dataclass_html_repr(&header, &refs),
+            ));
+        }
+        if !self.moved_nodes.is_empty() {
+            let moves = self
+                .moved_nodes
+                .iter()
+                .map(|(from, to)| format!("{} -> {}", html_escape(from), html_escape(to)))
+                .join(", ");
+            fields.push(("Nodes moved/renamed", moves));
+        }
+        fields
     }
 }
 

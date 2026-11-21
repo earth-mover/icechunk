@@ -375,7 +375,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             if "array.rectilinear_chunks" in zarr.config:
                 zarr.config.set({"array.rectilinear_chunks": True})
 
-    # FIXME(ic3): moves and diff are not supported in ic3
+    # FIXME(ic3): moves are not supported in ic3
     @rule(data=st.data(), num_moves=st.integers(min_value=1, max_value=5))
     @precondition(lambda self: 2 <= self.model.spec_version < 3)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)

@@ -35,6 +35,7 @@ def _():
         branches_view,
         commit_to,
         conflict_table,
+        diff_view,
         graph,
         hierarchy_shape,
         history,
@@ -53,6 +54,7 @@ def _():
         branches_view,
         commit_to,
         conflict_table,
+        diff_view,
         graph,
         hierarchy_shape,
         history,
@@ -225,7 +227,17 @@ def _(repo, second_tips):
 
 
 @app.cell(hide_code=True)
-def _(again, first_merge, graph, mo, peek, repo, second_merge):
+def _(
+    again,
+    diff_view,
+    first_merge,
+    graph,
+    mo,
+    peek,
+    repo,
+    second_merge,
+    second_tips,
+):
     mo.vstack(
         [
             mo.md(
@@ -234,6 +246,7 @@ def _(again, first_merge, graph, mo, peek, repo, second_merge):
             ),
             graph(repo),
             peek(repo),
+            diff_view(repo, second_tips["main"], second_merge),
         ]
     )
     return

@@ -161,22 +161,20 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
     assert list(repo.ancestry(tag="v1.0")) == parents
     assert list(repo.ancestry(branch="feature-not-dead")) == parents
 
-    # FIXME(ic3): diff is not supported in ic3
-    if repo.spec_version < 3:
-        diff = repo.diff(to_tag="v1.0", from_snapshot_id=parents[-1].id)
-        assert diff.new_groups == {"/"}
-        assert diff.new_arrays == {"/air_temp"}
-        assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-        assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
-            [[i, j] for i in range(10) for j in range(10)]
-        )
-        assert diff.deleted_groups == set()
-        assert diff.deleted_arrays == set()
-        assert diff.updated_arrays == set()
-        assert diff.updated_groups == set()
-        assert (
-            repr(diff)
-            == """\
+    diff = repo.diff(to_tag="v1.0", from_snapshot_id=parents[-1].id)
+    assert diff.new_groups == {"/"}
+    assert diff.new_arrays == {"/air_temp"}
+    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
+    assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
+        [[i, j] for i in range(10) for j in range(10)]
+    )
+    assert diff.deleted_groups == set()
+    assert diff.deleted_arrays == set()
+    assert diff.updated_arrays == set()
+    assert diff.updated_groups == set()
+    assert (
+        repr(diff)
+        == """\
 Groups created:
     /
 
@@ -197,7 +195,7 @@ Chunks updated:
         [0, 9]
         ... 90 more
 """
-        )
+    )
 
     session = repo.writable_session("main")
     store = session.store
@@ -218,11 +216,18 @@ Arrays deleted:
 """
     )
 
-    # FIXME(ic3): diff is not supported in ic3
     if repo.spec_version < 3:
         with pytest.raises(ic.IcechunkError, match="doesn't include"):
             # if we call diff in the wrong order it fails with a message
             repo.diff(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+    else:
+        # spec version 3 diffs any two snapshots
+        diff = repo.diff(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+        assert diff.deleted_groups == {"/"}
+        assert diff.deleted_arrays == {"/air_temp"}
+        assert diff.new_groups == set()
+        assert diff.new_arrays == set()
+        assert diff.updated_chunks == {}
 
     # check async ancestry works
     assert list(repo.ancestry(snapshot_id=feature_snapshot_id)) == asyncio.run(
@@ -389,10 +394,8 @@ def test_empty_commit(any_spec_version: int | None) -> None:
     assert snap2_info.merge_source is None
 
     # Verify there are no changes between the two snapshots
-    # FIXME(ic3): diff is not supported in ic3
-    if repo.spec_version < 3:
-        diff = repo.diff(from_snapshot_id=snap1, to_snapshot_id=snap2)
-        assert diff.is_empty()
+    diff = repo.diff(from_snapshot_id=snap1, to_snapshot_id=snap2)
+    assert diff.is_empty()
 
 
 def test_set_metadata() -> None:
@@ -583,22 +586,20 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
         parent async for parent in repo.async_ancestry(branch="feature-not-dead")
     ] == parents
 
-    # FIXME(ic3): diff is not supported in ic3
-    if repo.spec_version < 3:
-        diff = await repo.diff_async(to_tag="v1.0", from_snapshot_id=parents[-1].id)
-        assert diff.new_groups == {"/"}
-        assert diff.new_arrays == {"/air_temp"}
-        assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-        assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
-            [[i, j] for i in range(10) for j in range(10)]
-        )
-        assert diff.deleted_groups == set()
-        assert diff.deleted_arrays == set()
-        assert diff.updated_arrays == set()
-        assert diff.updated_groups == set()
-        assert (
-            repr(diff)
-            == """\
+    diff = await repo.diff_async(to_tag="v1.0", from_snapshot_id=parents[-1].id)
+    assert diff.new_groups == {"/"}
+    assert diff.new_arrays == {"/air_temp"}
+    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
+    assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
+        [[i, j] for i in range(10) for j in range(10)]
+    )
+    assert diff.deleted_groups == set()
+    assert diff.deleted_arrays == set()
+    assert diff.updated_arrays == set()
+    assert diff.updated_groups == set()
+    assert (
+        repr(diff)
+        == """\
 Groups created:
     /
 
@@ -619,7 +620,7 @@ Chunks updated:
         [0, 9]
         ... 90 more
 """
-        )
+    )
 
     session = await repo.writable_session_async("main")
     group = zarr.open_group(store=session.store)
@@ -638,11 +639,18 @@ Arrays deleted:
 """
     )
 
-    # FIXME(ic3): diff is not supported in ic3
     if repo.spec_version < 3:
         with pytest.raises(ic.IcechunkError, match="doesn't include"):
             # if we call diff in the wrong order it fails with a message
             await repo.diff_async(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+    else:
+        # spec version 3 diffs any two snapshots
+        diff = await repo.diff_async(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+        assert diff.deleted_groups == {"/"}
+        assert diff.deleted_arrays == {"/air_temp"}
+        assert diff.new_groups == set()
+        assert diff.new_arrays == set()
+        assert diff.updated_chunks == {}
 
     tags = await repo.list_tags_async()
     assert tags == set(["v1.0"])
@@ -1104,20 +1112,18 @@ def test_amend(spec_version: int | None) -> None:
         "the only commit",
         "Repository initialized",
     ]
-    # FIXME(ic3): diff is not supported in ic3
-    if repo.spec_version < 3:
-        diff = repo.diff(to_branch="main", from_snapshot_id=parents[-1].id)
-        assert diff.new_groups == {"/", "/group"}
-        assert diff.new_arrays == {"/air_temp", "/group/foo"}
-        assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-        assert sorted(diff.updated_chunks["/air_temp"]) == sorted([[0, 0], [5, 5]])
-        assert diff.deleted_groups == set()
-        assert diff.deleted_arrays == set()
-        assert diff.updated_arrays == set()
-        assert diff.updated_groups == set()
-        assert (
-            repr(diff)
-            == """\
+    diff = repo.diff(to_branch="main", from_snapshot_id=parents[-1].id)
+    assert diff.new_groups == {"/", "/group"}
+    assert diff.new_arrays == {"/air_temp", "/group/foo"}
+    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
+    assert sorted(diff.updated_chunks["/air_temp"]) == sorted([[0, 0], [5, 5]])
+    assert diff.deleted_groups == set()
+    assert diff.deleted_arrays == set()
+    assert diff.updated_arrays == set()
+    assert diff.updated_groups == set()
+    assert (
+        repr(diff)
+        == """\
 Groups created:
     /
     /group
@@ -1131,7 +1137,7 @@ Chunks updated:
         [0, 0]
         [5, 5]
 """
-        )
+    )
 
 
 @pytest.mark.parametrize(

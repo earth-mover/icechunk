@@ -1679,7 +1679,10 @@ class Repository:
         Both versions, `from` and `to`, must be identified. Identification can be done using a branch, tag or snapshot id.
         The styles used to identify the `from` and `to` versions can be different.
 
-        The `from` version must be a member of the `ancestry` of `to`.
+        For spec version 3 repositories, `from` and `to` can be any two versions, and
+        the result is the net change between them (moves are never reported). For
+        earlier spec versions, the `from` version must be a member of the `ancestry`
+        of `to`.
 
         Returns
         -------
@@ -1711,7 +1714,10 @@ class Repository:
         Both versions, `from` and `to`, must be identified. Identification can be done using a branch, tag or snapshot id.
         The styles used to identify the `from` and `to` versions can be different.
 
-        The `from` version must be a member of the `ancestry` of `to`.
+        For spec version 3 repositories, `from` and `to` can be any two versions, and
+        the result is the net change between them (moves are never reported). For
+        earlier spec versions, the `from` version must be a member of the `ancestry`
+        of `to`.
 
         Returns
         -------

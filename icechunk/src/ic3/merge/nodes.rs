@@ -18,10 +18,8 @@ use super::{
 use crate::{
     asset_manager::AssetManager,
     format::{
-        NodeId, NodeType, Path,
-        snapshot::{ArrayShape, DimensionName},
+        NodeId, Path,
         v3::{
-            fields::Doc,
             keys::{
                 chunk_refs_range, group_prefix, node_key, path_from_node_key,
                 prefix_successor,
@@ -33,6 +31,7 @@ use crate::{
         V3ResultExt as _,
         diff::diff_trees,
         invalid,
+        logical::{Ident, ident, in_tree, meta, same_node, same_stamp},
         read::{self, record_refs},
         snapshot::{SnapshotV3, TreeSel},
         tree::TreeReader,
@@ -142,49 +141,6 @@ pub(super) async fn source_changes(
         .collect()
 }
 
-/// The metadata of a record (M6): node type, document, and for arrays shape,
-/// dimension names and key order.
-#[derive(PartialEq)]
-pub(super) struct Meta<'a> {
-    node_type: NodeType,
-    doc: &'a Doc,
-    shape: Option<&'a ArrayShape>,
-    dimension_names: Option<&'a Vec<DimensionName>>,
-    key_order: Option<&'a Vec<u8>>,
-}
-
-pub(super) fn meta(r: &NodeRecord) -> Meta<'_> {
-    let array = match &r.body {
-        RecordBody::Group => None,
-        RecordBody::Array(a) => Some(a),
-    };
-    Meta {
-        node_type: r.node_type(),
-        doc: &r.doc,
-        shape: array.map(|a| &a.shape),
-        dimension_names: array.and_then(|a| a.dimension_names.as_ref()),
-        key_order: array.and_then(|a| a.key_order.as_ref()),
-    }
-}
-
-/// What makes two records the same node: a group is its path, an array its id.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Ident {
-    Group,
-    Array(NodeId),
-}
-
-fn ident(r: &NodeRecord) -> Ident {
-    match r.body {
-        RecordBody::Group => Ident::Group,
-        RecordBody::Array(_) => Ident::Array(r.id.clone()),
-    }
-}
-
-pub(super) fn same_node(x: &NodeRecord, y: &NodeRecord) -> bool {
-    ident(x) == ident(y)
-}
-
 /// Whether `r` is another node than `b`, or has other metadata or refs.
 async fn touched(
     am: &Arc<AssetManager>,
@@ -197,20 +153,6 @@ async fn touched(
 /// A conflict between a group and an array decides the group's subtree too.
 fn scope_of(t: &NodeRecord, s: &NodeRecord) -> KeyScope {
     if t.node_type() == s.node_type() { KeyScope::Node } else { KeyScope::Subtree }
-}
-
-pub(super) fn in_tree(r: &NodeRecord) -> bool {
-    matches!(&r.body, RecordBody::Array(ArrayMeta { refs: RecordRefs::InTree, .. }))
-}
-
-/// Whether two records carry the same `refs_stamp`, which isn't `None`.
-pub(super) fn same_stamp(x: &NodeRecord, y: &NodeRecord) -> bool {
-    match (&x.body, &y.body) {
-        (RecordBody::Array(x), RecordBody::Array(y)) => {
-            x.refs_stamp.is_some() && x.refs_stamp == y.refs_stamp
-        }
-        _ => false,
-    }
 }
 
 fn key_order(r: &NodeRecord) -> Option<&[u8]> {
@@ -882,7 +824,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        Repository, format::format_constants::SpecVersionBin, new_in_memory_storage,
+        Repository,
+        format::{format_constants::SpecVersionBin, snapshot::ArrayShape},
+        new_in_memory_storage,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

@@ -1,22 +1,42 @@
 //! Structural diff of a tree between two snapshots: subtrees stored under the same page
 //! id on both sides are skipped without reading them.
 
-use std::{cmp::Ordering, collections::HashSet, pin::pin, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashSet},
+    pin::pin,
+    sync::Arc,
+};
 
 use async_stream::try_stream;
-use futures::{Stream, StreamExt as _, TryStreamExt as _, future::try_join_all, stream};
+use futures::{
+    Stream, StreamExt as _, TryStreamExt as _,
+    future::{ready, try_join_all},
+    stream,
+};
 use icechunk_types::ICResultExt as _;
 
 use super::{
+    V3ResultExt as _,
     cow::CowItem,
-    invalid, malformed,
+    invalid,
+    logical::{in_tree, meta, ref_changes, same_node, same_stamp},
+    malformed,
     snapshot::{SnapshotV3, TreeSel},
     tree::{AbortOnDrop, Inner, LeafRef, TreeReader, Visit, key_range},
 };
 use crate::{
     asset_manager::AssetManager,
-    format::v3::page::{LeafEntries, PageId},
-    repository::RepositoryResult,
+    diff::Diff,
+    format::{
+        ChunkIndices, NodeType, Path,
+        v3::{
+            keys::path_from_node_key,
+            page::{LeafEntries, PageId},
+            record::{NodeRecord, RecordBody},
+        },
+    },
+    repository::{RepositoryError, RepositoryResult},
 };
 
 /// An entry that differs between two trees. `old` or `new` is `None` when the key is
@@ -262,6 +282,92 @@ pub fn diff_trees<'a, I: CowItem>(
     }
 }
 
+/// Arrays whose refs are compared at once.
+const REF_DIFFS: usize = 16;
+
+fn insert(
+    groups: &mut BTreeSet<Path>,
+    arrays: &mut BTreeSet<Path>,
+    r: &NodeRecord,
+    p: Path,
+) {
+    match r.node_type() {
+        NodeType::Group => groups.insert(p),
+        NodeType::Array => arrays.insert(p),
+    };
+}
+
+fn is_array(r: &NodeRecord) -> bool {
+    matches!(r.body, RecordBody::Array(_))
+}
+
+/// The net change from `old` to `new`, any two snapshots. A group is its path and an
+/// array its id: another node at a path is deleted and new. A new array lists all its
+/// chunks, a deleted one none. Moves are never reported.
+pub async fn snapshot_diff(
+    am: &Arc<AssetManager>,
+    old: &SnapshotV3,
+    new: &SnapshotV3,
+) -> RepositoryResult<Diff> {
+    // FIXME(ic3): node changes are collected in memory, as merge does (M5)
+    let changes: Vec<Changed<NodeRecord>> =
+        diff_trees(am, old, new, TreeSel::Nodes, Vec::new(), None).try_collect().await?;
+    let mut diff = Diff::default();
+    // owned records: a closure over borrowed ones makes the future not `Send`
+    let mut refs: Vec<(Path, Option<NodeRecord>, NodeRecord)> = Vec::new();
+    for Changed { key, old: o, new: n } in changes {
+        let path = path_from_node_key(&key).or_repo()?;
+        match (o, n) {
+            (None, None) => {
+                return Err(invalid("a node diff entry absent on both sides"));
+            }
+            (Some(o), Some(n)) if same_node(&o, &n) => {
+                if meta(&o) != meta(&n) {
+                    insert(
+                        &mut diff.updated_groups,
+                        &mut diff.updated_arrays,
+                        &n,
+                        path.clone(),
+                    );
+                }
+                if is_array(&n) && !(in_tree(&o) && in_tree(&n) && same_stamp(&o, &n)) {
+                    refs.push((path, Some(o), n));
+                }
+            }
+            (o, n) => {
+                if let Some(o) = &o {
+                    insert(
+                        &mut diff.deleted_groups,
+                        &mut diff.deleted_arrays,
+                        o,
+                        path.clone(),
+                    );
+                }
+                if let Some(n) = n {
+                    insert(&mut diff.new_groups, &mut diff.new_arrays, &n, path.clone());
+                    if is_array(&n) {
+                        refs.push((path, None, n));
+                    }
+                }
+            }
+        }
+    }
+    let chunks: Vec<(Path, BTreeSet<ChunkIndices>)> = stream::iter(refs)
+        .map(|(path, o, n)| async move {
+            let coords = ref_changes(am, (old, o.as_ref()), (new, Some(&n)))
+                .map_ok(|(c, _, _)| ChunkIndices(c))
+                .try_collect::<BTreeSet<_>>()
+                .await?;
+            Ok::<_, RepositoryError>((path, coords))
+        })
+        .buffer_unordered(REF_DIFFS)
+        .try_filter(|(_, coords)| ready(!coords.is_empty()))
+        .try_collect()
+        .await?;
+    diff.updated_chunks.extend(chunks);
+    Ok(diff)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -276,6 +382,7 @@ mod tests {
         Storage,
         asset_manager::AssetManager,
         config::Ic3Config,
+        diff::Diff,
         format::{
             NodeId, Path,
             format_constants::SpecVersionBin,
@@ -727,6 +834,50 @@ mod tests {
             vec![Changed { key: gone.key.clone(), old: Some(gone.clone()), new: None }]
         );
         assert_eq!(decoded(), 1);
+        Ok(())
+    }
+
+    fn group_record(i: u32, doc: &str) -> TestResult<NodeRecord> {
+        Ok(NodeRecord {
+            key: node_key(&Path::new(&format!("/g{i:06}"))?),
+            id: NodeId::new([1; 16]),
+            doc: split_doc(doc.as_bytes())?,
+            body: RecordBody::Group,
+        })
+    }
+
+    /// A one-group change reads one root-to-leaf path per side, not the hierarchy.
+    #[icechunk_macros::tokio_test]
+    async fn snapshot_diff_reads_one_path_per_side() -> TestResult {
+        let (storage, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let policy = tiny_policy(2048, 2048, 4096);
+        let records: Vec<NodeRecord> = (0..200_000)
+            .map(|i| group_record(i, r#"{"zarr_format":3}"#))
+            .collect::<TestResult<_>>()?;
+        let mut data = SnapshotV3::initial();
+        data.nodes =
+            build_tree(&am, TreeSel::Nodes, LeafEntries::Node(records), &policy).await?;
+        let height = u64::from(data.nodes.height);
+        assert!(height >= 2, "height {height}");
+        let base = SnapshotV3::new(data)?;
+
+        let changed = group_record(2_500, r#"{"zarr_format":3,"attributes":{"n":1}}"#)?;
+        let reader = TreeReader::new(Arc::clone(&am), &base);
+        let muts = vec![Mutation::Put(changed.key.clone(), changed.clone())];
+        let out = cow::apply(&reader, &am, TreeSel::Nodes, muts, &policy).await?;
+        let mut data = SnapshotV3::initial();
+        data.nodes = out.root;
+        let new = SnapshotV3::new(data)?;
+
+        let am = fresh_manager(&storage);
+        storage.reset();
+        let found = snapshot_diff(&am, &base, &new).await?;
+        assert_eq!(
+            found,
+            Diff { updated_groups: [changed.path()?].into(), ..Diff::default() }
+        );
+        assert!(gets(&storage) <= 2 * height + 2, "{} gets", gets(&storage));
         Ok(())
     }
 }

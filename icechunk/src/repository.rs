@@ -1909,12 +1909,12 @@ impl Repository {
     }
 
     #[instrument(skip(self))]
-    /// Compute the diff between `from` and `to` snapshots.
+    /// Compute the diff between `from` and `to` snapshots: the changes in `to` that are
+    /// not in `from`.
     ///
-    /// If `from` is not in the ancestry of `to`, `RepositoryErrorKind::BadSnapshotChainForDiff`
-    /// will be returned.
-    ///
-    /// Result includes the diffs in `to` snapshot but not in `from`.
+    /// Spec version 3: any two snapshots; the net change, without moves.
+    /// Earlier spec versions: `from` must be in the ancestry of `to`, else
+    /// `SessionErrorKind::BadSnapshotChainForDiff`.
     pub async fn diff(
         &self,
         from: &VersionInfo,
@@ -1923,7 +1923,7 @@ impl Repository {
         let repo_info = match self.spec_version {
             SpecVersionBin::V1 => None,
             SpecVersionBin::V2 => Some(self.get_repo_info().await.inject()?.0),
-            SpecVersionBin::V3 => return unsupported_in_ic3("diff").inject(),
+            SpecVersionBin::V3 => return self.diff_v3(from, to).await,
         };
 
         let from =
@@ -2022,6 +2022,20 @@ impl Repository {
         } else {
             Err(SessionError::capture(SessionErrorKind::BadSnapshotChainForDiff))
         }
+    }
+
+    async fn diff_v3(&self, from: &VersionInfo, to: &VersionInfo) -> SessionResult<Diff> {
+        let (repo_info, _) = self.get_repo_info().await.inject()?;
+        let (from, to) = futures::try_join!(
+            self.resolve_version_using(from, Some(repo_info.as_ref())),
+            self.resolve_version_using(to, Some(repo_info.as_ref())),
+        )
+        .inject()?;
+        let am = &self.asset_manager;
+        let (old, new) =
+            futures::try_join!(am.fetch_snapshot_v3(&from), am.fetch_snapshot_v3(&to))
+                .inject()?;
+        ic3::diff::snapshot_diff(am, &old, &new).await.inject()
     }
 
     #[instrument(skip(self))]

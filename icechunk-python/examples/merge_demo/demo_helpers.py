@@ -224,12 +224,31 @@ def branches_view(repo, branch_tips, **captions):
     )
 
 
-def merge_view(repo, before, after):
-    """`branch_view` of main before and after a merge, side by side."""
-    return mo.hstack(
+def diff_view(repo, before, after):
+    """What a merge changed on main: `repo.diff` from `before` to `after`."""
+    changes = repo.diff(from_snapshot_id=before, to_snapshot_id=after)
+    return mo.vstack(
         [
-            branch_view(repo, before, "**main** before"),
-            branch_view(repo, after, "**main** after"),
-        ],
-        widths="equal",
+            mo.md("**What the merge changed on main** (`repo.diff`):"),
+            mo.Html(changes._repr_html_())
+            if not changes.is_empty()
+            else mo.md("No changes."),
+        ]
+    )
+
+
+def merge_view(repo, before, after):
+    """`branch_view` of main before and after a merge, side by side, and the diff
+    between them."""
+    return mo.vstack(
+        [
+            mo.hstack(
+                [
+                    branch_view(repo, before, "**main** before"),
+                    branch_view(repo, after, "**main** after"),
+                ],
+                widths="equal",
+            ),
+            diff_view(repo, before, after),
+        ]
     )

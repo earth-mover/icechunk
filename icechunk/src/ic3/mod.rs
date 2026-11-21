@@ -6,6 +6,7 @@ pub mod compact;
 pub mod cow;
 pub mod diff;
 pub mod index;
+pub mod logical;
 pub mod merge;
 pub mod pack;
 pub mod pages;

@@ -10,7 +10,7 @@ use super::{
     chunks::refs_differ,
     nodes::{
         Conflict, KeyScope, NodeAction, Planned, REFS_COMPARISONS, RefsJob, Triple,
-        in_tree, in_tree_id, meta, same_node, with_meta, without_refs,
+        in_tree_id, with_meta, without_refs,
     },
     resolver::{
         ArrayRef, Cause, ChunkCollision, ChunkResolution, ChunksConflict,
@@ -29,7 +29,11 @@ use crate::{
             record::{ArrayMeta, NodeRecord, RecordBody},
         },
     },
-    ic3::{invalid, read},
+    ic3::{
+        invalid,
+        logical::{in_tree, meta, same_node},
+        read,
+    },
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
     store::parse_zarr_json,
 };
