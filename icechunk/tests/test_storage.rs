@@ -239,8 +239,10 @@ where
         let s = common::make_r2_integration_storage(prefix.clone())?;
         storages.push(("R2_slash", s));
     }
+    // HF_BUCKET is a repo variable, so Dependabot runs set it without the secret keys.
     if let Ok(e) = env::var("HF_BUCKET")
         && !e.is_empty()
+        && env::var("HF_ACCESS_KEY_ID").is_ok_and(|k| !k.is_empty())
     {
         let prefix = common::get_random_prefix("with_storage");
         let s = common::make_hf_integration_storage(prefix.clone())?;
@@ -283,6 +285,16 @@ async fn with_storage_settings(
         ..Default::default()
     };
     Ok(storage.default_settings().await?.merge(retries))
+}
+
+/// A repository config with the [`with_storage_settings`] retries.
+async fn with_storage_repo_config(
+    storage: &Arc<dyn Storage + Send + Sync>,
+) -> StorageResult<RepositoryConfig> {
+    Ok(RepositoryConfig {
+        storage: Some(with_storage_settings(storage).await?),
+        ..Default::default()
+    })
 }
 
 async fn async_read_to_bytes(
@@ -353,8 +365,12 @@ async fn test_tag_write_get(
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
         }
-        let repo =
-            Repository::create(storage).spec_version(spec_version).execute().await?;
+        let config = with_storage_repo_config(&storage).await?;
+        let repo = Repository::create(storage)
+            .config(config)
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         repo.create_tag("mytag", &Snapshot::INITIAL_SNAPSHOT_ID).await?;
         let back = repo.lookup_tag("mytag").await?;
         assert_eq!(Snapshot::INITIAL_SNAPSHOT_ID, back);
@@ -374,8 +390,12 @@ async fn test_fetch_non_existing_tag(
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
         }
-        let repo =
-            Repository::create(storage).spec_version(spec_version).execute().await?;
+        let config = with_storage_repo_config(&storage).await?;
+        let repo = Repository::create(storage)
+            .config(config)
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         repo.create_tag("mytag", &Snapshot::INITIAL_SNAPSHOT_ID).await?;
         let back = repo.lookup_tag("non-existing-tag").await;
         assert!(
@@ -401,8 +421,12 @@ async fn test_create_existing_tag(
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
         }
-        let repo =
-            Repository::create(storage).spec_version(spec_version).execute().await?;
+        let config = with_storage_repo_config(&storage).await?;
+        let repo = Repository::create(storage)
+            .config(config)
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         repo.create_tag("mytag", &Snapshot::INITIAL_SNAPSHOT_ID).await?;
         let res  = repo.create_tag("mytag", &Snapshot::INITIAL_SNAPSHOT_ID).await;
         assert!(
@@ -426,8 +450,10 @@ async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             SpecVersionBin::current()
         };
+        let config = with_storage_repo_config(&storage).await?;
         let _repo = Repository::create(Arc::clone(&storage))
             .spec_version(spec_version)
+            .config(config.clone())
             .execute()
             .await?;
 
@@ -435,6 +461,7 @@ async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
         // should fail because we wrote data above
         let res = Repository::create(Arc::clone(&storage))
             .spec_version(spec_version)
+            .config(config.clone())
             .execute()
             .await;
         assert!(res.is_err());
@@ -447,6 +474,7 @@ async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
         // fails because it tries to overwrite a repo info that is not up to date
         let res = Repository::create(storage)
             .spec_version(spec_version)
+            .config(config)
             .check_clean_root(false)
             .execute()
             .await;
@@ -1243,8 +1271,12 @@ async fn test_fetch_non_existing_branch(
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
         }
-        let repo =
-            Repository::create(storage).spec_version(spec_version).execute().await?;
+        let config = with_storage_repo_config(&storage).await?;
+        let repo = Repository::create(storage)
+            .config(config)
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         let back = repo.lookup_branch("non-existing-branch").await;
         assert!(
             matches!(
@@ -1744,6 +1776,59 @@ async fn test_get_object_conditional() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+#[tokio_test]
+async fn test_get_object_range_if_match() -> Result<(), Box<dyn std::error::Error>> {
+    with_storage(Permission::Modify, |name, storage| async move {
+        let settings = with_storage_settings(&storage).await?;
+        let ctx = attributed(&settings);
+        let path = format!("{MANIFESTS_FILE_PATH}/{}", SnapshotId::random());
+        let bytes: Vec<u8> = (0..100).collect();
+        storage
+            .put_object(&ctx, &path, Bytes::from(bytes), None, vec![], WriteHint::Atomic)
+            .await?;
+        let range = 10..14;
+        let read = |etag: ETag| {
+            let storage = Arc::clone(&storage);
+            let (path, range) = (path.clone(), range.clone());
+            async move {
+                storage.get_object_range_if_match(&ctx, &path, Some(&range), &etag).await
+            }
+        };
+        let stale = ETag("0xbadc0ffee".to_string());
+
+        if name == "filesystem" {
+            assert!(read(stale).await.is_err());
+            return Ok(());
+        }
+
+        let storage::GetModifiedResult::Modified { new_version, .. } =
+            storage.get_object_conditional(&ctx, &path, None).await?
+        else {
+            panic!("{name}: didn't return data");
+        };
+        let etag = new_version.etag.expect("backend without ETags");
+
+        let storage::GetIfMatchResult::Matched(stream) = read(etag.clone()).await? else {
+            panic!("{name}: the matching ETag reads as modified");
+        };
+        let parts: Vec<Bytes> = stream.try_collect().await?;
+        assert_eq!(parts.concat(), vec![10, 11, 12, 13], "{name}");
+
+        let quoted = ETag(format!("\"{}\"", storage::strip_quotes(&etag.0)));
+        assert!(
+            matches!(read(quoted).await?, storage::GetIfMatchResult::Matched(_)),
+            "{name}: quotes are not ignored"
+        );
+        assert!(
+            matches!(read(stale).await?, storage::GetIfMatchResult::Modified),
+            "{name}: a stale ETag reads as matched"
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 /// Versions returned by conditional puts and conditional gets identify the same
 /// content, and conditional puts honour them.
 #[tokio_test]
@@ -2129,7 +2214,9 @@ async fn test_basic_repo_ops(
             );
             return Ok(());
         }
+        let config = with_storage_repo_config(&storage).await?;
         let repo = Repository::create(Arc::clone(&storage))
+            .config(config.clone())
             .spec_version(spec_version)
             .execute()
             .await?;
@@ -2145,7 +2232,7 @@ async fn test_basic_repo_ops(
         assert_eq!(session.list_nodes(&Path::root()).await?.count(), 0);
 
         // reopen from storage
-        let repo = Repository::open(storage).execute().await?;
+        let repo = Repository::open(storage).config(config).execute().await?;
 
         let branches = repo.list_branches().await?;
         assert!(branches.contains("main"));

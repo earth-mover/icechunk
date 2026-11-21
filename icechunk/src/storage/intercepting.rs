@@ -12,9 +12,10 @@ use futures::{Stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
-    RepositoryCreation, Settings, Storage, StorageContext, StorageError, StorageInfo,
-    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    VersionedUpdateResult, WriteHint,
 };
 
 type Backend<'a> = &'a (dyn Storage + Send + Sync);
@@ -27,15 +28,6 @@ pub(crate) trait Intercept: fmt::Debug + Send + Sync {
         backend: Backend<'_>,
     ) -> StorageResult<StorageWriterFeatures> {
         backend.writer_features().await
-    }
-
-    async fn gc_hook(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        backend.gc_hook(ctx, phase).await
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -186,14 +178,6 @@ impl Storage for InterceptingStorage {
         self.intercept.writer_features(self.backend.as_ref()).await
     }
 
-    async fn gc_hook(
-        &self,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        self.intercept.gc_hook(self.backend.as_ref(), ctx, phase).await
-    }
-
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
         self.backend.can_create_repository().await
     }
@@ -210,6 +194,16 @@ impl Storage for InterceptingStorage {
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
         self.intercept.get_object_range(self.backend.as_ref(), ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.backend.get_object_range_if_match(ctx, path, range, etag).await
     }
 
     async fn put_object(

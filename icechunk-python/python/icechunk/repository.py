@@ -1974,6 +1974,11 @@ class Repository:
         `expire_snapshots` runs, but other readers can get inconsistent
         views of the repository history.
 
+        `older_than` must be earlier than any version that is concurrently
+        being read, listed, or used as the parent of a commit. Do not run
+        this concurrently with another expiration or garbage collection
+        operation.
+
         Parameters
         ----------
         older_than: datetime.datetime
@@ -2025,6 +2030,11 @@ class Repository:
         carefully. The repository can still operate concurrently while
         `expire_snapshots` runs, but other readers can get inconsistent
         views of the repository history.
+
+        `older_than` must be earlier than any version that is concurrently
+        being read, listed, or used as the parent of a commit. Do not run
+        this concurrently with another expiration or garbage collection
+        operation.
 
         Parameters
         ----------
@@ -2156,6 +2166,13 @@ class Repository:
         `garbage_collect` runs, but other reades can get inconsistent
         views if they are trying to access the expired snapshots.
 
+        `delete_object_older_than` must be earlier than the start of the
+        oldest write session that is still running or may still commit,
+        otherwise the chunks that session has written but not yet committed
+        can be deleted. Do not run garbage collection with a cutoff shorter
+        than your longest writing session, and do not run it concurrently
+        with another garbage collection or expiration operation.
+
         Parameters
         ----------
         delete_object_older_than: datetime.datetime
@@ -2244,6 +2261,13 @@ class Repository:
         carefully. The repository can still operate concurrently while
         `garbage_collect` runs, but other reades can get inconsistent
         views if they are trying to access the expired snapshots.
+
+        `delete_object_older_than` must be earlier than the start of the
+        oldest write session that is still running or may still commit,
+        otherwise the chunks that session has written but not yet committed
+        can be deleted. Do not run garbage collection with a cutoff shorter
+        than your longest writing session, and do not run it concurrently
+        with another garbage collection or expiration operation.
 
         Parameters
         ----------
@@ -2586,10 +2610,8 @@ class Repository:
             Keys: ``header``, ``spec_version``, ``branches``, ``tags``,
             ``deleted_tags``, ``snapshots``, ``metadata``, ``latest_updates``,
             ``status`` and, when present, ``repo_before_updates`` and
-            ``writer_features``. ``status`` is the status as stored: for a
-            repository with writer features, the read-only status that
-            Icechunk versions which don't implement them read, with the
-            repository's own status under ``underlying``.
+            ``writer_features``. ``status`` is the status as stored,
+            including availability values this library never writes.
 
             Every ``inspect_*`` method reports a ``header`` describing the
             binary header of the file it read. Keys: ``written_by`` (the
@@ -2619,10 +2641,8 @@ class Repository:
             Keys: ``header``, ``spec_version``, ``branches``, ``tags``,
             ``deleted_tags``, ``snapshots``, ``metadata``, ``latest_updates``,
             ``status`` and, when present, ``repo_before_updates`` and
-            ``writer_features``. ``status`` is the status as stored: for a
-            repository with writer features, the read-only status that
-            Icechunk versions which don't implement them read, with the
-            repository's own status under ``underlying``.
+            ``writer_features``. ``status`` is the status as stored,
+            including availability values this library never writes.
 
             Every ``inspect_*`` method reports a ``header`` describing the
             binary header of the file it read. Keys: ``written_by`` (the

@@ -124,17 +124,17 @@ test-integration rooted="true" *args:
   rc=0
   # exclude icechunk-python: no Rust tests, but its PyO3 lib-test binary aborts loading libpython
   # exclude icechunk-fs-stress: its ignored tests spawn stress processes, see fs-stress-process-tests
-  # skip the protocol and layout model checks: they need a release build, see fs-model-check
-  cargo test --profile {{profile}} --workspace --exclude icechunk-python --exclude icechunk-fs-stress --tests "$@" -- --ignored --skip rooted_roundtrip --skip two_writers_everything --skip three_writers_everything --skip slow_layout_ || rc=1
+  # skip the protocol model checks: they need a release build, see fs-model-check
+  cargo test --profile {{profile}} --workspace --exclude icechunk-python --exclude icechunk-fs-stress --tests "$@" -- --ignored --skip rooted_roundtrip --skip two_writers_everything --skip three_writers_everything || rc=1
   if [ "{{rooted}}" = "true" ]; then
     cargo test --profile {{profile}} -p icechunk --test main rooted_roundtrip -- --ignored || rc=1
   fi
   exit $rc
 
 [group('test')]
-[doc("Run the large model checks of the filesystem storage protocol and layout, or those matching the filters (about 10.5 min on 32 cores, over an hour on a 4-core CI runner; 5.6 GiB of RAM)")]
+[doc("Run the large model checks of the filesystem storage protocol (protocol_model.rs), or those matching the filters (about 4 min on 32 cores, over an hour on a 4-core CI runner; 4.6 GiB of RAM)")]
 fs-model-check *filters:
-  cargo test --release -p icechunk-fs --test protocol_model --test layout_model -- --ignored --nocapture --test-threads=1 {{filters}}
+  cargo test --release -p icechunk-fs --test protocol_model -- --ignored --nocapture --test-threads=1 {{filters}}
 
 [group('test')]
 [script]
@@ -840,7 +840,9 @@ js-build-wasi *args: js-install
   # napi-build 2.3.x derives the wasi sysroot from the RUSTC path. cargo passes a bare name.
   # napi-build then drops crt1-reactor.o. The module loses the _initialize export.
   # A module without _initialize hangs on require().
-  export RUSTC="$(command -v rustc)"
+  # Use the toolchain's real rustc, not `command -v rustc`: under rustup that is
+  # the ~/.cargo/bin proxy, whose parent directories hold no crt1-reactor.o.
+  export RUSTC="$(rustc --print sysroot)/bin/rustc"
   yarn build --target wasm32-wasip1-threads "$@"
 
 [group('js')]

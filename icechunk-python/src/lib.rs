@@ -25,10 +25,10 @@ use config::{
     PyGcsBearerCredential, PyGcsCredentials, PyGcsStaticCredentials, PyLatencyStorage,
     PyManifestConfig, PyManifestPreloadCondition, PyManifestPreloadConfig,
     PyManifestVirtualChunkLocationCompressionConfig, PyMeteredStorage,
-    PyObjectStoreConfig, PyPublishOutcome, PyRepoUpdateRetryConfig, PyRepositoryConfig,
-    PyS3Credentials, PyS3Options, PyS3StaticCredentials, PyStorage,
-    PyStorageConcurrencySettings, PyStorageObjectInfo, PyStorageRetriesSettings,
-    PyStorageSettings, PyStorageTimeoutSettings, PyVirtualChunkContainer,
+    PyObjectStoreConfig, PyRepoUpdateRetryConfig, PyRepositoryConfig, PyS3Credentials,
+    PyS3Options, PyS3StaticCredentials, PyStorage, PyStorageConcurrencySettings,
+    PyStorageObjectInfo, PyStorageRetriesSettings, PyStorageSettings,
+    PyStorageTimeoutSettings, PyVirtualChunkContainer,
 };
 use config::{
     PyManifestSplitCondition, PyManifestSplitDimCondition, PyManifestSplittingConfig,
@@ -39,9 +39,8 @@ use conflicts::{
 };
 use display::PyAncestryGraph;
 use errors::{
-    _all_error_kinds, IcechunkError, PyCommitDurableButRepositoryForkedError,
-    PyConflictError, PyMergeFailedError, PyRebaseFailedError, PyRepositoryForkedError,
-    PyUpdateDurableButRepositoryForkedError,
+    _all_error_kinds, IcechunkError, PyConflictError, PyMergeFailedError,
+    PyRebaseFailedError,
 };
 use icechunk::format::format_constants::SpecVersionBin;
 use merge::{
@@ -243,7 +242,6 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyChecksumAlgorithm>()?;
     m.add_class::<PyObjectStoreConfig>()?;
     m.add_class::<PyStorageObjectInfo>()?;
-    m.add_class::<PyPublishOutcome>()?;
     m.add_class::<PyStorage>()?;
     m.add_class::<PyLatencyStorage>()?;
     m.add_class::<PyMeteredStorage>()?;
@@ -291,15 +289,6 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ConflictError", py.get_type::<PyConflictError>())?;
     m.add("RebaseFailedError", py.get_type::<PyRebaseFailedError>())?;
     m.add("MergeFailedError", py.get_type::<PyMergeFailedError>())?;
-    m.add("RepositoryForkedError", py.get_type::<PyRepositoryForkedError>())?;
-    m.add(
-        "UpdateDurableButRepositoryForkedError",
-        py.get_type::<PyUpdateDurableButRepositoryForkedError>(),
-    )?;
-    m.add(
-        "CommitDurableButRepositoryForkedError",
-        py.get_type::<PyCommitDurableButRepositoryForkedError>(),
-    )?;
     m.add_function(wrap_pyfunction!(_all_error_kinds, m)?)?;
     m.add_class::<PyConflictType>()?;
     m.add_class::<PyConflict>()?;
