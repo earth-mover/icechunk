@@ -29,6 +29,7 @@ use icechunk::{
     },
     ic3::{
         index::{IndexDefinition, delta::visible_entries, maintain::record_entries},
+        merge::resolver::Strict,
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
         read::{existing_descendants, existing_record},
         snapshot::SnapshotV3,
@@ -587,7 +588,7 @@ async fn many_groups() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A commit whose branch moved fails with a conflict; there is no rebase.
+/// A commit whose branch moved fails with a conflict; standalone rebase is refused.
 #[tokio_test]
 async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
@@ -606,17 +607,42 @@ async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::
         ),
         "{err}"
     );
-    let err = second
-        .commit("second")
-        .rebase(&ConflictDetector, 3)
-        .execute()
-        .await
-        .expect_err("no rebase in ic3");
-    assert_eq!(err.kind.to_string(), "rebase is not supported in ic3");
+    let err = second.rebase(&ConflictDetector).await.expect_err("no standalone rebase");
+    assert!(matches!(err.kind, SessionErrorKind::RebaseNotAvailableInIc3), "{err}");
+    assert!(err.kind.to_string().contains("commit with a merge conflict resolver"));
     assert_eq!(repo.lookup_branch("main").await?, tip);
     let reader = main_session(&repo).await?;
     reader.get_node(&path("/a")).await?;
     assert!(reader.get_node(&path("/b")).await.is_err());
+    Ok(())
+}
+
+/// Amend can't be combined with rebase.
+#[tokio_test]
+async fn amend_with_rebase_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/a"), group_meta(&serde_json::json!({}))).await?;
+    session.commit("first").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/b"), group_meta(&serde_json::json!({}))).await?;
+    let err = session
+        .commit("amend")
+        .amend()
+        .rebase_with_resolver(&Strict, 3)
+        .execute()
+        .await
+        .expect_err("amend + rebase");
+    assert!(
+        matches!(
+            err.kind,
+            SessionErrorKind::InvalidCommitConfiguration {
+                reason: "amend cannot be combined with rebase"
+            }
+        ),
+        "{err}"
+    );
     Ok(())
 }
 

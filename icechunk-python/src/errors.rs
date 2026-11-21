@@ -94,6 +94,7 @@ pub(crate) mod codes {
         COMMIT_CONFLICT => "commit-conflict",
         BRANCH_UPDATE_CONFLICT => "branch-update-conflict",
         REBASE_FAILED => "rebase-failed",
+        REBASE_NOT_AVAILABLE => "rebase-not-available",
         CONFIG_UPDATED => "config-updated",
         REPO_INFO_UPDATED => "repo-info-updated",
         UPDATE_ATTEMPTS_EXHAUSTED => "update-attempts-exhausted",
@@ -221,6 +222,10 @@ enum Classified {
         snapshot: String,
         conflicts: Vec<PyConflict>,
     },
+    RebaseConflicts {
+        snapshot: String,
+        conflicts: Vec<UnresolvedConflict>,
+    },
     MergeFailed {
         source_snapshot: String,
         target_snapshot: String,
@@ -304,6 +309,11 @@ fn classify_session(kind: &SessionErrorKind) -> Classified {
             snapshot: snapshot.to_string(),
             conflicts: conflicts.iter().map(PyConflict::from).collect(),
         },
+        K::RebaseConflicts { snapshot, conflicts } => Classified::RebaseConflicts {
+            snapshot: snapshot.to_string(),
+            conflicts: conflicts.clone(),
+        },
+        K::RebaseNotAvailableInIc3 => general(codes::REBASE_NOT_AVAILABLE),
         K::MissingPrunedAncestorTxLog { .. } => {
             class("SessionStateError", codes::REBASE_TX_LOG_PRUNED)
         }
@@ -730,6 +740,13 @@ fn build_pyerr(
         Classified::RebaseFailed { snapshot, conflicts } => {
             py.get_type::<PyRebaseFailedError>().call1((snapshot, conflicts))?
         }
+        Classified::RebaseConflicts { snapshot, conflicts } => {
+            let conflicts = conflicts
+                .iter()
+                .map(|conflict| unresolved_merge_conflict(py, conflict))
+                .collect::<PyResult<Vec<_>>>()?;
+            py.get_type::<PyRebaseFailedError>().call1((snapshot, conflicts))?
+        }
         Classified::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
             let conflicts = conflicts
                 .iter()
@@ -792,10 +809,19 @@ impl From<PyIcechunkStoreError> for PyErr {
             PyIcechunkStoreError::SessionError(SessionError {
                 kind: SessionErrorKind::RebaseFailed { snapshot, conflicts },
                 ..
-            }) => PyRebaseFailedError::new_err(
-                snapshot.to_string(),
-                conflicts.iter().map(PyConflict::from).collect(),
-            ),
+            }) => Python::attach(|py| {
+                let conflicts = conflicts
+                    .iter()
+                    .map(|conflict| {
+                        Py::new(py, PyConflict::from(conflict))?.into_py_any(py)
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                PyResult::Ok(PyRebaseFailedError::new_err(
+                    snapshot.to_string(),
+                    conflicts,
+                ))
+            })
+            .unwrap_or_else(|e| e),
             PyIcechunkStoreError::PyKeyError(e) => PyKeyError::new_err(e),
             PyIcechunkStoreError::PyValueError(e) => PyValueError::new_err(e),
             PyIcechunkStoreError::PyError(err) => err,
@@ -943,20 +969,24 @@ impl PyConflictError {
 
 impl_pickle!(PyConflictError);
 
+// FIXME(ic3): API break: in IC3, RebaseFailedError.conflicts holds UnresolvedMergeConflict, not Conflict
 #[pyclass(extends=PyConflictError, name = "RebaseFailedError", module = "icechunk")]
-#[derive(Serialize, Deserialize)]
 pub(crate) struct PyRebaseFailedError {
     #[pyo3(get)]
     snapshot: String,
+    /// `icechunk.Conflict` instances in Icechunk 2, `icechunk.UnresolvedMergeConflict`
+    /// in Icechunk 3.
     #[pyo3(get)]
-    conflicts: Vec<PyConflict>,
+    conflicts: Vec<Py<PyAny>>,
 }
 
 impl PyRebaseFailedError {
-    fn new_err(snapshot: String, conflicts: Vec<PyConflict>) -> PyErr {
-        PyErr::new::<PyRebaseFailedError, (String, Vec<PyConflict>)>((
-            snapshot, conflicts,
-        ))
+    fn new_err(snapshot: String, conflicts: Vec<Py<PyAny>>) -> PyErr {
+        PyErr::new::<PyRebaseFailedError, (String, Vec<Py<PyAny>>)>((snapshot, conflicts))
+    }
+
+    fn conflicts_list(&self, py: Python<'_>) -> Vec<Py<PyAny>> {
+        self.conflicts.iter().map(|conflict| conflict.clone_ref(py)).collect()
     }
 }
 
@@ -965,7 +995,7 @@ impl PyRebaseFailedError {
     #[new]
     pub(crate) fn new(
         snapshot: String,
-        conflicts: Vec<PyConflict>,
+        conflicts: Vec<Py<PyAny>>,
     ) -> PyClassInitializer<Self> {
         let message = format!(
             "Rebase failed on snapshot {}: {} conflicts found",
@@ -981,11 +1011,14 @@ impl PyRebaseFailedError {
         .add_subclass(Self { snapshot, conflicts })
     }
 
-    fn __repr__(&self) -> String {
-        format!(
-            "icechunk.RebaseFailedError(snapshot=\"{}\", conflicts={:?})",
-            self.snapshot, self.conflicts
-        )
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let this = slf.borrow();
+        let conflicts =
+            this.conflicts_list(slf.py()).into_bound_py_any(slf.py())?.repr()?;
+        Ok(format!(
+            "icechunk.RebaseFailedError(snapshot=\"{}\", conflicts={})",
+            this.snapshot, conflicts
+        ))
     }
 
     // Control pickling to work with tblib
@@ -993,12 +1026,10 @@ impl PyRebaseFailedError {
         let py = slf.py();
         let cls = slf.get_type().into_py_any(py)?;
         let this = slf.borrow();
-        let args = (this.snapshot.clone(), this.conflicts.clone()).into_py_any(py)?;
+        let args = (this.snapshot.clone(), this.conflicts_list(py)).into_py_any(py)?;
         Ok((cls, args))
     }
 }
-
-impl_pickle!(PyRebaseFailedError);
 
 /// A branch merge left conflicts unresolved; the target branch was not changed.
 #[pyclass(extends=IcechunkError, name = "MergeFailedError", module = "icechunk")]

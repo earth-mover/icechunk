@@ -11,6 +11,7 @@ use icechunk::{
             Checksum, ChunkPayload, ChunkRef, NativeChunkRef, SecondsSinceEpoch,
             VirtualChunkRef,
         },
+        snapshot::SnapshotProperties,
         v3::{
             V3Error,
             ids::{IndexId, chunk_name},
@@ -19,12 +20,13 @@ use icechunk::{
     },
     ic3::{
         index::IndexDefinition,
+        merge::resolver::MergeConflictResolver,
         query::{QueryExpr, QueryOutput, QueryResult},
         snapshot::SnapshotV3,
     },
     session::{
-        ReindexMapping, ReindexOperationResult, Session, SessionError, SessionErrorKind,
-        SessionMode,
+        CommitBuilder, ReindexMapping, ReindexOperationResult, Session, SessionError,
+        SessionErrorKind, SessionMode,
     },
     storage::ETag,
     store::{StoreError, StoreErrorKind},
@@ -41,6 +43,7 @@ use crate::{
     conflicts::PyConflictSolver,
     display::{PyRepr, ReprMode, py_bool},
     errors::{PyIcechunkStoreError, PyIcechunkStoreResult},
+    merge::{CustomResolver, PySide, RepositoryId, resolver_from_args},
     repository::{PyDiff, PySnapshotProperties},
     store::{PyStore, parse_array_path},
     streams::PyAsyncCloseableIterator,
@@ -118,6 +121,31 @@ impl PyRepr for PySession {
         }
         fields
     }
+}
+
+/// A commit of `session` that rebases with `rebase_with` (Icechunk 2) or
+/// `resolver` (Icechunk 3) if the branch moved.
+fn commit_builder<'a>(
+    session: &'a mut Session,
+    message: &str,
+    metadata: Option<SnapshotProperties>,
+    rebase_with: Option<&'a PyConflictSolver>,
+    resolver: Option<&'a dyn MergeConflictResolver>,
+    rebase_tries: Option<u16>,
+    allow_empty: bool,
+) -> CommitBuilder<'a> {
+    let tries = rebase_tries.unwrap_or(1_000);
+    let mut builder = session.commit(message).allow_empty(allow_empty);
+    if let Some(solver) = rebase_with {
+        builder = builder.rebase(solver.as_ref(), tries);
+    }
+    if let Some(resolver) = resolver {
+        builder = builder.rebase_with_resolver(resolver, tries);
+    }
+    if let Some(props) = metadata {
+        builder = builder.properties(props);
+    }
+    builder
 }
 
 #[pymethods]
@@ -557,75 +585,84 @@ impl PySession {
         })
     }
 
-    #[pyo3(signature = (message, metadata=None, rebase_with=None, rebase_tries=1_000, allow_empty=false))]
-    pub fn commit(
+    #[pyo3(signature = (message, metadata=None, rebase_with=None, basic_resolver=None, custom_resolver=None, rebase_tries=1_000, allow_empty=false))]
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn commit(
         &self,
         py: Python<'_>,
         message: &str,
         metadata: Option<PySnapshotProperties>,
         rebase_with: Option<PyConflictSolver>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
         rebase_tries: Option<u16>,
         allow_empty: bool,
     ) -> PyResult<String> {
         let metadata = metadata.map(|m| m.into());
-        // This is blocking function, we need to release the Gil
+        // FIXME(ic3): a Python resolver that uses this Session deadlocks (the commit holds its lock)
+        let resolver = resolver_from_args(
+            basic_resolver,
+            custom_resolver,
+            RepositoryId::of(&self.0),
+        )?;
+        // This is blocking function, we need to release the Gil; Python resolvers
+        // run during the commit
         py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async {
                 let mut session = self.0.write().await;
-                let snapshot_id = if let Some(solver) = &rebase_with {
-                    let mut builder = session
-                        .commit(message)
-                        .allow_empty(allow_empty)
-                        .rebase(solver.as_ref(), rebase_tries.unwrap_or(1_000));
-                    if let Some(props) = metadata {
-                        builder = builder.properties(props);
-                    }
-                    builder.execute().await
-                } else {
-                    let mut builder = session.commit(message).allow_empty(allow_empty);
-                    if let Some(props) = metadata {
-                        builder = builder.properties(props);
-                    }
-                    builder.execute().await
-                }
+                let snapshot_id = commit_builder(
+                    &mut session,
+                    message,
+                    metadata,
+                    rebase_with.as_ref(),
+                    resolver.as_deref(),
+                    rebase_tries,
+                    allow_empty,
+                )
+                .execute()
+                .await
                 .map_err(PyIcechunkStoreError::SessionError)?;
                 Ok(snapshot_id.to_string())
             })
         })
     }
 
-    #[pyo3(signature = (message, metadata=None, rebase_with=None, rebase_tries=1_000, allow_empty=false))]
-    pub fn commit_async<'py>(
+    #[pyo3(signature = (message, metadata=None, rebase_with=None, basic_resolver=None, custom_resolver=None, rebase_tries=1_000, allow_empty=false))]
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn commit_async<'py>(
         &'py self,
         py: Python<'py>,
         message: &str,
         metadata: Option<PySnapshotProperties>,
         rebase_with: Option<PyConflictSolver>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
         rebase_tries: Option<u16>,
         allow_empty: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let session = Arc::clone(&self.0);
         let message = message.to_owned();
+        // FIXME(ic3): a Python resolver that uses this Session deadlocks (the commit holds its lock)
+        let resolver = resolver_from_args(
+            basic_resolver,
+            custom_resolver,
+            RepositoryId::of(&self.0),
+        )?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let metadata = metadata.map(|m| m.into());
             let mut session = session.write().await;
-            let snapshot_id = if let Some(solver) = &rebase_with {
-                let mut builder = session
-                    .commit(&message)
-                    .allow_empty(allow_empty)
-                    .rebase(solver.as_ref(), rebase_tries.unwrap_or(1_000));
-                if let Some(props) = metadata {
-                    builder = builder.properties(props);
-                }
-                builder.execute().await
-            } else {
-                let mut builder = session.commit(&message).allow_empty(allow_empty);
-                if let Some(props) = metadata {
-                    builder = builder.properties(props);
-                }
-                builder.execute().await
-            }
+            let snapshot_id = commit_builder(
+                &mut session,
+                &message,
+                metadata,
+                rebase_with.as_ref(),
+                resolver.as_deref(),
+                rebase_tries,
+                allow_empty,
+            )
+            .execute()
+            .await
             .map_err(PyIcechunkStoreError::SessionError)?;
             Ok(snapshot_id.to_string())
         })

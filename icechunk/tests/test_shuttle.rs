@@ -79,7 +79,7 @@ async fn mk_commit(
         .await?;
     Ok(session
         .commit("write chunk")
-        .rebase(&icechunk::conflicts::detector::ConflictDetector, 3)
+        .rebase_with_resolver(&icechunk::ic3::merge::resolver::Strict, 3)
         .execute()
         .await?)
 }

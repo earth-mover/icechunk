@@ -1084,7 +1084,8 @@ mod tests {
     async fn try_rebase_without_feature_flag() {
         use crate::conflicts::detector::ConflictDetector;
 
-        // FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: tests standalone Session::rebase and IC2
+        // conflict solvers; IC3 rebases inside commits (test_ic3_rebase)
         let repo = new_repo_v2().await;
         commit_root_and_array(&repo).await;
 
@@ -1117,7 +1118,8 @@ mod tests {
     async fn try_rebase_on_deleted_branch_without_feature_flag() {
         use crate::conflicts::detector::ConflictDetector;
 
-        // FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: tests standalone Session::rebase and IC2
+        // conflict solvers; IC3 rebases inside commits (test_ic3_rebase)
         let repo = new_repo_v2().await;
         let snap = commit_root_and_array(&repo).await;
         repo.create_branch("other", &snap).await.unwrap();

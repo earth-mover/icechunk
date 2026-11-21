@@ -29,13 +29,13 @@ pub enum Side {
 pub enum Cause {
     /// Both sides changed the node's metadata, with different results.
     MetadataChangedOnBoth,
-    /// Both sides created a node at this path. A node deleted and created again
+    /// Both sides created a node at this path. An array deleted and created again
     /// counts as created, so the base can have a node at this path.
     CreatedOnBoth,
     /// One side deleted the node; the other changed it or something under it.
-    /// Reported once, at the topmost deleted node. A node deleted and created again
-    /// at the same path counts as deleted, so all three sides can have a node at
-    /// this path.
+    /// Reported once, at the topmost deleted node. An array deleted and created
+    /// again at the same path counts as deleted, so all three sides can have a node
+    /// at this path.
     DeletedVsChanged { deleted_by: Side },
     /// One side changed the array's metadata; the other wrote chunks to it.
     MetadataVsChunks { metadata_changed_by: Side },

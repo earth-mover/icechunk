@@ -401,8 +401,6 @@ async def test_doesnt_rebase() -> None:
             session2.rebase(ic.ConflictDetector())
             raise AssertionError()
         except ic.RebaseFailedError as e:
-            assert len(e.conflicts) == 1
-            assert (
-                e.conflicts[0].conflict_type
-                == ic.ConflictType.MoveOperationCannotBeRebased
-            )
+            [conflict] = e.conflicts
+            assert isinstance(conflict, ic.Conflict)
+            assert conflict.conflict_type == ic.ConflictType.MoveOperationCannotBeRebased

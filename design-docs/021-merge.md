@@ -122,6 +122,9 @@ A merge is a three-way comparison of the base, the target tip and the source.
   target changed it too. The rest of the target is not read.
 - A change made on one side only is taken. The same change made on both sides
   is not a conflict. Different changes to the same thing are a conflict.
+- A group is identified by its path, an array by its node id. A group deleted
+  and created again is the same group with new metadata; an array deleted and
+  created again is another array.
 - A merge never leaves a node under an array. A node of one side under the
   other side's array is a conflict at the array's path that covers everything
   under it (`CreatedOnBoth` for a new array). This happens only when a parent
@@ -160,13 +163,13 @@ pub enum Side { Target, Source }
 pub enum Cause {
     /// Both sides changed the node's metadata, with different results.
     MetadataChangedOnBoth,
-    /// Both sides created a node at this path. A node deleted and created again
+    /// Both sides created a node at this path. An array deleted and created again
     /// counts as created, so the base can have a node at this path.
     CreatedOnBoth,
     /// One side deleted the node; the other changed it or something under it.
-    /// Reported once, at the topmost deleted node. A node deleted and created again
-    /// at the same path counts as deleted, so all three sides can have a node at
-    /// this path.
+    /// Reported once, at the topmost deleted node. An array deleted and created
+    /// again at the same path counts as deleted, so all three sides can have a node
+    /// at this path.
     DeletedVsChanged { deleted_by: Side },
     /// One side changed the array's metadata; the other wrote chunks to it.
     MetadataVsChunks { metadata_changed_by: Side },

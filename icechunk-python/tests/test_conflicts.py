@@ -9,12 +9,26 @@ import zarr
 from tests.conftest import fs_storage
 
 
+def is_ic3(repo: icechunk.Repository) -> bool:
+    return repo.spec_version == icechunk.SpecVersion.v3
+
+
+def ic2_conflicts(error: icechunk.RebaseFailedError) -> list[icechunk.Conflict]:
+    assert all(isinstance(c, icechunk.Conflict) for c in error.conflicts)
+    return cast(list[icechunk.Conflict], error.conflicts)
+
+
+def ic3_conflicts(
+    error: icechunk.RebaseFailedError,
+) -> list[icechunk.UnresolvedMergeConflict]:
+    assert all(isinstance(c, icechunk.UnresolvedMergeConflict) for c in error.conflicts)
+    return cast(list[icechunk.UnresolvedMergeConflict], error.conflicts)
+
+
 @pytest.fixture
 def repo(
     tmpdir: Path, any_spec_version: int | None, fs_backend: str
 ) -> icechunk.Repository:
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): rebase and conflict detection are not supported in ic3")
     repo = icechunk.Repository.create(
         storage=fs_storage(fs_backend, str(tmpdir), any_spec_version),
         spec_version=any_spec_version,
@@ -31,6 +45,8 @@ def repo(
 
 
 def test_detect_conflicts(repo: icechunk.Repository) -> None:
+    if is_ic3(repo):
+        pytest.skip("IC2 conflict types; IC3 rebase is tested in test_ic3_rebase.py")
     session_a = repo.writable_session("main")
     session_b = repo.writable_session("main")
     store_a = session_a.store
@@ -54,22 +70,23 @@ def test_detect_conflicts(repo: icechunk.Repository) -> None:
         try:
             session_b.rebase(icechunk.ConflictDetector())
         except icechunk.RebaseFailedError as e:
-            assert len(e.conflicts) == 3
-            assert e.conflicts[0].path == "/foo/bar/some-array"
-            assert e.conflicts[0].path == "/foo/bar/some-array"
+            conflicts = ic2_conflicts(e)
+            assert len(conflicts) == 3
+            assert conflicts[0].path == "/foo/bar/some-array"
+            assert conflicts[0].path == "/foo/bar/some-array"
             assert (
-                e.conflicts[0].conflict_type
+                conflicts[0].conflict_type
                 == icechunk.ConflictType.ZarrMetadataDoubleUpdate
             )
-            assert e.conflicts[1].path == "/foo/bar/some-array"
+            assert conflicts[1].path == "/foo/bar/some-array"
             assert (
-                e.conflicts[1].conflict_type
+                conflicts[1].conflict_type
                 == icechunk.ConflictType.ChunksUpdatedInUpdatedArray
             )
-            assert e.conflicts[2].path == "/foo/bar/some-array"
-            assert e.conflicts[2].conflict_type == icechunk.ConflictType.ChunkDoubleUpdate
-            assert e.conflicts[2].conflicted_chunks
-            assert len(e.conflicts[2].conflicted_chunks) == 100
+            assert conflicts[2].path == "/foo/bar/some-array"
+            assert conflicts[2].conflict_type == icechunk.ConflictType.ChunkDoubleUpdate
+            assert conflicts[2].conflicted_chunks
+            assert len(conflicts[2].conflicted_chunks) == 100
 
             raise
 
@@ -89,7 +106,13 @@ def test_rebase_no_conflicts(repo: icechunk.Repository) -> None:
     array_b = cast("zarr.Array[Any]", root_b["foo/bar/some-array"])
     array_b.attrs["repo"] = 2
 
-    session_b.commit("update array", rebase_with=icechunk.ConflictDetector())
+    # IC3: metadata vs chunks; only an attributes change, which merge_attributes takes
+    solver: icechunk.ConflictSolver | icechunk.MergeConflictResolver = (
+        icechunk.BasicMergeConflictResolver(merge_attributes=True)
+        if is_ic3(repo)
+        else icechunk.ConflictDetector()
+    )
+    session_b.commit("update array", rebase_with=solver)
 
     session_c = repo.readonly_session(branch="main")
     store_c = session_c.store
@@ -121,8 +144,13 @@ def test_rebase_fails_on_user_atts_double_edit(repo: icechunk.Repository) -> Non
         session_b.commit("update array")
 
     # Make sure it fails if the resolver is not set
+    solver: icechunk.ConflictSolver | icechunk.MergeConflictResolver = (
+        icechunk.BasicMergeConflictResolver(merge_attributes=True)
+        if is_ic3(repo)
+        else icechunk.BasicConflictSolver()
+    )
     with pytest.raises(icechunk.RebaseFailedError):
-        session_b.commit("update array", rebase_with=icechunk.BasicConflictSolver())
+        session_b.commit("update array", rebase_with=solver)
 
 
 @pytest.mark.parametrize(
@@ -149,43 +177,70 @@ def test_rebase_chunks_with_ours(
     with pytest.raises(icechunk.ConflictError):
         session_b.commit("update first column of array")
 
-    # Make sure it fails if the resolver is not set
-    with pytest.raises(icechunk.RebaseFailedError):
-        try:
-            session_b.commit(
-                "update first column of array",
-                rebase_with=icechunk.BasicConflictSolver(
-                    on_chunk_conflict=icechunk.VersionSelection.Fail
-                ),
-            )
-        except icechunk.RebaseFailedError as e:
-            assert e.conflicts[0].path == "/foo/bar/some-array"
-            assert e.conflicts[0].conflict_type == icechunk.ConflictType.ChunkDoubleUpdate
-            assert len(e.conflicts) == 1
+    solver: icechunk.ConflictSolver | icechunk.MergeConflictResolver
+    if is_ic3(repo):
+        # Make sure it fails if the resolver is not set
+        with pytest.raises(icechunk.RebaseFailedError):
+            try:
+                session_b.commit(
+                    "update first column of array",
+                    rebase_with=icechunk.BasicMergeConflictResolver(),
+                )
+            except icechunk.RebaseFailedError as e:
+                [conflict] = ic3_conflicts(e)
+                assert conflict.path == "/foo/bar/some-array"
+                assert conflict.cause == icechunk.Cause.SameChunks
+                assert conflict.chunk_count == 10
+                assert sorted(conflict.chunks) == [(i, 0) for i in range(10)]
+                raise
 
-            np.testing.assert_array_equal(
-                np.array(e.conflicts[0].conflicted_chunks),
-                np.array(
-                    [
-                        [0, 0],
-                        [1, 0],
-                        [2, 0],
-                        [3, 0],
-                        [4, 0],
-                        [5, 0],
-                        [6, 0],
-                        [7, 0],
-                        [8, 0],
-                        [9, 0],
-                    ]
-                ),
-            )
+        side = (
+            icechunk.Side.Source
+            if on_chunk_conflict == icechunk.VersionSelection.UseOurs
+            else icechunk.Side.Target
+        )
+        solver = icechunk.BasicMergeConflictResolver(on_chunk_conflict=side)
+    else:
+        # Make sure it fails if the resolver is not set
+        with pytest.raises(icechunk.RebaseFailedError):
+            try:
+                session_b.commit(
+                    "update first column of array",
+                    rebase_with=icechunk.BasicConflictSolver(
+                        on_chunk_conflict=icechunk.VersionSelection.Fail
+                    ),
+                )
+            except icechunk.RebaseFailedError as e:
+                conflicts = ic2_conflicts(e)
+                assert conflicts[0].path == "/foo/bar/some-array"
+                assert (
+                    conflicts[0].conflict_type == icechunk.ConflictType.ChunkDoubleUpdate
+                )
+                assert len(conflicts) == 1
 
-            raise
+                np.testing.assert_array_equal(
+                    np.array(conflicts[0].conflicted_chunks),
+                    np.array(
+                        [
+                            [0, 0],
+                            [1, 0],
+                            [2, 0],
+                            [3, 0],
+                            [4, 0],
+                            [5, 0],
+                            [6, 0],
+                            [7, 0],
+                            [8, 0],
+                            [9, 0],
+                        ]
+                    ),
+                )
 
-    solver = icechunk.BasicConflictSolver(
-        on_chunk_conflict=on_chunk_conflict,
-    )
+                raise
+
+        solver = icechunk.BasicConflictSolver(
+            on_chunk_conflict=on_chunk_conflict,
+        )
 
     session_b.commit("after conflict", rebase_with=solver)
 
@@ -203,8 +258,6 @@ def test_rebase_chunks_with_ours(
 
 async def test_rebase_async(any_spec_version: int | None) -> None:
     """Test async rebase functionality with conflict detection and resolution."""
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): rebase is not supported in ic3")
     repo = await icechunk.Repository.create_async(
         storage=icechunk.in_memory_storage(),
         spec_version=any_spec_version,
@@ -241,25 +294,49 @@ async def test_rebase_async(any_spec_version: int | None) -> None:
     with pytest.raises(icechunk.ConflictError):
         await session_b.commit_async("update array")
 
-    # Test rebase_async with ConflictDetector (should fail)
-    with pytest.raises(icechunk.RebaseFailedError):
-        try:
-            await session_b.rebase_async(icechunk.ConflictDetector())
-        except icechunk.RebaseFailedError as e:
-            assert len(e.conflicts) == 1
-            assert e.conflicts[0].path == "/foo/bar/some-array"
-            assert e.conflicts[0].conflict_type == icechunk.ConflictType.ChunkDoubleUpdate
-            assert e.conflicts[0].conflicted_chunks
-            assert len(e.conflicts[0].conflicted_chunks) == 100
-            raise
+    if is_ic3(repo):
+        # A rebasing commit with the strict resolver (should fail)
+        with pytest.raises(icechunk.RebaseFailedError):
+            try:
+                await session_b.commit_async(
+                    "update array", rebase_with=icechunk.MergeConflictResolver()
+                )
+            except icechunk.RebaseFailedError as e:
+                [conflict] = ic3_conflicts(e)
+                assert conflict.path == "/foo/bar/some-array"
+                assert conflict.cause == icechunk.Cause.SameChunks
+                assert conflict.chunk_count == 100
+                raise
 
-    # Test successful rebase_async with BasicConflictSolver
-    solver = icechunk.BasicConflictSolver(
-        on_chunk_conflict=icechunk.VersionSelection.UseOurs,
-    )
+        await session_b.commit_async(
+            "after conflict resolution",
+            rebase_with=icechunk.BasicMergeConflictResolver(
+                on_chunk_conflict=icechunk.Side.Source
+            ),
+        )
+    else:
+        # Test rebase_async with ConflictDetector (should fail)
+        with pytest.raises(icechunk.RebaseFailedError):
+            try:
+                await session_b.rebase_async(icechunk.ConflictDetector())
+            except icechunk.RebaseFailedError as e:
+                conflicts = ic2_conflicts(e)
+                assert len(conflicts) == 1
+                assert conflicts[0].path == "/foo/bar/some-array"
+                assert (
+                    conflicts[0].conflict_type == icechunk.ConflictType.ChunkDoubleUpdate
+                )
+                assert conflicts[0].conflicted_chunks
+                assert len(conflicts[0].conflicted_chunks) == 100
+                raise
 
-    await session_b.rebase_async(solver)
-    await session_b.commit_async("after conflict resolution")
+        # Test successful rebase_async with BasicConflictSolver
+        solver = icechunk.BasicConflictSolver(
+            on_chunk_conflict=icechunk.VersionSelection.UseOurs,
+        )
+
+        await session_b.rebase_async(solver)
+        await session_b.commit_async("after conflict resolution")
 
     # Verify the result
     session_final = await repo.readonly_session_async(branch="main")

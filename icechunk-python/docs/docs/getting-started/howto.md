@@ -197,6 +197,10 @@ except icechunk.ConflictError:
     session.commit("committed after rebasing")
 ```
 
+!!! note "Icechunk 3"
+    `Session.rebase` is not available in Icechunk 3 repositories; use
+    [automatic rebasing](#commit-with-automatic-rebasing) instead.
+
 ### Commit with Automatic Rebasing
 
 This will automatically retry the commit until it succeeds
@@ -204,6 +208,13 @@ This will automatically retry the commit until it succeeds
 ```python
 session.commit("commit message", rebase_with=icechunk.ConflictDetector())
 ```
+
+!!! note "Icechunk 3"
+    In Icechunk 3 repositories, `rebase_with` takes a `MergeConflictResolver`
+    (`icechunk.MergeConflictResolver()` fails on any conflict;
+    `icechunk.BasicMergeConflictResolver(on_chunk_conflict=icechunk.Side.Source)`
+    keeps the session's chunks). A failed rebase leaves the session as it was, and
+    `RebaseFailedError.conflicts` lists `UnresolvedMergeConflict`s.
 
 ### List Snapshots
 

@@ -2806,6 +2806,9 @@ class PySession:
         message: str,
         metadata: dict[str, Any] | None = None,
         rebase_with: ConflictSolver | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str: ...
@@ -2814,6 +2817,9 @@ class PySession:
         message: str,
         metadata: dict[str, Any] | None = None,
         rebase_with: ConflictSolver | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str: ...
@@ -3760,9 +3766,9 @@ class Side(Enum):
     Attributes
     ----------
     Target: int
-        The branch being merged into.
+        The branch being merged into, or rebased onto.
     Source: int
-        The branch, tag or snapshot being merged.
+        The branch, tag or snapshot being merged, or the session being rebased.
     """
 
     Target = 0
@@ -3777,11 +3783,11 @@ class Cause(Enum):
     MetadataChangedOnBoth: int
         Both sides changed the node's metadata, with different results.
     CreatedOnBoth: int
-        Both sides created a node at this path. A node deleted and created again
-        counts as created, so the base can have a node at this path.
+        Both sides created a node at this path. An array deleted and created
+        again counts as created, so the base can have a node at this path.
     DeletedVsChanged: int
         One side deleted the node; the other changed it or something under it.
-        Reported once, at the topmost deleted node. A node deleted and created
+        Reported once, at the topmost deleted node. An array deleted and created
         again at the same path counts as deleted, so all three sides can have a
         node at this path.
     MetadataVsChunks: int
@@ -4076,7 +4082,11 @@ class Conflict:
 class RebaseFailedError(ConflictError):
     """An error that occurs when a rebase operation fails"""
 
-    def __new__(cls, snapshot: str, conflicts: list[Conflict]) -> Self:
+    def __new__(
+        cls,
+        snapshot: str,
+        conflicts: list[Conflict] | list[UnresolvedMergeConflict],
+    ) -> Self:
         """
         Create a new RebaseFailedError.
 
@@ -4084,7 +4094,7 @@ class RebaseFailedError(ConflictError):
         ----------
         snapshot: str
             The snapshot ID that the session was rebased to.
-        conflicts: list[Conflict]
+        conflicts: list[Conflict] | list[UnresolvedMergeConflict]
             The conflicts that occurred during the rebase operation.
         """
 
@@ -4092,12 +4102,15 @@ class RebaseFailedError(ConflictError):
     def snapshot(self) -> str:
         """The snapshot ID that the session was rebased to"""
 
+    # FIXME(ic3): API break: UnresolvedMergeConflict instead of Conflict in IC3
     @property
-    def conflicts(self) -> list[Conflict]:
+    def conflicts(self) -> list[Conflict] | list[UnresolvedMergeConflict]:
         """The conflicts that occurred during the rebase operation
 
         Returns:
-            list[Conflict]: The conflicts that occurred during the rebase operation
+            list[Conflict] | list[UnresolvedMergeConflict]: The conflicts that
+            occurred during the rebase operation: `Conflict` in Icechunk 2
+            repositories, `UnresolvedMergeConflict` in Icechunk 3
         """
 
 @final

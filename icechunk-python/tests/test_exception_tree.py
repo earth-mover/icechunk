@@ -91,16 +91,19 @@ def test_commit_conflict(conflicted_session: ic.Session) -> None:
     assert err.actual_parent is not None
 
 
-# FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
-@pytest.mark.parametrize("repo", [2], indirect=True)
-def test_rebase_failed(conflicted_session: ic.Session) -> None:
+@pytest.mark.parametrize("repo", [2, 3], indirect=True)
+def test_rebase_failed(repo: ic.Repository, conflicted_session: ic.Session) -> None:
+    ic3 = repo.spec_version == ic.SpecVersion.v3
+    solver = ic.MergeConflictResolver() if ic3 else ic.ConflictDetector()
     with pytest.raises(ic.ConflictError) as excinfo:
-        conflicted_session.commit("b", rebase_with=ic.ConflictDetector())
+        conflicted_session.commit("b", rebase_with=solver)
     err = excinfo.value
     assert isinstance(err, ic.RebaseFailedError)
     assert err.kind == ic.ErrorKind.REBASE_FAILED
     assert err.snapshot
     assert len(err.conflicts) > 0
+    if ic3:
+        assert isinstance(err.conflicts[0], ic.UnresolvedMergeConflict)
 
 
 def test_branch_update_conflict(repo: ic.Repository) -> None:

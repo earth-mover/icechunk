@@ -17,10 +17,9 @@ from icechunk.config import Attribution, FeatureFlag, RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.credentials import AnyCredential
 from icechunk.merge import (
-    BasicMergeConflictResolver,
     MergeConflictResolver,
     Side,
-    overridden_methods,
+    resolver_args,
 )
 from icechunk.ops import GCSummary, Update
 from icechunk.session import Session
@@ -1909,7 +1908,7 @@ class Repository:
         *,
         message: str,
         metadata: dict[str, Any] | None = None,
-        rebase_with: ConflictSolver | None = None,
+        rebase_with: ConflictSolver | MergeConflictResolver | None = None,
         rebase_tries: int = 1_000,
     ) -> Iterator[IcechunkStore]:
         """
@@ -1927,10 +1926,14 @@ class Repository:
             The commit message to use when committing the session.
         metadata : dict[str, Any] | None, optional
             Additional metadata to store with the commit snapshot.
-        rebase_with : ConflictSolver | None, optional
-            If other session committed while the current session was writing, use Session.rebase with this solver.
+        rebase_with : ConflictSolver | MergeConflictResolver | None, optional
+            If the branch moved since the session started, rebase onto its tip.
+            Icechunk 3 repositories take a `MergeConflictResolver` (`Side.Target`
+            is the branch, `Side.Source` this session; `MergeConflictResolver()`
+            fails on any conflict); Icechunk 2 repositories take a `ConflictSolver`.
         rebase_tries : int, optional
-            If other session committed while the current session was writing, use Session.rebase up to this many times in a loop.
+            Rebase at most this many times while other sessions keep moving the branch
+            (in Icechunk 3, each rebase merges onto the new tip).
 
         Yields
         -------
@@ -2817,10 +2820,8 @@ def merge_resolver_args(
         raise ValueError(f"tries must be between 1 and 65535, got {tries}")
     if solver is None:
         return None, None
-    if isinstance(solver, BasicMergeConflictResolver):
-        return (solver.merge_attributes, solver.on_chunk_conflict), None
     if isinstance(solver, MergeConflictResolver):
-        return None, (solver, overridden_methods(solver))
+        return resolver_args(solver)
     raise TypeError(
         f"solver must be a MergeConflictResolver, got {type(solver).__name__}"
     )

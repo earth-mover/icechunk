@@ -180,7 +180,8 @@ class ArrayRef:
 
 @dataclass(frozen=True)
 class UnresolvedMergeConflict:
-    """A conflict a merge left unresolved, in `MergeFailedError.conflicts`.
+    """A conflict a merge left unresolved, in `MergeFailedError.conflicts` (and, in
+    Icechunk 3, `RebaseFailedError.conflicts`).
 
     Attributes
     ----------
@@ -389,3 +390,16 @@ def overridden_methods(
         cls.resolve_chunks is not base.resolve_chunks,
         cls.resolve_chunk is not base.resolve_chunk,
     )
+
+
+def resolver_args(
+    solver: MergeConflictResolver,
+) -> tuple[
+    tuple[bool, Side | None] | None,
+    tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]] | None,
+]:
+    """The options of a basic resolver, or a custom resolver and the methods its
+    class overrides."""
+    if isinstance(solver, BasicMergeConflictResolver):
+        return (solver.merge_attributes, solver.on_chunk_conflict), None
+    return None, (solver, overridden_methods(solver))

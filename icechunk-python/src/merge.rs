@@ -259,6 +259,18 @@ pub(crate) fn merge_options(
 ) -> PyResult<MergeOptions> {
     let tries = NonZeroU16::new(tries)
         .ok_or_else(|| PyValueError::new_err("tries must be at least 1"))?;
+    let resolver = resolver_from_args(basic_resolver, custom_resolver, repository)?;
+    Ok(MergeOptions { message, properties: metadata.map(Into::into), resolver, tries })
+}
+
+/// The resolver from the arguments of `PyRepository.merge` or `PySession.commit`.
+/// `basic_resolver`: the options of a `BasicMergeConflictResolver`;
+/// `custom_resolver`: any other resolver; neither for no resolver.
+pub(crate) fn resolver_from_args(
+    basic_resolver: Option<(bool, Option<PySide>)>,
+    custom_resolver: Option<CustomResolver>,
+    repository: RepositoryId,
+) -> PyResult<Option<Arc<dyn resolver::MergeConflictResolver>>> {
     let resolver: Option<Arc<dyn resolver::MergeConflictResolver>> =
         match (basic_resolver, custom_resolver) {
             (Some(_), Some(_)) => {
@@ -282,7 +294,7 @@ pub(crate) fn merge_options(
             }
             (None, None) => None,
         };
-    Ok(MergeOptions { message, properties: metadata.map(Into::into), resolver, tries })
+    Ok(resolver)
 }
 
 /// Merges the version `source` names into the branch `into`; `None` when there
@@ -364,7 +376,9 @@ struct Overrides {
     chunk: bool,
 }
 
-/// Identifies a `PyRepository` by its shared repository lock.
+/// Identifies a `PyRepository` or `PySession` by its shared lock. For a session commit
+/// `raise_if_resolving` never matches: only repository methods call it (a Python
+/// resolver using the committing session deadlocks, see the FIXME in session.rs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RepositoryId(usize);
 

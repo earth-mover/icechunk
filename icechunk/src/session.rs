@@ -76,6 +76,10 @@ use crate::{
     ic3::{
         self,
         index::{IndexDefinition, IndexOp},
+        merge::{
+            MergeRequest, MergeResult, merge_snapshots,
+            resolver::{MergeConflictResolver, SolverContext, UnresolvedConflict},
+        },
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
         tree::TreeReader,
     },
@@ -192,6 +196,17 @@ pub enum SessionErrorKind {
     Conflict { expected_parent: Option<SnapshotId>, actual_parent: Option<SnapshotId> },
     #[error("cannot rebase snapshot {snapshot} on top of the branch")]
     RebaseFailed { snapshot: SnapshotId, conflicts: Vec<Conflict> },
+    #[error(
+        "cannot rebase on top of the branch tip {snapshot}: {} conflict(s) left unresolved",
+        conflicts.len()
+    )]
+    // FIXME(ic3): API break: IC2 reports rebase conflicts as RebaseFailed { conflicts: Vec<Conflict> };
+    // IC3 as RebaseConflicts with merge conflicts.
+    RebaseConflicts { snapshot: SnapshotId, conflicts: Vec<UnresolvedConflict> },
+    #[error(
+        "`Session::rebase` is not available in Icechunk 3: commit with a merge conflict resolver instead (`CommitBuilder::rebase_with_resolver`; Python: `Session.commit(rebase_with=...)` with a `MergeConflictResolver`), or merge branches with `Repository::merge`"
+    )]
+    RebaseNotAvailableInIc3,
     #[error(
         "cannot rebase: transaction log {tx_log} of an expiration-pruned ancestor of \
          {snapshot} is missing (likely deleted by an older Icechunk GC), so conflicts \
@@ -352,6 +367,7 @@ pub struct CommitBuilder<'a> {
     amend: bool,
     kind: CommitKind,
     rebase_solver: Option<&'a (dyn ConflictSolver + Send + Sync)>,
+    rebase_resolver: Option<&'a dyn MergeConflictResolver>,
     rebase_attempts: u16,
     before_rebase: Option<RebaseHook>,
     after_rebase: Option<RebaseHook>,
@@ -380,6 +396,7 @@ impl<'a> CommitBuilder<'a> {
             amend: false,
             kind: CommitKind::NewCommit,
             rebase_solver: None,
+            rebase_resolver: None,
             rebase_attempts: 0,
             before_rebase: None,
             after_rebase: None,
@@ -428,12 +445,28 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    // FIXME(ic3): API break: IC3 rebases only with a MergeConflictResolver; IC2 solvers
+    // are refused.
+    /// Icechunk 2 only; Icechunk 3 uses [`CommitBuilder::rebase_with_resolver`].
     pub fn rebase(
         mut self,
         solver: &'a (dyn ConflictSolver + Send + Sync),
         attempts: u16,
     ) -> Self {
         self.rebase_solver = Some(solver);
+        self.rebase_attempts = attempts;
+        self
+    }
+
+    /// Icechunk 3: if the branch moved, merge the commit onto the new tip with
+    /// `resolver` (`Side::Target` is the branch, `Side::Source` this session), at
+    /// most `attempts` times. Icechunk 2 repositories use [`CommitBuilder::rebase`].
+    pub fn rebase_with_resolver(
+        mut self,
+        resolver: &'a dyn MergeConflictResolver,
+        attempts: u16,
+    ) -> Self {
+        self.rebase_resolver = Some(resolver);
         self.rebase_attempts = attempts;
         self
     }
@@ -449,8 +482,31 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self) -> SessionResult<SnapshotId> {
-        let has_rebase = self.rebase_solver.is_some();
+        let has_rebase = self.rebase_solver.is_some() || self.rebase_resolver.is_some();
         let has_hooks = self.before_rebase.is_some() || self.after_rebase.is_some();
+
+        let ic3 = self.session.spec_version() >= SpecVersionBin::V3;
+        if self.rebase_solver.is_some() && self.rebase_resolver.is_some() {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "rebase and rebase_with_resolver exclude each other",
+                },
+            ));
+        }
+        if ic3 && self.rebase_solver.is_some() {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "Icechunk 3 repositories rebase with a merge conflict resolver: use Strict (Python: MergeConflictResolver()) instead of ConflictDetector, and BasicMergeConflictResolver with on_chunk_conflict Source instead of BasicConflictSolver",
+                },
+            ));
+        }
+        if !ic3 && self.rebase_resolver.is_some() {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "merge conflict resolvers rebase only in Icechunk 3 repositories; use a ConflictSolver (ConflictDetector, BasicConflictSolver)",
+                },
+            ));
+        }
 
         if matches!(self.kind, CommitKind::Flush { .. }) && self.amend {
             return Err(SessionError::capture(
@@ -480,10 +536,17 @@ impl<'a> CommitBuilder<'a> {
                 },
             ));
         }
+        if self.amend && has_rebase {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "amend cannot be combined with rebase",
+                },
+            ));
+        }
         if has_hooks && !has_rebase {
             return Err(SessionError::capture(
                 SessionErrorKind::InvalidCommitConfiguration {
-                    reason: "rebase hooks require .rebase() to be set",
+                    reason: "rebase hooks require .rebase() or .rebase_with_resolver() to be set",
                 },
             ));
         }
@@ -520,7 +583,19 @@ impl<'a> CommitBuilder<'a> {
                     .await
             }
             CommitKind::NewCommit => {
-                if let Some(solver) = self.rebase_solver {
+                if let Some(resolver) = self.rebase_resolver {
+                    self.session
+                        .do_commit_rebasing_v3(
+                            resolver,
+                            self.rebase_attempts,
+                            &self.message,
+                            self.properties,
+                            self.allow_empty,
+                            self.before_rebase,
+                            self.after_rebase,
+                        )
+                        .await
+                } else if let Some(solver) = self.rebase_solver {
                     self.session
                         .do_commit_rebasing(
                             solver,
@@ -2401,6 +2476,180 @@ impl Session {
         .await
     }
 
+    /// Design doc 021, "Rebase": the session's snapshot `S` is written once on its
+    /// base `B`; each time the branch has moved to some `T`, the merge of `S` into `T`
+    /// with base `B` is committed on `T` instead. `S` never enters the repo info.
+    #[expect(clippy::too_many_arguments)]
+    #[instrument(skip(self, resolver, properties, before_rebase, after_rebase))]
+    async fn do_commit_rebasing_v3(
+        &mut self,
+        resolver: &dyn MergeConflictResolver,
+        rebase_attempts: u16,
+        message: &str,
+        properties: Option<SnapshotProperties>,
+        allow_empty: bool,
+        before_rebase: Option<RebaseHook>,
+        after_rebase: Option<RebaseHook>,
+    ) -> SessionResult<SnapshotId> {
+        let Some(branch_name) = self.branch_name.clone() else {
+            return Err(SessionError::capture(SessionErrorKind::CommitNotAllowed));
+        };
+        info!(branch_name, old_snapshot_id=%self.snapshot_id, "Commit started");
+        let _ = self.change_set_mut()?;
+        if !allow_empty && self.change_set.is_empty() {
+            return Err(SessionError::capture(SessionErrorKind::NoChangesToCommit));
+        }
+        let mut required_flags = commit_required_flags(
+            &self.change_set,
+            CommitMethod::NewCommit,
+            false,
+            !self.default_commit_metadata.is_empty(),
+            self.shrinks_existing_array().await?,
+        );
+        raise_if_commit_disabled_before_upload(&self.asset_manager, &required_flags)
+            .await?;
+        let properties = self.resolve_properties(properties);
+        let with_attempt = |attempt: u16| {
+            let mut props = properties.clone();
+            inject_icechunk_metadata(
+                &mut props,
+                "rebase_attempts",
+                serde_json::Value::from(attempt),
+            );
+            props
+        };
+
+        let am = Arc::clone(&self.asset_manager);
+        let base_id = self.snapshot_id.clone();
+        let source = ic3::commit::write_snapshot(ic3::commit::CommitRequest {
+            am: &am,
+            config: &self.config,
+            base: &base_id,
+            change_set: &self.change_set,
+            message,
+            properties: with_attempt(0),
+            kind: V3SnapshotKind::Commit,
+        })
+        .await?
+        .snapshot;
+        let session_on = |id: &SnapshotId| {
+            Self::create_readonly_session(
+                self.config.clone(),
+                self.storage_settings.as_ref().clone(),
+                Arc::clone(&self.storage),
+                Arc::clone(&am),
+                Arc::clone(&self.virtual_resolver),
+                id.clone(),
+            )
+        };
+        let (base_session, source_session) =
+            (session_on(&base_id), session_on(source.id()));
+
+        let mut info = source.info(None);
+        let mut parent = base_id.clone();
+        let mut attempt = 0;
+        loop {
+            let res = do_commit_v2(
+                Arc::clone(&am),
+                &branch_name,
+                &parent,
+                info.clone(),
+                CommitMethod::NewCommit,
+                &required_flags,
+                self.config.repo_update_retries(),
+                self.config.num_updates_per_repo_info_file(),
+                None,
+            )
+            .await;
+            match res {
+                Ok(new_version) => {
+                    info!(
+                        branch_name,
+                        new_commit_object_version=?new_version,
+                        new_snapshot_id=%info.id,
+                        "Commit done"
+                    );
+                    break;
+                }
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::Conflict { actual_parent: Some(tip), .. },
+                    ..
+                }) if attempt < rebase_attempts => {
+                    attempt += 1;
+                    debug!(%branch_name, %tip, attempt, "Branch tip has changed, rebasing");
+                    if attempt == 1 {
+                        required_flags
+                            .push(CommitFlag { id: REBASE_FLAG, noun: Some("rebase") });
+                        raise_if_commit_disabled_before_upload(&am, &required_flags)
+                            .await?;
+                    }
+                    if let Some(hook) = &before_rebase {
+                        hook(attempt).await;
+                    }
+                    let (base, target) = futures::try_join!(
+                        am.fetch_snapshot_v3(&base_id),
+                        am.fetch_snapshot_v3(&tip)
+                    )
+                    .inject()?;
+                    let target_session = session_on(&tip);
+                    let ctx = SolverContext {
+                        base: &base_session,
+                        target: &target_session,
+                        source: &source_session,
+                    };
+                    let merged = merge_snapshots(MergeRequest {
+                        am: &am,
+                        config: &self.config,
+                        base: &base,
+                        target: &target,
+                        source: &source,
+                        resolver,
+                        ctx: &ctx,
+                        message,
+                        properties: with_attempt(attempt),
+                    })
+                    .await
+                    .inject()?;
+                    info = match merged {
+                        MergeResult::Snapshot(merged) => merged.info(None),
+                        MergeResult::Unresolved(conflicts) => {
+                            return Err(SessionError::capture(
+                                SessionErrorKind::RebaseConflicts {
+                                    snapshot: tip,
+                                    conflicts,
+                                },
+                            ));
+                        }
+                    };
+                    if let Some(hook) = &after_rebase {
+                        hook(attempt).await;
+                    }
+                    parent = tip;
+                }
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::Conflict { expected_parent, actual_parent },
+                    context,
+                }) => {
+                    return Err(ICError {
+                        kind: SessionErrorKind::Conflict {
+                            expected_parent,
+                            actual_parent,
+                        },
+                        context,
+                    });
+                }
+                Err(err) => return Err(err.inject()),
+            }
+        }
+
+        let id = info.id;
+        self.change_set = ChangeSet::for_edits();
+        self.snapshot_id = id.clone();
+        self.read_only = true;
+        self.branch_name = None;
+        Ok(id)
+    }
+
     /// Apply one transaction log during a rebase: diff the current change set
     /// against `previous_change` using `solver` (with `previous_repo` as the
     /// read-only session it belongs to) and replace this session's change set
@@ -2504,6 +2753,11 @@ impl Session {
         &mut self,
         solver: &(dyn ConflictSolver + Send + Sync),
     ) -> SessionResult<()> {
+        // FIXME(ic3): API break: IC2 can move an uncommitted session onto the branch tip
+        // and keep writing; IC3 only rebases inside a commit (design doc 021, "Rebase").
+        if self.spec_version() >= SpecVersionBin::V3 {
+            return Err(SessionError::capture(SessionErrorKind::RebaseNotAvailableInIc3));
+        }
         let Some(branch_name) = &self.branch_name else {
             return Err(SessionError::capture(SessionErrorKind::CommitNotAllowed));
         };
@@ -2522,7 +2776,11 @@ impl Session {
                     self.commits_to_rebase_v2(branch_name.as_str()).await?;
                 (commits, Some(repo_info))
             }
-            SpecVersionBin::V3 => return unsupported_in_ic3("rebase"),
+            SpecVersionBin::V3 => {
+                return Err(SessionError::capture(
+                    SessionErrorKind::RebaseNotAvailableInIc3,
+                ));
+            }
         };
 
         trace!("Found {} commits to rebase over", new_commits.len());
@@ -6268,6 +6526,59 @@ mod tests {
     }
 
     #[tokio_test]
+    async fn test_amend_with_rebase_is_refused() -> Result<(), Box<dyn Error>> {
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        session.commit("make root").execute().await?;
+
+        let mut session = repo.writable_session("main").await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        let err = session
+            .commit("amend")
+            .amend()
+            .rebase(&ConflictDetector, 3)
+            .execute()
+            .await
+            .expect_err("amend + rebase");
+        assert!(
+            matches!(
+                err.kind,
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "amend cannot be combined with rebase"
+                }
+            ),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_merge_conflict_resolver_is_refused_in_ic2() -> Result<(), Box<dyn Error>>
+    {
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        let err = session
+            .commit("x")
+            .rebase_with_resolver(&ic3::merge::resolver::Strict, 3)
+            .execute()
+            .await
+            .expect_err("resolver in IC2");
+        assert!(
+            matches!(
+                err.kind,
+                SessionErrorKind::InvalidCommitConfiguration { reason }
+                    if reason.contains("only in Icechunk 3")
+            ),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio_test]
     async fn implicit_group_creation_in_move() -> Result<(), Box<dyn Error>> {
         // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = create_memory_store_repository(SpecVersionBin::V2).await;
@@ -7177,7 +7488,8 @@ mod tests {
     /// Group: /foo/bar
     /// Array: /foo/bar/some-array
     async fn get_repo_for_conflict() -> Result<Repository, Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: rebase and conflict detection are not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: tests standalone Session::rebase and IC2
+        // conflict solvers; IC3 rebases inside commits (test_ic3_rebase)
         let repository = create_memory_store_repository(SpecVersionBin::V2).await;
         let mut ds = repository.writable_session("main").await?;
 

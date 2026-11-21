@@ -1,8 +1,8 @@
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from typing import Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
-from icechunk._icechunk_python import ChunkType, PySession, SessionMode
+from icechunk._icechunk_python import ChunkType, PySession, SessionMode, Side
 from icechunk.config import RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.query import (
@@ -14,6 +14,9 @@ from icechunk.query import (
 )
 from icechunk.snapshots import Diff
 from icechunk.store import IcechunkStore
+
+if TYPE_CHECKING:
+    from icechunk.merge import MergeConflictResolver
 
 __all__ = [
     "ForkSession",
@@ -29,6 +32,24 @@ def query_output(
         records = cast(list[tuple[str, bytes]], res)
         return [(path, json.loads(doc)) for path, doc in records]
     return cast(int | list[str], res)
+
+
+def rebase_args(
+    rebase_with: "ConflictSolver | MergeConflictResolver | None",
+) -> tuple[
+    ConflictSolver | None,
+    tuple[bool, Side | None] | None,
+    "tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]] | None",
+]:
+    """The `rebase_with`, `basic_resolver` and `custom_resolver` of
+    `PySession.commit`."""
+    # icechunk.merge imports this module
+    from icechunk.merge import MergeConflictResolver, resolver_args
+
+    if isinstance(rebase_with, MergeConflictResolver):
+        basic_resolver, custom_resolver = resolver_args(rebase_with)
+        return None, basic_resolver, custom_resolver
+    return rebase_with, None, None
 
 
 class Session:
@@ -430,7 +451,7 @@ class Session:
         message: str,
         metadata: dict[str, Any] | None = None,
         *,
-        rebase_with: ConflictSolver | None = None,
+        rebase_with: "ConflictSolver | MergeConflictResolver | None" = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str:
@@ -439,7 +460,7 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. Commit again with `rebase_with` to rebase onto the branch tip (in Icechunk 2 you can also call `Session.rebase`).
 
         Parameters
         ----------
@@ -447,10 +468,14 @@ class Session:
             The message to write with the commit.
         metadata : dict[str, Any] | None, optional
             Additional metadata to store with the commit snapshot.
-        rebase_with : ConflictSolver | None, optional
-            If other session committed while the current session was writing, use Session.rebase with this solver.
+        rebase_with : ConflictSolver | MergeConflictResolver | None, optional
+            If the branch moved since the session started, rebase onto its tip.
+            Icechunk 3 repositories take a `MergeConflictResolver` (`Side.Target`
+            is the branch, `Side.Source` this session; `MergeConflictResolver()`
+            fails on any conflict); Icechunk 2 repositories take a `ConflictSolver`.
         rebase_tries : int, optional
-            If other session committed while the current session was writing, use Session.rebase up to this many times in a loop.
+            Rebase at most this many times while other sessions keep moving the branch
+            (in Icechunk 3, each rebase merges onto the new tip).
         allow_empty : bool, optional
             If True, allow creating a commit even if there are no changes. Default is False.
 
@@ -467,10 +492,13 @@ class Session:
             With kind `no-changes-to-commit` if there are no changes to commit
             and allow_empty is False.
         """
+        solver, basic_resolver, custom_resolver = rebase_args(rebase_with)
         return self._session.commit(
             message,
             metadata,
-            rebase_with=rebase_with,
+            rebase_with=solver,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
             rebase_tries=rebase_tries,
             allow_empty=allow_empty,
         )
@@ -480,7 +508,7 @@ class Session:
         message: str,
         metadata: dict[str, Any] | None = None,
         *,
-        rebase_with: ConflictSolver | None = None,
+        rebase_with: "ConflictSolver | MergeConflictResolver | None" = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str:
@@ -489,7 +517,7 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. Commit again with `rebase_with` to rebase onto the branch tip (in Icechunk 2 you can also call `Session.rebase`).
 
         Parameters
         ----------
@@ -497,10 +525,14 @@ class Session:
             The message to write with the commit.
         metadata : dict[str, Any] | None, optional
             Additional metadata to store with the commit snapshot.
-        rebase_with : ConflictSolver | None, optional
-            If other session committed while the current session was writing, use Session.rebase with this solver.
+        rebase_with : ConflictSolver | MergeConflictResolver | None, optional
+            If the branch moved since the session started, rebase onto its tip.
+            Icechunk 3 repositories take a `MergeConflictResolver` (`Side.Target`
+            is the branch, `Side.Source` this session; `MergeConflictResolver()`
+            fails on any conflict); Icechunk 2 repositories take a `ConflictSolver`.
         rebase_tries : int, optional
-            If other session committed while the current session was writing, use Session.rebase up to this many times in a loop.
+            Rebase at most this many times while other sessions keep moving the branch
+            (in Icechunk 3, each rebase merges onto the new tip).
         allow_empty : bool, optional
             If True, allow creating a commit even if there are no changes. Default is False.
 
@@ -517,10 +549,13 @@ class Session:
             With kind `no-changes-to-commit` if there are no changes to commit
             and allow_empty is False.
         """
+        solver, basic_resolver, custom_resolver = rebase_args(rebase_with)
         return await self._session.commit_async(
             message,
             metadata,
-            rebase_with=rebase_with,
+            rebase_with=solver,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
             rebase_tries=rebase_tries,
             allow_empty=allow_empty,
         )
@@ -537,7 +572,7 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. In Icechunk 2, call `Session.rebase` and amend again; Icechunk 3 sessions can't be rebased for an amend.
 
         This operation doesn't create a new commit in the repo ancestry. It replaces the previous commit.
 
@@ -581,7 +616,7 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. In Icechunk 2, call `Session.rebase` and amend again; Icechunk 3 sessions can't be rebased for an amend.
 
         This operation doesn't create a new commit in the repo ancestry. It replaces the previous commit.
 
@@ -663,6 +698,7 @@ class Session:
         """
         return await self._session.flush_async(message, metadata)
 
+    # FIXME(ic3): API break: Session.rebase raises in IC3; rebase inside the commit
     def rebase(self, solver: ConflictSolver) -> None:
         """
         Rebase the session to the latest ancestry of the branch.
@@ -670,6 +706,9 @@ class Session:
         This method will iteratively crawl the ancestry of the branch and apply the changes from the branch to the session. If a conflict is detected, the conflict solver will be used to optionally resolve the conflict. When complete, the session will be based on the latest commit of the branch and the session will be ready to attempt another commit.
 
         When a conflict is detected and a resolution is not possible with the provided solver, a RebaseFailed exception will be raised. This exception will contain the snapshot ID that the rebase failed on and a list of conflicts that occurred.
+
+        Not available in Icechunk 3 repositories: commit with `rebase_with=` a
+        `MergeConflictResolver` instead.
 
         Parameters
         ----------
@@ -683,6 +722,7 @@ class Session:
         """
         self._session.rebase(solver)
 
+    # FIXME(ic3): API break: Session.rebase_async raises in IC3; rebase inside the commit
     async def rebase_async(self, solver: ConflictSolver) -> None:
         """
         Rebase the session to the latest ancestry of the branch (async version).
@@ -690,6 +730,9 @@ class Session:
         This method will iteratively crawl the ancestry of the branch and apply the changes from the branch to the session. If a conflict is detected, the conflict solver will be used to optionally resolve the conflict. When complete, the session will be based on the latest commit of the branch and the session will be ready to attempt another commit.
 
         When a conflict is detected and a resolution is not possible with the provided solver, a RebaseFailed exception will be raised. This exception will contain the snapshot ID that the rebase failed on and a list of conflicts that occurred.
+
+        Not available in Icechunk 3 repositories: commit with `rebase_with=` a
+        `MergeConflictResolver` instead.
 
         Parameters
         ----------
