@@ -149,8 +149,8 @@ A solver answers in layers, from the whole node down to a single chunk, and
 implements only the layers it needs. The library provides some basic solvers that implement some lenient behaviors (for example,
 merging changes to different attributes).
 
-The same interface can serve rebase in Icechunk 3, where the session being
-rebased takes the place of the source.
+Rebase uses the same interface, with the session in place of the source (see
+[Rebase](#rebase)).
 
 ### Solver interface
 
@@ -417,6 +417,47 @@ repo.merge("new_model", into="main", solver=SourceChunksWin())
 - The number of attempts is bounded. A merge that runs out of attempts fails
   without changing the branch.
 
+## Rebase
+
+A commit whose branch moved since the session started is rebased with a merge.
+
+```
+B ── T1 ── T    main
+ └── S          the session's commit, never added to the repo info
+```
+
+- The commit writes its snapshot `S` on the session's base `B`. If the branch
+  is now at `T`, it merges with base `B`, target `T` and source `S`, and commits
+  the result on `T`.
+- The result is a plain commit: no merge edge.
+- The base is always `B`, also when the branch was reset and `B` is not behind
+  `T`.
+- If the branch moves again, the merge is repeated against the new tip with the
+  same `S`, at most `rebase_tries` times.
+- Unresolved conflicts fail the commit with `RebaseFailedError`: `snapshot` is
+  the tip, `conflicts` the merge's unresolved conflicts. The session is left as
+  it was: same base, same changes, still writable.
+- Checks the feature flags the session's changes need, and `rebase`; not
+  `merge`.
+
+```python
+session.commit(
+    "message",
+    rebase_with=icechunk.BasicMergeConflictResolver(
+        on_chunk_conflict=icechunk.Side.Source
+    ),
+    rebase_tries=10,
+)
+```
+
+- `rebase_with` takes a `MergeConflictResolver`; `Target` is the branch,
+  `Source` the session. `MergeConflictResolver()` fails on any conflict.
+- The Icechunk 2 solvers (`ConflictDetector`, `BasicConflictSolver`) are
+  refused, with the equivalent resolver in the error.
+- `Session.rebase` is not available: it raises an error pointing to
+  `commit(rebase_with=…)` and `Repository.merge`.
+- `amend` can't be combined with rebase, in any spec version.
+
 ## Repo info
 
 ```
@@ -494,3 +535,5 @@ repo.merge("new_model", into="main", solver=solver)
 - Merging branches that are criss-crossed. A merge of a tag or snapshot id
   that is not the tip of its branch any more can still produce one.
 - Reusing the source's pages instead of rewriting its changed refs.
+- `Session.rebase`: moving an uncommitted session onto the branch tip and
+  keeping it writable.
