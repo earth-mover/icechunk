@@ -404,6 +404,10 @@ pub async fn garbage_collect(
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<GCSummary> {
+    // FIXME(ic3): reachability must follow merge edges as well as parents, and keep
+    // merge sources and lowest common ancestors (design-docs/021-merge.md, "Garbage
+    // collection and expiration"); a merge base must never cross expired history
+    // (needs a history-cut mark first).
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
         return Err(GCError::Repository(ic3_unsupported_error("garbage collection")));
     }

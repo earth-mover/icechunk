@@ -49,7 +49,7 @@ use itertools::Itertools as _;
 use pretty_assertions::assert_eq;
 use tokio::sync::RwLock;
 
-async fn create_v3(
+pub(crate) async fn create_v3(
     storage: &Arc<dyn Storage + Send + Sync>,
 ) -> Result<Repository, Box<dyn std::error::Error>> {
     Ok(Repository::create(Arc::clone(storage))
@@ -304,15 +304,15 @@ async fn filesystem_storage_is_refused() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn path(p: &str) -> Path {
+pub(crate) fn path(p: &str) -> Path {
     Path::new(p).expect("valid path")
 }
 
-fn json(bytes: &[u8]) -> serde_json::Value {
+pub(crate) fn json(bytes: &[u8]) -> serde_json::Value {
     serde_json::from_slice(bytes).expect("JSON metadata")
 }
 
-fn group_meta(attrs: &serde_json::Value) -> Bytes {
+pub(crate) fn group_meta(attrs: &serde_json::Value) -> Bytes {
     serde_json::to_vec(&serde_json::json!({
         "zarr_format": 3, "node_type": "group", "attributes": attrs
     }))
@@ -320,7 +320,7 @@ fn group_meta(attrs: &serde_json::Value) -> Bytes {
     .into()
 }
 
-fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
+pub(crate) fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
     serde_json::to_vec(&serde_json::json!({
         "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "int32",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1]}},
@@ -332,15 +332,17 @@ fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
     .into()
 }
 
-fn dims() -> Option<Vec<DimensionName>> {
+pub(crate) fn dims() -> Option<Vec<DimensionName>> {
     Some(vec![DimensionName::Name("t".to_string()), DimensionName::NotSpecified])
 }
 
-fn shape(lens: &[u64]) -> ArrayShape {
+pub(crate) fn shape(lens: &[u64]) -> ArrayShape {
     ArrayShape::new(lens.iter().map(|&n| (n, n as u32))).expect("shape")
 }
 
-async fn main_session(repo: &Repository) -> Result<Session, Box<dyn std::error::Error>> {
+pub(crate) async fn main_session(
+    repo: &Repository,
+) -> Result<Session, Box<dyn std::error::Error>> {
     Ok(repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?)
 }
 
@@ -379,7 +381,7 @@ async fn assert_nodes(
     Ok(())
 }
 
-async fn snapshot_generation(
+pub(crate) async fn snapshot_generation(
     repo: &Repository,
     id: &SnapshotId,
 ) -> Result<u64, Box<dyn std::error::Error>> {
@@ -689,16 +691,16 @@ async fn invalid_metadata_and_forks() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn coords(c: &[u32]) -> ChunkIndices {
+pub(crate) fn coords(c: &[u32]) -> ChunkIndices {
     ChunkIndices(c.to_vec())
 }
 
 /// Above the default inline threshold (512 bytes), distinct per `i`.
-fn chunk_bytes(i: usize) -> Bytes {
+pub(crate) fn chunk_bytes(i: usize) -> Bytes {
     Bytes::from(format!("{i:08}").repeat(80))
 }
 
-async fn write_chunk(
+pub(crate) async fn write_chunk(
     session: &mut Session,
     p: &str,
     c: &[u32],
@@ -709,7 +711,7 @@ async fn write_chunk(
     Ok(payload)
 }
 
-async fn read_chunk(
+pub(crate) async fn read_chunk(
     session: &Session,
     p: &str,
     c: &[u32],
@@ -718,7 +720,7 @@ async fn read_chunk(
     Ok(get_chunk(reader).await?)
 }
 
-async fn chunk_coords(
+pub(crate) async fn chunk_coords(
     session: &Session,
     p: &str,
 ) -> Result<Vec<Vec<u32>>, Box<dyn std::error::Error>> {
@@ -728,7 +730,7 @@ async fn chunk_coords(
     Ok(listed.into_iter().map(|c| c.0).sorted().dedup().collect())
 }
 
-async fn record_at(
+pub(crate) async fn record_at(
     repo: &Repository,
     snap: &SnapshotId,
     p: &str,
@@ -741,14 +743,14 @@ async fn record_at(
     }
 }
 
-async fn chunk_refs_entries(
+pub(crate) async fn chunk_refs_entries(
     repo: &Repository,
     snap: &SnapshotId,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(repo.asset_manager().fetch_snapshot_v3(snap).await?.data.chunk_refs.entry_count)
 }
 
-async fn create_v3_with(
+pub(crate) async fn create_v3_with(
     storage: &Arc<dyn Storage + Send + Sync>,
     ic3: Ic3Config,
 ) -> Result<Repository, Box<dyn std::error::Error>> {
@@ -760,7 +762,7 @@ async fn create_v3_with(
         .await?)
 }
 
-async fn add_array(
+pub(crate) async fn add_array(
     session: &mut Session,
     p: &str,
     lens: &[u64],
@@ -771,7 +773,7 @@ async fn add_array(
 }
 
 /// Distinct pseudo-random chunk coordinates in a `rows × cols` grid.
-fn random_coords(n: usize, rows: u32, cols: u32) -> BTreeSet<Vec<u32>> {
+pub(crate) fn random_coords(n: usize, rows: u32, cols: u32) -> BTreeSet<Vec<u32>> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut out = BTreeSet::new();
     while out.len() < n {
@@ -858,7 +860,7 @@ async fn dense_refs_in_the_record() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn small_tree_config() -> Ic3Config {
+pub(crate) fn small_tree_config() -> Ic3Config {
     Ic3Config {
         in_record_refs_max_bytes: Some(256),
         chunk_refs_leaf_target_bytes: Some(1 << 10),
@@ -1289,7 +1291,7 @@ async fn dense_to_sparse() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The latest change in the repo info.
-async fn last_change(
+pub(crate) async fn last_change(
     repo: &Repository,
 ) -> Result<UpdateType, Box<dyn std::error::Error>> {
     let (ops, _, _) = repo.ops_log().await?;

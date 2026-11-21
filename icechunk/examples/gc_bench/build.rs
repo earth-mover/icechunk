@@ -456,6 +456,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
             message,
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         });
         if (i + 1) % 100 == 0 {
             println!("  {} snapshots spawned, {:?} elapsed", i + 1, started.elapsed());

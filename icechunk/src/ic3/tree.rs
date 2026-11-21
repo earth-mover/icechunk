@@ -168,6 +168,43 @@ impl LeafRef<'_> {
         }
     }
 
+    /// The entries in `range`. Pages of chunk refs and node records decode only those
+    /// entries, other pages decode the whole leaf.
+    pub fn entries_in(&self, range: Range<usize>) -> RepositoryResult<LeafEntries> {
+        fn slice<T: Clone>(v: &[T], range: Range<usize>) -> RepositoryResult<Vec<T>> {
+            let len = v.len();
+            v.get(range.clone())
+                .map(<[T]>::to_vec)
+                .ok_or_else(|| invalid(format!("entries {range:?} of {len}")))
+        }
+        let whole;
+        let leaf = match self {
+            LeafRef::Page(p) if p.kind() == ObjectKind::ChunkRefsLeaf => {
+                count_decoded(range.len());
+                return Ok(LeafEntries::ChunkRefs(p.chunk_refs_in(range).or_repo()?));
+            }
+            LeafRef::Page(p) if p.kind() == ObjectKind::NodeLeaf => {
+                count_decoded(range.len());
+                return Ok(LeafEntries::Node(p.node_records_in(range).or_repo()?));
+            }
+            LeafRef::Page(p) => {
+                whole = p.entries().or_repo()?;
+                count_decoded(whole.len());
+                &whole
+            }
+            LeafRef::Embedded(e) => {
+                count_decoded(range.len());
+                *e
+            }
+        };
+        Ok(match leaf {
+            LeafEntries::Node(v) => LeafEntries::Node(slice(v, range)?),
+            LeafEntries::ChunkRefs(v) => LeafEntries::ChunkRefs(slice(v, range)?),
+            LeafEntries::Index(v) => LeafEntries::Index(slice(v, range)?),
+            LeafEntries::Delta(v) => LeafEntries::Delta(slice(v, range)?),
+        })
+    }
+
     /// The whole leaf.
     pub fn entries(&self) -> RepositoryResult<LeafEntries> {
         match self {
@@ -176,6 +213,20 @@ impl LeafRef<'_> {
         }
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Entries [`LeafRef::entries_in`] decoded or copied on this thread.
+    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_decoded(n: usize) {
+    DECODED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+fn count_decoded(_: usize) {}
 
 /// An internal page: the tree's embedded root or a fetched page.
 #[derive(Clone, Debug)]
@@ -254,7 +305,7 @@ impl Inner<'_> {
     }
 
     /// The children whose intervals meet `[lo, hi)`, for `lo < hi`.
-    fn overlapping(
+    pub(crate) fn overlapping(
         &self,
         lo: &[u8],
         hi: Option<&[u8]>,
@@ -276,7 +327,7 @@ pub(crate) enum Visit<'a> {
 }
 
 /// A task aborted when its handle is dropped, e.g. with the scan that started it.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -352,8 +403,8 @@ async fn drive_scan(
     }
 }
 
-/// The entries of `leaf` in `[lo, hi)`.
-fn entries_in(
+/// The positions of the entries of `leaf` in `[lo, hi)`.
+pub(crate) fn key_range(
     leaf: &LeafRef<'_>,
     lo: &[u8],
     hi: Option<&[u8]>,
@@ -488,7 +539,7 @@ impl<'a> TreeReader<'a> {
                 match self.root(tree)? {
                     Visit::Leaf(LeafRef::Embedded(e)) => {
                         let leaf = LeafRef::Embedded(e);
-                        let range = entries_in(&leaf, &lo, hi.as_deref())?;
+                        let range = key_range(&leaf, &lo, hi.as_deref())?;
                         if !range.is_empty() {
                             yield (leaf, range);
                         }
@@ -519,7 +570,7 @@ impl<'a> TreeReader<'a> {
                             let page = (&mut fetch.0).await.capture()??;
                             drop(permit);
                             let leaf = LeafRef::Page(page);
-                            let range = entries_in(&leaf, &lo, hi.as_deref())?;
+                            let range = key_range(&leaf, &lo, hi.as_deref())?;
                             if !range.is_empty() {
                                 yield (leaf, range);
                             }

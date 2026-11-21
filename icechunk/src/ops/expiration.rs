@@ -93,6 +93,9 @@ pub async fn expire(
             )
             .await
         }
+        // FIXME(ic3): expiration must keep merge sources and lowest common ancestors
+        // (design-docs/021-merge.md, "Garbage collection and expiration"), and mark the
+        // snapshots whose history it cuts, so a merge can refuse a base behind the cut.
         SpecVersionBin::V3 => {
             Err(GCError::Repository(ic3_unsupported_error("expiration")))
         }

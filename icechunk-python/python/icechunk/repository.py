@@ -16,6 +16,12 @@ from icechunk._icechunk_python import (
 from icechunk.config import Attribution, FeatureFlag, RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.credentials import AnyCredential
+from icechunk.merge import (
+    BasicMergeConflictResolver,
+    MergeConflictResolver,
+    Side,
+    overridden_methods,
+)
 from icechunk.ops import GCSummary, Update
 from icechunk.session import Session
 from icechunk.snapshots import Diff, ManifestFileInfo, SnapshotInfo
@@ -1426,6 +1432,120 @@ class Repository:
         """Compact a branch's indexes (async version of `compact_indexes`)."""
         return await self._repository.compact_indexes_async(branch)
 
+    def merge(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> str | None:
+        """
+        Merge a branch, tag or snapshot into a branch (spec version 3 repositories only).
+
+        Adds one commit to `into` with every change of `source` that `into`
+        doesn't have. Its parent is the previous tip of `into`, and it records
+        `source` as its merge source (`SnapshotInfo.merge_source`). `source` is
+        not changed.
+
+        Changes made on one side only are taken. Different changes to the same
+        thing on both sides are conflicts: `solver` decides them, and any it
+        leaves unresolved fail the merge without changing `into`.
+
+        Don't amend a merge commit that another branch has merged since: every
+        later merge between the two branches fails as a criss-cross.
+
+        Of the feature flags, only `commit` and `merge` are checked (and
+        `set_default_commit_metadata` when default commit metadata is set). The
+        content flags (`create_new_nodes`, `delete_nodes`, `update_chunks`,
+        `update_array_metadata`, `update_group_metadata`) are not: the merge
+        brings in changes of commits that passed them. To freeze the content of
+        a branch, also disable `merge`.
+
+        Parameters
+        ----------
+        source : str
+            The name of a branch, else of a tag, else a snapshot id.
+        into : str
+            The branch to merge into.
+        message : str | None, optional
+            The commit message. Default: "Merge <source> into <into>".
+        metadata : dict[str, Any] | None, optional
+            Metadata for the merge commit, over the repository's default commit
+            metadata.
+        solver : MergeConflictResolver | None, optional
+            Decides the conflicts. Default: every conflict fails the merge. A
+            `BasicMergeConflictResolver` runs in Rust; the methods a subclass of
+            `MergeConflictResolver` overrides are called one at a time, from
+            another thread, while the merge runs. A resolver must not use the
+            Repository being merged (it can block forever); read through the
+            `ctx` sessions.
+        tries : int, optional
+            Maximum number of attempts; the merge starts over when `into` moves
+            while it runs, or when `source` is a branch that moves while it
+            runs. Default 10.
+
+        Returns
+        -------
+        str | None
+            The id of the merge commit, or None when `into` already has every
+            change of `source`.
+
+        Raises
+        ------
+        icechunk.MergeFailedError
+            If conflicts were left unresolved.
+        icechunk.ConflictError
+            With kind `merge-attempts-exhausted` when `into` or the `source`
+            branch moved during every attempt.
+        icechunk.IcechunkError
+            With kind `merge-base-ambiguous` for a criss-cross merge, and
+            `merge-index-conflict` when the index definitions of the two sides
+            conflict, `merge-resolver-failed` when a method of `solver` raised
+            an exception or returned an answer of the wrong type, and
+            `invalid-merge-resolution` when an answer can't be applied.
+        ValueError
+            If `tries` is not between 1 and 65535.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        return self._repository.merge(
+            source,
+            into,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+
+    async def merge_async(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> str | None:
+        """Merge a branch, tag or snapshot into a branch (async version of `merge`).
+
+        A resolver must not use the Repository being merged (it can block
+        forever); read through the `ctx` sessions.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        return await self._repository.merge_async(
+            source,
+            into,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+
     def delete_tag(self, tag: str) -> None:
         """
         Delete a tag.
@@ -2662,3 +2782,25 @@ class Repository:
     @property
     def spec_version(self) -> SpecVersion:
         return self._repository.spec_version
+
+
+def merge_resolver_args(
+    solver: MergeConflictResolver | None, tries: int
+) -> tuple[
+    tuple[bool, Side | None] | None,
+    tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]] | None,
+]:
+    """Checks the arguments of `Repository.merge`; the options of a basic resolver,
+    or a custom resolver and the methods its class overrides."""
+    # a u16 in Rust
+    if not 1 <= tries <= 65_535:
+        raise ValueError(f"tries must be between 1 and 65535, got {tries}")
+    if solver is None:
+        return None, None
+    if isinstance(solver, BasicMergeConflictResolver):
+        return (solver.merge_attributes, solver.on_chunk_conflict), None
+    if isinstance(solver, MergeConflictResolver):
+        return None, (solver, overridden_methods(solver))
+    raise TypeError(
+        f"solver must be a MergeConflictResolver, got {type(solver).__name__}"
+    )

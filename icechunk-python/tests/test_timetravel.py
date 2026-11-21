@@ -386,6 +386,7 @@ def test_empty_commit(any_spec_version: int | None) -> None:
     # Verify the empty commit was created with correct parent
     snap2_info = repo.lookup_snapshot(snap2)
     assert snap2_info.parent_id == snap1
+    assert snap2_info.merge_source is None
 
     # Verify there are no changes between the two snapshots
     # FIXME(ic3): diff is not supported in ic3

@@ -928,16 +928,21 @@ impl Storage for ObjectStorage {
         // because `delete_stream` yields untyped errors per key.
         let res = results
             .fold(DeleteObjectsResult::default(), |mut res, delete_result| {
-                if let Ok(deleted_path) = delete_result {
-                    if let Some(size) = sizes.get(&deleted_path) {
-                        res.deleted_objects += 1;
-                        res.deleted_bytes += *size;
+                match delete_result {
+                    Ok(deleted_path) => {
+                        if let Some(size) = sizes.get(&deleted_path) {
+                            res.deleted_objects += 1;
+                            res.deleted_bytes += *size;
+                        }
                     }
-                } else {
-                    tracing::error!(
-                        error = ?delete_result,
-                        "Error deleting object",
-                    );
+                    // Already gone, as wanted (S3 doesn't report a missing key at
+                    // all; the local store does): not counted, not an error.
+                    Err(object_store::Error::NotFound { path, .. }) => {
+                        tracing::debug!(path, "Object to delete was already gone");
+                    }
+                    Err(err) => {
+                        tracing::error!(error = ?err, "Error deleting object");
+                    }
                 }
                 ready(res)
             })
@@ -2369,6 +2374,56 @@ mod tests {
             )
             .await
             .expect_err("HEAD against an unreachable endpoint must fail");
+    }
+
+    /// Counts the ERROR events of the thread it's the default subscriber of.
+    struct ErrorEvents(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for ErrorEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Deleting a key that is already gone is what was wanted: no error, not counted.
+    #[tokio_test]
+    async fn deleting_a_missing_key_is_not_an_error() {
+        let tmp_dir = TempDir::new().unwrap();
+        let storage = ObjectStorage::new_local_filesystem(tmp_dir.path()).await.unwrap();
+        let settings = storage.default_settings().await.unwrap();
+        let ctx = StorageContext::unattributed(&settings);
+        storage
+            .put_object(
+                &ctx,
+                "d/1",
+                Bytes::from_static(b"x"),
+                None,
+                Vec::new(),
+                WriteHint::Atomic,
+            )
+            .await
+            .unwrap();
+        let errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _default =
+            tracing::subscriber::set_default(ErrorEvents(std::sync::Arc::clone(&errors)));
+        let res = storage
+            .delete_batch(&ctx, "d", vec![("1".to_string(), 1), ("2".to_string(), 1)])
+            .await
+            .unwrap();
+        assert_eq!((res.deleted_objects, res.deleted_bytes), (1, 1));
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 

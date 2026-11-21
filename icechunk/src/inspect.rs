@@ -308,6 +308,16 @@ impl From<UpdateType> for UpdateTypeInspect {
                     }),
                 }
             }
+            UpdateType::BranchMergedUpdate { branch, new_snap_id, source_snap_id } => {
+                Self {
+                    type_name: "BranchMergedUpdate".into(),
+                    details: serde_json::json!({
+                        "branch": branch,
+                        "new_snap_id": new_snap_id.to_string(),
+                        "source_snap_id": source_snap_id.to_string(),
+                    }),
+                }
+            }
             UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => Self {
                 type_name: "NewDetachedSnapshotUpdate".into(),
                 details: serde_json::json!({

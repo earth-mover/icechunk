@@ -26,3 +26,16 @@ macro_rules! ic_boxed {
 }
 
 pub(crate) use ic_boxed;
+
+/// `Send` where futures must be `Send`, nothing on single-threaded WASM.
+#[cfg(any(not(target_family = "wasm"), feature = "napi-send-contract"))]
+pub trait MaybeSend: Send {}
+
+#[cfg(any(not(target_family = "wasm"), feature = "napi-send-contract"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+
+#[cfg(all(target_family = "wasm", not(feature = "napi-send-contract")))]
+pub trait MaybeSend {}
+
+#[cfg(all(target_family = "wasm", not(feature = "napi-send-contract")))]
+impl<T: ?Sized> MaybeSend for T {}

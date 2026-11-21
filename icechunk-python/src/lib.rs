@@ -6,6 +6,7 @@ mod config;
 mod conflicts;
 mod display;
 mod errors;
+mod merge;
 mod pickle;
 mod python_logs;
 mod repository;
@@ -39,10 +40,14 @@ use conflicts::{
 use display::PyAncestryGraph;
 use errors::{
     _all_error_kinds, IcechunkError, PyCommitDurableButRepositoryForkedError,
-    PyConflictError, PyRebaseFailedError, PyRepositoryForkedError,
+    PyConflictError, PyMergeFailedError, PyRebaseFailedError, PyRepositoryForkedError,
     PyUpdateDurableButRepositoryForkedError,
 };
 use icechunk::format::format_constants::SpecVersionBin;
+use merge::{
+    PyCause, PyChunkResolution, PyChunksResolution, PyMetadataResolution,
+    PyNodeResolution, PySide,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use pyo3::wrap_pyfunction;
@@ -219,6 +224,12 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBasicConflictSolver>()?;
     m.add_class::<PyConflictDetector>()?;
     m.add_class::<PyVersionSelection>()?;
+    m.add_class::<PySide>()?;
+    m.add_class::<PyCause>()?;
+    m.add_class::<PyNodeResolution>()?;
+    m.add_class::<PyChunksResolution>()?;
+    m.add_class::<PyChunkResolution>()?;
+    m.add_class::<PyMetadataResolution>()?;
     m.add_class::<PyS3StaticCredentials>()?;
     m.add_class::<PyS3Credentials>()?;
     m.add_class::<PyGcsCredentials>()?;
@@ -279,6 +290,7 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("IcechunkError", py.get_type::<IcechunkError>())?;
     m.add("ConflictError", py.get_type::<PyConflictError>())?;
     m.add("RebaseFailedError", py.get_type::<PyRebaseFailedError>())?;
+    m.add("MergeFailedError", py.get_type::<PyMergeFailedError>())?;
     m.add("RepositoryForkedError", py.get_type::<PyRepositoryForkedError>())?;
     m.add(
         "UpdateDurableButRepositoryForkedError",

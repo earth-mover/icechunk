@@ -82,6 +82,7 @@ mod tests {
                 message: "initial".to_string(),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             },
             100,
             None::<&()>,

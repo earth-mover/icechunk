@@ -203,6 +203,10 @@ pub struct Ic3Config {
     pub page_cache_decoded_bytes: Option<u64>,
     #[serde(default)]
     pub scan_read_ahead: Option<u16>,
+    #[serde(default)]
+    pub merge_refs_batch: Option<u64>,
+    #[serde(default)]
+    pub merge_lookup_batch: Option<u64>,
 }
 
 impl Ic3Config {
@@ -253,6 +257,35 @@ impl Ic3Config {
     pub fn scan_read_ahead(&self) -> usize {
         usize::from(self.scan_read_ahead.unwrap_or(16).max(1))
     }
+    /// How many chunk-ref changes a merge buffers before writing them into the
+    /// target's chunk-refs tree (default 1,000,000, at least 1).
+    ///
+    /// A merge doesn't write the merged chunk refs one by one. It collects the puts
+    /// and deletes of all the arrays it merges and applies each batch of
+    /// `merge_refs_batch` changes to the target's tree in one copy-on-write pass,
+    /// which rewrites and uploads every leaf the batch touches once. Larger batches
+    /// rewrite each leaf fewer times (fewer uploads, fewer unreferenced pages left
+    /// behind); smaller batches bound the merge's memory, which grows with the batch
+    /// (each buffered change holds one chunk ref, e.g. a virtual ref's location).
+    /// Tuning only: the merge result doesn't depend on it.
+    pub fn merge_refs_batch(&self) -> usize {
+        usize::try_from(self.merge_refs_batch.unwrap_or(1_000_000).max(1))
+            .unwrap_or(usize::MAX)
+    }
+    /// How many chunk coordinates a merge looks up in the target at once (default
+    /// 4096, at least 1).
+    ///
+    /// When both sides changed an array's chunks, the merge walks the chunks the
+    /// source changed and needs the target's ref at each of those coordinates. It
+    /// reads them in groups of `merge_lookup_batch` sorted coordinates, with one
+    /// descent of the target's chunk-refs tree per group, so coordinates in the same
+    /// leaf share its read (refs kept in the node record need no reads). Larger
+    /// groups mean fewer descents; memory grows with the group. Tuning only: the
+    /// merge result doesn't depend on it.
+    pub fn merge_lookup_batch(&self) -> usize {
+        usize::try_from(self.merge_lookup_batch.unwrap_or(4096).max(1))
+            .unwrap_or(usize::MAX)
+    }
 
     pub fn merge(&self, other: Self) -> Self {
         Self {
@@ -286,6 +319,8 @@ impl Ic3Config {
                 .page_cache_decoded_bytes
                 .or(self.page_cache_decoded_bytes),
             scan_read_ahead: other.scan_read_ahead.or(self.scan_read_ahead),
+            merge_refs_batch: other.merge_refs_batch.or(self.merge_refs_batch),
+            merge_lookup_batch: other.merge_lookup_batch.or(self.merge_lookup_batch),
         }
     }
 }
@@ -1315,6 +1350,8 @@ mod tests {
         assert_eq!(c.zstd_level(), 3);
         assert_eq!(c.page_cache_compressed_bytes(), 512 << 20);
         assert_eq!(c.page_cache_decoded_bytes(), 256 << 20);
+        assert_eq!(c.merge_refs_batch(), 1_000_000);
+        assert_eq!(c.merge_lookup_batch(), 4096);
 
         let set = Ic3Config {
             node_leaf_target_bytes: Some(2048),

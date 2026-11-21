@@ -62,6 +62,7 @@ pub(crate) fn committed_repo_info(
         message: format!("commit {seq}"),
         metadata: Default::default(),
         pruned_ancestor_tx_logs: vec![],
+        merge_source: None,
     };
     let committed = info
         .add_snapshot(
@@ -88,6 +89,7 @@ fn minimal(seq: u32, features: &[WriterFeature]) -> Vec<u8> {
             message: "initial".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         },
         DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE,
         None::<&()>,

@@ -1,12 +1,16 @@
 use std::{borrow::Cow, ops::Deref as _, sync::Arc};
 
 use async_stream::try_stream;
+use chrono::{DateTime, Utc};
 use futures::{StreamExt as _, TryStreamExt as _};
 use icechunk::{
     Store,
     format::{
         ChunkIndices, IcechunkFormatErrorKind, Path,
-        manifest::{ChunkPayload, ChunkRef, NativeChunkRef, VirtualChunkRef},
+        manifest::{
+            Checksum, ChunkPayload, ChunkRef, NativeChunkRef, SecondsSinceEpoch,
+            VirtualChunkRef,
+        },
         v3::{
             V3Error,
             ids::{IndexId, chunk_name},
@@ -22,6 +26,7 @@ use icechunk::{
         ReindexMapping, ReindexOperationResult, Session, SessionError, SessionErrorKind,
         SessionMode,
     },
+    storage::ETag,
     store::{StoreError, StoreErrorKind},
 };
 use pyo3::{
@@ -996,53 +1001,74 @@ fn chunk_refs_to_py(
 ) -> PyResult<Py<PyAny>> {
     let list = PyList::empty(py);
     for r in refs {
-        let Some(payload) = r else {
-            list.append(py.None())?;
-            continue;
-        };
-        let d = PyDict::new(py);
-        match payload {
-            ChunkPayload::Native(NativeChunkRef { writer, seq, offset, length }) => {
-                d.set_item("kind", "native")?;
-                d.set_item("writer", hex(&writer.0))?;
-                d.set_item("seq", seq)?;
-                d.set_item("chunk_name", chunk_name(&writer, seq))?;
-                d.set_item("offset", offset)?;
-                d.set_item("length", length)?;
-            }
-            ChunkPayload::Ref(ChunkRef { id, offset, length }) => {
-                d.set_item("kind", "native")?;
-                d.set_item("chunk_id", id.to_string())?;
-                d.set_item("offset", offset)?;
-                d.set_item("length", length)?;
-            }
-            ChunkPayload::Virtual(VirtualChunkRef {
-                location, offset, length, ..
-            }) => {
-                let url = session.resolve_virtual_location(&location).map_err(|e| {
-                    PyIcechunkStoreError::SessionError(SessionError::capture(
-                        SessionErrorKind::VirtualReferenceError(e.kind),
-                    ))
-                })?;
-                d.set_item("kind", "virtual")?;
-                d.set_item("url", url)?;
-                d.set_item("offset", offset)?;
-                d.set_item("length", length)?;
-            }
-            ChunkPayload::Inline(bytes) => {
-                d.set_item("kind", "inline")?;
-                d.set_item("length", bytes.len())?;
-            }
-            other => {
-                return Err(PyIcechunkStoreError::PyValueError(format!(
-                    "unsupported chunk payload: {other:?}"
-                ))
-                .into());
-            }
+        match r {
+            None => list.append(py.None())?,
+            Some(payload) => list.append(chunk_ref_to_py(py, session, payload)?)?,
         }
-        list.append(d)?;
     }
     Ok(list.into_any().unbind())
+}
+
+/// A chunk ref as a dict, as `Session.resolve_chunk_refs` returns it.
+pub(crate) fn chunk_ref_to_py<'py>(
+    py: Python<'py>,
+    session: &Session,
+    payload: ChunkPayload,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match payload {
+        ChunkPayload::Native(NativeChunkRef { writer, seq, offset, length }) => {
+            d.set_item("kind", "native")?;
+            d.set_item("writer", hex(&writer.0))?;
+            d.set_item("seq", seq)?;
+            d.set_item("chunk_name", chunk_name(&writer, seq))?;
+            d.set_item("offset", offset)?;
+            d.set_item("length", length)?;
+        }
+        ChunkPayload::Ref(ChunkRef { id, offset, length }) => {
+            d.set_item("kind", "native")?;
+            d.set_item("chunk_id", id.to_string())?;
+            d.set_item("offset", offset)?;
+            d.set_item("length", length)?;
+        }
+        ChunkPayload::Virtual(VirtualChunkRef { location, offset, length, checksum }) => {
+            let url = session.resolve_virtual_location(&location).map_err(|e| {
+                PyIcechunkStoreError::SessionError(SessionError::capture(
+                    SessionErrorKind::VirtualReferenceError(e.kind),
+                ))
+            })?;
+            d.set_item("kind", "virtual")?;
+            d.set_item("url", url)?;
+            d.set_item("offset", offset)?;
+            d.set_item("length", length)?;
+            match checksum {
+                Some(Checksum::ETag(ETag(etag))) => d.set_item("etag_checksum", etag)?,
+                Some(Checksum::LastModified(SecondsSinceEpoch(secs))) => {
+                    let at = DateTime::<Utc>::from_timestamp(i64::from(secs), 0)
+                        .ok_or_else(|| {
+                            PyIcechunkStoreError::PyValueError(format!(
+                                "invalid virtual chunk timestamp: {secs}"
+                            ))
+                        })?;
+                    d.set_item("last_updated_at_checksum", at)?;
+                }
+                None => {}
+            }
+        }
+        // inline chunks are small and already in memory: their bytes tell them apart
+        ChunkPayload::Inline(bytes) => {
+            d.set_item("kind", "inline")?;
+            d.set_item("length", bytes.len())?;
+            d.set_item("data", PyBytes::new(py, &bytes))?;
+        }
+        other => {
+            return Err(PyIcechunkStoreError::PyValueError(format!(
+                "unsupported chunk payload: {other:?}"
+            ))
+            .into());
+        }
+    }
+    Ok(d)
 }
 
 fn parse_query_output(output: &str) -> PyResult<QueryOutput> {

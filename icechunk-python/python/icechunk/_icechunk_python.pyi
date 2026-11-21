@@ -12,6 +12,7 @@ from typing import Any, Literal, Self, TypeVar, final
 
 import numpy as np
 
+from icechunk.merge import MergeConflictResolver, UnresolvedMergeConflict
 from icechunk.types import CommitMethod
 from zarr.core.common import BytesLike
 
@@ -2219,6 +2220,16 @@ class UpdateType:
         def previous_snap_id(self) -> str: ...
 
     @final
+    class BranchMerged(UpdateType):
+        """A merge commit was made on a branch."""
+        @property
+        def branch(self) -> str: ...
+        @property
+        def new_snap_id(self) -> str: ...
+        @property
+        def source_snap_id(self) -> str: ...
+
+    @final
     class BranchReset(UpdateType):
         """A branch was reset to a different snapshot."""
         @property
@@ -2517,6 +2528,30 @@ class PyRepository:
     ) -> None: ...
     def compact_indexes(self, branch: str) -> str | None: ...
     async def compact_indexes_async(self, branch: str) -> str | None: ...
+    def merge(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> str | None: ...
+    async def merge_async(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> str | None: ...
     def delete_branch(self, branch: str) -> None: ...
     async def delete_branch_async(self, branch: str) -> None: ...
     def delete_tag(self, tag: str) -> None: ...
@@ -2968,6 +3003,11 @@ class SnapshotInfo:
     def metadata(self) -> dict[str, Any]:
         """
         The metadata of the snapshot
+        """
+    @property
+    def merge_source(self) -> str | None:
+        """
+        The snapshot ID this merge commit merged, None if it is not a merge commit
         """
     def _repr_html_(self) -> str: ...
 
@@ -3766,6 +3806,143 @@ class VersionSelection(Enum):
     UseOurs = 1
     UseTheirs = 2
 
+@final
+class Side(Enum):
+    """A side of a merge.
+
+    Attributes
+    ----------
+    Target: int
+        The branch being merged into.
+    Source: int
+        The branch, tag or snapshot being merged.
+    """
+
+    Target = 0
+    Source = 1
+
+@final
+class Cause(Enum):
+    """Why the two sides of a merge conflict.
+
+    Attributes
+    ----------
+    MetadataChangedOnBoth: int
+        Both sides changed the node's metadata, with different results.
+    CreatedOnBoth: int
+        Both sides created a node at this path. A node deleted and created again
+        counts as created, so the base can have a node at this path.
+    DeletedVsChanged: int
+        One side deleted the node; the other changed it or something under it.
+        Reported once, at the topmost deleted node. A node deleted and created
+        again at the same path counts as deleted, so all three sides can have a
+        node at this path.
+    MetadataVsChunks: int
+        One side changed the array's metadata; the other wrote chunks to it.
+    SameChunks: int
+        Both sides wrote the same chunk.
+    """
+
+    MetadataChangedOnBoth = 0
+    CreatedOnBoth = 1
+    DeletedVsChanged = 2
+    MetadataVsChunks = 3
+    SameChunks = 4
+
+@final
+class NodeResolution(Enum):
+    """A merge conflict resolver's answer about a conflicting node.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The node exactly as on the target: its metadata and all its chunks.
+    TakeSource: int
+        The node exactly as on the source.
+    Inspect: int
+        Decide in more detail: the resolver is asked about the node's metadata
+        and about its conflicting chunks, separately. A conflict whose metadata
+        can't be decided apart from its chunks stays unresolved (see
+        `MergeConflictResolver.resolve_metadata`).
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    Inspect = 2
+    Fail = 3
+
+@final
+class ChunksResolution(Enum):
+    """A merge conflict resolver's answer about the conflicting chunks of an array.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The target's version of every conflicting chunk of the array. Chunks
+        without a conflict are not affected.
+    TakeSource: int
+        The source's version of every conflicting chunk of the array.
+    PerChunk: int
+        Decide chunk by chunk: the resolver is asked once for each conflicting
+        chunk of the array.
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    PerChunk = 2
+    Fail = 3
+
+@final
+class ChunkResolution(Enum):
+    """A merge conflict resolver's answer about one conflicting chunk.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The target's version of the chunk.
+    TakeSource: int
+        The source's version of the chunk.
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    Fail = 2
+
+@final
+class MetadataResolution:
+    """A merge conflict resolver's answer about a node's metadata.
+
+    `TakeTarget`, `TakeSource` and `Fail` are values; `replace` builds a
+    replacement.
+    """
+
+    TakeTarget: MetadataResolution
+    """The target's metadata."""
+    TakeSource: MetadataResolution
+    """The source's metadata."""
+    Fail: MetadataResolution
+    """Leave the conflict unresolved."""
+
+    @staticmethod
+    def replace(zarr_json: dict[str, Any]) -> MetadataResolution:
+        """New metadata for the node; a shallow copy of `zarr_json` is kept.
+
+        Parameters
+        ----------
+        zarr_json: dict[str, Any]
+            The node's `zarr.json` document.
+        """
+
+    @property
+    def document(self) -> dict[str, Any] | None:
+        """The replacement `zarr.json` document, None for the other answers."""
+
 class ConflictSolver:
     """An abstract conflict solver that can be used to detect or resolve conflicts between two stores
 
@@ -3975,6 +4152,47 @@ class RebaseFailedError(ConflictError):
         Returns:
             list[Conflict]: The conflicts that occurred during the rebase operation
         """
+
+@final
+class MergeFailedError(IcechunkError):
+    """A branch merge left conflicts unresolved; the target branch was not changed."""
+
+    def __new__(
+        cls,
+        source_snapshot: str,
+        target_snapshot: str,
+        conflicts: list[UnresolvedMergeConflict],
+        message: str | None = None,
+        kind: str | None = None,
+    ) -> Self:
+        """
+        Create a new MergeFailedError.
+
+        Parameters
+        ----------
+        source_snapshot: str
+            The snapshot being merged.
+        target_snapshot: str
+            The tip of the target branch the merge started from.
+        conflicts: list[UnresolvedMergeConflict]
+            The conflicts left unresolved.
+        message: str | None
+            Error message; a default is synthesized from the conflicts.
+        kind: str | None
+            Error code; defaults to `merge-conflicts-unresolved`.
+        """
+
+    @property
+    def source_snapshot(self) -> str:
+        """The snapshot being merged."""
+
+    @property
+    def target_snapshot(self) -> str:
+        """The tip of the target branch the merge started from."""
+
+    @property
+    def conflicts(self) -> list[UnresolvedMergeConflict]:
+        """The conflicts left unresolved."""
 
 class RepositoryForkedError(IcechunkError):
     """The repository is forked: something that doesn't implement the

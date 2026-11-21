@@ -549,6 +549,10 @@ class Session:
 
         The first commit to the repo cannot be amended.
 
+        An amended merge commit stays a merge commit. Don't amend a merge commit that another
+        branch has merged since: every later merge between the two branches fails as a
+        criss-cross (`merge-base-ambiguous`).
+
         Parameters
         ----------
         message : str
@@ -591,6 +595,10 @@ class Session:
         This operation doesn't create a new commit in the repo ancestry. It replaces the previous commit.
 
         The first commit to the repo cannot be amended.
+
+        An amended merge commit stays a merge commit. Don't amend a merge commit that another
+        branch has merged since: every later merge between the two branches fails as a
+        criss-cross (`merge-base-ambiguous`).
 
         Parameters
         ----------
@@ -904,8 +912,10 @@ class Session:
             ``kind`` and its fields: ``"native"`` with ``writer`` (hex), ``seq``,
             ``chunk_name``, ``offset``, ``length`` (Icechunk 2 native refs have
             ``chunk_id`` instead of ``writer``, ``seq`` and ``chunk_name``);
-            ``"virtual"`` with ``url``, ``offset``, ``length``; ``"inline"`` with
-            ``length``.
+            ``"virtual"`` with ``url``, ``offset``, ``length`` and, when the ref
+            has one, ``etag_checksum`` (str) or ``last_updated_at_checksum``
+            (datetime); ``"inline"`` with ``length`` and ``data`` (the stored
+            chunk's bytes). Two different refs never compare equal.
         """
         return self._session.resolve_chunk_refs(array_path, [list(c) for c in coords])
 

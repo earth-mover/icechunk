@@ -410,6 +410,10 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Replaces the branch tip instead of adding a commit after it. An amended merge
+    /// commit stays a merge commit. Don't amend a merge commit that another branch
+    /// has merged since: every later merge between the two branches fails as a
+    /// criss-cross (`MergeBaseAmbiguous`).
     pub fn amend(mut self) -> Self {
         self.amend = true;
         self
@@ -4187,6 +4191,7 @@ async fn do_commit(
                 required_flags,
                 config.repo_update_retries(),
                 num_updates_per_repo_info_file,
+                None,
             )
             .await
         }
@@ -4269,6 +4274,8 @@ async fn do_commit_v1(
 }
 
 /// `new_snapshot` is the new snapshot's info; its parent is set here.
+/// `merge_source_branch`: for a merge commit, the branch its source must still be the
+/// tip of (`MergeSourceMoved` otherwise).
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn do_commit_v2(
     asset_manager: Arc<AssetManager>,
@@ -4279,6 +4286,7 @@ pub(crate) async fn do_commit_v2(
     required_flags: &[CommitFlag],
     repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
+    merge_source_branch: Option<&str>,
 ) -> RepositoryResult<storage::VersionInfo> {
     let mut attempt = 0;
     let new_snapshot_id = new_snapshot.id.clone();
@@ -4293,6 +4301,20 @@ pub(crate) async fn do_commit_v2(
                 expected_parent: Some(parent_snapshot_id.clone()),
                 actual_parent: Some(actual_parent),
             }));
+        }
+        if let (Some(branch), Some(expected)) =
+            (merge_source_branch, &new_snapshot.merge_source)
+        {
+            let actual = repo_info.resolve_branch(branch).inject()?;
+            if &actual != expected {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::MergeSourceMoved {
+                        branch: branch.to_string(),
+                        expected: expected.clone(),
+                        actual,
+                    },
+                ));
+            }
         }
 
         let parent_snapshot = repo_info.find_snapshot(parent_snapshot_id).inject()?;
@@ -4314,15 +4336,30 @@ pub(crate) async fn do_commit_v2(
                 CommitMethod::Amend => parent_snapshot.pruned_ancestor_tx_logs.clone(),
                 CommitMethod::NewCommit => Vec::new(),
             },
+            // An amended merge commit stays a merge commit.
+            merge_source: match commit_method {
+                CommitMethod::Amend => new_snapshot
+                    .merge_source
+                    .clone()
+                    .or_else(|| parent_snapshot.merge_source.clone()),
+                CommitMethod::NewCommit => new_snapshot.merge_source.clone(),
+            },
             ..new_snapshot.clone()
         };
 
-        let update_type = match commit_method {
-            CommitMethod::NewCommit => UpdateType::NewCommitUpdate {
+        let update_type = match (commit_method, &new_snapshot.merge_source) {
+            (CommitMethod::NewCommit, None) => UpdateType::NewCommitUpdate {
                 branch: branch_name.to_string(),
                 new_snap_id: new_snapshot_id.clone(),
             },
-            CommitMethod::Amend => UpdateType::CommitAmendedUpdate {
+            (CommitMethod::NewCommit, Some(source_snap_id)) => {
+                UpdateType::BranchMergedUpdate {
+                    branch: branch_name.to_string(),
+                    new_snap_id: new_snapshot_id.clone(),
+                    source_snap_id: source_snap_id.clone(),
+                }
+            }
+            (CommitMethod::Amend, _) => UpdateType::CommitAmendedUpdate {
                 branch: branch_name.to_string(),
                 previous_snap_id: parent_snapshot.id.clone(),
                 new_snap_id: new_snapshot_id.clone(),

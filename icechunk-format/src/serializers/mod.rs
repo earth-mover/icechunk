@@ -358,6 +358,7 @@ mod tests {
                 message: format!("commit number {i}"),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             })
             .collect();
         let branch_target = snapshots[0].id.clone();
@@ -439,6 +440,7 @@ mod tests {
                 message: "initial".to_string(),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             },
             10,
             None::<&()>,

@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{SubsecRound as _, Utc};
+use chrono::{DateTime, SubsecRound as _, Utc};
 use futures::{future::try_join_all, try_join};
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -15,8 +15,9 @@ use super::{
     V3ResultExt as _,
     cow::{self, Mutation, UpdateFn},
     index::{
-        IndexDefinition,
+        IndexDefinition, IndexOp,
         delta::{DeltaEntry, merge_newest_wins, part_entries, tier_plan, write_delta},
+        invalid_def,
         maintain::{IndexOrigin, build_index_except, def_entries, plan_index_ops},
     },
     invalid,
@@ -37,11 +38,15 @@ use crate::{
             fields::{Doc, split_doc},
             ids::{CommitStamp, IndexId, is_handle, node_id},
             keys::{chunk_refs_key, chunk_refs_range, node_key},
-            page::{DeltaData, IndexDefData, SnapshotData, SnapshotKind, TreeRootData},
+            page::{
+                DeltaData, DeltaPartData, IndexDefData, SnapshotData, SnapshotKind,
+                TreeRootData,
+            },
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
             refs::packed_block_size,
         },
     },
+    repository::RepositoryResult,
     session::{SessionError, SessionErrorKind, SessionResult},
 };
 
@@ -100,9 +105,9 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     )
     .await?;
     let reader = TreeReader::new(Arc::clone(am), &base);
-    let indexes = IndexPlan::new(&base, change_set, &stamp)?;
+    let indexes = IndexPlan::new(&base, change_set.index_ops(), &[], &[], &stamp)?;
     let muts = muts.into_values().collect();
-    let captured = if indexes.defs.is_empty() {
+    let captured = if !indexes.has_defs() {
         cow::capture(&reader, TreeSel::Nodes, muts).await?
     } else {
         cow::capture_with_new(&reader, TreeSel::Nodes, muts).await?
@@ -131,26 +136,8 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
         indexes.write(&reader, am, config, index_entries, &replaced)
     )?;
 
-    // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
-    // store's clock) not implemented.
-    let flushed_at = Utc::now().trunc_subsecs(6);
-    if flushed_at <= base.data.flushed_at {
-        return Err(SessionError::capture(
-            SessionErrorKind::InvalidSnapshotTimestampOrdering {
-                parent: base.data.flushed_at,
-                child: flushed_at,
-            },
-        ));
-    }
-    let metadata = properties
-        .iter()
-        .map(|(name, value)| {
-            serde_json::to_vec(value)
-                .map(|json| (name.clone(), json))
-                .map_err(|e| invalid(format!("metadata {name}: {e}")))
-        })
-        .collect::<Result<_, _>>()
-        .inject()?;
+    let flushed_at = flushed_after(&[&base])?;
+    let metadata = stored_metadata(&properties).inject()?;
     let data = SnapshotData {
         id: SnapshotId::random(),
         flushed_at,
@@ -167,8 +154,38 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     Ok(CommitResult { snapshot, assigned })
 }
 
+/// Now, truncated to µs; an error unless later than every snapshot of `after`.
+pub(super) fn flushed_after(after: &[&SnapshotV3]) -> SessionResult<DateTime<Utc>> {
+    // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
+    // store's clock) not implemented.
+    let flushed_at = Utc::now().trunc_subsecs(6);
+    match after.iter().map(|s| s.data.flushed_at).max() {
+        Some(parent) if flushed_at <= parent => Err(SessionError::capture(
+            SessionErrorKind::InvalidSnapshotTimestampOrdering {
+                parent,
+                child: flushed_at,
+            },
+        )),
+        _ => Ok(flushed_at),
+    }
+}
+
+/// Property names and their JSON-encoded values, as a snapshot stores them.
+pub(super) fn stored_metadata(
+    properties: &SnapshotProperties,
+) -> RepositoryResult<Vec<(String, Vec<u8>)>> {
+    properties
+        .iter()
+        .map(|(name, value)| {
+            serde_json::to_vec(value)
+                .map(|json| (name.clone(), json))
+                .map_err(|e| invalid(format!("metadata {name}: {e}")))
+        })
+        .collect()
+}
+
 /// The base's indexes after the commit's index operations (N§8.7).
-struct IndexPlan {
+pub(super) struct IndexPlan {
     /// By id: each definition and its tree, `None` for one this commit creates.
     defs: Vec<(IndexId, IndexDefinition, Option<TreeRootData>)>,
     /// The base's deltas, oldest first, without the parts of dropped indexes; a
@@ -176,18 +193,26 @@ struct IndexPlan {
     deltas: Vec<DeltaData>,
     /// The position of each of `deltas` in the base's list.
     base_positions: Vec<usize>,
+    /// New id → the base's id, for the indexes kept under another id.
+    renamed_ids: HashMap<IndexId, IndexId>,
 }
 
 /// One commit's delta entries per index, sorted by key.
-type IndexEntries = BTreeMap<IndexId, Vec<DeltaEntry>>;
+pub(super) type IndexEntries = BTreeMap<IndexId, Vec<DeltaEntry>>;
 
 impl IndexPlan {
     /// Creates get the id `stamp ‖ n`, `n` counting the commit's creates.
-    fn new(
+    /// `adopted`: indexes created with a given id (a merge carrying a source index).
+    /// `aliases`: `(base id, new id)`, a base index and its deltas kept under a new id.
+    pub(super) fn new(
         base: &SnapshotV3,
-        change_set: &ChangeSet,
+        ops: &[IndexOp],
+        adopted: &[(IndexId, IndexDefinition)],
+        aliases: &[(IndexId, IndexId)],
         stamp: &CommitStamp,
     ) -> SessionResult<Self> {
+        let alias: HashMap<IndexId, IndexId> = aliases.iter().copied().collect();
+        let new_id = |id: IndexId| alias.get(&id).copied().unwrap_or(id);
         let base_defs = base
             .data
             .indexes
@@ -196,39 +221,59 @@ impl IndexPlan {
             .collect::<SessionResult<Vec<_>>>()?;
         let roots: HashMap<IndexId, &TreeRootData> =
             base.data.indexes.iter().map(|(d, t)| (d.id, t)).collect();
-        let mut defs = plan_index_ops(&base_defs, change_set.index_ops())?
+        let mut defs = plan_index_ops(&base_defs, ops)?
             .into_iter()
             .map(|(origin, def)| match origin {
                 IndexOrigin::Existing(id) => {
                     let root = roots.get(&id).map(|&r| r.clone());
-                    (id, def, root)
+                    (new_id(id), def, root)
                 }
                 IndexOrigin::Created(n) => (IndexId::new(stamp, n), def, None),
             })
             .collect::<Vec<_>>();
+        for (id, def) in adopted {
+            def.validate()?;
+            if defs.iter().any(|(i, d, _)| i == id || d.name == def.name) {
+                return invalid_def(format!(
+                    "the adopted index {:?} ({id:?}) collides with an existing one",
+                    def.name
+                ));
+            }
+            defs.push((*id, def.clone(), None));
+        }
         defs.sort_by_key(|(id, _, _)| *id);
         let live: HashSet<IndexId> = defs.iter().map(|(id, _, _)| *id).collect();
         let (mut deltas, mut base_positions) = (Vec::new(), Vec::new());
         for (i, d) in base.data.deltas.iter().enumerate() {
-            let parts: Vec<_> =
-                d.parts.iter().filter(|p| live.contains(&p.index)).cloned().collect();
+            let mut parts: Vec<_> = d
+                .parts
+                .iter()
+                .map(|p| DeltaPartData { index: new_id(p.index), ..p.clone() })
+                .filter(|p| live.contains(&p.index))
+                .collect();
             if !parts.is_empty() {
+                parts.sort_by_key(|p| p.index);
                 deltas.push(DeltaData { id: d.id.clone(), tier: d.tier, parts });
                 base_positions.push(i);
             }
         }
-        Ok(Self { defs, deltas, base_positions })
+        let renamed_ids = aliases.iter().map(|(old, new)| (*new, *old)).collect();
+        Ok(Self { defs, deltas, base_positions, renamed_ids })
     }
 
-    fn creates(&self) -> bool {
+    pub(super) fn creates(&self) -> bool {
         self.defs.iter().any(|(_, _, root)| root.is_none())
+    }
+
+    pub(super) fn has_defs(&self) -> bool {
+        !self.defs.is_empty()
     }
 
     /// The delta entries of the node records the commit replaced (`old`) and put
     /// (`new`), both in key order: per index, a tombstone for each old key the new
     /// record lacks and a put for each new key the old record lacks. Strict
     /// definitions are enforced on the new records.
-    fn entries(
+    pub(super) fn entries(
         &self,
         old: &[(Vec<u8>, NodeRecord)],
         new: &[(Vec<u8>, NodeRecord)],
@@ -280,7 +325,7 @@ impl IndexPlan {
     /// base list's tier plan, merged with the deltas the plan consumes (N§8.4).
     /// `replaced`: the sorted keys of the records the commit replaces or deletes,
     /// which a build doesn't check against `strict`.
-    async fn write(
+    pub(super) async fn write(
         self,
         reader: &TreeReader<'_>,
         am: &AssetManager,
@@ -315,11 +360,13 @@ impl IndexPlan {
                 deltas[c].parts.iter().map(move |p| (delta, p.index))
             });
             let parts = &reader.snap.data.deltas;
+            let renamed_ids = &self.renamed_ids;
             let consumed = try_join_all(reads.map(|(delta, index)| async move {
+                let base_index = renamed_ids.get(&index).unwrap_or(&index);
                 let part = parts[delta]
                     .parts
                     .iter()
-                    .position(|p| p.index == index)
+                    .position(|p| p.index == *base_index)
                     .ok_or_else(|| invalid(format!("delta {delta} lost a part")))
                     .inject()?;
                 let tree = TreeSel::DeltaPart { delta, part };
@@ -531,7 +578,7 @@ async fn existing_array_mutations(
 }
 
 /// Whether some chunk coordinates of `old` are outside `new`'s grid.
-fn shrinks(old: &ArrayShape, new: &ArrayShape) -> bool {
+pub(super) fn shrinks(old: &ArrayShape, new: &ArrayShape) -> bool {
     old.len() != new.len() || old.num_chunks().zip(new.num_chunks()).any(|(o, n)| n < o)
 }
 
@@ -624,7 +671,7 @@ impl ArrayChange<'_> {
     }
 }
 
-enum Placed {
+pub(super) enum Placed {
     InRecord(RecordRefs),
     /// In key order.
     InTree(Vec<(Vec<u32>, ChunkPayload)>),
@@ -632,7 +679,7 @@ enum Placed {
 
 /// Where an array's refs go (P6, P18): its record when their packed block fits
 /// `max_bytes`, dense when every chunk of the grid has a ref; else the tree.
-fn place(
+pub(super) fn place(
     refs: BTreeMap<Vec<u32>, ChunkPayload>,
     shape: &ArrayShape,
     key_order: Option<&[u8]>,
@@ -703,7 +750,7 @@ fn deleted_array_ranges(
 }
 
 /// Sorted by key, sorted in place; two mutations of one key are an error.
-fn in_key_order(
+pub(super) fn in_key_order(
     mut muts: Vec<Mutation<ChunkPayload>>,
 ) -> SessionResult<Vec<Mutation<ChunkPayload>>> {
     muts.sort_unstable_by(|a, b| a.key().cmp(b.key()));

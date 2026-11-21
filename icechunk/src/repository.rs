@@ -12,6 +12,7 @@ use async_stream::try_stream;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     future::ready,
+    num::NonZeroU16,
     ops::RangeBounds as _,
     sync::Arc,
 };
@@ -40,22 +41,32 @@ use crate::{
     error::ICError,
     feature_flags::{
         COMMIT_FLAG, CREATE_BRANCH_FLAG, CREATE_TAG_FLAG, CommitFlag, DELETE_BRANCH_FLAG,
-        DELETE_TAG_FLAG, FEATURE_FLAGS, FeatureFlag, MOVE_NODE_FLAG, RESET_BRANCH_FLAG,
-        UPDATE_CONFIG_FLAG, UPDATE_REPOSITORY_METADATA_FLAG, find_feature_flag_id,
-        raise_if_feature_flag_disabled,
+        DELETE_TAG_FLAG, FeatureFlag, MERGE_FLAG, MOVE_NODE_FLAG, RESET_BRANCH_FLAG,
+        SET_DEFAULT_COMMIT_METADATA_FLAG, UPDATE_CONFIG_FLAG,
+        UPDATE_REPOSITORY_METADATA_FLAG, feature_flags_of, find_feature_flag_id,
+        raise_if_commit_flags_disabled, raise_if_feature_flag_disabled,
     },
     format::{
         IcechunkFormatError, IcechunkFormatErrorKind, ManifestId, NodeId, Path,
         SnapshotId,
         format_constants::SpecVersionBin,
-        repo_info::{RepoInfo, RepoStatus, UpdateType},
+        repo_info::{MergeBase, RepoInfo, RepoStatus, UpdateType},
         snapshot::{
             ManifestFileInfo, NodeData, NodeType, Snapshot, SnapshotInfo,
             SnapshotProperties,
         },
         writer_features::WriterFeature,
     },
-    ic3::{self, repo_d::RepoDVersion},
+    ic3::{
+        self,
+        merge::{
+            MergeRequest, MergeResult, merge_snapshots,
+            resolver::{
+                MergeConflictResolver, SolverContext, Strict, UnresolvedConflict,
+            },
+        },
+        repo_d::RepoDVersion,
+    },
     refs::{self, Ref, RefError, RefErrorKind},
     session::{
         CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
@@ -98,6 +109,49 @@ impl TryFrom<&VersionInfo> for RefVersionInfo {
                 Ok(RefVersionInfo::BranchTipRef(name.clone()))
             }
             VersionInfo::AsOf { branch, at } => Err((branch.clone(), *at)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The id of the merge commit.
+    Merged(SnapshotId),
+    /// The source is already behind the target: no commit.
+    NothingToMerge,
+}
+
+#[derive(Clone)]
+pub struct MergeOptions {
+    /// Default: `Merge <source> into <branch>`.
+    pub message: Option<String>,
+    pub properties: Option<SnapshotProperties>,
+    /// `None`: every conflict fails the merge.
+    pub resolver: Option<Arc<dyn MergeConflictResolver>>,
+    /// Attempts when the target branch, or a source given as a branch, moves during
+    /// the merge.
+    pub tries: NonZeroU16,
+}
+
+impl std::fmt::Debug for MergeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeOptions")
+            .field("message", &self.message)
+            .field("properties", &self.properties)
+            .field("resolver", &self.resolver.as_ref().map(|_| "custom"))
+            .field("tries", &self.tries)
+            .finish()
+    }
+}
+
+impl Default for MergeOptions {
+    fn default() -> Self {
+        Self {
+            message: None,
+            properties: None,
+            resolver: None,
+            // 10
+            tries: NonZeroU16::MIN.saturating_add(9),
         }
     }
 }
@@ -202,9 +256,52 @@ pub enum RepositoryErrorKind {
     Other(String),
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
+    #[error(
+        "merging snapshot {source_snapshot} into snapshot {target_snapshot} left {} conflict(s) unresolved: {}",
+        conflicts.len(),
+        conflicts_summary(conflicts)
+    )]
+    MergeFailed {
+        source_snapshot: SnapshotId,
+        target_snapshot: SnapshotId,
+        conflicts: Vec<UnresolvedConflict>,
+    },
+    #[error(
+        "the merge has no single base (a criss-cross merge), candidates: {candidates:?}; reset one branch to before its merge commit and merge again"
+    )]
+    MergeBaseAmbiguous { candidates: Vec<SnapshotId> },
+    #[error("index {index} conflicts in the merge: {reason}")]
+    MergeIndexConflict { index: String, reason: String },
+    #[error("invalid merge resolution for {path}: {reason}")]
+    InvalidMergeResolution { path: Path, reason: String },
+    #[error("the merge conflict resolver failed: {0}")]
+    MergeResolverError(String),
+    #[error(
+        "the target or source branch moved during each of the {attempts} merge attempt(s): too many concurrent commits"
+    )]
+    MergeAttemptsExhausted { attempts: NonZeroU16 },
+    /// The merge retries on its own; reaches the caller only from `do_commit_v2`.
+    #[error(
+        "the source branch {branch} moved during the merge, from {expected} to {actual}"
+    )]
+    MergeSourceMoved { branch: String, expected: SnapshotId, actual: SnapshotId },
 }
 
 pub type RepositoryError = ICError<RepositoryErrorKind>;
+
+/// The first conflicts of a failed merge, by path and cause.
+fn conflicts_summary(conflicts: &[UnresolvedConflict]) -> String {
+    const SHOWN: usize = 10;
+    let mut parts: Vec<String> = conflicts
+        .iter()
+        .take(SHOWN)
+        .map(|conflict| format!("{} ({:?})", conflict.path, conflict.cause))
+        .collect();
+    if conflicts.len() > SHOWN {
+        parts.push(format!("... and {} more", conflicts.len() - SHOWN));
+    }
+    parts.join(", ")
+}
 
 /// The error for an operation that doesn't exist yet for spec version 3.
 pub(crate) fn ic3_unsupported_error(operation: &str) -> RepositoryError {
@@ -217,7 +314,7 @@ pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
 
 /// A session-level error of a repository operation; kinds without a repository
 /// counterpart become `Other`.
-fn session_to_repository_error(err: SessionError) -> RepositoryError {
+pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError {
     let ICError { kind, context } = err;
     let kind = match kind {
         SessionErrorKind::RepositoryError(kind) => kind,
@@ -716,12 +813,12 @@ impl Repository {
             } else {
                 HashSet::new()
             };
-        let res = FEATURE_FLAGS.iter().map(move |(name, (id, default_enabled))| {
+        let res = feature_flags_of(self.spec_version).map(move |(name, id, default)| {
             let setting = enabled_flags
-                .get(id)
+                .get(&id)
                 .map(|_| true)
-                .or_else(|| disabled_flags.get(id).map(|_| false));
-            FeatureFlag::new(*id, name, *default_enabled, setting)
+                .or_else(|| disabled_flags.get(&id).map(|_| false));
+            FeatureFlag::new(id, name, default, setting)
         });
 
         Ok(res)
@@ -759,7 +856,7 @@ impl Repository {
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
 
         let num_updates = self.config.num_updates_per_repo_info_file();
-        let flag_id = find_feature_flag_id(feature_flag).inject()?;
+        let flag_id = find_feature_flag_id(feature_flag, self.spec_version).inject()?;
 
         let do_update = move |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
             Ok(Arc::new(
@@ -1658,6 +1755,46 @@ impl Repository {
         self.resolve_version_using(version, None).await
     }
 
+    /// The version `name` refers to: a branch of that name, else a tag, else the
+    /// snapshot id it spells. Branches and tags are looked up in one repo info.
+    #[instrument(skip(self))]
+    pub async fn version_named(&self, name: &str) -> RepositoryResult<VersionInfo> {
+        fn found(res: RepositoryResult<SnapshotId>) -> RepositoryResult<bool> {
+            match res {
+                Ok(_) => Ok(true),
+                Err(ICError {
+                    kind: RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(_)),
+                    ..
+                }) => Ok(false),
+                Err(err) => Err(err),
+            }
+        }
+        let (is_branch, is_tag) = match self.spec_version {
+            SpecVersionBin::V1 => (
+                found(self.lookup_branch_v1(name).await)?,
+                found(self.lookup_tag_v1(name).await)?,
+            ),
+            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+                let (ri, _) = self.get_repo_info().await?;
+                (
+                    found(self.lookup_branch_v2(name, Some(&ri)).await)?,
+                    found(self.lookup_tag_v2(name, Some(&ri)).await)?,
+                )
+            }
+        };
+        if is_branch {
+            Ok(VersionInfo::BranchTipRef(name.to_string()))
+        } else if is_tag {
+            Ok(VersionInfo::TagRef(name.to_string()))
+        } else {
+            SnapshotId::try_from(name).map(VersionInfo::SnapshotId).map_err(|_| {
+                RepositoryError::capture(RepositoryErrorKind::Ref(
+                    RefErrorKind::RefNotFound(name.to_string()),
+                ))
+            })
+        }
+    }
+
     async fn resolve_version_using(
         &self,
         version: &VersionInfo,
@@ -1882,14 +2019,7 @@ impl Repository {
         repo_info: Option<&RepoInfo>,
     ) -> RepositoryResult<Session> {
         let snapshot_id = self.resolve_version_using(version, repo_info).await?;
-        let session = Session::create_readonly_session(
-            self.config.clone(),
-            self.storage_settings.clone(),
-            Arc::clone(&self.storage),
-            Arc::clone(&self.asset_manager),
-            Arc::clone(&self.virtual_resolver),
-            snapshot_id.clone(),
-        );
+        let session = self.snapshot_session(&snapshot_id);
         self.preload_manifests(snapshot_id);
 
         Ok(session)
@@ -1988,9 +2118,176 @@ impl Repository {
             &[CommitFlag { id: COMMIT_FLAG, noun: None }],
             self.config.repo_update_retries(),
             self.config.num_updates_per_repo_info_file(),
+            None,
         )
         .await?;
         Ok(Some(data.id))
+    }
+
+    /// Adds one commit to `into` with every change of `source` that `into` doesn't
+    /// have (design doc 021). A target that moves during the merge, or a source
+    /// given as a branch that moves, starts it over, at most `options.tries` times.
+    ///
+    /// Checks the `commit` and `merge` feature flags (and
+    /// `set_default_commit_metadata` when default commit metadata is set), not the
+    /// content flags (`create_new_nodes`, `delete_nodes`, `update_chunks`,
+    /// `update_array_metadata`, `update_group_metadata`): the merge brings in the
+    /// changes of commits that passed them (design doc 013, "Flag interactions").
+    #[instrument(skip(self, options))]
+    pub async fn merge(
+        &self,
+        source: &VersionInfo,
+        into: &str,
+        options: MergeOptions,
+    ) -> RepositoryResult<MergeOutcome> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "merge on a spec version {} repository",
+                self.spec_version as u8
+            ));
+        }
+        self.raise_if_cant_write("Cannot merge").await?;
+        let mut ri = match self.fail_unless_modifiable("Cannot merge").await? {
+            Some(ri) => ri,
+            None => self.asset_manager.fetch_repo_info().await?.0,
+        };
+        let mut required_flags = vec![
+            CommitFlag { id: COMMIT_FLAG, noun: None },
+            CommitFlag { id: MERGE_FLAG, noun: None },
+        ];
+        if !self.default_commit_metadata.is_empty() {
+            required_flags.push(CommitFlag {
+                id: SET_DEFAULT_COMMIT_METADATA_FLAG,
+                noun: Some("default commit metadata"),
+            });
+        }
+        raise_if_commit_flags_disabled(ri.as_ref(), "merge", &required_flags).inject()?;
+        let mut source_id = self.resolve_version_using(source, Some(&ri)).await?;
+        let message = options.message.unwrap_or_else(|| {
+            let name = match source {
+                VersionInfo::BranchTipRef(name) | VersionInfo::TagRef(name) => {
+                    name.clone()
+                }
+                _ => source_id.to_string(),
+            };
+            format!("Merge {name} into {into}")
+        });
+        // as `Session::commit` does: the given properties override the defaults
+        let mut properties = self.default_commit_metadata.clone();
+        properties.extend(options.properties.unwrap_or_default());
+        let resolver: &dyn MergeConflictResolver =
+            options.resolver.as_deref().unwrap_or(&Strict);
+        // a source given as a branch must still be its tip when the merge commits (a
+        // merge in the opposite direction landing meanwhile would criss-cross)
+        let source_branch = match source {
+            VersionInfo::BranchTipRef(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let mut source_snap = self.asset_manager.fetch_snapshot_v3(&source_id).await?;
+        let mut source_session = self.snapshot_session(&source_id);
+
+        for attempt in 0..options.tries.get() {
+            if attempt > 0 {
+                ri = self.get_repo_info().await?.0;
+                if let Some(name) = source_branch {
+                    let tip = self.lookup_branch_v2(name, Some(&ri)).await?;
+                    if tip != source_id {
+                        source_snap = self.asset_manager.fetch_snapshot_v3(&tip).await?;
+                        source_session = self.snapshot_session(&tip);
+                        source_id = tip;
+                    }
+                }
+            }
+            let tip = self.lookup_branch_v2(into, Some(&ri)).await?;
+            let base = match ri.merge_base(&tip, &source_id).inject()? {
+                MergeBase::AlreadyMerged => return Ok(MergeOutcome::NothingToMerge),
+                MergeBase::Ambiguous(candidates) => {
+                    return Err(RepositoryError::capture(
+                        RepositoryErrorKind::MergeBaseAmbiguous { candidates },
+                    ));
+                }
+                MergeBase::Unique(base) => base,
+            };
+            let (base_snap, target_snap) = try_join!(
+                self.asset_manager.fetch_snapshot_v3(&base),
+                self.asset_manager.fetch_snapshot_v3(&tip)
+            )?;
+            let (base_session, target_session) =
+                (self.snapshot_session(&base), self.snapshot_session(&tip));
+            let ctx = SolverContext {
+                base: &base_session,
+                target: &target_session,
+                source: &source_session,
+            };
+            let merged = merge_snapshots(MergeRequest {
+                am: &self.asset_manager,
+                config: &self.config,
+                base: &base_snap,
+                target: &target_snap,
+                source: &source_snap,
+                resolver,
+                ctx: &ctx,
+                message: &message,
+                properties: properties.clone(),
+            })
+            .await?;
+            let snapshot = match merged {
+                MergeResult::Snapshot(snapshot) => snapshot,
+                MergeResult::Unresolved(conflicts) => {
+                    return Err(RepositoryError::capture(
+                        RepositoryErrorKind::MergeFailed {
+                            source_snapshot: source_id,
+                            target_snapshot: tip,
+                            conflicts,
+                        },
+                    ));
+                }
+            };
+            let info = SnapshotInfo {
+                merge_source: Some(source_id.clone()),
+                ..snapshot.info(None)
+            };
+            match do_commit_v2(
+                Arc::clone(&self.asset_manager),
+                into,
+                &tip,
+                info,
+                CommitMethod::NewCommit,
+                &required_flags,
+                self.config.repo_update_retries(),
+                self.config.num_updates_per_repo_info_file(),
+                source_branch,
+            )
+            .await
+            {
+                Ok(_) => return Ok(MergeOutcome::Merged(snapshot.id().clone())),
+                Err(ICError { kind: RepositoryErrorKind::Conflict { .. }, .. }) => {
+                    debug!(into, %tip, attempt, "The target branch moved, merging again");
+                }
+                Err(ICError {
+                    kind: RepositoryErrorKind::MergeSourceMoved { .. },
+                    ..
+                }) => {
+                    debug!(into, %source_id, attempt, "The source branch moved, merging again");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(RepositoryError::capture(RepositoryErrorKind::MergeAttemptsExhausted {
+            attempts: options.tries,
+        }))
+    }
+
+    /// A read-only session on `snapshot_id`, without checking that it exists.
+    fn snapshot_session(&self, snapshot_id: &SnapshotId) -> Session {
+        Session::create_readonly_session(
+            self.config.clone(),
+            self.storage_settings.clone(),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.asset_manager),
+            Arc::clone(&self.virtual_resolver),
+            snapshot_id.clone(),
+        )
     }
 
     #[instrument(skip(self))]

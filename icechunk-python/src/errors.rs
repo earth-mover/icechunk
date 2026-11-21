@@ -4,6 +4,7 @@ use icechunk::{
         IcechunkFormatError, IcechunkFormatErrorKind,
         manifest::{VirtualReferenceError, VirtualReferenceErrorKind},
     },
+    ic3::merge::resolver::UnresolvedConflict,
     migrations::{MigrationError, MigrationErrorKind},
     ops::{gc::GCError, manifests::ManifestOpsError},
     refs::RefErrorKind,
@@ -19,11 +20,12 @@ use pyo3::{
     exceptions::{PyException, PyKeyError, PyValueError},
     prelude::*,
     sync::PyOnceLock,
+    types::{PyDict, PyTuple},
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{conflicts::PyConflict, impl_pickle};
+use crate::{conflicts::PyConflict, impl_pickle, merge::split_cause};
 
 /// A simple wrapper around the `StoreError` to make it easier to convert to a `PyErr`
 ///
@@ -96,6 +98,13 @@ pub(crate) mod codes {
         REPO_INFO_UPDATED => "repo-info-updated",
         UPDATE_ATTEMPTS_EXHAUSTED => "update-attempts-exhausted",
         GC_DELETES_FAILING => "gc-deletes-failing",
+        // branch merges
+        MERGE_CONFLICTS_UNRESOLVED => "merge-conflicts-unresolved",
+        MERGE_BASE_AMBIGUOUS => "merge-base-ambiguous",
+        MERGE_INDEX_CONFLICT => "merge-index-conflict",
+        INVALID_MERGE_RESOLUTION => "invalid-merge-resolution",
+        MERGE_RESOLVER_FAILED => "merge-resolver-failed",
+        MERGE_ATTEMPTS_EXHAUSTED => "merge-attempts-exhausted",
         // not found
         NODE_NOT_FOUND => "node-not-found",
         ANCESTOR_NODE_NOT_FOUND => "ancestor-node-not-found",
@@ -216,6 +225,11 @@ enum Classified {
     RebaseFailed {
         snapshot: String,
         conflicts: Vec<PyConflict>,
+    },
+    MergeFailed {
+        source_snapshot: String,
+        target_snapshot: String,
+        conflicts: Vec<UnresolvedConflict>,
     },
     CommitDurableButRepositoryForked {
         snapshot_id: String,
@@ -403,6 +417,22 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
             class("FormatError", codes::UNSUPPORTED_SPEC_VERSION)
         }
         K::PoisonLock => class("InternalError", codes::POISON_LOCK),
+        K::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
+            Classified::MergeFailed {
+                source_snapshot: source_snapshot.to_string(),
+                target_snapshot: target_snapshot.to_string(),
+                conflicts: conflicts.clone(),
+            }
+        }
+        K::MergeBaseAmbiguous { .. } => general(codes::MERGE_BASE_AMBIGUOUS),
+        K::MergeIndexConflict { .. } => general(codes::MERGE_INDEX_CONFLICT),
+        K::InvalidMergeResolution { .. } => general(codes::INVALID_MERGE_RESOLUTION),
+        K::MergeResolverError(_) => general(codes::MERGE_RESOLVER_FAILED),
+        K::MergeAttemptsExhausted { .. } => Classified::Conflict {
+            expected_parent: None,
+            actual_parent: None,
+            code: codes::MERGE_ATTEMPTS_EXHAUSTED,
+        },
         _ => general(codes::UNKNOWN),
     }
 }
@@ -721,6 +751,17 @@ fn build_pyerr(
         Classified::RebaseFailed { snapshot, conflicts } => {
             py.get_type::<PyRebaseFailedError>().call1((snapshot, conflicts))?
         }
+        Classified::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
+            let conflicts = conflicts
+                .iter()
+                .map(|conflict| unresolved_merge_conflict(py, conflict))
+                .collect::<PyResult<Vec<_>>>()?;
+            py.get_type::<PyMergeFailedError>().call1((
+                source_snapshot,
+                target_snapshot,
+                conflicts,
+            ))?
+        }
         Classified::CommitDurableButRepositoryForked { snapshot_id } => py
             .get_type::<PyCommitDurableButRepositoryForkedError>()
             .call1((message, snapshot_id))?,
@@ -735,6 +776,30 @@ fn build_pyerr(
         instance.call_method1("add_note", (note,))?;
     }
     Ok(PyErr::from_value(instance))
+}
+
+/// An `icechunk.UnresolvedMergeConflict`.
+fn unresolved_merge_conflict<'py>(
+    py: Python<'py>,
+    conflict: &UnresolvedConflict,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (cause, side) = split_cause(conflict.cause);
+    let chunks = conflict
+        .chunks
+        .iter()
+        .flat_map(|chunks| chunks.first.iter())
+        .map(|coords| PyTuple::new(py, &coords.0))
+        .collect::<PyResult<Vec<_>>>()?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("path", conflict.path.to_string())?;
+    kwargs.set_item("cause", cause)?;
+    kwargs.set_item("side", side)?;
+    kwargs
+        .set_item("chunk_count", conflict.chunks.as_ref().map(|chunks| chunks.count))?;
+    kwargs.set_item("chunks", chunks)?;
+    py.import("icechunk.merge")?
+        .getattr("UnresolvedMergeConflict")?
+        .call((), Some(&kwargs))
 }
 
 impl From<PyIcechunkStoreError> for PyErr {
@@ -958,6 +1023,98 @@ impl PyRebaseFailedError {
 }
 
 impl_pickle!(PyRebaseFailedError);
+
+/// A branch merge left conflicts unresolved; the target branch was not changed.
+#[pyclass(extends=IcechunkError, name = "MergeFailedError", module = "icechunk")]
+pub(crate) struct PyMergeFailedError {
+    #[pyo3(get)]
+    source_snapshot: String,
+    #[pyo3(get)]
+    target_snapshot: String,
+    /// `icechunk.UnresolvedMergeConflict` instances.
+    #[pyo3(get)]
+    conflicts: Vec<Py<PyAny>>,
+}
+
+impl PyMergeFailedError {
+    fn conflicts_list(&self, py: Python<'_>) -> Vec<Py<PyAny>> {
+        self.conflicts.iter().map(|conflict| conflict.clone_ref(py)).collect()
+    }
+}
+
+#[pymethods]
+impl PyMergeFailedError {
+    #[new]
+    #[pyo3(signature = (source_snapshot, target_snapshot, conflicts, message = None, kind = None))]
+    pub(crate) fn new(
+        py: Python<'_>,
+        source_snapshot: String,
+        target_snapshot: String,
+        conflicts: Vec<Py<PyAny>>,
+        message: Option<String>,
+        kind: Option<String>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        const SHOWN: usize = 10;
+        let message = match message {
+            Some(message) => message,
+            None => {
+                let mut paths = conflicts
+                    .iter()
+                    .take(SHOWN)
+                    .map(|conflict| {
+                        let conflict = conflict.bind(py);
+                        Ok(format!(
+                            "{} ({})",
+                            conflict.getattr("path")?.str()?,
+                            conflict.getattr("cause")?.repr()?
+                        ))
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                if conflicts.len() > SHOWN {
+                    paths.push("...".to_string());
+                }
+                format!(
+                    "Merging snapshot {source_snapshot} into snapshot {target_snapshot} left {} conflict(s) unresolved: {}",
+                    conflicts.len(),
+                    paths.join(", ")
+                )
+            }
+        };
+        let kind = kind.unwrap_or_else(|| codes::MERGE_CONFLICTS_UNRESOLVED.to_string());
+        Ok(PyClassInitializer::from(IcechunkError { message, kind }).add_subclass(Self {
+            source_snapshot,
+            target_snapshot,
+            conflicts,
+        }))
+    }
+
+    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        let this = slf.borrow();
+        let conflicts =
+            this.conflicts_list(slf.py()).into_bound_py_any(slf.py())?.repr()?;
+        Ok(format!(
+            "icechunk.MergeFailedError(source_snapshot=\"{}\", target_snapshot=\"{}\", conflicts={})",
+            this.source_snapshot, this.target_snapshot, conflicts
+        ))
+    }
+
+    // Control pickling to work with tblib
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let py = slf.py();
+        let cls = slf.get_type().into_py_any(py)?;
+        let this = slf.borrow();
+        let parent = this.as_super();
+        let args = (
+            this.source_snapshot.clone(),
+            this.target_snapshot.clone(),
+            this.conflicts_list(py),
+            parent.message.clone(),
+            parent.kind.clone(),
+        )
+            .into_py_any(py)?;
+        Ok((cls, args))
+    }
+}
 
 /// The repository is forked: something that doesn't implement the filesystem
 /// layout overwrote its `repo` file, so `repo` and `repo.d` hold diverging

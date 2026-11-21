@@ -287,13 +287,13 @@ pub mod generated {
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
-    pub const ENUM_MAX_UPDATE_TYPE: u8 = 16;
+    pub const ENUM_MAX_UPDATE_TYPE: u8 = 17;
     #[deprecated(
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
     #[allow(non_camel_case_types)]
-    pub const ENUM_VALUES_UPDATE_TYPE: [UpdateType; 17] = [
+    pub const ENUM_VALUES_UPDATE_TYPE: [UpdateType; 18] = [
         UpdateType::NONE,
         UpdateType::RepoInitializedUpdate,
         UpdateType::RepoMigratedUpdate,
@@ -311,6 +311,7 @@ pub mod generated {
         UpdateType::ExpirationRanUpdate,
         UpdateType::FeatureFlagChangedUpdate,
         UpdateType::RepoStatusChangedUpdate,
+        UpdateType::BranchMergedUpdate,
     ];
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -335,9 +336,10 @@ pub mod generated {
         pub const ExpirationRanUpdate: Self = Self(14);
         pub const FeatureFlagChangedUpdate: Self = Self(15);
         pub const RepoStatusChangedUpdate: Self = Self(16);
+        pub const BranchMergedUpdate: Self = Self(17);
 
         pub const ENUM_MIN: u8 = 0;
-        pub const ENUM_MAX: u8 = 16;
+        pub const ENUM_MAX: u8 = 17;
         pub const ENUM_VALUES: &'static [Self] = &[
             Self::NONE,
             Self::RepoInitializedUpdate,
@@ -356,6 +358,7 @@ pub mod generated {
             Self::ExpirationRanUpdate,
             Self::FeatureFlagChangedUpdate,
             Self::RepoStatusChangedUpdate,
+            Self::BranchMergedUpdate,
         ];
         /// Returns the variant's name or "" if unknown.
         pub fn variant_name(self) -> Option<&'static str> {
@@ -377,6 +380,7 @@ pub mod generated {
                 Self::ExpirationRanUpdate => Some("ExpirationRanUpdate"),
                 Self::FeatureFlagChangedUpdate => Some("FeatureFlagChangedUpdate"),
                 Self::RepoStatusChangedUpdate => Some("RepoStatusChangedUpdate"),
+                Self::BranchMergedUpdate => Some("BranchMergedUpdate"),
                 _ => None,
             }
         }
@@ -4545,6 +4549,7 @@ pub mod generated {
         pub const VT_MESSAGE: ::flatbuffers::VOffsetT = 10;
         pub const VT_METADATA: ::flatbuffers::VOffsetT = 12;
         pub const VT_PRUNED_ANCESTOR_TX_LOGS: ::flatbuffers::VOffsetT = 14;
+        pub const VT_MERGE_SOURCE_OFFSET: ::flatbuffers::VOffsetT = 16;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -4562,6 +4567,7 @@ pub mod generated {
         ) -> ::flatbuffers::WIPOffset<SnapshotInfo<'bldr>> {
             let mut builder = SnapshotInfoBuilder::new(_fbb);
             builder.add_flushed_at(args.flushed_at);
+            builder.add_merge_source_offset(args.merge_source_offset);
             if let Some(x) = args.pruned_ancestor_tx_logs {
                 builder.add_pruned_ancestor_tx_logs(x);
             }
@@ -4646,6 +4652,17 @@ pub mod generated {
                 >>(SnapshotInfo::VT_PRUNED_ANCESTOR_TX_LOGS, None)
             }
         }
+        #[inline]
+        pub fn merge_source_offset(&self) -> i32 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<i32>(SnapshotInfo::VT_MERGE_SOURCE_OFFSET, Some(-1))
+                    .unwrap()
+            }
+        }
     }
 
     impl ::flatbuffers::Verifiable for SnapshotInfo<'_> {
@@ -4661,6 +4678,7 @@ pub mod generated {
      .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("message", Self::VT_MESSAGE, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<MetadataItem>>>>("metadata", Self::VT_METADATA, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ObjectId12>>>("pruned_ancestor_tx_logs", Self::VT_PRUNED_ANCESTOR_TX_LOGS, false)?
+     .visit_field::<i32>("merge_source_offset", Self::VT_MERGE_SOURCE_OFFSET, false)?
      .finish();
             Ok(())
         }
@@ -4680,6 +4698,7 @@ pub mod generated {
         >,
         pub pruned_ancestor_tx_logs:
             Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ObjectId12>>>,
+        pub merge_source_offset: i32,
     }
     impl<'a> Default for SnapshotInfoArgs<'a> {
         #[inline]
@@ -4691,6 +4710,7 @@ pub mod generated {
                 message: None, // required field
                 metadata: None,
                 pruned_ancestor_tx_logs: None,
+                merge_source_offset: -1,
             }
         }
     }
@@ -4747,6 +4767,14 @@ pub mod generated {
             );
         }
         #[inline]
+        pub fn add_merge_source_offset(&mut self, merge_source_offset: i32) {
+            self.fbb_.push_slot::<i32>(
+                SnapshotInfo::VT_MERGE_SOURCE_OFFSET,
+                merge_source_offset,
+                -1,
+            );
+        }
+        #[inline]
         pub fn new(
             _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
         ) -> SnapshotInfoBuilder<'a, 'b, A> {
@@ -4771,6 +4799,7 @@ pub mod generated {
             ds.field("message", &self.message());
             ds.field("metadata", &self.metadata());
             ds.field("pruned_ancestor_tx_logs", &self.pruned_ancestor_tx_logs());
+            ds.field("merge_source_offset", &self.merge_source_offset());
             ds.finish()
         }
     }
@@ -6741,6 +6770,185 @@ pub mod generated {
             ds.finish()
         }
     }
+    pub enum BranchMergedUpdateOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct BranchMergedUpdate<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for BranchMergedUpdate<'a> {
+        type Inner = BranchMergedUpdate<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> BranchMergedUpdate<'a> {
+        pub const VT_BRANCH: ::flatbuffers::VOffsetT = 4;
+        pub const VT_NEW_SNAP_ID: ::flatbuffers::VOffsetT = 6;
+        pub const VT_SOURCE_SNAP_ID: ::flatbuffers::VOffsetT = 8;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            BranchMergedUpdate { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args BranchMergedUpdateArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<BranchMergedUpdate<'bldr>> {
+            let mut builder = BranchMergedUpdateBuilder::new(_fbb);
+            if let Some(x) = args.source_snap_id {
+                builder.add_source_snap_id(x);
+            }
+            if let Some(x) = args.new_snap_id {
+                builder.add_new_snap_id(x);
+            }
+            if let Some(x) = args.branch {
+                builder.add_branch(x);
+            }
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn branch(&self) -> &'a str {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<&str>>(
+                        BranchMergedUpdate::VT_BRANCH,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn new_snap_id(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<ObjectId12>(BranchMergedUpdate::VT_NEW_SNAP_ID, None)
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn source_snap_id(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<ObjectId12>(BranchMergedUpdate::VT_SOURCE_SNAP_ID, None)
+                    .unwrap()
+            }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for BranchMergedUpdate<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+                .visit_field::<::flatbuffers::ForwardsUOffset<&str>>(
+                    "branch",
+                    Self::VT_BRANCH,
+                    true,
+                )?
+                .visit_field::<ObjectId12>("new_snap_id", Self::VT_NEW_SNAP_ID, true)?
+                .visit_field::<ObjectId12>(
+                    "source_snap_id",
+                    Self::VT_SOURCE_SNAP_ID,
+                    true,
+                )?
+                .finish();
+            Ok(())
+        }
+    }
+    pub struct BranchMergedUpdateArgs<'a> {
+        pub branch: Option<::flatbuffers::WIPOffset<&'a str>>,
+        pub new_snap_id: Option<&'a ObjectId12>,
+        pub source_snap_id: Option<&'a ObjectId12>,
+    }
+    impl<'a> Default for BranchMergedUpdateArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            BranchMergedUpdateArgs {
+                branch: None,         // required field
+                new_snap_id: None,    // required field
+                source_snap_id: None, // required field
+            }
+        }
+    }
+
+    pub struct BranchMergedUpdateBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> BranchMergedUpdateBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_branch(&mut self, branch: ::flatbuffers::WIPOffset<&'b str>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                BranchMergedUpdate::VT_BRANCH,
+                branch,
+            );
+        }
+        #[inline]
+        pub fn add_new_snap_id(&mut self, new_snap_id: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(
+                BranchMergedUpdate::VT_NEW_SNAP_ID,
+                new_snap_id,
+            );
+        }
+        #[inline]
+        pub fn add_source_snap_id(&mut self, source_snap_id: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(
+                BranchMergedUpdate::VT_SOURCE_SNAP_ID,
+                source_snap_id,
+            );
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> BranchMergedUpdateBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            BranchMergedUpdateBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<BranchMergedUpdate<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_.required(o, BranchMergedUpdate::VT_BRANCH, "branch");
+            self.fbb_.required(o, BranchMergedUpdate::VT_NEW_SNAP_ID, "new_snap_id");
+            self.fbb_.required(
+                o,
+                BranchMergedUpdate::VT_SOURCE_SNAP_ID,
+                "source_snap_id",
+            );
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for BranchMergedUpdate<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("BranchMergedUpdate");
+            ds.field("branch", &self.branch());
+            ds.field("new_snap_id", &self.new_snap_id());
+            ds.field("source_snap_id", &self.source_snap_id());
+            ds.finish()
+        }
+    }
     pub enum FeatureFlagChangedUpdateOffset {}
     #[derive(Copy, Clone, PartialEq)]
 
@@ -7236,6 +7444,22 @@ pub mod generated {
                 None
             }
         }
+
+        #[inline]
+        #[allow(non_snake_case)]
+        pub fn update_type_as_branch_merged_update(
+            &self,
+        ) -> Option<BranchMergedUpdate<'a>> {
+            if self.update_type_type() == UpdateType::BranchMergedUpdate {
+                let u = self.update_type();
+                // Safety:
+                // Created from a valid Table for this object
+                // Which contains a valid union in this slot
+                Some(unsafe { BranchMergedUpdate::init_from_table(u) })
+            } else {
+                None
+            }
+        }
     }
 
     impl ::flatbuffers::Verifiable for Update<'_> {
@@ -7263,6 +7487,7 @@ pub mod generated {
           UpdateType::ExpirationRanUpdate => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<ExpirationRanUpdate>>("UpdateType::ExpirationRanUpdate", pos),
           UpdateType::FeatureFlagChangedUpdate => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<FeatureFlagChangedUpdate>>("UpdateType::FeatureFlagChangedUpdate", pos),
           UpdateType::RepoStatusChangedUpdate => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<RepoStatusChangedUpdate>>("UpdateType::RepoStatusChangedUpdate", pos),
+          UpdateType::BranchMergedUpdate => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<BranchMergedUpdate>>("UpdateType::BranchMergedUpdate", pos),
           _ => Ok(()),
         }
      })?
@@ -7454,6 +7679,13 @@ pub mod generated {
                 }
                 UpdateType::RepoStatusChangedUpdate => {
                     if let Some(x) = self.update_type_as_repo_status_changed_update() {
+                        ds.field("update_type", &x)
+                    } else {
+                        ds.field("update_type", &"InvalidFlatbuffer: Union discriminant does not match value.")
+                    }
+                }
+                UpdateType::BranchMergedUpdate => {
+                    if let Some(x) = self.update_type_as_branch_merged_update() {
                         ds.field("update_type", &x)
                     } else {
                         ds.field("update_type", &"InvalidFlatbuffer: Union discriminant does not match value.")

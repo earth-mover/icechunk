@@ -194,6 +194,7 @@ mod tests {
                 message: "initial".to_string(),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             },
             DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE,
             None::<&()>,

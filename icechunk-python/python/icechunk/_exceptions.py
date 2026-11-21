@@ -16,6 +16,7 @@ The tree::
     IcechunkError
     ├── ConflictError
     │   └── RebaseFailedError
+    ├── MergeFailedError
     ├── NotFoundError                 (also a KeyError)
     │   ├── NodeNotFoundError
     │   ├── SnapshotNotFoundError
@@ -85,6 +86,13 @@ class ErrorKind(StrEnum):
     REPO_INFO_UPDATED = "repo-info-updated"
     UPDATE_ATTEMPTS_EXHAUSTED = "update-attempts-exhausted"
     GC_DELETES_FAILING = "gc-deletes-failing"
+    # branch merges
+    MERGE_CONFLICTS_UNRESOLVED = "merge-conflicts-unresolved"
+    MERGE_BASE_AMBIGUOUS = "merge-base-ambiguous"
+    MERGE_INDEX_CONFLICT = "merge-index-conflict"
+    INVALID_MERGE_RESOLUTION = "invalid-merge-resolution"
+    MERGE_RESOLVER_FAILED = "merge-resolver-failed"
+    MERGE_ATTEMPTS_EXHAUSTED = "merge-attempts-exhausted"
     # not found
     NODE_NOT_FOUND = "node-not-found"
     ANCESTOR_NODE_NOT_FOUND = "ancestor-node-not-found"

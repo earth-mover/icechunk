@@ -387,11 +387,15 @@ pub struct SnapshotInfo {
     /// didn't generate this field, so those repositories will
     /// have [] until expiration is ran using a version > 2.0.6
     pub pruned_ancestor_tx_logs: Vec<SnapshotId>,
+    /// The snapshot this merge commit merged; `None` if it is not a merge
+    /// commit. Only spec version 3 repositories store it.
+    pub merge_source: Option<SnapshotId>,
 }
 
 impl SnapshotInfo {
     /// Partial constructor: the snapshot file doesn't store
-    /// `pruned_ancestor_tx_logs` (it lives on `RepoInfo`), so it's left empty.
+    /// `pruned_ancestor_tx_logs` or `merge_source` (they live on `RepoInfo`),
+    /// so they are left empty.
     /// Only valid for V1 or fresh snapshots; V2 reads must use
     /// `RepoInfo::find_snapshot` instead.
     pub fn from_snapshot_file(snapshot: &Snapshot) -> Result<Self, IcechunkFormatError> {
@@ -404,6 +408,7 @@ impl SnapshotInfo {
             metadata: snapshot.metadata()?.clone(),
             // Left empty on purpose: not stored in the snapshot file.
             pruned_ancestor_tx_logs: Vec::new(),
+            merge_source: None,
         })
     }
 

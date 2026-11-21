@@ -5,7 +5,10 @@ use std::{
 
 use icechunk_types::ICResultExt as _;
 
-use crate::format::{IcechunkFormatErrorKind, IcechunkResult, repo_info::RepoInfo};
+use crate::format::{
+    IcechunkFormatErrorKind, IcechunkResult, format_constants::SpecVersionBin,
+    repo_info::RepoInfo,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FeatureFlag {
@@ -81,6 +84,7 @@ pub const UPDATE_CONFIG_FLAG: u16 = 18;
 pub const SET_DEFAULT_COMMIT_METADATA_FLAG: u16 = 19;
 pub const UPDATE_REPOSITORY_METADATA_FLAG: u16 = 20;
 pub const REWRITE_MANIFESTS_FLAG: u16 = 21;
+pub const MERGE_FLAG: u16 = 22;
 
 /// Query the repo info object and determine if the feature flag is enabled or not.
 /// This function takes into account user settings in repo info object and the
@@ -136,10 +140,15 @@ pub(crate) fn raise_if_commit_flags_disabled(
     Ok(())
 }
 
-pub fn find_feature_flag_id(flag: &str) -> IcechunkResult<u16> {
+/// The id of the flag named `flag` in a repository of `spec_version`.
+pub fn find_feature_flag_id(
+    flag: &str,
+    spec_version: SpecVersionBin,
+) -> IcechunkResult<u16> {
     FEATURE_FLAGS
         .get(flag)
-        .map(|(id, _)| *id)
+        .filter(|(_, _, since)| spec_version >= *since)
+        .map(|(id, _, _)| *id)
         .ok_or_else(|| IcechunkFormatErrorKind::InvalidFeatureFlagName {
             name: flag.to_string(),
         })
@@ -149,40 +158,52 @@ pub fn find_feature_flag_id(flag: &str) -> IcechunkResult<u16> {
 fn find_flag_by_id(flag_id: u16) -> IcechunkResult<(&'static str, bool)> {
     FEATURE_FLAGS
         .iter()
-        .find(|(_, (id, _))| *id == flag_id)
-        .map(|(name, (_, default))| (*name, *default))
+        .find(|(_, (id, _, _))| *id == flag_id)
+        .map(|(name, (_, default, _))| (*name, *default))
         .ok_or(IcechunkFormatErrorKind::InvalidFeatureFlagId { id: flag_id })
         .capture()
 }
 
-pub(crate) static FEATURE_FLAGS: LazyLock<HashMap<&str, (u16, bool)>> =
+/// The flags of a repository of `spec_version`: `(name, id, default_enabled)`.
+pub(crate) fn feature_flags_of(
+    spec_version: SpecVersionBin,
+) -> impl Iterator<Item = (&'static str, u16, bool)> {
+    FEATURE_FLAGS
+        .iter()
+        .filter(move |(_, (_, _, since))| spec_version >= *since)
+        .map(|(name, (id, default, _))| (*name, *id, *default))
+}
+
+/// `(name, (id, default_enabled, oldest spec version that has the flag))`.
+pub(crate) static FEATURE_FLAGS: LazyLock<HashMap<&str, (u16, bool, SpecVersionBin)>> =
     LazyLock::new(|| {
+        use SpecVersionBin::{V1, V3};
         let res = HashMap::from([
-            // (name, (id, default_enabled))
-            ("commit", (COMMIT_FLAG, true)),
-            ("amend", (AMEND_FLAG, true)),
-            ("move_node", (MOVE_NODE_FLAG, true)),
-            ("create_tag", (CREATE_TAG_FLAG, true)),
-            ("delete_tag", (DELETE_TAG_FLAG, true)),
-            ("rebase", (REBASE_FLAG, true)),
-            ("create_new_nodes", (CREATE_NEW_NODES_FLAG, true)),
-            ("delete_nodes", (DELETE_NODES_FLAG, true)),
-            ("update_chunks", (UPDATE_CHUNKS_FLAG, true)),
-            ("update_array_metadata", (UPDATE_ARRAY_METADATA_FLAG, true)),
-            ("update_group_metadata", (UPDATE_GROUP_METADATA_FLAG, true)),
-            ("create_branch", (CREATE_BRANCH_FLAG, true)),
-            ("delete_branch", (DELETE_BRANCH_FLAG, true)),
-            ("reset_branch", (RESET_BRANCH_FLAG, true)),
-            ("garbage_collection", (GARBAGE_COLLECTION_FLAG, true)),
-            ("expiration", (EXPIRATION_FLAG, true)),
-            ("update_config", (UPDATE_CONFIG_FLAG, true)),
-            ("set_default_commit_metadata", (SET_DEFAULT_COMMIT_METADATA_FLAG, true)),
-            ("update_repository_metadata", (UPDATE_REPOSITORY_METADATA_FLAG, true)),
-            ("rewrite_manifests", (REWRITE_MANIFESTS_FLAG, true)),
+            ("commit", (COMMIT_FLAG, true, V1)),
+            ("amend", (AMEND_FLAG, true, V1)),
+            ("move_node", (MOVE_NODE_FLAG, true, V1)),
+            ("create_tag", (CREATE_TAG_FLAG, true, V1)),
+            ("delete_tag", (DELETE_TAG_FLAG, true, V1)),
+            ("rebase", (REBASE_FLAG, true, V1)),
+            ("create_new_nodes", (CREATE_NEW_NODES_FLAG, true, V1)),
+            ("delete_nodes", (DELETE_NODES_FLAG, true, V1)),
+            ("update_chunks", (UPDATE_CHUNKS_FLAG, true, V1)),
+            ("update_array_metadata", (UPDATE_ARRAY_METADATA_FLAG, true, V1)),
+            ("update_group_metadata", (UPDATE_GROUP_METADATA_FLAG, true, V1)),
+            ("create_branch", (CREATE_BRANCH_FLAG, true, V1)),
+            ("delete_branch", (DELETE_BRANCH_FLAG, true, V1)),
+            ("reset_branch", (RESET_BRANCH_FLAG, true, V1)),
+            ("garbage_collection", (GARBAGE_COLLECTION_FLAG, true, V1)),
+            ("expiration", (EXPIRATION_FLAG, true, V1)),
+            ("update_config", (UPDATE_CONFIG_FLAG, true, V1)),
+            ("set_default_commit_metadata", (SET_DEFAULT_COMMIT_METADATA_FLAG, true, V1)),
+            ("update_repository_metadata", (UPDATE_REPOSITORY_METADATA_FLAG, true, V1)),
+            ("rewrite_manifests", (REWRITE_MANIFESTS_FLAG, true, V1)),
+            ("merge", (MERGE_FLAG, true, V3)),
         ]);
         //  check we didn't duplicate ids
         debug_assert_eq!(
-            res.values().map(|(id, _)| id).collect::<HashSet<_>>().len(),
+            res.values().map(|(id, _, _)| id).collect::<HashSet<_>>().len(),
             res.len()
         );
         res
@@ -356,7 +377,7 @@ mod tests {
 
         for flag in &all {
             // Every flag should exist in FEATURE_FLAGS
-            let (id, default) = FEATURE_FLAGS
+            let (id, default, _) = FEATURE_FLAGS
                 .get(flag.name())
                 .unwrap_or_else(|| panic!("Unknown flag: {}", flag.name()));
             assert_eq!(flag.id(), *id);
@@ -1301,5 +1322,87 @@ mod tests {
 
         assert!(repo.list_branches().await.unwrap().contains("expired"));
         assert!(repo.list_tags().await.unwrap().contains("expired"));
+    }
+
+    /// `merge` exists from spec version 3: older repositories neither list it nor
+    /// accept it.
+    #[tokio::test]
+    async fn merge_flag_only_on_spec_version_3() {
+        let v2 = new_repo_v2().await;
+        let ids: HashSet<u16> =
+            v2.feature_flags().await.unwrap().map(|f| f.id()).collect();
+        assert_eq!(ids, (1..=21).filter(|&id| id != 17).collect());
+        let updates =
+            v2.ops_log().await.unwrap().0.try_collect::<Vec<_>>().await.unwrap();
+        assert!(matches!(
+            v2.set_feature_flag("merge", Some(false)).await,
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::FormatError(
+                    IcechunkFormatErrorKind::InvalidFeatureFlagName { name }
+                ),
+                ..
+            }) if name == "merge"
+        ));
+        assert_eq!(
+            v2.ops_log().await.unwrap().0.try_collect::<Vec<_>>().await.unwrap().len(),
+            updates.len()
+        );
+
+        let v3 = new_repo().await;
+        assert_eq!(v3.spec_version(), SpecVersionBin::V3);
+        let merge = v3
+            .feature_flags()
+            .await
+            .unwrap()
+            .find(|f| f.name() == "merge")
+            .expect("the merge flag");
+        assert_eq!(merge.id(), MERGE_FLAG);
+        assert!(merge.default_enabled() && merge.in_default_state() && merge.enabled());
+        v3.set_feature_flag("merge", Some(false)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_merge_without_feature_flags() {
+        use crate::repository::{
+            MergeOptions, MergeOutcome, RepositoryResult, VersionInfo,
+        };
+
+        async fn merge(repo: &Repository) -> RepositoryResult<MergeOutcome> {
+            let dev = VersionInfo::BranchTipRef("dev".to_string());
+            repo.merge(&dev, "main", MergeOptions::default()).await
+        }
+
+        let mut repo = new_repo().await;
+        let base = commit_root_and_array(&repo).await;
+        repo.create_branch("dev", &base).await.unwrap();
+        let mut session = repo.writable_session("dev").await.unwrap();
+        session
+            .update_group(&Path::root(), Bytes::copy_from_slice(br#"{"v":2}"#))
+            .await
+            .unwrap();
+        session.commit("on dev").execute().await.unwrap();
+
+        for flag in ["commit", "merge"] {
+            repo.set_feature_flag(flag, Some(false)).await.unwrap();
+            assert_flag_disabled_repo(merge(&repo).await, flag, "merge");
+            repo.set_feature_flag(flag, None).await.unwrap();
+        }
+        repo.set_default_commit_metadata(SnapshotProperties::from([(
+            "author".to_string(),
+            serde_json::Value::from("test"),
+        )]));
+        repo.set_feature_flag("set_default_commit_metadata", Some(false)).await.unwrap();
+        assert_flag_disabled_repo(
+            merge(&repo).await,
+            "set_default_commit_metadata",
+            "merge default commit metadata",
+        );
+        assert_eq!(repo.lookup_branch("main").await.unwrap(), base);
+
+        repo.set_feature_flag("set_default_commit_metadata", None).await.unwrap();
+        let MergeOutcome::Merged(merged) = merge(&repo).await.unwrap() else {
+            panic!("a merge commit expected");
+        };
+        assert_eq!(repo.lookup_branch("main").await.unwrap(), merged);
     }
 }

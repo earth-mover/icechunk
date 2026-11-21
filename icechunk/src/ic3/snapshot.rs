@@ -149,6 +149,7 @@ impl SnapshotV3 {
             message: self.data.message.clone(),
             metadata: self.metadata.clone(),
             pruned_ancestor_tx_logs: Vec::new(),
+            merge_source: None,
         }
     }
 }

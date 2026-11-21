@@ -976,6 +976,25 @@ impl<'a> PageRef<'a> {
         self.node_record_with_key(i, self.keys()?.get(i)?)
     }
 
+    fn node_records_in(&self, range: Range<usize>) -> V3Result<Vec<NodeRecord>> {
+        if !matches!(self.cols.body, Body::Node(_)) {
+            return Err(wrong_kind(self.cols.kind, "node records"));
+        }
+        if range.end > self.len() {
+            return Err(V3Error::Invalid(format!("entries {range:?} of {}", self.len())));
+        }
+        let keys = self.keys()?;
+        let out = range
+            .clone()
+            .zip(keys.iter_from(range.start))
+            .map(|(i, k)| self.node_record_with_key(i, k?))
+            .collect::<V3Result<Vec<_>>>()?;
+        if out.len() != range.len() {
+            return Err(malformed(format!("{} keys for entries {range:?}", out.len())));
+        }
+        Ok(out)
+    }
+
     fn chunk_ref(&self, i: usize) -> V3Result<ChunkPayload> {
         let Body::ChunkRefs(r) = &self.cols.body else {
             return Err(wrong_kind(self.cols.kind, "chunk ref"));
@@ -1156,6 +1175,11 @@ impl Page {
 
     pub fn node_record(&self, i: usize) -> V3Result<NodeRecord> {
         self.r().node_record(i)
+    }
+
+    /// The node records in `range`, decoding only those.
+    pub fn node_records_in(&self, range: Range<usize>) -> V3Result<Vec<NodeRecord>> {
+        self.r().node_records_in(range)
     }
 
     pub fn chunk_ref(&self, i: usize) -> V3Result<ChunkPayload> {
@@ -1967,5 +1991,23 @@ mod tests {
         let mut s = snapshot();
         s.deltas[0].parts.swap(0, 1);
         assert!(encode_snapshot(&s).is_err());
+    }
+
+    #[test]
+    fn node_records_in_ranges() {
+        let mut records = node_records();
+        records.extend((0..40).map(|i| {
+            let json = r#"{"zarr_format":3,"node_type":"group"}"#;
+            record(&format!("/x{i:02}"), i, json, RecordBody::Group)
+        }));
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        let n = records.len();
+        let page = round_trip(&LeafEntries::Node(records.clone()));
+        for range in [0..0, 0..n, 0..1, 3..16, 15..17, 16..32, 17..39, n - 1..n, n..n] {
+            assert_eq!(page.node_records_in(range.clone()).unwrap(), records[range]);
+        }
+        assert!(page.node_records_in(30..n + 1).is_err());
+        let refs = round_trip(&LeafEntries::ChunkRefs(chunk_refs(4)));
+        assert!(refs.node_records_in(0..0).is_err());
     }
 }

@@ -1221,6 +1221,12 @@ async fn test_delete_objects() -> Result<(), Box<dyn std::error::Error>> {
         obs.sort();
         assert!(obs.is_empty());
 
+        // deleting a key that isn't there (anymore) succeeds
+        let res = storage
+            .delete_objects(&ctx, "foo", stream::iter([("3".to_string(), 5)]).boxed())
+            .await?;
+        assert!(res.deleted_objects <= 1);
+
         Ok(())
     })
     .await?;
@@ -1875,6 +1881,7 @@ fn conditional_write_contract_contents(
                     message: "initial".to_string(),
                     metadata: Default::default(),
                     pruned_ancestor_tx_logs: vec![],
+                    merge_source: None,
                 },
                 DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE,
                 None::<&()>,

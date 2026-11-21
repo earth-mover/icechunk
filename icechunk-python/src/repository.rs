@@ -51,6 +51,10 @@ use crate::{
     },
     errors::PyIcechunkStoreError,
     impl_pickle,
+    merge::{
+        CustomResolver, PySide, RepositoryId, merge_named, merge_options,
+        raise_if_resolving,
+    },
     session::PySession,
     stats::PyChunkStorageStats,
     streams::PyAsyncCloseableIterator,
@@ -87,6 +91,8 @@ pub(crate) struct PySnapshotInfo {
     message: String,
     #[pyo3(get)]
     metadata: PySnapshotProperties,
+    #[pyo3(get)]
+    merge_source: Option<String>,
     // FIXME: breaking api by removing manifests
 }
 
@@ -225,6 +231,7 @@ impl From<SnapshotInfo> for PySnapshotInfo {
             written_at: val.flushed_at,
             message: val.message,
             metadata: val.metadata.into(),
+            merge_source: val.merge_source.map(|id| id.to_string()),
         }
     }
 }
@@ -272,6 +279,7 @@ impl PyRepr for PySnapshotInfo {
             ("written_at", datetime_repr(&self.written_at)),
             ("message", self.message.clone()),
             ("metadata", format!("{:?}", self.metadata)),
+            ("merge_source", py_option(&self.merge_source)),
         ]
     }
 }
@@ -672,6 +680,7 @@ impl PyRepoStatus {
 pub(crate) enum PyUpdateType {
     BranchCreated { name: String },
     BranchDeleted { name: String, previous_snap_id: String },
+    BranchMerged { branch: String, new_snap_id: String, source_snap_id: String },
     BranchReset { name: String, previous_snap_id: String },
     CommitAmended { branch: String, previous_snap_id: String, new_snap_id: String },
     ConfigChanged {},
@@ -710,6 +719,9 @@ impl PyUpdateType {
             }
             Self::BranchDeleted { name, previous_snap_id } => format!(
                 "icechunk.ops.UpdateType.BranchDeleted(name=\"{name}\", previous_snap_id=\"{previous_snap_id}\")"
+            ),
+            Self::BranchMerged { branch, new_snap_id, source_snap_id } => format!(
+                "icechunk.ops.UpdateType.BranchMerged(branch=\"{branch}\", new_snap_id=\"{new_snap_id}\", source_snap_id=\"{source_snap_id}\")",
             ),
             Self::BranchReset { name, previous_snap_id } => format!(
                 "icechunk.ops.UpdateType.BranchReset(name=\"{name}\", previous_snap_id=\"{previous_snap_id}\")"
@@ -994,6 +1006,22 @@ fn mk_update(
                             branch: branch.clone(),
                             previous_snap_id: previous_snap_id.to_string(),
                             new_snap_id: new_snap_id.to_string(),
+                        },
+                        updated_at,
+                        backup_path,
+                    },
+                )?
+                .into_any()
+                .unbind()
+            }
+            UpdateType::BranchMergedUpdate { branch, new_snap_id, source_snap_id } => {
+                Bound::new(
+                    py,
+                    PyUpdate {
+                        kind: PyUpdateType::BranchMerged {
+                            branch: branch.clone(),
+                            new_snap_id: new_snap_id.to_string(),
+                            source_snap_id: source_snap_id.to_string(),
                         },
                         updated_at,
                         backup_path,
@@ -1674,11 +1702,13 @@ impl PyRepository {
         &self,
         py: Python<'_>,
         metadata: PySnapshotProperties,
-    ) {
+    ) -> PyResult<()> {
+        raise_if_resolving(py, RepositoryId::of(&self.0), "set_default_commit_metadata")?;
         py.detach(move || {
             let metadata = metadata.into();
             self.0.blocking_write().set_default_commit_metadata(metadata);
         });
+        Ok(())
     }
 
     pub(crate) fn default_commit_metadata(&self, py: Python<'_>) -> PySnapshotProperties {
@@ -2448,6 +2478,65 @@ impl PyRepository {
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(id.map(|id| id.to_string()))
+        })
+    }
+
+    #[pyo3(signature = (source, into, *, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    // FIXME(ic3): a Python resolver that uses this Repository can deadlock (the merge holds its lock); don't hold the lock while Python resolver code runs
+    fn merge(
+        &self,
+        py: Python<'_>,
+        source: String,
+        into: String,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Option<String>> {
+        let options = merge_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        // the GIL is released: Python resolvers run during the merge
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let repository = self.0.read().await;
+                Ok(merge_named(&repository, &source, &into, options).await?)
+            })
+        })
+    }
+
+    #[pyo3(signature = (source, into, *, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    fn merge_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        source: String,
+        into: String,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = merge_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let repository = repository.read().await;
+            Ok(merge_named(&repository, &source, &into, options).await?)
         })
     }
 

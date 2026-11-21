@@ -16,6 +16,7 @@ use quick_cache::{Weighter, sync::Cache};
 use serde::{Deserialize, Serialize};
 use std::sync::{LazyLock, RwLock};
 use std::{
+    hash::Hash,
     num::NonZeroU16,
     ops::Range,
     pin::Pin,
@@ -36,9 +37,11 @@ static RETRYABLE_ERROR: LazyLock<regex::Regex> = LazyLock::new(|| {
 use tokio::{
     io::{AsyncBufRead, AsyncReadExt as _},
     sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinError,
 };
 use tracing::{Instrument as _, debug, instrument, trace, warn};
 
+use crate::compat::MaybeSend;
 use crate::format::repo_info::RepoAvailability;
 use crate::storage::GetModifiedResult;
 use crate::{
@@ -122,16 +125,16 @@ pub struct AssetManager {
     snapshot_cache_size_warned: AtomicBool,
 
     #[serde(skip)]
-    snapshot_cache: Cache<SnapshotId, Arc<Snapshot>, FileWeighter>,
+    snapshot_cache: Arc<Cache<SnapshotId, Arc<Snapshot>, FileWeighter>>,
     #[serde(skip)]
-    manifest_cache: Cache<ManifestId, Arc<Manifest>, FileWeighter>,
+    manifest_cache: Arc<Cache<ManifestId, Arc<Manifest>, FileWeighter>>,
     #[serde(skip)]
-    transactions_cache: Cache<SnapshotId, Arc<TransactionLog>, FileWeighter>,
+    transactions_cache: Arc<Cache<SnapshotId, Arc<TransactionLog>, FileWeighter>>,
     #[serde(skip)]
-    chunk_cache: Cache<ChunkCacheKey, Bytes, FileWeighter>,
+    chunk_cache: Arc<Cache<ChunkCacheKey, Bytes, FileWeighter>>,
 
     #[serde(skip)]
-    request_semaphore: Semaphore,
+    request_semaphore: Arc<Semaphore>,
     #[serde(skip)]
     decode_semaphore: Arc<Semaphore>,
 
@@ -230,17 +233,29 @@ impl AssetManager {
             storage,
             storage_settings,
             spec_version,
-            snapshot_cache: Cache::with_weighter(1, num_snapshot_nodes, FileWeighter),
-            manifest_cache: Cache::with_weighter(1, num_chunk_refs, FileWeighter),
-            transactions_cache: Cache::with_weighter(
+            snapshot_cache: Arc::new(Cache::with_weighter(
+                1,
+                num_snapshot_nodes,
+                FileWeighter,
+            )),
+            manifest_cache: Arc::new(Cache::with_weighter(
+                1,
+                num_chunk_refs,
+                FileWeighter,
+            )),
+            transactions_cache: Arc::new(Cache::with_weighter(
                 0,
                 num_transaction_changes,
                 FileWeighter,
-            ),
-            chunk_cache: Cache::with_weighter(0, num_bytes_chunks, FileWeighter),
+            )),
+            chunk_cache: Arc::new(Cache::with_weighter(
+                0,
+                num_bytes_chunks,
+                FileWeighter,
+            )),
             snapshot_cache_size_warned: AtomicBool::new(false),
             manifest_cache_size_warned: AtomicBool::new(false),
-            request_semaphore: Semaphore::new(max_concurrent_requests as usize),
+            request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests as usize)),
             decode_semaphore: Arc::new(Semaphore::new(max_concurrent_decodes as usize)),
             repo_cache: RwLock::new(None),
             repo_d_cache: RwLock::new(None),
@@ -484,12 +499,7 @@ impl AssetManager {
         manifest_id: &ManifestId,
         manifest_size: u64,
     ) -> RepositoryResult<Arc<Manifest>> {
-        self.fetch_manifest_with_context(
-            &self.node_context(&self.storage_settings, array, None),
-            manifest_id,
-            manifest_size,
-        )
-        .await
+        self.fetch_manifest_for(Some(array), manifest_id, manifest_size).await
     }
 
     /// For tooling that has a manifest id but no node: carries the labels but
@@ -498,32 +508,37 @@ impl AssetManager {
         &self,
         manifest_id: &ManifestId,
     ) -> RepositoryResult<Arc<Manifest>> {
-        self.fetch_manifest_with_context(&self.storage_context(), manifest_id, 0).await
+        self.fetch_manifest_for(None, manifest_id, 0).await
     }
 
-    async fn fetch_manifest_with_context(
+    /// `array` labels the request.
+    async fn fetch_manifest_for(
         &self,
-        ctx: &StorageContext<'_>,
+        array: Option<&str>,
         manifest_id: &ManifestId,
         manifest_size: u64,
     ) -> RepositoryResult<Arc<Manifest>> {
-        match self.manifest_cache.get_value_or_guard_async(manifest_id).await {
-            Ok(manifest) => Ok(manifest),
-            Err(guard) => {
+        let manifest = get_or_fill(&self.manifest_cache, manifest_id, || {
+            let fill = self.fill_context();
+            let (id, array) = (manifest_id.clone(), array.map(str::to_string));
+            async move || {
+                let ctx = fill.storage_context(array.as_deref(), None);
                 let (manifest, _header) = fetch_manifest(
-                    manifest_id,
+                    &id,
                     manifest_size,
-                    self.storage.as_ref(),
-                    ctx,
-                    &self.request_semaphore,
-                    &self.decode_semaphore,
+                    fill.storage.as_ref(),
+                    &ctx,
+                    &fill.request_semaphore,
+                    &fill.decode_semaphore,
                 )
                 .await?;
-                self.warn_if_manifest_cache_small(manifest.as_ref());
-                let _fail_is_ok = guard.insert(Arc::clone(&manifest));
                 Ok(manifest)
             }
-        }
+        })
+        .await
+        .capture()??;
+        self.warn_if_manifest_cache_small(manifest.as_ref());
+        Ok(manifest)
     }
 
     fn warn_if_manifest_cache_small(&self, manifest: &Manifest) {
@@ -641,22 +656,25 @@ impl AssetManager {
         &self,
         snapshot_id: &SnapshotId,
     ) -> RepositoryResult<Arc<Snapshot>> {
-        match self.snapshot_cache.get_value_or_guard_async(snapshot_id).await {
-            Ok(snapshot) => Ok(snapshot),
-            Err(guard) => {
+        let snapshot = get_or_fill(&self.snapshot_cache, snapshot_id, || {
+            let fill = self.fill_context();
+            let id = snapshot_id.clone();
+            async move || {
                 let (snapshot, _header) = fetch_snapshot(
-                    snapshot_id,
-                    self.storage.as_ref(),
-                    &self.storage_context(),
-                    &self.request_semaphore,
-                    &self.decode_semaphore,
+                    &id,
+                    fill.storage.as_ref(),
+                    &fill.storage_context(None, None),
+                    &fill.request_semaphore,
+                    &fill.decode_semaphore,
                 )
                 .await?;
-                self.warn_if_snapshot_cache_small(snapshot.as_ref());
-                let _fail_is_ok = guard.insert(Arc::clone(&snapshot));
                 Ok(snapshot)
             }
-        }
+        })
+        .await
+        .capture()??;
+        self.warn_if_snapshot_cache_small(snapshot.as_ref());
+        Ok(snapshot)
     }
 
     #[instrument(skip(self, log))]
@@ -709,21 +727,23 @@ impl AssetManager {
         &self,
         transaction_id: &SnapshotId,
     ) -> RepositoryResult<Arc<TransactionLog>> {
-        match self.transactions_cache.get_value_or_guard_async(transaction_id).await {
-            Ok(transaction) => Ok(transaction),
-            Err(guard) => {
+        get_or_fill(&self.transactions_cache, transaction_id, || {
+            let fill = self.fill_context();
+            let id = transaction_id.clone();
+            async move || {
                 let (transaction, _header) = fetch_transaction_log(
-                    transaction_id,
-                    self.storage.as_ref(),
-                    &self.storage_context(),
-                    &self.request_semaphore,
-                    &self.decode_semaphore,
+                    &id,
+                    fill.storage.as_ref(),
+                    &fill.storage_context(None, None),
+                    &fill.request_semaphore,
+                    &fill.decode_semaphore,
                 )
                 .await?;
-                let _fail_is_ok = guard.insert(Arc::clone(&transaction));
                 Ok(transaction)
             }
-        }
+        })
+        .await
+        .capture()?
     }
 
     #[instrument(skip(self))]
@@ -1491,17 +1511,19 @@ impl AssetManager {
         chunk: &[u32],
         range: &Range<ChunkOffset>,
     ) -> RepositoryResult<Bytes> {
-        match self.chunk_cache.get_value_or_guard_async(&key).await {
-            Ok(chunk) => Ok(chunk),
-            Err(guard) => {
+        get_or_fill(&self.chunk_cache, &key, || {
+            let fill = self.fill_context();
+            let (path, array) = (path.to_string(), array.to_string());
+            let (chunk, range) = (chunk.to_vec(), range.clone());
+            async move || {
                 trace!(path, ?range, "Downloading chunk");
+                let retries = fill.settings.retries();
                 let retry = (|| async {
-                    let permit = self.request_semaphore.acquire().await.capture()?;
-                    let ctx =
-                        self.node_context(&self.storage_settings, array, Some(chunk));
-                    let read = self
+                    let permit = fill.request_semaphore.acquire().await.capture()?;
+                    let ctx = fill.storage_context(Some(&array), Some(&chunk));
+                    let read = fill
                         .storage
-                        .get_object(&ctx, path, Some(range))
+                        .get_object(&ctx, &path, Some(&range))
                         .await
                         .inject()?;
                     let bytes_result =
@@ -1513,19 +1535,17 @@ impl AssetManager {
                 })
                 .retry(
                     ExponentialBuilder::new()
-                        .with_max_times(
-                            self.storage_settings.retries().max_tries().get().into(),
-                        )
+                        .with_max_times(retries.max_tries().get().into())
                         .with_min_delay(Duration::from_millis(
-                            self.storage_settings.retries().initial_backoff_ms().into(),
+                            retries.initial_backoff_ms().into(),
                         ))
                         .with_max_delay(Duration::from_millis(
-                            self.storage_settings.retries().max_backoff_ms().into(),
+                            retries.max_backoff_ms().into(),
                         )),
                 );
                 #[cfg(feature = "napi-send-contract")]
                 let retry = retry.sleep(tokio::time::sleep);
-                let chunk = retry
+                retry
                     .when(|e| RETRYABLE_ERROR.is_match(&format!("{e:?}")))
                     .notify(|err, duration| {
                         debug!(
@@ -1533,11 +1553,11 @@ impl AssetManager {
                             "retrying on streaming/connection error after {duration:?}"
                         );
                     })
-                    .await?;
-                let _fail_is_ok = guard.insert(chunk.clone());
-                Ok(chunk)
+                    .await
             }
-        }
+        })
+        .await
+        .capture()?
     }
 
     #[instrument(skip(self))]
@@ -1697,6 +1717,16 @@ impl AssetManager {
         )
     }
 
+    fn fill_context(&self) -> FillContext {
+        FillContext {
+            storage: Arc::clone(&self.storage),
+            settings: self.storage_settings.clone(),
+            labels: self.attribution_labels.clone(),
+            request_semaphore: Arc::clone(&self.request_semaphore),
+            decode_semaphore: Arc::clone(&self.decode_semaphore),
+        }
+    }
+
     #[deprecated(
         since = "2.0.0",
         note = "Shouldn't be necessary after 2.0, only to support Icechunk 1 repos"
@@ -1814,16 +1844,6 @@ impl AssetManager {
         decode_blocking(Arc::clone(&self.decode_semaphore), f).await
     }
 
-    async fn get_ic3_object(&self, path: &str) -> RepositoryResult<Bytes> {
-        let _permit = self.request_semaphore.acquire().await.capture()?;
-        let read = self
-            .storage
-            .get_object(&self.storage_context(), path, None)
-            .await
-            .inject()?;
-        Ok(read_all(read, DEFAULT_PREALLOC_HINT as u64).await?.into())
-    }
-
     fn ic3_put_settings(&self) -> storage::Settings {
         storage::Settings {
             storage_class: self.storage_settings.metadata_storage_class().cloned(),
@@ -1850,44 +1870,43 @@ impl AssetManager {
         kind: ObjectKind,
         id: &PageId,
     ) -> RepositoryResult<(Arc<Page>, u64)> {
-        let guard = match self.ic3_pages.decoded.get_value_or_guard_async(id).await {
-            Ok(Decoded::Page(page, len)) if page.kind() == kind => {
-                return Ok((page, len));
+        let decoded = get_or_fill(&self.ic3_pages.decoded, id, || {
+            let fill = self.fill_context();
+            let compressed = Arc::clone(&self.ic3_pages.compressed);
+            let cap = self.ic3_decoded_cap();
+            let page_id = id.clone();
+            async move || {
+                let stored = match compressed.get(&page_id) {
+                    Some(stored) => stored,
+                    None => {
+                        let stored = fill.get_ic3_object(&dir.path(&page_id)).await?;
+                        compressed.insert(page_id, stored.clone());
+                        stored
+                    }
+                };
+                let stored_len = stored.len() as u64;
+                let page = decode_blocking(fill.decode_semaphore, move || {
+                    let payload = decode_object(kind, &stored, cap).or_repo()?;
+                    Page::decode(kind, payload).or_repo()
+                })
+                .await?;
+                Ok(Decoded::Page(Arc::new(page), stored_len))
             }
-            Ok(Decoded::Page(page, _)) => {
-                return Err(V3Error::Malformed(format!(
-                    "page {id} is a {:?}, not a {kind:?}",
-                    page.kind()
-                )))
-                .or_repo();
+        })
+        .await
+        .capture()??;
+        match decoded {
+            Decoded::Page(page, len) if page.kind() == kind => Ok((page, len)),
+            Decoded::Page(page, _) => Err(V3Error::Malformed(format!(
+                "page {id} is a {:?}, not a {kind:?}",
+                page.kind()
+            )))
+            .or_repo(),
+            Decoded::Snapshot(..) => {
+                Err(V3Error::Malformed(format!("{id} is a snapshot, not a page")))
+                    .or_repo()
             }
-            Ok(Decoded::Snapshot(..)) => {
-                return Err(V3Error::Malformed(format!(
-                    "{id} is a snapshot, not a page"
-                )))
-                .or_repo();
-            }
-            Err(guard) => guard,
-        };
-        let stored = match self.ic3_pages.compressed.get(id) {
-            Some(stored) => stored,
-            None => {
-                let stored = self.get_ic3_object(&dir.path(id)).await?;
-                self.ic3_pages.compressed.insert(id.clone(), stored.clone());
-                stored
-            }
-        };
-        let cap = self.ic3_decoded_cap();
-        let stored_len = stored.len() as u64;
-        let page = self
-            .run_blocking(move || {
-                let payload = decode_object(kind, &stored, cap).or_repo()?;
-                Page::decode(kind, payload).or_repo()
-            })
-            .await?;
-        let page = Arc::new(page);
-        let _fail_is_ok = guard.insert(Decoded::Page(Arc::clone(&page), stored_len));
-        Ok((page, stored_len))
+        }
     }
 
     /// Compresses `payload` and uploads it under a random id.
@@ -1938,38 +1957,44 @@ impl AssetManager {
         &self,
         id: &SnapshotId,
     ) -> RepositoryResult<Arc<SnapshotV3>> {
-        let guard = match self.ic3_pages.decoded.get_value_or_guard_async(id).await {
-            Ok(Decoded::Snapshot(snap, _)) => return Ok(snap),
-            Ok(Decoded::Page(..)) => {
-                return Err(V3Error::Malformed(format!(
-                    "{id} is a page, not a snapshot"
-                )))
-                .or_repo();
-            }
-            Err(guard) => guard,
-        };
-        let stored =
-            self.get_ic3_object(&fanout_path(SNAPSHOTS_DIR, &id.to_string())).await?;
-        let (snap, len) = self
-            .run_blocking(move || {
-                let payload =
-                    decode_object(ObjectKind::Snapshot, &stored, SNAPSHOT_V3_DECODED_CAP)
+        let decoded = get_or_fill(&self.ic3_pages.decoded, id, || {
+            let fill = self.fill_context();
+            let snap_id = id.clone();
+            async move || {
+                let stored = fill
+                    .get_ic3_object(&fanout_path(SNAPSHOTS_DIR, &snap_id.to_string()))
+                    .await?;
+                let (snap, len) = decode_blocking(fill.decode_semaphore, move || {
+                    let payload = decode_object(
+                        ObjectKind::Snapshot,
+                        &stored,
+                        SNAPSHOT_V3_DECODED_CAP,
+                    )
+                    .or_repo()?;
+                    let snap = SnapshotV3::new(decode_snapshot(&payload).or_repo()?)
                         .or_repo()?;
-                let snap =
-                    SnapshotV3::new(decode_snapshot(&payload).or_repo()?).or_repo()?;
-                Ok((snap, payload.len() as u64))
-            })
-            .await?;
-        if snap.id() != id {
-            return Err(V3Error::Malformed(format!(
-                "snapshot {id} holds the id {}",
-                snap.id()
-            )))
-            .or_repo();
+                    Ok((snap, payload.len() as u64))
+                })
+                .await?;
+                if snap.id() != &snap_id {
+                    return Err(V3Error::Malformed(format!(
+                        "snapshot {snap_id} holds the id {}",
+                        snap.id()
+                    )))
+                    .or_repo();
+                }
+                Ok(Decoded::Snapshot(Arc::new(snap), len))
+            }
+        })
+        .await
+        .capture()??;
+        match decoded {
+            Decoded::Snapshot(snap, _) => Ok(snap),
+            Decoded::Page(..) => {
+                Err(V3Error::Malformed(format!("{id} is a page, not a snapshot")))
+                    .or_repo()
+            }
         }
-        let snap = Arc::new(snap);
-        let _fail_is_ok = guard.insert(Decoded::Snapshot(Arc::clone(&snap), len));
-        Ok(snap)
     }
 
     /// Writes the snapshot only if no object has its id, and returns the snapshot
@@ -2223,6 +2248,82 @@ where
         Ok((value, header))
     })
     .await
+}
+
+/// What a cache fill reads storage with, owned so that the fill can run in its own
+/// task.
+struct FillContext {
+    storage: Arc<dyn Storage + Send + Sync>,
+    settings: storage::Settings,
+    labels: AttributionLabels,
+    request_semaphore: Arc<Semaphore>,
+    decode_semaphore: Arc<Semaphore>,
+}
+
+impl FillContext {
+    fn storage_context<'a>(
+        &'a self,
+        array: Option<&'a str>,
+        chunk: Option<&'a [u32]>,
+    ) -> StorageContext<'a> {
+        StorageContext::new(
+            &self.settings,
+            RequestAttribution { labels: &self.labels, array, chunk },
+        )
+    }
+
+    async fn get_ic3_object(&self, path: &str) -> RepositoryResult<Bytes> {
+        let _permit = self.request_semaphore.acquire().await.capture()?;
+        let read = self
+            .storage
+            .get_object(&self.storage_context(None, None), path, None)
+            .await
+            .inject()?;
+        Ok(read_all(read, DEFAULT_PREALLOC_HINT as u64).await?.into())
+    }
+}
+
+/// The value of `key` in `cache`, computed on a miss by the fill `mk_fill` makes. On a
+/// miss the lookup and the fill run in their own task, which owns the key's guard:
+/// other readers of the key wait for the guard, and must not depend on whether the
+/// caller that started the fill is still polled. The task finishes the fill even if
+/// the caller is dropped. A fill must not wait for the guard of another key.
+///
+/// Where futures needn't be `Send` (WASM without `napi-send-contract`), the fill runs
+/// in the caller's future.
+// FIXME(ic3): no own task for fills on WASM without `napi-send-contract`.
+pub(crate) async fn get_or_fill<K, V, W, E, M, F, Fut>(
+    cache: &Arc<Cache<K, V, W>>,
+    key: &K,
+    mk_fill: M,
+) -> Result<Result<V, E>, JoinError>
+where
+    M: FnOnce() -> F,
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+    W: Weighter<K, V> + Clone + Send + Sync + 'static,
+    E: Send + 'static,
+    F: FnOnce() -> Fut + MaybeSend + 'static,
+    Fut: Future<Output = Result<V, E>> + MaybeSend + 'static,
+{
+    if let Some(value) = cache.get(key) {
+        return Ok(Ok(value));
+    }
+    let (cache, key, fill) = (Arc::clone(cache), key.clone(), mk_fill());
+    let lookup = async move {
+        match cache.get_value_or_guard_async(&key).await {
+            Ok(value) => Ok(value),
+            Err(guard) => {
+                let value = fill().await?;
+                let _fail_is_ok = guard.insert(value.clone());
+                Ok(value)
+            }
+        }
+    };
+    #[cfg(any(not(target_family = "wasm"), feature = "napi-send-contract"))]
+    return tokio::spawn(lookup.instrument(tracing::Span::current())).await;
+    #[cfg(all(target_family = "wasm", not(feature = "napi-send-contract")))]
+    return Ok(lookup.await);
 }
 
 /// Run the CPU bound `decode` on a blocking thread, gated by `decode_semaphore`.
@@ -2782,10 +2883,17 @@ mod test {
             format_constants::CompressionAlgorithmBin,
             manifest::{ChunkInfo, ChunkPayload, LocationCompressionConfig},
             snapshot::ArrayShape,
+            v3::{
+                fields::split_doc,
+                keys::node_key,
+                page::{LeafEntries, build_leaf},
+                record::{NodeRecord, RecordBody},
+            },
         },
         storage::{
             Storage,
             intercepting::{Intercept, InterceptingStorage},
+            latency::LatencyStorage,
             logging::LoggingStorage,
             new_in_memory_storage,
         },
@@ -3648,6 +3756,100 @@ mod test {
 
         let (info, _) = other.fetch_repo_info().await?;
         assert_eq!(info.tag_names()?.sorted().collect::<Vec<_>>(), ["cached", "other"]);
+        Ok(())
+    }
+
+    // ---- cache fills run in their own task ----
+
+    /// Polls `first`, a read that misses the cache, once and never again, then reads
+    /// the same object with `second`, which must finish although `first` started the
+    /// fill.
+    async fn finishes_while_first_is_unpolled<T, A, B>(
+        first: A,
+        second: B,
+    ) -> Result<T, Box<dyn std::error::Error>>
+    where
+        A: Future,
+        B: Future<Output = RepositoryResult<T>>,
+    {
+        let mut first = std::pin::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+        let out = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .map_err(|_| "the second read waits for the fill of the unpolled first")??;
+        Ok(out)
+    }
+
+    fn slow_manager(
+        storage: &Arc<dyn Storage + Send + Sync>,
+        spec_version: SpecVersionBin,
+    ) -> AssetManager {
+        let slow: Arc<dyn Storage + Send + Sync> =
+            Arc::new(LatencyStorage::new(Arc::clone(storage), 0, 100));
+        AssetManager::new_with_config(
+            slow,
+            storage::Settings::default(),
+            spec_version,
+            &CachingConfig::default(),
+            1,
+            100,
+            8,
+        )
+        .with_ic3_config(Ic3Config {
+            page_cache_compressed_bytes: Some(1 << 20),
+            page_cache_decoded_bytes: Some(1 << 20),
+            ..Ic3Config::default()
+        })
+    }
+
+    #[tokio_test]
+    async fn an_unpolled_page_fill_does_not_block_other_readers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let record = NodeRecord {
+            key: node_key(&Path::new("/a")?),
+            id: NodeId::new([1; 16]),
+            doc: split_doc(br#"{"zarr_format":3,"node_type":"group"}"#)?,
+            body: RecordBody::Group,
+        };
+        let payload = build_leaf(&LeafEntries::Node(vec![record]))?;
+        let writer = AssetManager::new_no_cache(
+            Arc::clone(&storage),
+            storage::Settings::default(),
+            SpecVersionBin::V3,
+            3,
+            16,
+        );
+        let stored =
+            writer.write_ic3_page(PageDir::Nodes, ObjectKind::NodeLeaf, payload).await?;
+        let reader = slow_manager(&storage, SpecVersionBin::V3);
+        let fetch =
+            || reader.fetch_ic3_page(PageDir::Nodes, ObjectKind::NodeLeaf, &stored.id);
+        let page = finishes_while_first_is_unpolled(fetch(), fetch()).await?;
+        assert_eq!(page.len(), 1);
+
+        let snap = SnapshotV3::initial();
+        writer.write_snapshot_v3(&snap).await?;
+        let reader = slow_manager(&storage, SpecVersionBin::V3);
+        let fetch = || reader.fetch_snapshot_v3(&snap.id);
+        assert_eq!(finishes_while_first_is_unpolled(fetch(), fetch()).await?.data, snap);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn an_unpolled_snapshot_or_manifest_fill_does_not_block_other_readers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, snap_id) = repo_with_one_manifest().await?;
+        let reader = slow_manager(repo.storage(), SpecVersionBin::V2);
+        let fetch = || reader.fetch_snapshot(&snap_id);
+        let snapshot = finishes_while_first_is_unpolled(fetch(), fetch()).await?;
+        assert_eq!(snapshot.id(), snap_id);
+
+        let info = snapshot.manifest_files().next().expect("a manifest")?;
+        let reader = slow_manager(repo.storage(), SpecVersionBin::V2);
+        let fetch = || reader.fetch_manifest("a", &info.id, info.size_bytes);
+        let manifest = finishes_while_first_is_unpolled(fetch(), fetch()).await?;
+        assert_eq!(manifest.id(), info.id);
         Ok(())
     }
 }

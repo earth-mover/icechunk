@@ -509,6 +509,7 @@ prop_compose! {
             in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
         (delta_fanout, delta_tiers, zstd_level) in (option::of(any::<u8>()), option::of(any::<u8>()), option::of(any::<i32>())),
         (page_cache_compressed_bytes, page_cache_decoded_bytes, scan_read_ahead) in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u16>())),
+        (merge_refs_batch, merge_lookup_batch) in (option::of(any::<u64>()), option::of(any::<u64>())),
     ) -> Ic3Config {
         Ic3Config {
             node_leaf_target_bytes,
@@ -525,6 +526,8 @@ prop_compose! {
             page_cache_compressed_bytes,
             page_cache_decoded_bytes,
             scan_read_ahead,
+            merge_refs_batch,
+            merge_lookup_batch,
         }
     }
 }

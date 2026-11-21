@@ -75,8 +75,8 @@ impl Weighter<PageId, Decoded> for DecodedWeighter {
 /// snapshots, weighed by their decoded payload length. Page and snapshot ids are
 /// random 12-byte ids, so one key space serves both.
 pub struct PageCache {
-    pub(crate) compressed: Cache<PageId, Bytes, StoredWeighter>,
-    pub(crate) decoded: Cache<PageId, Decoded, DecodedWeighter>,
+    pub(crate) compressed: Arc<Cache<PageId, Bytes, StoredWeighter>>,
+    pub(crate) decoded: Arc<Cache<PageId, Decoded, DecodedWeighter>>,
 }
 
 /// Typical stored and decoded sizes, to size the caches' item tables.
@@ -90,16 +90,16 @@ fn estimated_items(capacity: u64, typical: u64) -> usize {
 impl PageCache {
     pub fn new(compressed_bytes: u64, decoded_bytes: u64) -> Self {
         PageCache {
-            compressed: Cache::with_weighter(
+            compressed: Arc::new(Cache::with_weighter(
                 estimated_items(compressed_bytes, TYPICAL_STORED),
                 compressed_bytes,
                 StoredWeighter,
-            ),
-            decoded: Cache::with_weighter(
+            )),
+            decoded: Arc::new(Cache::with_weighter(
                 estimated_items(decoded_bytes, TYPICAL_DECODED),
                 decoded_bytes,
                 DecodedWeighter,
-            ),
+            )),
         }
     }
 
