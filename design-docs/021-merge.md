@@ -175,6 +175,11 @@ pub enum Cause {
     MetadataVsChunks { metadata_changed_by: Side },
     /// Both sides wrote the same chunk.
     SameChunks,
+    /// One side moved the node; the other changed or deleted it, or changed
+    /// something under it. Never passed to a solver.
+    MovedVsChanged { moved_by: Side },
+    /// Both sides moved the node, to different paths. Never passed to a solver.
+    MovedOnBoth,
 }
 
 /// Read-only sessions on the three snapshots.

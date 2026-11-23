@@ -29,7 +29,7 @@ use super::{
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
-    change_set::{ArrayData, ChangeSet, ChunkTable},
+    change_set::{ArrayData, ChangeSet, ChunkTable, MoveTracker, MovedTo},
     format::{
         NodeId, Path, SnapshotId,
         manifest::ChunkPayload,
@@ -69,17 +69,10 @@ pub struct CommitResult {
     pub assigned: HashMap<NodeId, NodeId>,
 }
 
-fn unsupported<T>(operation: &str) -> SessionResult<T> {
-    Err(SessionError::capture(SessionErrorKind::Unsupported(operation.to_string())))
-}
-
 /// Writes the pages and the snapshot of a commit on `req.base`; the repo info is
 /// left to the caller.
 pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResult> {
     let CommitRequest { am, config, base, change_set, message, properties, kind } = req;
-    if matches!(change_set, ChangeSet::Rearrange(_)) {
-        return unsupported("moving nodes");
-    }
 
     let base = am.fetch_snapshot_v3(base).await.inject()?;
     let stamp = CommitStamp::random(base.data.generation).or_repo().inject()?;
@@ -92,8 +85,14 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
 
     let max_bytes = config.ic3().in_record_refs_max_bytes();
     let mut refs_muts = Vec::new();
-    let (mut muts, assigned) =
-        node_mutations(change_set, &stamp, max_bytes, &mut refs_muts)?;
+    let (mut muts, assigned) = match change_set {
+        ChangeSet::Rearrange(moves) => {
+            (move_mutations(am, &base, moves).await?, HashMap::new())
+        }
+        ChangeSet::Edit(_) => {
+            node_mutations(change_set, &stamp, max_bytes, &mut refs_muts)?
+        }
+    };
     existing_array_mutations(
         am,
         &base,
@@ -494,6 +493,64 @@ fn node_mutations(
     Ok((muts, assigned))
 }
 
+/// Node-tree mutations of a rearrange session: each moved record deleted at its old
+/// key and put, as it is, at its new one. Fails instead of replacing a node that isn't
+/// moving away, or of putting two moved records at one key.
+// FIXME(ic3): holds the records of the moved subtrees in memory
+async fn move_mutations(
+    am: &Arc<AssetManager>,
+    base: &SnapshotV3,
+    moves: &MoveTracker,
+) -> SessionResult<NodeMuts> {
+    let mut moved = Vec::new();
+    for rec in read::subtrees(am, base, moves.original_roots()).await? {
+        let path = rec.path().or_repo().inject()?;
+        match moves.moved_to(&path) {
+            MovedTo::To(p) if *p != path => {
+                let p = p.into_owned();
+                moved.push((rec.key.clone(), NodeRecord { key: node_key(&p), ..rec }, p));
+            }
+            MovedTo::To(_) | MovedTo::NotMoved(_) => {}
+            MovedTo::Overwritten => {
+                return Err(invalid(format!(
+                    "{path}: a node of the snapshot under the destination of a move"
+                )))
+                .inject();
+            }
+        }
+    }
+    let vacated: HashSet<Vec<u8>> = moved.iter().map(|(old, _, _)| old.clone()).collect();
+    let mut muts: NodeMuts =
+        vacated.iter().map(|old| (old.clone(), Mutation::Delete(old.clone()))).collect();
+    let mut filled = HashSet::new();
+    for (_, rec, path) in moved {
+        let key = rec.key.clone();
+        if !filled.insert(key.clone()) {
+            return Err(invalid(format!("two nodes of the snapshot moved to {path}")))
+                .inject();
+        }
+        // a key both vacated and filled keeps the put
+        let mutation = match vacated.contains(&key) {
+            true => Mutation::Put(key.clone(), rec),
+            false => Mutation::Update(key.clone(), insert_absent(path, rec)),
+        };
+        muts.insert(key, mutation);
+    }
+    Ok(muts)
+}
+
+/// An update that puts `rec`, moved to `path`, where the tree has no record.
+fn insert_absent(path: Path, rec: NodeRecord) -> UpdateFn<NodeRecord> {
+    Box::new(move |old| match old {
+        None => Ok(Some(rec)),
+        Some(old) => Err(invalid(format!(
+            "a move to {path} would replace node {} of the snapshot",
+            old.id
+        )))
+        .inject(),
+    })
+}
+
 /// An existing array with new metadata, chunk changes or both.
 struct ArrayChange<'a> {
     id: &'a NodeId,
@@ -797,4 +854,67 @@ fn insert_new_key(
     }
     muts.insert(key, mutation);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        Repository,
+        format::{
+            IcechunkFormatErrorKind, format_constants::SpecVersionBin,
+            snapshot::NodeType, v3::V3Error,
+        },
+        new_in_memory_storage,
+        repository::{RepositoryErrorKind, VersionInfo},
+    };
+
+    /// A move onto a node of the base, which `Session::move_node` refuses, fails the
+    /// commit instead of replacing the node.
+    #[tokio::test]
+    async fn a_move_never_replaces_a_node() -> Result<(), Box<dyn std::error::Error>> {
+        let storage = new_in_memory_storage().await?;
+        let repo = Repository::create(storage)
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let mut session = repo.writable_session("main").await?;
+        for p in ["/", "/a", "/b"] {
+            session.add_group(Path::new(p)?, Bytes::from_static(b"{}")).await?;
+        }
+        let base = session.commit("tree").execute().await?;
+        let a = repo
+            .readonly_session(&VersionInfo::SnapshotId(base.clone()))
+            .await?
+            .get_node(&Path::new("/a")?)
+            .await?;
+        let mut moves = MoveTracker::default();
+        moves.record(
+            Path::new("/a")?,
+            Path::new("/b")?,
+            std::iter::empty(),
+            &a.id,
+            NodeType::Group,
+        );
+        let err = write_snapshot(CommitRequest {
+            am: repo.asset_manager(),
+            config: repo.config(),
+            base: &base,
+            change_set: &ChangeSet::Rearrange(moves),
+            message: "overwrite",
+            properties: SnapshotProperties::default(),
+            kind: SnapshotKind::Commit,
+        })
+        .await
+        .expect_err("a move onto /b");
+        match err.kind {
+            SessionErrorKind::RepositoryError(RepositoryErrorKind::FormatError(
+                IcechunkFormatErrorKind::V3(V3Error::Invalid(m)),
+            )) => assert!(m.contains("a move to /b would replace node"), "{m}"),
+            other => panic!("invalid data expected, got {other:?}"),
+        }
+        Ok(())
+    }
 }

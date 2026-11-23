@@ -1,5 +1,3 @@
-# FIXME(ic3): pinned to spec version 2: moves and rearrange sessions are not
-# supported in ic3.
 import itertools
 
 import numpy.testing
@@ -9,7 +7,10 @@ from hypothesis import strategies as st
 
 import icechunk as ic
 import zarr
-from icechunk.testing.invariants import assert_moves_sorted_by_final_path
+from icechunk.testing.invariants import (
+    assert_moves_sorted_by_final_path,
+    assert_moves_sorted_by_source_path,
+)
 from icechunk.testing.models import GroupNode
 from icechunk.testing.trees import (
     ERR_PARENT_NOT_GROUP,
@@ -25,6 +26,8 @@ from icechunk.testing.utils import (
     tree_to_model_and_icechunk,
 )
 from zarr.core.sync import sync
+
+spec_versions = pytest.mark.parametrize("spec_version", [2, 3])
 
 
 def _format_tree_mismatch(
@@ -49,8 +52,9 @@ def _format_tree_mismatch(
     return "\n".join(parts)
 
 
-async def test_basic_move() -> None:
-    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
+@spec_versions
+async def test_basic_move(spec_version: int) -> None:
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     store = session.store
     root = zarr.group(store=store, overwrite=True)
@@ -105,23 +109,35 @@ async def test_basic_move() -> None:
 
     a, b, *_ = repo.ancestry(branch="main")
     diff = repo.diff(from_snapshot_id=b.id, to_snapshot_id=a.id)
-    assert set(diff.moved_nodes) == set(
-        [
-            ("/my/old", "/my/new"),
-            ("/my/old/path", "/my/new/path"),
-            ("/my/old/path/array", "/my/new/path/array"),
-        ]
-    )
-    assert (
-        repr(diff)
-        == """\
+    if spec_version == 2:
+        assert set(diff.moved_nodes) == set(
+            [
+                ("/my/old", "/my/new"),
+                ("/my/old/path", "/my/new/path"),
+                ("/my/old/path/array", "/my/new/path/array"),
+            ]
+        )
+        assert (
+            repr(diff)
+            == """\
 Nodes moved/renamed:
     /my/old -> /my/new
     /my/old/path -> /my/new/path
     /my/old/path/array -> /my/new/path/array
 
 """
-    )
+        )
+    else:
+        # spec version 3 lists each moved root only
+        assert diff.moved_nodes == [("/my/old", "/my/new")]
+        assert (
+            repr(diff)
+            == """\
+Nodes moved/renamed:
+    /my/old -> /my/new
+
+"""
+        )
 
 
 @example(
@@ -161,7 +177,9 @@ Nodes moved/renamed:
     )
 )
 @given(tree_and_invalid_moves(n_moves=st.integers(min_value=1, max_value=4)))
+@spec_versions
 def test_invalid_moves(
+    spec_version: int,
     tree_moves: tuple[GroupNode, list[tuple[str, str, str]]],
 ) -> None:
     """Every invalid move must raise with its expected error pattern.
@@ -171,7 +189,7 @@ def test_invalid_moves(
     since rejections happen before the change_set is touched.
     """
     tree, moves = tree_moves
-    _, session, repo = tree_to_model_and_icechunk(tree, spec_version=2)
+    _, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     session.commit("init")
 
     tree_before = repr(
@@ -206,7 +224,9 @@ def test_invalid_moves(
     )
 )
 @given(tree_moves=tree_and_valid_moves())
+@spec_versions
 def test_valid_moves(
+    spec_version: int,
     tree_moves: tuple[GroupNode, list[tuple[str, str]]],
 ) -> None:
     """A sequence of moves should produce the correct tree before, and after commit, and in a fresh
@@ -214,7 +234,7 @@ def test_valid_moves(
     """
     tree, moves = tree_moves
 
-    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=2)
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     session.commit("init")
     original_tree = repr(zarr.open_group(model).tree())
 
@@ -245,15 +265,20 @@ def test_valid_moves(
             label, move_lines, expected, actual, original_tree=original_tree
         )
 
-    # Moves in the tx log must be sorted by final path
+    # Moves in the tx log are sorted by final path; spec version 3 diffs by source path
     snap_after = repo.lookup_branch("main")
     diff = repo.diff(from_snapshot_id=snap_before, to_snapshot_id=snap_after)
     if diff.moved_nodes:
-        assert_moves_sorted_by_final_path(diff.moved_nodes)
+        if spec_version == 2:
+            assert_moves_sorted_by_final_path(diff.moved_nodes)
+        else:
+            assert_moves_sorted_by_source_path(diff.moved_nodes)
 
 
 @given(tree_moves=tree_and_mixed_moves(n_moves=st.integers(min_value=2, max_value=8)))
+@spec_versions
 def test_mixed_moves(
+    spec_version: int,
     tree_moves: tuple[GroupNode, list[tuple[str, str, str | None]]],
 ) -> None:
     """Interleaved valid and invalid moves in one rearrange session.
@@ -262,7 +287,7 @@ def test_mixed_moves(
     untouched; valid moves must apply and have the expected final tree.
     """
     tree, moves = tree_moves
-    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=2)
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     session.commit("init")
 
     rearrange = repo.rearrange_session("main")
@@ -290,16 +315,19 @@ def test_mixed_moves(
     tree_moves=tree_and_valid_moves(n_moves=st.integers(min_value=2, max_value=10)),
     data=st.data(),
 )
+@spec_versions
 def test_moves_amend(
+    spec_version: int,
     tree_moves: tuple[GroupNode, list[tuple[str, str]]],
     data: st.DataObject,
 ) -> None:
-    """Moves split across commit + amend should produce the same tree
-    and transaction log as doing all moves in one commit.
+    """Moves split across commit + amend should produce the same tree and the
+    same moves as doing all moves in one commit.
 
     Splits moves into multiple batches with amends between them.
-    Verifies that the transaction log properly collapses chained moves
-    during amend (e.g., a->b + b->c becomes a->c).
+    Verifies that amend collapses chained moves (e.g., a->b + b->c becomes a->c):
+    in the transaction log in spec version 2, in the diff from the initial tree
+    in spec version 3.
 
     See https://github.com/earth-mover/icechunk/pull/1896
     """
@@ -321,16 +349,16 @@ def test_moves_amend(
         note(f"  move {i}: {s} -> {d}")
 
     # Repo A: all moves in one commit
-    _, session_a, repo_a = tree_to_model_and_icechunk(tree, spec_version=2)
-    session_a.commit("init")
+    _, session_a, repo_a = tree_to_model_and_icechunk(tree, spec_version=spec_version)
+    init_a = session_a.commit("init")
     session_a = repo_a.rearrange_session("main")
     for source, dest in moves:
         session_a.move(source, dest)
     session_a.commit("all moves")
 
     # Repo B: same moves split across multiple amends
-    _, session_b, repo_b = tree_to_model_and_icechunk(tree, spec_version=2)
-    session_b.commit("init")
+    _, session_b, repo_b = tree_to_model_and_icechunk(tree, spec_version=spec_version)
+    init_b = session_b.commit("init")
 
     for batch in batches:
         session_b = repo_b.rearrange_session("main")
@@ -349,20 +377,31 @@ def test_moves_amend(
     )
 
     # Transaction logs must match — amend should collapse chained moves
-    snap_a = repo_a.lookup_branch("main")
-    snap_b = repo_b.lookup_branch("main")
-    tx_a = repo_a.inspect_transaction_log(snap_a)
-    tx_b = repo_b.inspect_transaction_log(snap_b)
-    moved_a = sorted(tx_a["moved_nodes"], key=lambda m: (m["from"], m["to"]))
-    moved_b = sorted(tx_b["moved_nodes"], key=lambda m: (m["from"], m["to"]))
-    assert moved_a == moved_b, (
-        f"\nmoves: {moves}"
-        f"\nbatches: {[len(b) for b in batches]}"
-        f"\nsingle commit tx log moves:  {moved_a}"
-        f"\namended commit tx log moves: {moved_b}"
-    )
+    if spec_version == 2:  # transaction logs are spec version 2 only
+        snap_a = repo_a.lookup_branch("main")
+        snap_b = repo_b.lookup_branch("main")
+        tx_a = repo_a.inspect_transaction_log(snap_a)
+        tx_b = repo_b.inspect_transaction_log(snap_b)
+        moved_a = sorted(tx_a["moved_nodes"], key=lambda m: (m["from"], m["to"]))
+        moved_b = sorted(tx_b["moved_nodes"], key=lambda m: (m["from"], m["to"]))
+        assert moved_a == moved_b, (
+            f"\nmoves: {moves}"
+            f"\nbatches: {[len(b) for b in batches]}"
+            f"\nsingle commit tx log moves:  {moved_a}"
+            f"\namended commit tx log moves: {moved_b}"
+        )
+    else:  # no transaction logs: the moves from the initial tree to the tip
+        diff_a = repo_a.diff(from_snapshot_id=init_a, to_branch="main")
+        diff_b = repo_b.diff(from_snapshot_id=init_b, to_branch="main")
+        assert diff_a.moved_nodes == diff_b.moved_nodes, (
+            f"\nmoves: {moves}"
+            f"\nbatches: {[len(b) for b in batches]}"
+            f"\nsingle commit moves:  {diff_a.moved_nodes}"
+            f"\namended commit moves: {diff_b.moved_nodes}"
+        )
 
 
+# Session.rebase and its Conflict classes are spec version 2 only
 async def test_doesnt_rebase() -> None:
     repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")

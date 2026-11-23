@@ -4,7 +4,7 @@ use icechunk::{
         IcechunkFormatError, IcechunkFormatErrorKind,
         manifest::{VirtualReferenceError, VirtualReferenceErrorKind},
     },
-    ic3::merge::resolver::UnresolvedConflict,
+    ic3::merge::resolver::{UnresolvedConflict, moves_description},
     migrations::{MigrationError, MigrationErrorKind},
     ops::{gc::GCError, manifests::ManifestOpsError},
     refs::RefErrorKind,
@@ -743,9 +743,16 @@ fn build_pyerr(
         Classified::RebaseConflicts { snapshot, conflicts } => {
             let conflicts = conflicts
                 .iter()
-                .map(|conflict| unresolved_merge_conflict(py, conflict))
+                .map(|conflict| {
+                    unresolved_merge_conflict(py, conflict).map(Bound::unbind)
+                })
                 .collect::<PyResult<Vec<_>>>()?;
-            py.get_type::<PyRebaseFailedError>().call1((snapshot, conflicts))?
+            let message = format!(
+                "Rebase failed on snapshot {snapshot}: {} conflicts found: {}",
+                conflicts.len(),
+                unresolved_conflicts_summary(py, &conflicts)?
+            );
+            py.get_type::<PyRebaseFailedError>().call1((snapshot, conflicts, message))?
         }
         Classified::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
             let conflicts = conflicts
@@ -771,6 +778,40 @@ fn build_pyerr(
     Ok(PyErr::from_value(instance))
 }
 
+/// The first conflicts of a list of `icechunk.UnresolvedMergeConflict`, by path and
+/// cause, and where move conflicts moved their node.
+fn unresolved_conflicts_summary(
+    py: Python<'_>,
+    conflicts: &[Py<PyAny>],
+) -> PyResult<String> {
+    const SHOWN: usize = 10;
+    let mut parts = conflicts
+        .iter()
+        .take(SHOWN)
+        .map(|conflict| {
+            let conflict = conflict.bind(py);
+            let (path, cause) =
+                (conflict.getattr("path")?.str()?, conflict.getattr("cause")?.repr()?);
+            let moved_to = |side: &str| -> PyResult<Option<String>> {
+                conflict.getattr(side)?.extract()
+            };
+            Ok(
+                match moves_description(
+                    moved_to("target_moved_to")?,
+                    moved_to("source_moved_to")?,
+                ) {
+                    Some(moves) => format!("{path} ({cause}: {moves})"),
+                    None => format!("{path} ({cause})"),
+                },
+            )
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    if conflicts.len() > SHOWN {
+        parts.push("...".to_string());
+    }
+    Ok(parts.join(", "))
+}
+
 /// An `icechunk.UnresolvedMergeConflict`.
 fn unresolved_merge_conflict<'py>(
     py: Python<'py>,
@@ -790,6 +831,14 @@ fn unresolved_merge_conflict<'py>(
     kwargs
         .set_item("chunk_count", conflict.chunks.as_ref().map(|chunks| chunks.count))?;
     kwargs.set_item("chunks", chunks)?;
+    kwargs.set_item(
+        "target_moved_to",
+        conflict.target_moved_to.as_ref().map(|path| path.to_string()),
+    )?;
+    kwargs.set_item(
+        "source_moved_to",
+        conflict.source_moved_to.as_ref().map(|path| path.to_string()),
+    )?;
     py.import("icechunk.merge")?
         .getattr("UnresolvedMergeConflict")?
         .call((), Some(&kwargs))
@@ -993,15 +1042,19 @@ impl PyRebaseFailedError {
 #[pymethods]
 impl PyRebaseFailedError {
     #[new]
+    #[pyo3(signature = (snapshot, conflicts, message = None))]
     pub(crate) fn new(
         snapshot: String,
         conflicts: Vec<Py<PyAny>>,
+        message: Option<String>,
     ) -> PyClassInitializer<Self> {
-        let message = format!(
-            "Rebase failed on snapshot {}: {} conflicts found",
-            snapshot,
-            conflicts.len()
-        );
+        let message = message.unwrap_or_else(|| {
+            format!(
+                "Rebase failed on snapshot {}: {} conflicts found",
+                snapshot,
+                conflicts.len()
+            )
+        });
         PyConflictError::new(
             None,
             None,
@@ -1026,7 +1079,9 @@ impl PyRebaseFailedError {
         let py = slf.py();
         let cls = slf.get_type().into_py_any(py)?;
         let this = slf.borrow();
-        let args = (this.snapshot.clone(), this.conflicts_list(py)).into_py_any(py)?;
+        let message = this.as_super().as_super().message.clone();
+        let args =
+            (this.snapshot.clone(), this.conflicts_list(py), message).into_py_any(py)?;
         Ok((cls, args))
     }
 }
@@ -1061,31 +1116,13 @@ impl PyMergeFailedError {
         message: Option<String>,
         kind: Option<String>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        const SHOWN: usize = 10;
         let message = match message {
             Some(message) => message,
-            None => {
-                let mut paths = conflicts
-                    .iter()
-                    .take(SHOWN)
-                    .map(|conflict| {
-                        let conflict = conflict.bind(py);
-                        Ok(format!(
-                            "{} ({})",
-                            conflict.getattr("path")?.str()?,
-                            conflict.getattr("cause")?.repr()?
-                        ))
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
-                if conflicts.len() > SHOWN {
-                    paths.push("...".to_string());
-                }
-                format!(
-                    "Merging snapshot {source_snapshot} into snapshot {target_snapshot} left {} conflict(s) unresolved: {}",
-                    conflicts.len(),
-                    paths.join(", ")
-                )
-            }
+            None => format!(
+                "Merging snapshot {source_snapshot} into snapshot {target_snapshot} left {} conflict(s) unresolved: {}",
+                conflicts.len(),
+                unresolved_conflicts_summary(py, &conflicts)?
+            ),
         };
         let kind = kind.unwrap_or_else(|| codes::MERGE_CONFLICTS_UNRESOLVED.to_string());
         Ok(PyClassInitializer::from(IcechunkError { message, kind }).add_subclass(Self {

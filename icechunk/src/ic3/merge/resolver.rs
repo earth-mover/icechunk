@@ -41,6 +41,11 @@ pub enum Cause {
     MetadataVsChunks { metadata_changed_by: Side },
     /// Both sides wrote the same chunk.
     SameChunks,
+    /// One side moved the node; the other changed or deleted it, or changed
+    /// something under it. Never passed to a resolver.
+    MovedVsChanged { moved_by: Side },
+    /// Both sides moved the node, to different paths. Never passed to a resolver.
+    MovedOnBoth,
 }
 
 /// Read-only sessions on the three snapshots.
@@ -240,9 +245,28 @@ impl ChunkConflicts {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnresolvedConflict {
+    /// For a move conflict: where the base has the moved root.
     pub path: Path,
     pub cause: Cause,
     pub chunks: Option<ChunkConflicts>,
+    pub target_moved_to: Option<Path>,
+    pub source_moved_to: Option<Path>,
+}
+
+/// Where a move conflict's sides moved the node, for error messages: `moved to /b by
+/// the target and to /c by the source`; `None` when neither side moved it.
+pub fn moves_description(
+    target_moved_to: Option<impl std::fmt::Display>,
+    source_moved_to: Option<impl std::fmt::Display>,
+) -> Option<String> {
+    match (target_moved_to, source_moved_to) {
+        (Some(target), Some(source)) => {
+            Some(format!("moved to {target} by the target and to {source} by the source"))
+        }
+        (Some(target), None) => Some(format!("moved to {target} by the target")),
+        (None, Some(source)) => Some(format!("moved to {source} by the source")),
+        (None, None) => None,
+    }
 }
 
 /// Fails every conflict: the four default methods.

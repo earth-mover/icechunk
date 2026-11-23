@@ -171,3 +171,33 @@ def test_rebase_failed_error_pickles() -> None:
     assert isinstance(again.conflicts[0], ic.UnresolvedMergeConflict)
     assert again.snapshot == excinfo.value.snapshot
     assert [c.path for c in again.conflicts] == ["/a"]
+
+
+def test_rebase_over_a_move() -> None:
+    repo = make_repo()
+    session = repo.writable_session("main")
+    array(session)[0] = 20
+    base = session.snapshot_id
+    rearrange = repo.rearrange_session("main")
+    rearrange.move("/a", "/b")
+    tip = rearrange.commit("move a to b")
+
+    with pytest.raises(ic.RebaseFailedError) as excinfo:
+        session.commit("mine", rebase_with=ic.MergeConflictResolver())
+
+    err = excinfo.value
+    assert err.snapshot == tip
+    [conflict] = err.conflicts
+    assert isinstance(conflict, ic.UnresolvedMergeConflict)
+    assert conflict.path == "/a"
+    assert conflict.cause == ic.Cause.MovedVsChanged
+    assert conflict.side == ic.Side.Target
+    assert conflict.target_moved_to == "/b"
+    assert conflict.source_moved_to is None
+    assert "/a (Cause.MovedVsChanged: moved to /b by the target)" in err.message
+    assert repo.lookup_branch("main") == tip
+    assert session.snapshot_id == base
+    assert array(session)[0] == 20
+    again = pickle.loads(pickle.dumps(err))
+    assert again.conflicts == err.conflicts
+    assert again.message == err.message

@@ -127,11 +127,13 @@ struct At {
 
 /// Asks the resolver about the node conflicts and adds the plans of their resolutions,
 /// for the keys they decide, to `planned`, which stays in key order. Returns the
-/// conflicts left unresolved.
+/// conflicts left unresolved. `moved_bases`: the base records the classification
+/// compared with in place of the base snapshot's (nodes both sides moved the same way).
 pub(super) async fn node_conflicts(
     snaps: &Snapshots<'_>,
     resolving: &mut Resolving<'_>,
     conflicts: Vec<Conflict>,
+    moved_bases: &HashMap<Vec<u8>, Option<NodeRecord>>,
     planned: &mut Vec<Planned>,
 ) -> RepositoryResult<Vec<UnresolvedConflict>> {
     let paths: Vec<Path> = conflicts.iter().map(|c| c.path.clone()).collect();
@@ -146,6 +148,7 @@ pub(super) async fn node_conflicts(
         conflicts.into_iter().zip(bases.into_iter().zip(targets).zip(sources))
     {
         let key = node_key(&conflict.path);
+        let base = moved_bases.get(&key).cloned().unwrap_or(base);
         let at = At { conflict, key, base, target, source };
         match resolve(snaps, resolving, &at).await? {
             Some(plans) => planned.extend(plans),
@@ -153,6 +156,8 @@ pub(super) async fn node_conflicts(
                 path: at.conflict.path,
                 cause: at.conflict.cause,
                 chunks: None,
+                target_moved_to: None,
+                source_moved_to: None,
             }),
         }
     }
@@ -172,6 +177,9 @@ async fn resolve(
     at: &At,
 ) -> RepositoryResult<Option<Vec<Planned>>> {
     let (path, cause) = (&at.conflict.path, at.conflict.cause);
+    if matches!(cause, Cause::MovedVsChanged { .. } | Cause::MovedOnBoth) {
+        return Err(invalid(format!("the move conflict at {path} reached the resolver")));
+    }
     let node = NodeConflict {
         path,
         cause,
@@ -234,7 +242,13 @@ async fn resolve(
                 ));
             }
         },
-        (Cause::DeletedVsChanged { .. } | Cause::SameChunks, _) => {
+        (
+            Cause::DeletedVsChanged { .. }
+            | Cause::SameChunks
+            | Cause::MovedVsChanged { .. }
+            | Cause::MovedOnBoth,
+            _,
+        ) => {
             return Err(invalid(format!(
                 "the metadata layer answered for {path}, whose cause it can't resolve"
             )));
@@ -268,6 +282,9 @@ async fn metadata_layer_applies(
         },
         Cause::SameChunks => {
             Err(invalid(format!("a chunks conflict at {path} in the node phase")))
+        }
+        Cause::MovedVsChanged { .. } | Cause::MovedOnBoth => {
+            Err(invalid(format!("the move conflict at {path} reached the resolver")))
         }
     }
 }

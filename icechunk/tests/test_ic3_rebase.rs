@@ -14,6 +14,7 @@ use icechunk::{
     ic3::merge::resolver::{
         BasicMergeConflictResolver, Cause, MergeConflictResolver, MetadataConflict,
         MetadataResolution, Side, SolverContext, SolverResult, Strict,
+        UnresolvedConflict,
     },
     new_in_memory_storage,
     session::{RebaseHook, Session, SessionErrorKind},
@@ -24,9 +25,10 @@ use pretty_assertions::assert_eq;
 use crate::{
     test_ic3::{
         add_array, array_meta, chunk_bytes, create_v3, dims, group_meta, last_change,
-        path, read_chunk, shape, write_chunk,
+        main_session, path, read_chunk, shape, write_chunk,
     },
     test_ic3_merge::{TestResult, branch, commit, state},
+    test_ic3_moves::{assert_chunks, fixture, move_all, moved, view},
 };
 
 /// `main` with array `/a` (2x2 chunks, all written) and group `/g`.
@@ -437,5 +439,114 @@ async fn rebase_over_several_commits() -> TestResult {
     for (c, b) in [([0, 0], 10), ([0, 1], 11), ([1, 0], 12), ([1, 1], 13)] {
         assert_eq!(read_chunk(&reader, "/a", &c).await?, Some(chunk_bytes(b)));
     }
+    Ok(())
+}
+
+/// A rearrange commit whose branch moved meanwhile: the merge takes its moves.
+#[tokio_test]
+async fn rebase_rearrange_commit() -> TestResult {
+    let f = fixture().await?;
+    let mut session = f.repo.rearrange_session("main").await?;
+    move_all(&mut session, &[("/a", "/b")]).await?;
+    commit(&f.repo, "main", async |s| {
+        s.add_group(path("/n"), group_meta(&serde_json::json!({}))).await?;
+        Ok(())
+    })
+    .await?;
+    let tip = f.repo.lookup_branch("main").await?;
+    let mut want = moved(&f.base, "/a", "/b");
+    want.insert(
+        "/n".to_string(),
+        view(&main_session(&f.repo).await?).await?["/n"].clone(),
+    );
+
+    let id = session.commit("move").rebase_with_resolver(&Strict, 3).execute().await?;
+    assert_eq!(parent_of(&f.repo, &id).await?, Some(tip));
+    let main = main_session(&f.repo).await?;
+    assert_eq!(view(&main).await?, want);
+    assert_chunks(&f, &main, "/b/x", "/a/x").await?;
+    assert_chunks(&f, &main, "/b/g/y", "/a/g/y").await
+}
+
+/// A rearrange commit that lost the race to a chunk write under the moved group
+/// fails, and the session keeps its move.
+#[tokio_test]
+async fn rebase_rearrange_commit_conflict() -> TestResult {
+    let f = fixture().await?;
+    let base = f.repo.lookup_branch("main").await?;
+    let mut session = f.repo.rearrange_session("main").await?;
+    move_all(&mut session, &[("/a", "/b")]).await?;
+    let tip = commit(&f.repo, "main", async |s| {
+        write_chunk(s, "/a/x", &[5, 5], chunk_bytes(50)).await?;
+        Ok(())
+    })
+    .await?;
+
+    let err = session
+        .commit("move")
+        .rebase_with_resolver(&Strict, 3)
+        .execute()
+        .await
+        .expect_err("moved vs changed");
+    let SessionErrorKind::RebaseConflicts { snapshot, conflicts } = &err.kind else {
+        panic!("{err}");
+    };
+    assert_eq!(snapshot, &tip);
+    let want = UnresolvedConflict {
+        path: path("/a"),
+        cause: Cause::MovedVsChanged { moved_by: Side::Source },
+        chunks: None,
+        target_moved_to: None,
+        source_moved_to: Some(path("/b")),
+    };
+    assert_eq!(conflicts, &[want]);
+    assert_eq!(f.repo.lookup_branch("main").await?, tip);
+    assert_eq!(session.snapshot_id(), &base);
+    assert!(!session.read_only());
+    assert!(session.has_uncommitted_changes());
+    assert_eq!(view(&session).await?, moved(&f.base, "/a", "/b"));
+    Ok(())
+}
+
+/// A commit that wrote under a group lost the race to the group's move: it fails, and
+/// the session keeps its changes.
+#[tokio_test]
+async fn rebase_writes_over_a_move() -> TestResult {
+    let f = fixture().await?;
+    let base = f.repo.lookup_branch("main").await?;
+    let mut session = f.repo.writable_session("main").await?;
+    write_chunk(&mut session, "/a/x", &[5, 5], chunk_bytes(50)).await?;
+    let mut rearrange = f.repo.rearrange_session("main").await?;
+    move_all(&mut rearrange, &[("/a", "/b")]).await?;
+    let tip = rearrange.commit("move").execute().await?;
+
+    let err = session
+        .commit("write")
+        .rebase_with_resolver(&Strict, 3)
+        .execute()
+        .await
+        .expect_err("moved vs changed");
+    assert!(
+        err.to_string().contains(
+            "/a (MovedVsChanged { moved_by: Target }: moved to /b by the target)"
+        ),
+        "{err}"
+    );
+    let SessionErrorKind::RebaseConflicts { snapshot, conflicts } = &err.kind else {
+        panic!("{err}");
+    };
+    assert_eq!(snapshot, &tip);
+    let want = UnresolvedConflict {
+        path: path("/a"),
+        cause: Cause::MovedVsChanged { moved_by: Side::Target },
+        chunks: None,
+        target_moved_to: Some(path("/b")),
+        source_moved_to: None,
+    };
+    assert_eq!(conflicts, &[want]);
+    assert_eq!(f.repo.lookup_branch("main").await?, tip);
+    assert_eq!(session.snapshot_id(), &base);
+    assert!(!session.read_only());
+    assert_eq!(read_chunk(&session, "/a/x", &[5, 5]).await?, Some(chunk_bytes(50)));
     Ok(())
 }

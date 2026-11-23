@@ -55,7 +55,7 @@ use crate::{
 };
 
 /// Whether the logical refs of two records differ, stopping at the first difference
-/// (M6 as revised in merge plan Task 13). Groups have no refs. Both in-tree with the
+/// (M6). Groups have no refs. Both in-tree with the
 /// same id: equal stamps mean equal refs, else the tree diff skips the pages the two
 /// snapshots share.
 pub(super) async fn refs_differ(
@@ -207,10 +207,9 @@ async fn target_changes_at_most(
 
 /// Applies chunk-refs mutations in key-sorted batches (M5) to an evolving chunk-refs
 /// root, starting with the target's. A batch rejects two mutations of one key; across
-/// batches nothing checks it: no job emits two mutations of one key, and the jobs of
-/// different nodes touch different node ids.
-// FIXME(ic3): node moves (unsupported in V3 today) could put a DeleteRange and the
-// Puts of one node id into different batches
+/// batches nothing checks it: no job emits two mutations of one key, the jobs of
+/// different nodes touch different node ids, and no merge deletes the refs of an array
+/// it puts (`nodes::check_refs_kept`).
 pub(super) struct RefsBatcher {
     am: Arc<AssetManager>,
     policy: TreePolicy,
@@ -641,7 +640,7 @@ async fn read_plan(
 
 /// Runs the refs job of `plan` in its turn, from what [`read_ahead`] read, and its
 /// deletion of in-tree refs; the job may change the action's record. A `ThreeWay`
-/// job with collisions asks `resolving` (merge plan Task 8) and may change the plan;
+/// job with collisions asks `resolving` and may change the plan;
 /// it returns the collisions left unresolved, and writes nothing then. Refs the
 /// merge changes get `stamp` (M7).
 pub(super) async fn run_job(

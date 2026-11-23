@@ -400,9 +400,25 @@ impl MoveTracker {
     }
 
     pub fn moved_from<'a>(&self, path: &'a Path) -> MovedFrom<'a> {
+        Self::moved_from_in(&self.moves, path)
+    }
+
+    /// For each move, in order, the path the base snapshot has the moved node at.
+    pub(crate) fn original_roots(&self) -> Vec<Path> {
+        self.moves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| match Self::moved_from_in(&self.moves[..i], &m.from) {
+                MovedFrom::From(p) | MovedFrom::NotMoved(p) => Some(p.into_owned()),
+                MovedFrom::Deleted => None,
+            })
+            .collect()
+    }
+
+    fn moved_from_in<'a>(moves: &[Move], path: &'a Path) -> MovedFrom<'a> {
         let mut res = Cow::Borrowed(path);
         let mut was_moved = false;
-        for Move { from, to, .. } in self.moves.iter().rev() {
+        for Move { from, to, .. } in moves.iter().rev() {
             if let Some(old_path) = Self::remap_path(res.as_ref(), to, from) {
                 res = Cow::Owned(old_path);
                 was_moved = true;
@@ -454,7 +470,7 @@ impl ChangeSet {
         }
     }
 
-    fn move_tracker(&self) -> &MoveTracker {
+    pub(crate) fn move_tracker(&self) -> &MoveTracker {
         match self {
             ChangeSet::Edit(_) => &EMPTY_MOVE_TRACKER,
             ChangeSet::Rearrange(move_tracker) => move_tracker,
@@ -985,10 +1001,16 @@ impl ChangeSet {
             use MovedTo::*;
             match self.moved_to(&node.path) {
                 Overwritten => return None,
-                NotMoved(cow) | To(cow) => cow,
+                NotMoved(cow) | To(cow) => cow.into_owned(),
             }
         };
-        if self.is_deleted(new_path.as_ref(), &node.id) {
+        self.update_moved_node(NodeSnapshot { path: new_path, ..node })
+    }
+
+    /// [`ChangeSet::update_existing_node`] for a node already at the path the moves
+    /// put it.
+    pub(crate) fn update_moved_node(&self, node: NodeSnapshot) -> Option<NodeSnapshot> {
+        if self.is_deleted(&node.path, &node.id) {
             return None;
         }
 
@@ -997,11 +1019,7 @@ impl ChangeSet {
             NodeData::Group => {
                 let new_definition =
                     edits.updated_groups.get(&node.id).cloned().unwrap_or(node.user_data);
-                Some(NodeSnapshot {
-                    user_data: new_definition,
-                    path: new_path.into_owned(),
-                    ..node
-                })
+                Some(NodeSnapshot { user_data: new_definition, ..node })
             }
             NodeData::Array { shape, dimension_names, manifests } => {
                 let new_data =
@@ -1015,7 +1033,6 @@ impl ChangeSet {
                         dimension_names: new_data.dimension_names,
                         manifests,
                     },
-                    path: new_path.into_owned(),
                     ..node
                 })
             }
@@ -1710,6 +1727,33 @@ mod tests {
             mt.moved_from(&Path::new("/other").unwrap()),
             NotMoved(p) if p.as_ref() == &Path::new("/other").unwrap()
         ));
+    }
+
+    #[icechunk_macros::test]
+    fn test_original_roots() {
+        let mut mt = MoveTracker::default();
+        for (from, to) in [
+            ("/a", "/b"),
+            ("/b/x", "/x"),
+            ("/x", "/b/y"),
+            ("/q", "/b/q"),
+            // nothing of the base is left at /a/z
+            ("/a/z", "/z"),
+            ("/b", "/a"),
+        ] {
+            mt.record(
+                pathify(from),
+                pathify(to),
+                std::iter::empty(),
+                &NodeId::random_v2(),
+                NodeType::Group,
+            );
+        }
+        assert_eq!(
+            mt.original_roots(),
+            ["/a", "/a/x", "/a/x", "/q", "/a"].map(pathify).to_vec()
+        );
+        assert!(MoveTracker::default().original_roots().is_empty());
     }
 
     use crate::strategies::{

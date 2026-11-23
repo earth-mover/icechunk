@@ -155,12 +155,29 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
 
     let index_merge = indexes::merge_index_defs(base, target, source)?;
     let triples = nodes::source_changes(&snaps).await?;
-    let Classified { mut planned, conflicts } = nodes::classify(&snaps, triples).await?;
+    let Classified { mut planned, conflicts, moves, moved_bases } =
+        nodes::classify(&snaps, triples).await?;
 
     let mut resolving = Resolving::new(resolver, ctx);
-    let mut unresolved =
-        resolve::node_conflicts(&snaps, &mut resolving, conflicts, &mut planned).await?;
-    nodes::refuse_moves(&planned)?;
+    let mut unresolved = resolve::node_conflicts(
+        &snaps,
+        &mut resolving,
+        conflicts,
+        &moved_bases,
+        &mut planned,
+    )
+    .await?;
+    unresolved.extend(moves.into_iter().map(|m| UnresolvedConflict {
+        path: m.path,
+        cause: m.cause,
+        chunks: None,
+        target_moved_to: m.target_moved_to,
+        source_moved_to: m.source_moved_to,
+    }));
+    // a failing merge writes nothing, and doesn't take its moves
+    if unresolved.is_empty() {
+        nodes::check_refs_kept(&planned)?;
+    }
     let mut batcher = RefsBatcher::new(Arc::clone(am), config, target)?;
     let discarded = AtomicBool::new(!unresolved.is_empty());
     if !unresolved.is_empty() {
@@ -195,6 +212,8 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
                 path,
                 cause: Cause::SameChunks,
                 chunks: Some(chunks),
+                target_moved_to: None,
+                source_moved_to: None,
             });
         }
         planned.push(plan);

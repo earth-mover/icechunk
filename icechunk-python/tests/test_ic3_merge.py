@@ -1179,3 +1179,87 @@ def test_subtree_conflict_resolved_at_the_node_layer(
     assert repo.merge("dev", into="main", solver=TakeSide()) is not None
     assert [(c.path, c.cause, c.side) for c in seen] == [(path, cause, conflict_side)]
     assert nodes(repo, "main") == want
+
+
+# ---- moves (design doc 022) ----
+
+
+def with_group_g(repo: ic.Repository) -> None:
+    """Adds group `g` with array `g/x` to `main`, then branches `dev` off it."""
+    write(repo, "main", lambda root: new_array(root.create_group("g"), "x", 1), "g")
+    branch_off_main(repo)
+
+
+def move_on(repo: ic.Repository, branch: str, source: str, dest: str) -> str:
+    session = repo.rearrange_session(branch)
+    session.move(source, dest)
+    return session.commit(f"move {source} to {dest}")
+
+
+def write_g_x(root: zarr.Group) -> None:
+    x = root["g/x"]
+    assert isinstance(x, zarr.Array)
+    x[0] = 5
+
+
+def test_merge_move(repo: ic.Repository) -> None:
+    with_group_g(repo)
+    move_on(repo, "dev", "/g", "/b")
+    main_tip = write(repo, "main", set_attrs(v=1), "main attrs")
+
+    merged = repo.merge("dev", into="main")
+
+    assert merged is not None
+    assert repo.lookup_branch("main") == merged
+    assert nodes(repo, "main") == {"a": [0, 0, 0, 0], "b": {}, "b/x": [1, 1]}
+    assert dict(read_root(repo).attrs) == {"v": 1}
+    diff = repo.diff(from_snapshot_id=main_tip, to_snapshot_id=merged)
+    assert diff.moved_nodes == [("/g", "/b")]
+
+
+def test_merge_move_conflict(repo: ic.Repository) -> None:
+    with_group_g(repo)
+    move_on(repo, "dev", "/g", "/b")
+    main_tip = write(repo, "main", write_g_x, "main writes g/x")
+
+    with pytest.raises(ic.MergeFailedError) as excinfo:
+        repo.merge("dev", into="main")
+
+    err = excinfo.value
+    [conflict] = err.conflicts
+    assert conflict.path == "/g"
+    assert conflict.cause == ic.Cause.MovedVsChanged
+    assert conflict.side == ic.Side.Source
+    assert conflict.source_moved_to == "/b"
+    assert conflict.target_moved_to is None
+    assert "/g (Cause.MovedVsChanged: moved to /b by the source)" in err.message
+    assert "source_moved_to='/b'" in repr(conflict)
+    assert repo.lookup_branch("main") == main_tip
+    assert pickle.loads(pickle.dumps(err)).conflicts == err.conflicts
+
+
+def test_merge_moved_on_both(repo: ic.Repository) -> None:
+    with_group_g(repo)
+    move_on(repo, "dev", "/g", "/b")
+    move_on(repo, "main", "/g", "/c")
+
+    with pytest.raises(ic.MergeFailedError) as excinfo:
+        repo.merge("dev", into="main")
+
+    err = excinfo.value
+    assert err.conflicts == [
+        ic.UnresolvedMergeConflict(
+            path="/g",
+            cause=ic.Cause.MovedOnBoth,
+            side=None,
+            chunk_count=None,
+            chunks=[],
+            target_moved_to="/c",
+            source_moved_to="/b",
+        )
+    ]
+    assert (
+        "/g (Cause.MovedOnBoth: moved to /c by the target and to /b by the source)"
+        in err.message
+    )
+    assert pickle.loads(pickle.dumps(err)).conflicts == err.conflicts

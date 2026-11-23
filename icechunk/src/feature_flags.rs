@@ -580,121 +580,97 @@ mod tests {
 
     #[tokio::test]
     async fn try_rearrange_session_without_feature_flag() {
-        let storage: Arc<dyn Storage + Send + Sync> =
-            new_in_memory_storage().await.unwrap();
+        for repo in [new_repo_v2().await, new_repo().await] {
+            // rearrange session works by default
+            let _session = repo.rearrange_session("main").await.unwrap();
 
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-        let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
-            .execute()
-            .await
-            .unwrap();
+            // disable move_node
+            repo.set_feature_flag("move_node", Some(false)).await.unwrap();
 
-        // rearrange session works by default
-        let _session = repo.rearrange_session("main").await.unwrap();
+            assert!(matches!(
+                repo.rearrange_session("main").await,
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::FormatError(
+                        IcechunkFormatErrorKind::FeatureFlagDisabled {
+                            feature_description,
+                            feature_flag
+                        },
+                    ),
+                    ..
+                }) if feature_flag == "move_node" && feature_description == "create rearrange session"
+            ));
 
-        // disable move_node
-        repo.set_feature_flag("move_node", Some(false)).await.unwrap();
-
-        assert!(matches!(
-            repo.rearrange_session("main").await,
-            Err(RepositoryError {
-                kind: RepositoryErrorKind::FormatError(
-                    IcechunkFormatErrorKind::FeatureFlagDisabled {
-                        feature_description,
-                        feature_flag
-                    },
-                ),
-                ..
-            }) if feature_flag == "move_node" && feature_description == "create rearrange session"
-        ));
-
-        // re-enable and confirm it works again
-        repo.set_feature_flag("move_node", None).await.unwrap();
-        let _session = repo.rearrange_session("main").await.unwrap();
+            // re-enable and confirm it works again
+            repo.set_feature_flag("move_node", None).await.unwrap();
+            let _session = repo.rearrange_session("main").await.unwrap();
+        }
     }
 
     #[tokio::test]
     async fn try_commit_rearrange_session_after_flag_disabled() {
-        let storage: Arc<dyn Storage + Send + Sync> =
-            new_in_memory_storage().await.unwrap();
+        for repo in [new_repo_v2().await, new_repo().await] {
+            // create a group so we have something to move
+            let mut session = repo.writable_session("main").await.unwrap();
+            session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
+            session
+                .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+                .await
+                .unwrap();
+            session.commit("add group").max_concurrent_nodes(8).execute().await.unwrap();
 
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-        let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
-            .execute()
-            .await
-            .unwrap();
+            // create a rearrange session while the flag is enabled
+            let mut session = repo.rearrange_session("main").await.unwrap();
+            session
+                .move_node("/source".try_into().unwrap(), "/dest".try_into().unwrap())
+                .await
+                .unwrap();
 
-        // create a group so we have something to move
-        let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
-        session
-            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
-            .await
-            .unwrap();
-        session.commit("add group").max_concurrent_nodes(8).execute().await.unwrap();
+            // disable move_node after the session was created
+            repo.set_feature_flag("move_node", Some(false)).await.unwrap();
 
-        // create a rearrange session while the flag is enabled
-        let mut session = repo.rearrange_session("main").await.unwrap();
-        session
-            .move_node("/source".try_into().unwrap(), "/dest".try_into().unwrap())
-            .await
-            .unwrap();
-
-        // disable move_node after the session was created
-        repo.set_feature_flag("move_node", Some(false)).await.unwrap();
-
-        // commit should fail
-        assert_flag_disabled_session(
-            session.commit("should fail").max_concurrent_nodes(8).execute().await,
-            "move_node",
-            "commit rearrange session",
-        );
+            // commit should fail
+            assert_flag_disabled_session(
+                session.commit("should fail").max_concurrent_nodes(8).execute().await,
+                "move_node",
+                "commit rearrange session",
+            );
+        }
     }
 
     #[tokio::test]
     async fn try_flush_rearrange_session_after_flag_disabled() {
-        let storage: Arc<dyn Storage + Send + Sync> =
-            new_in_memory_storage().await.unwrap();
-
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-        let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
-            .execute()
-            .await
-            .unwrap();
-
-        // create a group so we have something to move
-        let mut session = repo.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
-        session
-            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
-            .await
-            .unwrap();
-        session.commit("add group").max_concurrent_nodes(8).execute().await.unwrap();
-
-        // create a rearrange session while the flag is enabled
-        let mut session = repo.rearrange_session("main").await.unwrap();
-        session
-            .move_node("/source".try_into().unwrap(), "/dest".try_into().unwrap())
-            .await
-            .unwrap();
-
-        // disable move_node after the session was created
-        repo.set_feature_flag("move_node", Some(false)).await.unwrap();
-
-        // flush should fail
-        assert_flag_disabled_session(
+        for repo in [new_repo_v2().await, new_repo().await] {
+            // create a group so we have something to move
+            let mut session = repo.writable_session("main").await.unwrap();
+            session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
             session
-                .commit("should fail")
-                .max_concurrent_nodes(8)
-                .anonymous()
-                .execute()
-                .await,
-            "move_node",
-            "flush rearrange session",
-        );
+                .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+                .await
+                .unwrap();
+            session.commit("add group").max_concurrent_nodes(8).execute().await.unwrap();
+
+            // create a rearrange session while the flag is enabled
+            let mut session = repo.rearrange_session("main").await.unwrap();
+            session
+                .move_node("/source".try_into().unwrap(), "/dest".try_into().unwrap())
+                .await
+                .unwrap();
+
+            // disable move_node after the session was created
+            repo.set_feature_flag("move_node", Some(false)).await.unwrap();
+
+            // flush should fail
+            assert_flag_disabled_session(
+                session
+                    .commit("should fail")
+                    .max_concurrent_nodes(8)
+                    .anonymous()
+                    .execute()
+                    .await,
+                "move_node",
+                "flush rearrange session",
+            );
+        }
     }
 
     #[tokio::test]
@@ -1064,20 +1040,19 @@ mod tests {
 
     #[tokio::test]
     async fn try_create_rearrange_sessions_without_commit_flag() {
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-        let repo = new_repo_v2().await;
+        for repo in [new_repo_v2().await, new_repo().await] {
+            let _ = repo.rearrange_session("main").await.unwrap();
 
-        let _ = repo.rearrange_session("main").await.unwrap();
+            repo.set_feature_flag("commit", Some(false)).await.unwrap();
+            assert_flag_disabled_repo(
+                repo.rearrange_session("main").await,
+                "commit",
+                "create rearrange session",
+            );
 
-        repo.set_feature_flag("commit", Some(false)).await.unwrap();
-        assert_flag_disabled_repo(
-            repo.rearrange_session("main").await,
-            "commit",
-            "create rearrange session",
-        );
-
-        repo.set_feature_flag("commit", None).await.unwrap();
-        let _ = repo.rearrange_session("main").await.unwrap();
+            repo.set_feature_flag("commit", None).await.unwrap();
+            let _ = repo.rearrange_session("main").await.unwrap();
+        }
     }
 
     #[tokio::test]

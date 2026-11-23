@@ -115,8 +115,7 @@ def test_branch_update_conflict(repo: ic.Repository) -> None:
     assert "branch update conflict" in str(err)
 
 
-# FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-@pytest.mark.parametrize("repo", [2], indirect=True)
+@pytest.mark.parametrize("repo", [2, 3], indirect=True)
 def test_node_not_found(repo: ic.Repository) -> None:
     session = repo.rearrange_session("main")
     with pytest.raises(KeyError) as excinfo:

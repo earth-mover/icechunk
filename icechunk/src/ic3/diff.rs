@@ -15,6 +15,7 @@ use futures::{
     stream,
 };
 use icechunk_types::ICResultExt as _;
+use itertools::Itertools as _;
 
 use super::{
     V3ResultExt as _,
@@ -22,6 +23,7 @@ use super::{
     invalid,
     logical::{in_tree, meta, ref_changes, same_node, same_stamp},
     malformed,
+    moves::{GroupIds, Moves},
     snapshot::{SnapshotV3, TreeSel},
     tree::{AbortOnDrop, Inner, LeafRef, TreeReader, Visit, key_range},
 };
@@ -29,7 +31,7 @@ use crate::{
     asset_manager::AssetManager,
     diff::Diff,
     format::{
-        ChunkIndices, NodeType, Path,
+        ChunkIndices, Move, NodeType, Path,
         v3::{
             keys::path_from_node_key,
             page::{LeafEntries, PageId},
@@ -301,9 +303,20 @@ fn is_array(r: &NodeRecord) -> bool {
     matches!(r.body, RecordBody::Array(_))
 }
 
+/// Lists the node at `path` of `new` in `updated_*` if its metadata changed. Returns
+/// whether its chunk refs need comparing.
+fn updated(diff: &mut Diff, path: &Path, o: &NodeRecord, n: &NodeRecord) -> bool {
+    if meta(o) != meta(n) {
+        insert(&mut diff.updated_groups, &mut diff.updated_arrays, n, path.clone());
+    }
+    is_array(n) && !(in_tree(o) && in_tree(n) && same_stamp(o, n))
+}
+
 /// The net change from `old` to `new`, any two snapshots. A group is its path and an
-/// array its id: another node at a path is deleted and new. A new array lists all its
-/// chunks, a deleted one none. Moves are never reported.
+/// array its id: another node at a path is deleted and new, unless it moved. A node
+/// removed at one path and added at another under its id moved: `moved_nodes` lists
+/// each moved root, sorted by `from`, and its changes are listed under its new path. A
+/// new array lists all its chunks, a deleted one none.
 pub async fn snapshot_diff(
     am: &Arc<AssetManager>,
     old: &SnapshotV3,
@@ -312,6 +325,10 @@ pub async fn snapshot_diff(
     // FIXME(ic3): node changes are collected in memory, as merge does (M5)
     let changes: Vec<Changed<NodeRecord>> =
         diff_trees(am, old, new, TreeSel::Nodes, Vec::new(), None).try_collect().await?;
+    let moves = Moves::pair(
+        changes.iter().map(|c| (c.old.as_ref(), c.new.as_ref())),
+        GroupIds::ByPath,
+    )?;
     let mut diff = Diff::default();
     // owned records: a closure over borrowed ones makes the future not `Send`
     let mut refs: Vec<(Path, Option<NodeRecord>, NodeRecord)> = Vec::new();
@@ -322,28 +339,20 @@ pub async fn snapshot_diff(
                 return Err(invalid("a node diff entry absent on both sides"));
             }
             (Some(o), Some(n)) if same_node(&o, &n) => {
-                if meta(&o) != meta(&n) {
-                    insert(
-                        &mut diff.updated_groups,
-                        &mut diff.updated_arrays,
-                        &n,
-                        path.clone(),
-                    );
-                }
-                if is_array(&n) && !(in_tree(&o) && in_tree(&n) && same_stamp(&o, &n)) {
+                if updated(&mut diff, &path, &o, &n) {
                     refs.push((path, Some(o), n));
                 }
             }
             (o, n) => {
-                if let Some(o) = &o {
+                if let Some(o) = o.filter(|_| moves.from_key(&key).is_none()) {
                     insert(
                         &mut diff.deleted_groups,
                         &mut diff.deleted_arrays,
-                        o,
+                        &o,
                         path.clone(),
                     );
                 }
-                if let Some(n) = n {
+                if let Some(n) = n.filter(|_| moves.to_key(&key).is_none()) {
                     insert(&mut diff.new_groups, &mut diff.new_arrays, &n, path.clone());
                     if is_array(&n) {
                         refs.push((path, None, n));
@@ -352,6 +361,21 @@ pub async fn snapshot_diff(
             }
         }
     }
+    for m in moves.iter() {
+        if updated(&mut diff, &m.to, &m.old, &m.new) {
+            refs.push((m.to.clone(), Some(m.old.clone()), m.new.clone()));
+        }
+    }
+    diff.moved_nodes = moves
+        .roots()
+        .map(|m| Move {
+            from: m.from.clone(),
+            to: m.to.clone(),
+            node_id: m.new.id.clone(),
+            node_type: m.new.node_type(),
+        })
+        .sorted_by(|x, y| x.from.cmp(&y.from))
+        .collect();
     let chunks: Vec<(Path, BTreeSet<ChunkIndices>)> = stream::iter(refs)
         .map(|(path, o, n)| async move {
             let coords = ref_changes(am, (old, o.as_ref()), (new, Some(&n)))

@@ -392,10 +392,11 @@ def test_repo_status_readonly_change_during_writable_session() -> None:
     repo.garbage_collect(datetime.now(UTC))
 
 
-def test_repo_status_readonly_blocks_rearrange_session() -> None:
+@pytest.mark.parametrize("spec_version", [2, 3])
+def test_repo_status_readonly_blocks_rearrange_session(spec_version: int) -> None:
     repo = Repository.create(
         storage=in_memory_storage(),
-        spec_version=2,
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")
@@ -446,10 +447,11 @@ def test_repo_status_change_migration() -> None:
     assert repo.status.set_at == init_op.updated_at
 
 
-def test_repo_status_readonly_change_during_rearrange_session() -> None:
+@pytest.mark.parametrize("spec_version", [2, 3])
+def test_repo_status_readonly_change_during_rearrange_session(spec_version: int) -> None:
     repo = Repository.create(
         storage=in_memory_storage(),
-        spec_version=2,
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")
@@ -475,9 +477,11 @@ def test_repo_status_readonly_change_during_rearrange_session() -> None:
         session.commit("commit after repo changed to read only", allow_empty=True)
     assert "repository status is read-only" in e.value.message
 
-    with pytest.raises(IcechunkError) as e:
-        repo.garbage_collect(datetime.now(UTC))
-    assert "repository status is read-only" in e.value.message
+    # FIXME(ic3): garbage collection is not supported in ic3
+    if spec_version == 2:
+        with pytest.raises(IcechunkError) as e:
+            repo.garbage_collect(datetime.now(UTC))
+        assert "repository status is read-only" in e.value.message
 
     # revert back to online. Operations should work now.
     repo.set_status(RepoStatus(availability=RepoAvailability.online))
@@ -489,13 +493,17 @@ def test_repo_status_readonly_change_during_rearrange_session() -> None:
 
     repo.create_branch("not read-only anymore!", snapshot_id=new_snapshot_id)
     repo.create_tag("an online tag", snapshot_id=new_snapshot_id)
-    repo.garbage_collect(datetime.now(UTC))
+    if spec_version == 2:
+        repo.garbage_collect(datetime.now(UTC))
 
 
-async def test_repo_status_readonly_blocks_rearrange_session_async() -> None:
+@pytest.mark.parametrize("spec_version", [2, 3])
+async def test_repo_status_readonly_blocks_rearrange_session_async(
+    spec_version: int,
+) -> None:
     repo = await Repository.create_async(
         storage=in_memory_storage(),
-        spec_version=2,
+        spec_version=spec_version,
     )
 
     session = await repo.writable_session_async("main")
@@ -537,9 +545,11 @@ async def test_repo_status_readonly_blocks_rearrange_session_async() -> None:
         )
     assert "repository status is read-only" in e.value.message
 
-    with pytest.raises(IcechunkError) as e:
-        await repo.garbage_collect_async(datetime.now(UTC))
-    assert "repository status is read-only" in e.value.message
+    # FIXME(ic3): garbage collection is not supported in ic3
+    if spec_version == 2:
+        with pytest.raises(IcechunkError) as e:
+            await repo.garbage_collect_async(datetime.now(UTC))
+        assert "repository status is read-only" in e.value.message
 
     # revert back to online. Operations should work now.
     await repo.set_status_async(RepoStatus(availability=RepoAvailability.online))
@@ -547,7 +557,8 @@ async def test_repo_status_readonly_blocks_rearrange_session_async() -> None:
 
     await repo.create_branch_async("not read-only anymore!", snapshot_id=new_snapshot_id)
     await repo.create_tag_async("an online tag", snapshot_id=new_snapshot_id)
-    await repo.garbage_collect_async(datetime.now(UTC))
+    if spec_version == 2:
+        await repo.garbage_collect_async(datetime.now(UTC))
 
 
 def test_open_doesnt_create_dir(fs_backend: str) -> None:

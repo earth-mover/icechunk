@@ -8,6 +8,7 @@ pub mod diff;
 pub mod index;
 pub mod logical;
 pub mod merge;
+pub mod moves;
 pub mod pack;
 pub mod pages;
 pub mod query;

@@ -2,7 +2,7 @@
 //! ways with the target, node by node.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     pin::pin,
     sync::Arc,
 };
@@ -32,6 +32,7 @@ use crate::{
         diff::diff_trees,
         invalid,
         logical::{Ident, ident, in_tree, meta, same_node, same_stamp},
+        moves::{GroupIds, MovedNode, Moves},
         read::{self, record_refs},
         snapshot::{SnapshotV3, TreeSel},
         tree::TreeReader,
@@ -46,6 +47,15 @@ pub(super) struct Triple {
     pub base: Option<NodeRecord>,
     pub target: Option<NodeRecord>,
     pub source: Option<NodeRecord>,
+}
+
+impl Triple {
+    fn of(&self, side: Side) -> Option<&NodeRecord> {
+        match side {
+            Side::Target => self.target.as_ref(),
+            Side::Source => self.source.as_ref(),
+        }
+    }
 }
 
 /// The node keys a conflict decides.
@@ -100,12 +110,26 @@ pub(super) struct Planned {
     pub drop_refs: Option<NodeId>,
 }
 
+/// A move the merge can't take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MoveConflict {
+    pub path: Path,
+    pub cause: Cause,
+    pub target_moved_to: Option<Path>,
+    pub source_moved_to: Option<Path>,
+}
+
 #[derive(Debug)]
 pub(super) struct Classified {
     /// In key order, without the triples a conflict decides.
     pub planned: Vec<Planned>,
     /// Sorted by path, one per path; none under another one's subtree.
     pub conflicts: Vec<Conflict>,
+    /// Never resolved: they fail the merge.
+    pub moves: Vec<MoveConflict>,
+    /// The base records the merge compares with at the keys of the nodes both sides
+    /// moved the same way: at the new key the moved node's, at the old key none.
+    pub moved_bases: HashMap<Vec<u8>, Option<NodeRecord>>,
 }
 
 /// Refs comparisons run at once.
@@ -482,12 +506,22 @@ async fn refless_arrays_on_both(
         .await
 }
 
-/// Whether the target added or changed a node under `group` since the base; its
-/// deletions there agree with a source that deleted the group. Arrays whose only
-/// change is their in-tree refs show up through their renewed `refs_stamp`.
+/// What the target deleting a node under a group counts as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetDeletions {
+    /// Agreement, with a source that deleted the group.
+    Agree,
+    /// A change, against a source that moved the group.
+    Change,
+}
+
+/// Whether the target added or changed a node under `group` since the base, or
+/// deleted one there when `deletions` count as changes. Arrays whose only change is
+/// their in-tree refs show up through their renewed `refs_stamp`.
 async fn target_changed_under(
     snaps: &Snapshots<'_>,
     group: &Path,
+    deletions: TargetDeletions,
 ) -> RepositoryResult<bool> {
     let prefix = group_prefix(group);
     let hi = prefix_successor(&prefix);
@@ -496,7 +530,9 @@ async fn target_changed_under(
     let mut changed = pin!(
         diff_trees::<NodeRecord>(am, base, target, TreeSel::Nodes, prefix, hi)
             .map_ok(move |change| match (change.old, change.new) {
-                (_, None) => future::ready(Ok(false)).boxed(),
+                (_, None) => {
+                    future::ready(Ok(deletions == TargetDeletions::Change)).boxed()
+                }
                 (Some(old), Some(new))
                     if same_node(&new, &old) && meta(&new) == meta(&old) =>
                 {
@@ -547,7 +583,8 @@ async fn deleted_group_conflicts(
                     }
                     _ => false,
                 };
-                let changed = group_touched || target_changed_under(snaps, path).await?;
+                let changed = group_touched
+                    || target_changed_under(snaps, path, TargetDeletions::Agree).await?;
                 let cause = Cause::DeletedVsChanged { deleted_by: Side::Source };
                 Ok(changed.then(|| Conflict {
                     path: path.clone(),
@@ -576,6 +613,10 @@ struct Decided {
 impl Decided {
     fn covers(&self, p: &Path) -> bool {
         self.nodes.contains(p) || p.ancestors().any(|a| self.subtrees.contains(&a))
+    }
+
+    fn subtrees(roots: impl IntoIterator<Item = Path>) -> Self {
+        Self { subtrees: roots.into_iter().collect(), nodes: HashSet::new() }
     }
 }
 
@@ -719,17 +760,542 @@ async fn under_array_conflicts(
     Ok(out)
 }
 
-/// Classifies every triple (design doc 021, merge plan Task 6): the source-deleted
+/// The triple at `key`, if the source changed it.
+fn find_triple<'a>(triples: &'a [Triple], key: &[u8]) -> Option<&'a Triple> {
+    triples
+        .binary_search_by(|t| t.key.as_slice().cmp(key))
+        .ok()
+        .and_then(|i| triples.get(i))
+}
+
+/// The triple at `key`, a key the source changed.
+fn triple_at<'a>(triples: &'a [Triple], key: &[u8]) -> RepositoryResult<&'a Triple> {
+    find_triple(triples, key)
+        .ok_or_else(|| invalid(format!("no node change at the moved key {key:?}")))
+}
+
+fn is_group(r: &NodeRecord) -> bool {
+    matches!(r.body, RecordBody::Group)
+}
+
+/// A conflict at the old path of `m`, moved by the source.
+fn moved_by_source(m: &MovedNode) -> MoveConflict {
+    MoveConflict {
+        path: m.from.clone(),
+        cause: Cause::MovedVsChanged { moved_by: Side::Source },
+        target_moved_to: None,
+        source_moved_to: Some(m.to.clone()),
+    }
+}
+
+/// A conflict at the old path of `m`, moved by the target.
+fn moved_by_target(m: &MovedNode) -> MoveConflict {
+    MoveConflict {
+        path: m.from.clone(),
+        cause: Cause::MovedVsChanged { moved_by: Side::Target },
+        target_moved_to: Some(m.to.clone()),
+        source_moved_to: None,
+    }
+}
+
+/// A conflict at the old path of `p`, which the source moved to its `to` and the
+/// target to `target_to`.
+fn moved_on_both(p: &MovedNode, target_to: &Path) -> MoveConflict {
+    MoveConflict {
+        path: p.from.clone(),
+        cause: Cause::MovedOnBoth,
+        target_moved_to: Some(target_to.clone()),
+        source_moved_to: Some(p.to.clone()),
+    }
+}
+
+/// The target's moves since the base (design doc 022, "Finding moves"): a diff of
+/// the base's and the target's node trees, every page the target changed. A group the
+/// target moved and replaced at its old path is a move too.
+async fn find_target_moves(snaps: &Snapshots<'_>) -> RepositoryResult<Moves> {
+    // FIXME(ic3): collected in memory (M5), as the source's changes are
+    let changes: Vec<_> = diff_trees::<NodeRecord>(
+        snaps.am,
+        snaps.base,
+        snaps.target,
+        TreeSel::Nodes,
+        Vec::new(),
+        None,
+    )
+    .try_collect()
+    .await?;
+    Moves::pair(
+        changes.iter().map(|c| (c.old.as_ref(), c.new.as_ref())),
+        GroupIds::Tracked,
+    )
+}
+
+/// Whether the merge reads the target's moves before classifying: the source changed
+/// or moved a node the target doesn't have at its base key, also a group the target has
+/// another id for there, which the target may have moved elsewhere.
+fn target_moves_needed(triples: &[Triple]) -> bool {
+    triples.iter().any(|t| match (&t.base, &t.target) {
+        (Some(b), Some(target)) => !same_node(target, b) || target.id != b.id,
+        (Some(_), None) => true,
+        (None, _) => false,
+    })
+}
+
+/// The nodes both sides moved from the same path to the same path, by old key: their
+/// new key and their base record. An array is matched by node id. A group is matched
+/// by path: also when one side has no node with the group's id and created a group at
+/// the other side's destination.
+#[derive(Default)]
+struct SameMoves(HashMap<Vec<u8>, (Vec<u8>, NodeRecord)>);
+
+impl SameMoves {
+    fn find(triples: &[Triple], source: &Moves, target: Option<&Moves>) -> Self {
+        let Some(target) = target else { return Self::default() };
+        let mut same = HashMap::new();
+        for p in source.iter() {
+            if target
+                .of(&p.old.id)
+                .is_some_and(|q| q.old.key == p.old.key && q.to == p.to)
+            {
+                same.insert(p.old.key.clone(), (p.new.key.clone(), p.old.clone()));
+            }
+        }
+        // `m` moved by one side; `other`, the other side's moves
+        let by_path = |m: &MovedNode, other: &Moves, side: Side| {
+            let record = |key: &[u8]| find_triple(triples, key).map(|t| (t, t.of(side)));
+            // no node of the other side has the moved group's id
+            let lacks = other.of(&m.old.id).is_none()
+                && record(&m.old.key)
+                    .is_some_and(|(_, r)| r.is_none_or(|r| r.id != m.old.id));
+            // a group the other side created at the destination
+            let created = record(&m.new.key).is_some_and(|(t, r)| {
+                r.is_some_and(|r| {
+                    is_group(r)
+                        && t.base.as_ref().is_none_or(|b| b.id != r.id)
+                        && other.of(&r.id).is_none()
+                })
+            });
+            is_group(&m.old) && lacks && created
+        };
+        let found: Vec<&MovedNode> = source
+            .iter()
+            .filter(|p| by_path(p, target, Side::Target))
+            .chain(target.iter().filter(|q| by_path(q, source, Side::Source)))
+            .collect();
+        for m in found {
+            same.entry(m.old.key.clone())
+                .or_insert_with(|| (m.new.key.clone(), m.old.clone()));
+        }
+        Self(same)
+    }
+
+    fn has(&self, m: &MovedNode) -> bool {
+        self.0.get(&m.old.key).is_some_and(|(new_key, _)| *new_key == m.new.key)
+    }
+
+    /// Compares each node at its new key, three ways with its base record. At its old
+    /// key the base has nothing as far as the merge is concerned: a triple the source
+    /// has no record at is dropped, the others are creations. Returns the base records
+    /// given, by key, for the resolver.
+    fn compare_at_new_keys(
+        &self,
+        triples: &mut Vec<Triple>,
+    ) -> RepositoryResult<HashMap<Vec<u8>, Option<NodeRecord>>> {
+        let at = |triples: &mut Vec<Triple>, key: &[u8], base: Option<&NodeRecord>| {
+            let triple = triples
+                .binary_search_by(|t| t.key.as_slice().cmp(key))
+                .ok()
+                .and_then(|i| triples.get_mut(i))
+                .ok_or_else(|| {
+                    invalid(format!("no node change at the key {key:?} of a same move"))
+                })?;
+            triple.base = base.cloned();
+            RepositoryResult::Ok(())
+        };
+        let mut given = HashMap::new();
+        for old_key in self.0.keys() {
+            at(triples, old_key, None)?;
+            given.insert(old_key.clone(), None);
+        }
+        // after the old keys: a node can move to where another one moved from
+        for (new_key, base) in self.0.values() {
+            at(triples, new_key, Some(base))?;
+            given.insert(new_key.clone(), Some(base.clone()));
+        }
+        triples.retain(|t| t.base.is_some() || t.source.is_some());
+        let kept: HashSet<&[u8]> = triples.iter().map(|t| t.key.as_slice()).collect();
+        given.retain(|key, _| kept.contains(key.as_slice()));
+        Ok(given)
+    }
+}
+
+/// Whether `m` is a move a conflict is reported at: not one both sides made, and its
+/// parent didn't move with it, or moved the same way on both sides.
+fn is_unit(moves: &Moves, same: &SameMoves, m: &MovedNode) -> bool {
+    !same.has(m) && moves.parent(m).is_none_or(|parent| same.has(parent))
+}
+
+/// The move a conflict about `m`, not a same move, is reported at: the topmost one
+/// above it that it moved with.
+fn unit_of<'a>(moves: &'a Moves, same: &SameMoves, m: &'a MovedNode) -> &'a MovedNode {
+    let mut m = m;
+    while let Some(parent) = moves.parent(m).filter(|parent| !same.has(parent)) {
+        m = parent;
+    }
+    m
+}
+
+/// The move conflicts, one per path: `MovedOnBoth` wins over another cause.
+#[derive(Default)]
+struct MoveConflicts(BTreeMap<Path, MoveConflict>);
+
+impl MoveConflicts {
+    fn add(&mut self, c: MoveConflict) {
+        match self.0.entry(c.path.clone()) {
+            Entry::Vacant(e) => {
+                e.insert(c);
+            }
+            Entry::Occupied(mut e) => {
+                if c.cause == Cause::MovedOnBoth && e.get().cause != Cause::MovedOnBoth {
+                    e.insert(c);
+                }
+            }
+        }
+    }
+
+    /// The subtrees at the old paths of the moves in conflict.
+    fn old_paths(&self) -> Decided {
+        Decided::subtrees(self.0.keys().cloned())
+    }
+
+    /// The subtrees at the old and the new paths of the moves in conflict.
+    fn all_paths(&self) -> Decided {
+        Decided::subtrees(self.0.values().flat_map(|c| {
+            [Some(c.path.clone()), c.target_moved_to.clone(), c.source_moved_to.clone()]
+                .into_iter()
+                .flatten()
+        }))
+    }
+}
+
+impl Extend<MoveConflict> for MoveConflicts {
+    fn extend<I: IntoIterator<Item = MoveConflict>>(&mut self, iter: I) {
+        iter.into_iter().for_each(|c| self.add(c));
+    }
+}
+
+/// The source's moves whose node the target doesn't have as the base has it: the node,
+/// with its id for an array, and for a group everything under it, deletions included.
+/// A group at the old path is the moved group whatever its id, unless the target has
+/// the moved id elsewhere: that is `moved_on_both_sides`'s.
+async fn source_moves_changed_on_target(
+    snaps: &Snapshots<'_>,
+    triples: &[Triple],
+    source: &Moves,
+    same: &SameMoves,
+    target: Option<&Moves>,
+) -> RepositoryResult<Vec<MoveConflict>> {
+    let checks: Vec<_> = source
+        .iter()
+        .filter(|m| is_unit(source, same, m))
+        .map(|m| {
+            async move {
+                let conflict = match &triple_at(triples, &m.old.key)?.target {
+                    Some(t) if same_node(t, &m.old) => {
+                        if target.is_some_and(|target| target.of(&m.old.id).is_some()) {
+                            None
+                        } else {
+                            let changed = touched(
+                                snaps.am,
+                                (snaps.target, t),
+                                (snaps.base, &m.old),
+                            )
+                            .await?
+                                || is_group(&m.old)
+                                    && target_changed_under(
+                                        snaps,
+                                        &m.from,
+                                        TargetDeletions::Change,
+                                    )
+                                    .await?;
+                            changed.then(|| moved_by_source(m))
+                        }
+                    }
+                    // `moved_on_both_sides` finds whether the target moved it
+                    _ => Some(moved_by_source(m)),
+                };
+                RepositoryResult::Ok(conflict)
+            }
+            .boxed()
+        })
+        .collect();
+    stream::iter(checks)
+        .buffered(REFS_COMPARISONS)
+        .try_filter_map(|c| future::ready(Ok(c)))
+        .try_collect()
+        .await
+}
+
+/// The nodes both sides moved, to different paths: a conflict at the node's old path,
+/// once for the nodes that moved together on both sides.
+fn moved_on_both_sides<'a>(
+    source: &'a Moves,
+    target: &'a Moves,
+    same: &'a SameMoves,
+) -> impl Iterator<Item = MoveConflict> + 'a {
+    source.iter().filter(|p| !same.has(p)).filter_map(|p| {
+        let q = target.of(&p.old.id)?;
+        // else the parent's conflict covers it
+        (source.parent(p).is_none() || target.parent(q).is_none())
+            .then(|| moved_on_both(p, &q.to))
+    })
+}
+
+/// Whether the source changed the node at the triple's key: a group whose only change
+/// is its id is the same group.
+fn source_changed(t: &Triple) -> bool {
+    !matches!(
+        (&t.base, &t.source),
+        (Some(b), Some(s)) if is_group(b) && is_group(s) && meta(b) == meta(s)
+    )
+}
+
+/// The target's moves whose node, or a node under it, the source changed.
+fn target_moves_touched(
+    triples: &[Triple],
+    paths: &[Path],
+    target: &Moves,
+    same: &SameMoves,
+) -> Vec<MoveConflict> {
+    let units: HashMap<&Path, &MovedNode> = target
+        .iter()
+        .filter(|q| is_unit(target, same, q))
+        .map(|q| (&q.from, q))
+        .collect();
+    if units.is_empty() {
+        return Vec::new();
+    }
+    let units = &units;
+    triples
+        .iter()
+        .zip(paths)
+        .filter(|(t, _)| source_changed(t))
+        .flat_map(|(_, path)| {
+            path.ancestors().filter_map(move |a| {
+                let q = units.get(&a)?;
+                (a == *path || is_group(&q.old)).then(|| moved_by_target(q))
+            })
+        })
+        .collect()
+}
+
+/// The put of a source's move.
+struct MovedPut<'m> {
+    moved: &'m MovedNode,
+    /// The moved node's three versions: the base's at the old key, the target's at the
+    /// old key and the source's at the new key.
+    triple: Triple,
+    job: RefsJob,
+    /// The triples at the old and at the new key.
+    at_old: Triple,
+    at_new: Triple,
+}
+
+/// The puts of the source's moves, all taken, but those the target made too. A moved
+/// array's refs are the target's with the source's changes since the base.
+async fn moved_puts<'m>(
+    snaps: &Snapshots<'_>,
+    triples: &[Triple],
+    moves: &'m Moves,
+    same: &SameMoves,
+) -> RepositoryResult<Vec<MovedPut<'m>>> {
+    let puts: Vec<_> = moves
+        .iter()
+        .filter(|p| !same.has(p))
+        .map(|p| {
+            async move {
+                let at_old = triple_at(triples, &p.old.key)?;
+                let target = match &at_old.target {
+                    Some(t)
+                        if same_node(t, &p.old) && (t.id == p.old.id || is_group(t)) =>
+                    {
+                        t.clone()
+                    }
+                    _ => {
+                        return Err(invalid(format!(
+                            "the move of {} is taken without the target's node",
+                            p.from
+                        )));
+                    }
+                };
+                // the same refs in another placement are rewritten too
+                let job = if in_tree(&target) != in_tree(&p.new)
+                    || refs_differ(snaps.am, (snaps.source, &p.new), (snaps.base, &p.old))
+                        .await?
+                {
+                    RefsJob::FromSource
+                } else {
+                    RefsJob::None
+                };
+                let triple = Triple {
+                    key: p.new.key.clone(),
+                    base: Some(p.old.clone()),
+                    target: Some(target),
+                    source: Some(p.new.clone()),
+                };
+                let at_new = triple_at(triples, &p.new.key)?.clone();
+                Ok(MovedPut { moved: p, triple, job, at_old: at_old.clone(), at_new })
+            }
+            .boxed()
+        })
+        .collect();
+    stream::iter(puts).buffered(REFS_COMPARISONS).try_collect().await
+}
+
+/// Replaces the plan at `plan`'s key, or adds it; `planned` stays in key order.
+fn upsert(planned: &mut Vec<Planned>, plan: Planned) {
+    match planned.binary_search_by(|p| p.triple.key.cmp(&plan.triple.key)) {
+        Ok(i) => planned[i] = plan,
+        Err(i) => planned.insert(i, plan),
+    }
+}
+
+/// Takes the source's moves: nothing deletes a moved array's refs; the new key gets the
+/// moved node, with its three versions and its id (a group with the metadata the table
+/// merged there); the old key ends as on the source.
+fn take_moves(
+    puts: Vec<MovedPut<'_>>,
+    planned: &mut Vec<Planned>,
+) -> RepositoryResult<()> {
+    let ids: HashSet<NodeId> = puts.iter().map(|put| put.moved.new.id.clone()).collect();
+    for plan in planned.iter_mut() {
+        if plan.drop_refs.as_ref().is_some_and(|id| ids.contains(id)) {
+            plan.drop_refs = None;
+        }
+    }
+    for put in puts {
+        let p = put.moved;
+        let missing = || {
+            invalid(format!("the move of {} to {} has no put of the node", p.from, p.to))
+        };
+        let at = planned
+            .binary_search_by(|plan| plan.triple.key.cmp(&p.new.key))
+            .ok()
+            .and_then(|i| planned.get_mut(i));
+        match at {
+            Some(plan) => {
+                let rec = match &plan.action {
+                    NodeAction::Put(r) if *r == p.new => p.new.clone(),
+                    NodeAction::Put(r) if is_group(r) && is_group(&p.new) => {
+                        NodeRecord { id: p.new.id.clone(), ..r.clone() }
+                    }
+                    _ => return Err(missing()),
+                };
+                plan.action = NodeAction::Put(rec);
+                plan.triple = put.triple;
+                plan.job = put.job;
+            }
+            None if is_group(&p.new) => {
+                let rec = match (&put.at_new.base, &put.at_new.target) {
+                    // the target created the group there, with the moved group's metadata
+                    (None, Some(t)) if is_group(t) => None,
+                    (_, Some(t)) if is_group(t) => {
+                        Some(NodeRecord { id: p.new.id.clone(), ..t.clone() })
+                    }
+                    (_, None) => Some(p.new.clone()),
+                    _ => return Err(missing()),
+                };
+                if let Some(rec) = rec {
+                    let plan = Planned {
+                        triple: put.triple,
+                        action: NodeAction::Put(rec),
+                        job: RefsJob::None,
+                        drop_refs: None,
+                    };
+                    upsert(planned, plan);
+                }
+            }
+            None => return Err(missing()),
+        }
+
+        // a node the source has at the old key, not another moved one: the table put it,
+        // but for a group in place of a group, which it reads as one group
+        if let Some(s) = put.at_old.source.clone()
+            && !ids.contains(&s.id)
+        {
+            let put_there = planned
+                .binary_search_by(|plan| plan.triple.key.cmp(&s.key))
+                .ok()
+                .and_then(|i| planned.get(i))
+                .is_some_and(|plan| plan.action == NodeAction::Put(s.clone()));
+            if !put_there {
+                if !(is_group(&s) && is_group(&p.old)) {
+                    return Err(invalid(format!(
+                        "the move of {} leaves the source's node at its old path",
+                        p.from
+                    )));
+                }
+                let plan = Planned {
+                    triple: put.at_old,
+                    action: NodeAction::Put(s),
+                    job: RefsJob::None,
+                    drop_refs: None,
+                };
+                upsert(planned, plan);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails if a plan deletes the in-tree refs of an array that a plan puts: the refs
+/// jobs would put refs inside a range they delete.
+pub(super) fn check_refs_kept(planned: &[Planned]) -> RepositoryResult<()> {
+    let put: HashSet<&NodeId> = planned
+        .iter()
+        .filter_map(|p| match &p.action {
+            NodeAction::Put(r @ NodeRecord { body: RecordBody::Array(_), .. }) => {
+                Some(&r.id)
+            }
+            _ => None,
+        })
+        .collect();
+    match planned.iter().find_map(|p| p.drop_refs.as_ref().filter(|id| put.contains(id)))
+    {
+        Some(id) => {
+            Err(invalid(format!("the merge deletes the refs of array {id} and puts it")))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Classifies every triple (design doc 021): the source-deleted
 /// groups first, then the table, then nodes under arrays. A conflict decides the
-/// triples in its scope.
+/// triples in its scope. Then the moves (design doc 022): a node moved the same way
+/// on both sides is compared at its new key; a move of the source's is taken when the
+/// target left the moved nodes alone and no conflict's scope has their paths; a move
+/// of the target's is left alone when the source didn't touch the moved nodes and no
+/// conflict's scope has their paths. Any other move fails the merge.
 pub(super) async fn classify(
     snaps: &Snapshots<'_>,
-    triples: Vec<Triple>,
+    mut triples: Vec<Triple>,
 ) -> RepositoryResult<Classified> {
+    let source_moves = Moves::pair(
+        triples.iter().map(|t| (t.base.as_ref(), t.source.as_ref())),
+        GroupIds::Tracked,
+    )?;
+    // read only when a move of the target's can meet the source's changes
+    let mut target_moves = match target_moves_needed(&triples) {
+        true => Some(find_target_moves(snaps).await?),
+        false => None,
+    };
+    let same = SameMoves::find(&triples, &source_moves, target_moves.as_ref());
+    let moved_bases = same.compare_at_new_keys(&mut triples)?;
     let paths: Vec<Path> = triples
         .iter()
         .map(|t| path_from_node_key(&t.key).or_repo())
         .collect::<Result<_, _>>()?;
+
     let mut conflicts = deleted_group_conflicts(snaps, &triples, &paths).await?;
 
     // rules 4 and 6 look for deleted ancestors in the target
@@ -754,6 +1320,27 @@ pub(super) async fn classify(
         Outcome::Conflict(c) => Some(c.clone()),
         _ => None,
     }));
+
+    // only these resolutions can put or delete a node where the target moved one
+    let mut can_meet_target_moves = conflicts.iter().any(|c| {
+        matches!(c.cause, Cause::DeletedVsChanged { .. } | Cause::CreatedOnBoth)
+    });
+
+    let mut moves = MoveConflicts::default();
+    moves.extend(
+        source_moves_changed_on_target(
+            snaps,
+            &triples,
+            &source_moves,
+            &same,
+            target_moves.as_ref(),
+        )
+        .await?,
+    );
+    // the table read these moves' keys as deletes and creates: its conflicts there
+    // are not asked about
+    let read_as_moved = moves.old_paths();
+    conflicts.retain(|c| !read_as_moved.covers(&c.path));
     let (mut kept, mut decided) = dedup(conflicts);
 
     // the arrays above the conflicts
@@ -763,10 +1350,13 @@ pub(super) async fn classify(
         .filter(|p| !presence.contains_key(p))
         .collect();
     presence.extend(looked_up(snaps, above_conflicts).await?);
-    let under_arrays = under_array_conflicts(
+    let under_arrays: Vec<Conflict> = under_array_conflicts(
         snaps, &triples, &paths, &outcomes, &presence, &kept, &decided,
     )
     .await?;
+    can_meet_target_moves |= !under_arrays.is_empty();
+    let under_arrays: Vec<Conflict> =
+        under_arrays.into_iter().filter(|c| !read_as_moved.covers(&c.path)).collect();
     if !under_arrays.is_empty() {
         for c in under_arrays {
             match kept.iter_mut().find(|k| k.path == c.path) {
@@ -777,9 +1367,46 @@ pub(super) async fn classify(
         (kept, decided) = dedup(kept);
     }
 
+    // the resolution of a conflict can put the source's nodes where the target moved
+    // them from, or delete where it moved them to
+    if target_moves.is_none() && can_meet_target_moves {
+        target_moves = Some(find_target_moves(snaps).await?);
+    }
+    if let Some(target) = &target_moves {
+        moves.extend(moved_on_both_sides(&source_moves, target, &same));
+        let touched = target_moves_touched(&triples, &paths, target, &same);
+        if !touched.is_empty() {
+            moves.extend(touched);
+            // as for the source's moves: the table's conflicts there are not asked about
+            let read_as_moved = moves.old_paths();
+            kept.retain(|c| !read_as_moved.covers(&c.path));
+            (kept, decided) = dedup(kept);
+        }
+    }
+
+    // a move with a path in a conflict's scope fails too
+    for p in source_moves.iter().filter(|p| !same.has(p)) {
+        if decided.covers(&p.from) || decided.covers(&p.to) {
+            moves.add(moved_by_source(unit_of(&source_moves, &same, p)));
+        }
+    }
+    if let Some(target) = &target_moves {
+        for q in target.iter().filter(|q| !same.has(q)) {
+            if decided.covers(&q.from) || decided.covers(&q.to) {
+                moves.add(moved_by_target(unit_of(target, &same, q)));
+            }
+        }
+    }
+    let moved_keys = moves.all_paths();
+    // a failing move fails the merge: the other moves are not taken either
+    let puts = match moves.0.is_empty() {
+        true => Some(moved_puts(snaps, &triples, &source_moves, &same).await?),
+        false => None,
+    };
+
     let mut planned = Vec::new();
     for ((triple, path), outcome) in triples.into_iter().zip(&paths).zip(outcomes) {
-        if decided.covers(path) {
+        if decided.covers(path) || moved_keys.covers(path) {
             continue;
         }
         match outcome {
@@ -795,27 +1422,15 @@ pub(super) async fn classify(
             }
         }
     }
-    Ok(Classified { planned, conflicts: kept })
-}
-
-/// Refuses a merge that deletes the in-tree refs of an array id and puts an array
-/// with that id: a node moved on one side, which no API does yet. Its refs jobs would
-/// put refs inside a range they delete.
-pub(super) fn refuse_moves(planned: &[Planned]) -> RepositoryResult<()> {
-    let dropped: HashSet<&NodeId> =
-        planned.iter().filter_map(|p| p.drop_refs.as_ref()).collect();
-    let moved = planned.iter().any(|p| {
-        matches!(
-            &p.action,
-            NodeAction::Put(r @ NodeRecord { body: RecordBody::Array(_), .. })
-                if dropped.contains(&r.id)
-        )
-    });
-    if moved {
-        // FIXME(ic3): node moves; keep the refs when the target's are untouched
-        return crate::repository::unsupported_in_ic3("merging a moved array");
+    if let Some(puts) = puts {
+        take_moves(puts, &mut planned)?;
     }
-    Ok(())
+    Ok(Classified {
+        planned,
+        conflicts: kept,
+        moves: moves.0.into_values().collect(),
+        moved_bases,
+    })
 }
 
 #[cfg(test)]
@@ -873,7 +1488,9 @@ mod tests {
         let snaps = Snapshots { am, base: &base, target: &target, source: &source };
         let triples = source_changes(&snaps).await?;
         assert_eq!(triples.len(), 3);
-        let Classified { planned, conflicts } = classify(&snaps, triples).await?;
+        let Classified { planned, conflicts, moves, .. } =
+            classify(&snaps, triples).await?;
+        assert!(moves.is_empty(), "{moves:?}");
         assert_eq!(
             conflicts,
             [Conflict {
@@ -889,7 +1506,7 @@ mod tests {
     /// Review 1, F9.1: an array id both deleted and put in one merge is an error, not
     /// a refs-tree batch with a range delete and puts of the same id.
     #[tokio::test]
-    async fn an_array_id_deleted_and_put_is_unsupported() -> TestResult {
+    async fn an_array_id_deleted_and_put_is_invalid() -> TestResult {
         let storage = new_in_memory_storage().await?;
         let repo = Repository::create(storage)
             .spec_version(SpecVersionBin::V3)
@@ -933,15 +1550,22 @@ mod tests {
             drop_refs: None,
         };
         let moved = [delete(Some(at_a.id.clone())), put(&at_b)];
-        let err = refuse_moves(&moved).err().ok_or("a move must be refused")?;
+        let err = check_refs_kept(&moved).err().ok_or("the plans must be refused")?;
         assert!(
-            matches!(err.kind, crate::repository::RepositoryErrorKind::Unsupported(_)),
+            matches!(
+                err.kind,
+                crate::repository::RepositoryErrorKind::FormatError(
+                    crate::format::IcechunkFormatErrorKind::V3(
+                        crate::format::v3::V3Error::Invalid(_)
+                    )
+                )
+            ),
             "{err}"
         );
         // another id, or a delete that keeps the refs, is fine
         let other = NodeRecord { id: NodeId::random(), ..at_b.clone() };
-        refuse_moves(&[delete(Some(at_a.id.clone())), put(&other)])?;
-        refuse_moves(&[delete(None), put(&at_b)])?;
+        check_refs_kept(&[delete(Some(at_a.id.clone())), put(&other)])?;
+        check_refs_kept(&[delete(None), put(&at_b)])?;
         Ok(())
     }
 }

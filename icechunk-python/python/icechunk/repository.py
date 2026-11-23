@@ -1680,9 +1680,10 @@ class Repository:
         The styles used to identify the `from` and `to` versions can be different.
 
         For spec version 3 repositories, `from` and `to` can be any two versions, and
-        the result is the net change between them (moves are never reported). For
-        earlier spec versions, the `from` version must be a member of the `ancestry`
-        of `to`.
+        the result is the net change between them: `moved_nodes` lists each moved
+        root once (not the nodes that moved with it), and a moved node's changes are
+        listed under its new path. For earlier spec versions, the `from` version must
+        be a member of the `ancestry` of `to`.
 
         Returns
         -------
@@ -1715,9 +1716,10 @@ class Repository:
         The styles used to identify the `from` and `to` versions can be different.
 
         For spec version 3 repositories, `from` and `to` can be any two versions, and
-        the result is the net change between them (moves are never reported). For
-        earlier spec versions, the `from` version must be a member of the `ancestry`
-        of `to`.
+        the result is the net change between them: `moved_nodes` lists each moved
+        root once (not the nodes that moved with it), and a moved node's changes are
+        listed under its new path. For earlier spec versions, the `from` version must
+        be a member of the `ancestry` of `to`.
 
         Returns
         -------

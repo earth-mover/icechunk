@@ -41,6 +41,8 @@ icechunk._icechunk_python.Cause.CreatedOnBoth
 icechunk._icechunk_python.Cause.DeletedVsChanged
 icechunk._icechunk_python.Cause.MetadataChangedOnBoth
 icechunk._icechunk_python.Cause.MetadataVsChunks
+icechunk._icechunk_python.Cause.MovedOnBoth
+icechunk._icechunk_python.Cause.MovedVsChanged
 icechunk._icechunk_python.Cause.SameChunks
 icechunk._icechunk_python.ChunkResolution.Fail
 icechunk._icechunk_python.ChunkResolution.TakeSource

@@ -2063,7 +2063,9 @@ class Diff:
     @property
     def moved_nodes(self) -> list[tuple[str, str]]:
         """
-        The list of node moves, in order of application, as tuples (from_path, to_path).
+        The list of node moves, as tuples (from_path, to_path): in order of
+        application in spec version 2 repositories; in spec version 3, the net
+        moves, one per moved root, sorted by from_path.
         """
     def _repr_html_(self) -> str: ...
 
@@ -3794,6 +3796,13 @@ class Cause(Enum):
         One side changed the array's metadata; the other wrote chunks to it.
     SameChunks: int
         Both sides wrote the same chunk.
+    MovedVsChanged: int
+        One side moved the node; the other changed or deleted it, or changed
+        something under it. The conflict's `side` is the side that moved it.
+        Always fails the merge: a resolver is never asked about it.
+    MovedOnBoth: int
+        Both sides moved the node, to different paths. Always fails the merge:
+        a resolver is never asked about it.
     """
 
     MetadataChangedOnBoth = 0
@@ -3801,6 +3810,8 @@ class Cause(Enum):
     DeletedVsChanged = 2
     MetadataVsChunks = 3
     SameChunks = 4
+    MovedVsChanged = 5
+    MovedOnBoth = 6
 
 @final
 class NodeResolution(Enum):
@@ -4086,6 +4097,7 @@ class RebaseFailedError(ConflictError):
         cls,
         snapshot: str,
         conflicts: list[Conflict] | list[UnresolvedMergeConflict],
+        message: str | None = None,
     ) -> Self:
         """
         Create a new RebaseFailedError.
@@ -4096,6 +4108,9 @@ class RebaseFailedError(ConflictError):
             The snapshot ID that the session was rebased to.
         conflicts: list[Conflict] | list[UnresolvedMergeConflict]
             The conflicts that occurred during the rebase operation.
+        message: str | None
+            Error message; a default is synthesized from the snapshot and the
+            number of conflicts.
         """
 
     @property

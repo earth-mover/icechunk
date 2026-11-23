@@ -286,8 +286,6 @@ async fn unsupported_operations() -> Result<(), Box<dyn std::error::Error>> {
     );
     let err = repo.lookup_manifest_files(&main).await.err().expect("no manifests in ic3");
     assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
-    let err = repo.rearrange_session("main").await.expect_err("no moves in ic3");
-    assert_eq!(err.kind.to_string(), "rearrange sessions is not supported in ic3");
     Ok(())
 }
 

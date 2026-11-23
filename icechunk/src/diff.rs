@@ -63,6 +63,7 @@ impl DiffBuilder {
         for (node, chunks) in cs.changed_chunks() {
             self.updated_chunks.entry(node.clone()).or_default().extend(chunks.cloned());
         }
+        self.moved_nodes.extend(cs.moves().cloned());
     }
 
     pub async fn to_diff(self, from: &Session, to: &Session) -> SessionResult<Diff> {

@@ -79,6 +79,8 @@ pub(crate) enum PyCause {
     DeletedVsChanged = 2,
     MetadataVsChunks = 3,
     SameChunks = 4,
+    MovedVsChanged = 5,
+    MovedOnBoth = 6,
 }
 
 #[pymethods]
@@ -90,6 +92,8 @@ impl PyCause {
             PyCause::DeletedVsChanged => "DeletedVsChanged",
             PyCause::MetadataVsChunks => "MetadataVsChunks",
             PyCause::SameChunks => "SameChunks",
+            PyCause::MovedVsChanged => "MovedVsChanged",
+            PyCause::MovedOnBoth => "MovedOnBoth",
         };
         by_name::<Self>(py, name)
     }
@@ -108,6 +112,10 @@ pub(crate) fn split_cause(cause: resolver::Cause) -> (PyCause, Option<PySide>) {
             (PyCause::MetadataVsChunks, Some(metadata_changed_by.into()))
         }
         C::SameChunks => (PyCause::SameChunks, None),
+        C::MovedVsChanged { moved_by } => {
+            (PyCause::MovedVsChanged, Some(moved_by.into()))
+        }
+        C::MovedOnBoth => (PyCause::MovedOnBoth, None),
     }
 }
 

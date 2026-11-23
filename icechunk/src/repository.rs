@@ -63,6 +63,7 @@ use crate::{
             MergeRequest, MergeResult, merge_snapshots,
             resolver::{
                 MergeConflictResolver, SolverContext, Strict, UnresolvedConflict,
+                moves_description,
             },
         },
         repo_d::RepoDVersion,
@@ -289,13 +290,23 @@ pub enum RepositoryErrorKind {
 
 pub type RepositoryError = ICError<RepositoryErrorKind>;
 
-/// The first conflicts of a failed merge, by path and cause.
-fn conflicts_summary(conflicts: &[UnresolvedConflict]) -> String {
+/// The first conflicts of a failed merge, by path and cause, and where move conflicts
+/// moved their node.
+pub(crate) fn conflicts_summary(conflicts: &[UnresolvedConflict]) -> String {
     const SHOWN: usize = 10;
     let mut parts: Vec<String> = conflicts
         .iter()
         .take(SHOWN)
-        .map(|conflict| format!("{} ({:?})", conflict.path, conflict.cause))
+        .map(|conflict| {
+            let (path, cause) = (&conflict.path, conflict.cause);
+            match moves_description(
+                conflict.target_moved_to.as_ref(),
+                conflict.source_moved_to.as_ref(),
+            ) {
+                Some(moves) => format!("{path} ({cause:?}: {moves})"),
+                None => format!("{path} ({cause:?})"),
+            }
+        })
         .collect();
     if conflicts.len() > SHOWN {
         parts.push(format!("... and {} more", conflicts.len() - SHOWN));
@@ -1912,7 +1923,7 @@ impl Repository {
     /// Compute the diff between `from` and `to` snapshots: the changes in `to` that are
     /// not in `from`.
     ///
-    /// Spec version 3: any two snapshots; the net change, without moves.
+    /// Spec version 3: any two snapshots; the net change, with one move per moved root.
     /// Earlier spec versions: `from` must be in the ancestry of `to`, else
     /// `SessionErrorKind::BadSnapshotChainForDiff`.
     pub async fn diff(
@@ -2327,11 +2338,8 @@ impl Repository {
     pub async fn rearrange_session(&self, branch: &str) -> RepositoryResult<Session> {
         self.raise_if_cant_write("Cannot create rearrange session").await?;
 
-        // this feature is only available in IC2
+        // Icechunk 1 can't represent moves
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
-        if self.spec_version >= SpecVersionBin::V3 {
-            return unsupported_in_ic3("rearrange sessions");
-        }
 
         self.fail_unless_modifiable("Cannot create rearrange session").await?;
 
@@ -2600,7 +2608,10 @@ fn raise_if_invalid_snapshot_id_v2(
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, iter::zip, num::NonZeroU16, path::PathBuf, sync::Arc};
+    use std::{
+        collections::BTreeMap, error::Error, iter::zip, num::NonZeroU16, path::PathBuf,
+        sync::Arc,
+    };
 
     use bytes::Bytes;
     use icechunk_macros::tokio_test;
@@ -2619,7 +2630,7 @@ mod tests {
         },
         conflicts::basic_solver::BasicConflictSolver,
         format::{
-            ByteRange, ChunkIndices, MANIFESTS_FILE_PATH,
+            ByteRange, ChunkIndices, MANIFESTS_FILE_PATH, Move,
             manifest::{
                 ChunkPayload, ManifestSplits, VirtualChunkLocation, VirtualChunkRef,
             },
@@ -4610,7 +4621,8 @@ mod tests {
     #[tokio_test]
     async fn test_rewrite_manifests_after_rearrange() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions and rewrite_manifests are not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: rewrite_manifests after a move commit;
+        // ic3 has no rewrite_manifests, and the test asserts IC2's amend restriction
         let repo = Repository::create(Arc::clone(&storage))
             .spec_version(SpecVersionBin::V2)
             .execute()
@@ -4802,25 +4814,88 @@ mod tests {
         Ok(())
     }
 
+    /// The nodes of snapshot `snap`, path to node id.
+    async fn node_tree(
+        repo: &Repository,
+        snap: &SnapshotId,
+    ) -> Result<BTreeMap<String, NodeId>, Box<dyn Error>> {
+        let session =
+            repo.readonly_session(&VersionInfo::SnapshotId(snap.clone())).await?;
+        let tree = session
+            .list_nodes(&Path::root())
+            .await?
+            .map(|node| node.map(|node| (node.path.to_string(), node.id)))
+            .collect::<Result<_, _>>()?;
+        Ok(tree)
+    }
+
+    /// The groups of `tip` are those of `parent` at the paths `tree` lists, as
+    /// `(path in tip, path in parent)`, and `repo.diff(parent, tip)` is `others` with
+    /// the `moves`, as `(path in parent, path in tip)`.
+    async fn assert_groups_moved(
+        repo: &Repository,
+        parent: &SnapshotId,
+        tip: &SnapshotId,
+        tree: &[(&str, &str)],
+        moves: &[(&str, &str)],
+        others: Diff,
+    ) -> Result<(), Box<dyn Error>> {
+        let before = node_tree(repo, parent).await?;
+        let want: BTreeMap<String, NodeId> = tree
+            .iter()
+            .map(|(now, then)| (now.to_string(), before[*then].clone()))
+            .collect();
+        assert_eq!(node_tree(repo, tip).await?, want);
+        let moved_nodes = moves
+            .iter()
+            .map(|(from, to)| {
+                Ok(Move {
+                    from: Path::new(from)?,
+                    to: Path::new(to)?,
+                    node_id: before[*from].clone(),
+                    node_type: NodeType::Group,
+                })
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        let diff = repo
+            .diff(
+                &VersionInfo::SnapshotId(parent.clone()),
+                &VersionInfo::SnapshotId(tip.clone()),
+            )
+            .await?;
+        assert_eq!(diff, Diff { moved_nodes, ..others });
+        Ok(())
+    }
+
     #[tokio_test]
-    async fn rearrange_session_amend_on_top_of_amend() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_on_top_of_amend(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check if group still shows up properly after commit
         let session = repo
@@ -4845,10 +4920,22 @@ mod tests {
             .await?;
         assert!(session.get_group(&"/dest".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/source".try_into().unwrap()).await.is_err());
-        // Check if transaction log has just one move
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Check if transaction log has just one move
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/dest", "/source")],
+                &[("/source", "/dest")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Rearrange session: move node again, amend this time
         let mut session = repo.rearrange_session("main").await?;
@@ -4864,12 +4951,24 @@ mod tests {
             .await?;
         assert!(session.get_group(&"/another_dest".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/dest".try_into().unwrap()).await.is_err());
-        // Transaction log should have just one move,
-        // because the one from previous tx_log overlaps with this one
-        // and so they are collapsed
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Transaction log should have just one move,
+            // because the one from previous tx_log overlaps with this one
+            // and so they are collapsed
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_amend_snap_id,
+                &[("/", "/"), ("/another_dest", "/source")],
+                &[("/source", "/another_dest")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Another rearrange session: move node again, amend again
         let mut session = repo.rearrange_session("main").await?;
@@ -4887,12 +4986,24 @@ mod tests {
         assert!(session.get_group(&"/dest".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/another_dest".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/source".try_into().unwrap()).await.is_err());
-        // Transaction log should have just one move,
-        // because the one from previous tx_log overlaps with this one
-        // and so they are collapsed
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Transaction log should have just one move,
+            // because the one from previous tx_log overlaps with this one
+            // and so they are collapsed
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &second_amend_snap_id,
+                &[("/", "/"), ("/src", "/source")],
+                &[("/source", "/src")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         let (stream, _, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
@@ -4932,27 +5043,37 @@ mod tests {
 
     /// What happens when we move a node around, but it ends up in the same place?
     #[tokio_test]
-    async fn rearrange_session_amend_identity_moves() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_identity_moves(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session
-            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check initial group creation worked
         let session = repo
@@ -4976,12 +5097,25 @@ mod tests {
         assert!(session.get_group(&"/foo".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/foo/bar".try_into().unwrap()).await.is_err());
 
-        // Check if transaction log has two moves,
-        // one for parent /foo -> /f
-        // another for child /foo/bar -> /f/bar
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves,
+            // one for parent /foo -> /f
+            // another for child /foo/bar -> /f/bar
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            // the diff lists the moved root only
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/f", "/foo"), ("/f/bar", "/foo/bar")],
+                &[("/foo", "/f")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Rearrange session: move a node
         let mut session = repo.rearrange_session("main").await?;
@@ -4998,10 +5132,22 @@ mod tests {
         assert!(session.get_group(&"/f".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/f/bar".try_into().unwrap()).await.is_err());
 
-        // Check if transaction log has no moves, since everything was moved
-        // back to their initial location.
-        let tx_log = repo.asset_manager.fetch_transaction_log(&amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves, since everything was moved
+            // back to their initial location.
+            let tx_log = repo.asset_manager.fetch_transaction_log(&amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &amend_snap_id,
+                &[("/", "/"), ("/foo", "/foo"), ("/foo/bar", "/foo/bar")],
+                &[],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         let diff = repo
             .diff(
@@ -5016,27 +5162,37 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn rearrange_session_amend_reuse_path() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_reuse_path(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session
-            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check initial group creation worked
         let session = repo
@@ -5058,12 +5214,24 @@ mod tests {
         assert!(session.get_group(&"/f".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/f/bar".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/foo/bar".try_into().unwrap()).await.is_err());
-        // Check if transaction log has two moves,
-        // one for parent /foo -> /f
-        // another for child /foo/bar -> /f/bar
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves,
+            // one for parent /foo -> /f
+            // another for child /foo/bar -> /f/bar
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/f", "/foo"), ("/f/bar", "/foo/bar")],
+                &[("/foo", "/f")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Rearrange session: move node again, amend this time.
         // Reuse previous /foo path
@@ -5081,12 +5249,30 @@ mod tests {
         assert!(session.get_group(&"/foo".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/f".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/f/bar".try_into().unwrap()).await.is_err());
-        // Check if transaction log has two moves,
-        // one for parent /foo -> /f
-        // another for child /foo/bar -> /foo
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves,
+            // one for parent /foo -> /f
+            // another for child /foo/bar -> /foo
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            // in ic3 a group is its path: /foo is the same group on both sides, so
+            // /f is new and /foo/bar deleted rather than moved
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_amend_snap_id,
+                &[("/", "/"), ("/f", "/foo"), ("/foo", "/foo/bar")],
+                &[],
+                Diff {
+                    new_groups: [Path::new("/f")?].into(),
+                    deleted_groups: [Path::new("/foo/bar")?].into(),
+                    ..Diff::default()
+                },
+            )
+            .await?;
+        }
 
         let (stream, _, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
@@ -5102,39 +5288,57 @@ mod tests {
             } if *previous_snap_id == first_rearr_snap_id && *new_snap_id == first_amend_snap_id
         ));
 
-        let diff = repo
-            .diff(
-                &VersionInfo::SnapshotId(initial_snap_id.clone()),
-                &VersionInfo::SnapshotId(first_amend_snap_id.clone()),
-            )
-            .await?;
+        if v2 {
+            let diff = repo
+                .diff(
+                    &VersionInfo::SnapshotId(initial_snap_id.clone()),
+                    &VersionInfo::SnapshotId(first_amend_snap_id.clone()),
+                )
+                .await?;
 
-        assert_eq!(diff.moved_nodes.len(), 2);
+            assert_eq!(diff.moved_nodes.len(), 2);
+        }
 
         Ok(())
     }
 
     #[tokio_test]
-    async fn rearrange_session_amend_children() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_children(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        // FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure.
         // We can't move node into a parent that doesn't exist yet,
         // so we create /b and /c here too.
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/c".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        session
+            .add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        session
+            .add_group("/c".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check initial group creation worked
         let session = repo
@@ -5158,10 +5362,22 @@ mod tests {
         assert!(session.get_group(&"/b/a".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/b".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/a".try_into().unwrap()).await.is_err());
-        // Check if transaction log has just one move
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Check if transaction log has just one move
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/b", "/b"), ("/b/a", "/a"), ("/c", "/c")],
+                &[("/a", "/b/a")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         debug!("second rearrange session");
         // Rearrange session: move another node, amend this time
@@ -5178,12 +5394,24 @@ mod tests {
         assert!(session.get_group(&"/a".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/b".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/b/a".try_into().unwrap()).await.is_err());
-        // Check if transaction log has two moves
-        // one for parent /b -> /d
-        // another for child /a -> /d/a
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves
+            // one for parent /b -> /d
+            // another for child /a -> /d/a
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &second_amend_snap_id,
+                &[("/", "/"), ("/c", "/c"), ("/d", "/b"), ("/d/a", "/a")],
+                &[("/a", "/d/a"), ("/b", "/d")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         debug!("third rearrange session");
         // Rearrange session: move child from one top-level node to another
@@ -5206,22 +5434,38 @@ mod tests {
         // one for /b -> /d
         // another for /a -> /c/e
         //   /a -> /d/a -> /c/e is a collapsed move
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&third_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&third_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &third_amend_snap_id,
+                &[("/", "/"), ("/c", "/c"), ("/c/e", "/a"), ("/d", "/b")],
+                &[("/a", "/c/e"), ("/b", "/d")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         let (stream, _, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 5);
 
-        let diff = repo
-            .diff(
-                &VersionInfo::SnapshotId(Snapshot::INITIAL_SNAPSHOT_ID),
-                &VersionInfo::SnapshotId(third_amend_snap_id.clone()),
-            )
-            .await?;
+        if v2 {
+            // ic3 diffs are net changes: from the empty initial snapshot every node
+            // is new, so the net moves are checked from `initial_snap_id` above
+            let diff = repo
+                .diff(
+                    &VersionInfo::SnapshotId(Snapshot::INITIAL_SNAPSHOT_ID),
+                    &VersionInfo::SnapshotId(third_amend_snap_id.clone()),
+                )
+                .await?;
 
-        assert_eq!(diff.moved_nodes.len(), 2);
+            assert_eq!(diff.moved_nodes.len(), 2);
+        }
 
         Ok(())
     }

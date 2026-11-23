@@ -1,6 +1,6 @@
 //! A model-based test of strict merges: random histories on a small pool of paths,
-//! merged by the engine and, independently, by a model of the merge rules (merge
-//! plan Tasks 6 and 7 with the rulings taken during their implementation).
+//! merged by the engine and, independently, by a model of the merge rules (design doc
+//! 021, with the rulings taken during their implementation).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -618,6 +618,8 @@ fn model_merge(
             path: path(p),
             cause: *cause,
             chunks: None,
+            target_moved_to: None,
+            source_moved_to: None,
         })
         .collect();
     for (p, action) in actions {
@@ -643,6 +645,8 @@ fn model_merge(
                         .map(|c| coords(&[c.0, c.1]))
                         .collect(),
                 }),
+                target_moved_to: None,
+                source_moved_to: None,
             }),
             Action::Conflict(..) => unreachable!("a conflict decides its own path"),
         }
@@ -687,6 +691,11 @@ async fn observe(repo: &Repository) -> TestResult<View> {
         repo.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
     let nodes: Vec<_> =
         session.list_nodes(&Path::root()).await?.collect::<Result<_, _>>()?;
+    let ids: HashSet<&NodeId> = nodes.iter().map(|node| &node.id).collect();
+    if ids.len() != nodes.len() {
+        let paths: Vec<_> = nodes.iter().map(|node| (&node.path, &node.id)).collect();
+        return Err(format!("two nodes share a node id: {paths:?}").into());
+    }
     let mut out = View::new();
     for node in nodes {
         let p = node.path.to_string();

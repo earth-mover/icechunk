@@ -84,7 +84,9 @@ use crate::{
         tree::TreeReader,
     },
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, conflicts_summary,
+    },
     storage::{self, RequestAttribution, StorageContext, StorageErrorKind, WriteHint},
     virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver},
 };
@@ -197,8 +199,9 @@ pub enum SessionErrorKind {
     #[error("cannot rebase snapshot {snapshot} on top of the branch")]
     RebaseFailed { snapshot: SnapshotId, conflicts: Vec<Conflict> },
     #[error(
-        "cannot rebase on top of the branch tip {snapshot}: {} conflict(s) left unresolved",
-        conflicts.len()
+        "cannot rebase on top of the branch tip {snapshot}: {} conflict(s) left unresolved: {}",
+        conflicts.len(),
+        conflicts_summary(conflicts)
     )]
     // FIXME(ic3): API break: IC2 reports rebase conflicts as RebaseFailed { conflicts: Vec<Conflict> };
     // IC3 as RebaseConflicts with merge conflicts.
@@ -1104,6 +1107,21 @@ impl Session {
                 to.to_string(),
             )));
         }
+        let v3 = self.spec_version() >= SpecVersionBin::V3;
+        // spec version 3 can have nodes under `to` without a node at `to`
+        if v3 {
+            let snap =
+                self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+            let moves = self.change_set().move_tracker();
+            if !ic3::read::moved_descendants(&self.asset_manager, &snap, moves, &to)
+                .await?
+                .is_empty()
+            {
+                return Err(SessionError::capture(SessionErrorKind::MoveWontOverwrite(
+                    to.to_string(),
+                )));
+            }
+        }
 
         // destination's immediate parent must exist and be a group. Deeper
         // ancestors are guaranteed groups when the immediate parent is one
@@ -1128,6 +1146,17 @@ impl Session {
                     ));
                 }
             }
+        }
+
+        if v3 {
+            // the session keeps the list of moves, nothing per node
+            return self.change_set_mut()?.move_node(
+                from,
+                to,
+                std::iter::empty(),
+                &node.id,
+                node.node_type(),
+            );
         }
 
         // Get updated subtree
@@ -1895,12 +1924,14 @@ impl Session {
         if self.spec_version() >= SpecVersionBin::V3 {
             let snap =
                 self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+            let moves = self.change_set().move_tracker();
             let existing =
-                ic3::read::existing_children(&self.asset_manager, &snap, group).await?;
+                ic3::read::moved_children(&self.asset_manager, &snap, moves, group)
+                    .await?;
             let mut nodes = Vec::with_capacity(existing.len());
             for rec in &existing {
                 let node = ic3::read::record_to_node(rec)?;
-                nodes.extend(self.change_set().update_existing_node(node));
+                nodes.extend(self.change_set().update_moved_node(node));
             }
             nodes.extend(self.change_set().new_nodes_iterator().filter(is_child));
             Ok(nodes)
@@ -2969,8 +3000,10 @@ async fn updated_chunk_iterator<'a>(
         let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
         // FIXME(ic3): collects every descendant record (with in-record refs) before
         // the first chunk; stream them instead (P5).
+        let moves = change_set.move_tracker();
         let records =
-            ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
+            ic3::read::moved_descendants(asset_manager, &snap, moves, parent_group)
+                .await?;
         let arrays: Vec<(NodeSnapshot, NodeRecord)> = records
             .into_iter()
             .filter(|rec| matches!(rec.body, RecordBody::Array(_)))
@@ -3156,7 +3189,10 @@ fn ic3_node_chunks<'a>(
         let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
         let rec = match rec {
             Some(rec) => Some(rec),
-            None => ic3::read::existing_record(asset_manager, &snap, &node.path).await?,
+            None => {
+                let moves = change_set.move_tracker();
+                ic3::read::moved_record(asset_manager, &snap, moves, &node.path).await?
+            }
         };
         let rec = rec.filter(|rec| {
             rec.id == node.id && matches!(rec.body, RecordBody::Array(_))
@@ -3245,14 +3281,16 @@ async fn updated_existing_nodes<'a>(
 ) -> SessionResult<impl Iterator<Item = SessionResult<NodeSnapshot>> + use<'a>> {
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
         let snap = asset_manager.fetch_snapshot_v3(parent_id).await.inject()?;
+        let moves = change_set.move_tracker();
         let records =
-            ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
+            ic3::read::moved_descendants(asset_manager, &snap, moves, parent_group)
+                .await?;
         let nodes: Vec<NodeSnapshot> =
             records.iter().map(ic3::read::record_to_node).try_collect()?;
         return Ok(itertools::Either::Left(
             nodes
                 .into_iter()
-                .filter_map(move |node| change_set.update_existing_node(node))
+                .filter_map(move |node| change_set.update_moved_node(node))
                 .map(Ok),
         ));
     }
@@ -3386,14 +3424,15 @@ async fn existing_node_v3(
     path: &Path,
 ) -> SessionResult<(NodeSnapshot, Arc<ic3::snapshot::SnapshotV3>, NodeRecord)> {
     let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
-    let rec = ic3::read::existing_record(asset_manager, &snap, path).await?.ok_or_else(
-        || {
+    let moves = change_set.move_tracker();
+    let rec = ic3::read::moved_record(asset_manager, &snap, moves, path)
+        .await?
+        .ok_or_else(|| {
             SessionError::capture(SessionErrorKind::NodeNotFound {
                 path: path.clone(),
                 message: "existing node not found".to_string(),
             })
-        },
-    )?;
+        })?;
     let node =
         with_updated_metadata(change_set, Arc::new(ic3::read::record_to_node(&rec)?));
     Ok((node, snap, rec))
@@ -6579,13 +6618,19 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn implicit_group_creation_in_move() -> Result<(), Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
-        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn implicit_group_creation_in_move(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
 
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
         session.commit("setup").max_concurrent_nodes(8).execute().await?;
 
         // Try to move a node into a group that doesn't exist
@@ -6605,18 +6650,24 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn move_into_self_or_descendant_is_rejected() -> Result<(), Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
-        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn move_into_self_or_descendant_is_rejected(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
 
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/a/b".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session
-            .add_group("/a/b/c".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/a/b".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        session
+            .add_group("/a/b/c".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session.commit("setup").max_concurrent_nodes(8).execute().await?;
 
@@ -6661,7 +6712,9 @@ mod tests {
 
     #[tokio_test]
     async fn test_session_amending_with_move() -> Result<(), Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: an edit can't amend a move commit in
+        // IC2 (RearrangeSessionOnly); IC3 amends either way
+        // (test_ic3_moves::amend_with_moves)
         let repo = create_memory_store_repository(SpecVersionBin::V2).await;
 
         let mut session = repo.writable_session("main").await?;
@@ -6983,23 +7036,28 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_basic_move() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn test_basic_move(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let in_mem_storage = new_in_memory_storage().await?;
         let storage = Arc::clone(&in_mem_storage);
         let storage: Arc<dyn Storage + Send + Sync> = storage;
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 3)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
-        session.add_group(Path::new("/foo").unwrap(), Bytes::new()).await?;
-        session.add_group(Path::new("/foo/old").unwrap(), Bytes::new()).await?;
+        let meta = Bytes::from_static(b"{}");
+        session.add_group(Path::root(), meta.clone()).await?;
+        session.add_group(Path::new("/foo").unwrap(), meta.clone()).await?;
+        session.add_group(Path::new("/foo/old").unwrap(), meta.clone()).await?;
         let apath: Path = "/foo/old/array".try_into()?;
-        session.add_array(apath.clone(), shape, None, Bytes::new()).await?;
+        session.add_array(apath.clone(), shape, None, meta).await?;
         session.commit("first commit").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.rearrange_session("main").await?;
@@ -7052,7 +7110,12 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_move_into_then_move_parent() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn test_move_into_then_move_parent(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         // When a node is moved INTO a subtree and then that subtree is moved,
         // the moved-in node must follow along.
         //
@@ -7078,15 +7141,15 @@ mod tests {
             Path::new(s).unwrap()
         }
 
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
-        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+        let repo = create_memory_store_repository(spec_version).await;
         let mut session = repo.writable_session("main").await?;
         let shape = ArrayShape::new(vec![(2, 2)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
-        session.add_group(p("/a"), Bytes::new()).await?;
-        session.add_array(p("/a/0"), shape.clone(), None, Bytes::new()).await?;
-        session.add_group(p("/c"), Bytes::new()).await?;
-        session.add_array(p("/c/0"), shape, None, Bytes::new()).await?;
+        let meta = Bytes::from_static(b"{}");
+        session.add_group(Path::root(), meta.clone()).await?;
+        session.add_group(p("/a"), meta.clone()).await?;
+        session.add_array(p("/a/0"), shape.clone(), None, meta.clone()).await?;
+        session.add_group(p("/c"), meta.clone()).await?;
+        session.add_array(p("/c/0"), shape, None, meta).await?;
         session.commit("init").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.rearrange_session("main").await?;
@@ -7105,22 +7168,27 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_move_errors() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn test_move_errors(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let in_mem_storage = new_in_memory_storage().await?;
         let storage = Arc::clone(&in_mem_storage);
         let storage: Arc<dyn Storage + Send + Sync> = storage;
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 3)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
+        let meta = Bytes::from_static(b"{}");
+        session.add_group(Path::root(), meta.clone()).await?;
         let apath: Path = "/foo/old/array".try_into()?;
-        session.add_array(apath.clone(), shape, None, Bytes::new()).await?;
-        session.add_group("/foo/other".try_into()?, Bytes::new()).await?;
+        session.add_array(apath.clone(), shape, None, meta.clone()).await?;
+        session.add_group("/foo/other".try_into()?, meta).await?;
         session.commit("first commit").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.rearrange_session("main").await?;

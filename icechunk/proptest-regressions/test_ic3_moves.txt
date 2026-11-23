@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 42b8a42c06949ab1ca88c659f712b9f277d89aea9e2b2d7abaaaa4f19a215026 # shrinks to nodes = [], attempts = [Attempt { from: Index(0), from_any: None, to_parent: Index(0), to_name: 0, to_any: None }]
+cc 54bfbb853a7751493f2079b028bc06b64d59d77a2080323673d2d59e10e898c4 # shrinks to nodes = [NewNode { parent: Index(0), name: 1, array: false }, NewNode { parent: Index(0), name: 2, array: false }, NewNode { parent: Index(0), name: 0, array: false }], attempts = [Attempt { from: Index(9223372036854776180), from_any: None, to_parent: Index(6497873155770788344), to_name: 3, to_any: None }]

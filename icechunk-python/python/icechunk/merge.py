@@ -186,17 +186,24 @@ class UnresolvedMergeConflict:
     Attributes
     ----------
     path : str
-        The node's path.
+        The node's path; for a move conflict, its path in the merge base.
     cause : Cause
         Why the two sides conflict.
     side : Side | None
-        The side that deleted the node (`Cause.DeletedVsChanged`) or changed its
-        metadata (`Cause.MetadataVsChunks`); `None` for the other causes.
+        The side that deleted the node (`Cause.DeletedVsChanged`), changed its
+        metadata (`Cause.MetadataVsChunks`) or moved it (`Cause.MovedVsChanged`);
+        `None` for the other causes.
     chunk_count : int | None
         For a chunks conflict, how many chunks conflict; `None` otherwise.
     chunks : list[tuple[int, ...]]
         For a chunks conflict, the coordinates of the first conflicting chunks
         (at most 10); empty otherwise.
+    target_moved_to : str | None
+        For a move conflict, where the target moved the node; `None` if it
+        didn't.
+    source_moved_to : str | None
+        For a move conflict, where the source moved the node; `None` if it
+        didn't.
     """
 
     path: str
@@ -204,6 +211,8 @@ class UnresolvedMergeConflict:
     side: Side | None
     chunk_count: int | None
     chunks: list[tuple[int, ...]]
+    target_moved_to: str | None = None
+    source_moved_to: str | None = None
 
 
 class MergeConflictResolver:
@@ -217,6 +226,9 @@ class MergeConflictResolver:
     are called one at a time, from a thread other than the one calling `merge`.
     An exception raised by a method stops the merge. A method the subclass
     doesn't override is never called.
+
+    A resolver is never asked about move conflicts (`Cause.MovedVsChanged`,
+    `Cause.MovedOnBoth`): they always fail the merge.
 
     A resolver must not use the Repository being merged (it can block forever);
     read through the `ctx` sessions.

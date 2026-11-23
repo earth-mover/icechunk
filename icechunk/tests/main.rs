@@ -21,6 +21,8 @@ mod test_ic3_merge;
 mod test_ic3_merge_histories;
 mod test_ic3_merge_indexes;
 mod test_ic3_merge_model;
+mod test_ic3_merge_moves;
+mod test_ic3_moves;
 mod test_ic3_rebase;
 mod test_key_layout;
 #[cfg(feature = "shuttle")]

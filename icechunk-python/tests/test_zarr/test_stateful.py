@@ -26,6 +26,7 @@ from icechunk.testing import strategies as icst
 from icechunk.testing.invariants import (
     assert_list_dir_equal,
     assert_moves_sorted_by_final_path,
+    assert_moves_sorted_by_source_path,
 )
 from icechunk.testing.models import GroupNode, ModelStore
 from icechunk.testing.trees import absolute, valid_moves
@@ -375,9 +376,8 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             if "array.rectilinear_chunks" in zarr.config:
                 zarr.config.set({"array.rectilinear_chunks": True})
 
-    # FIXME(ic3): moves are not supported in ic3
     @rule(data=st.data(), num_moves=st.integers(min_value=1, max_value=5))
-    @precondition(lambda self: 2 <= self.model.spec_version < 3)
+    @precondition(lambda self: self.model.spec_version >= 2)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)
     @precondition(lambda self: bool(self.all_arrays) or bool(self.all_groups))
     def move_operations(self, data: st.DataObject, num_moves: int) -> None:
@@ -416,10 +416,14 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             self.commit_with_check(data)
             snap_after = self.repo.lookup_branch("main")
 
-            # Moves in the tx log must be sorted by final path
+            # Moves in the tx log are sorted by final path; spec version 3 diffs by
+            # source path
             diff = self.repo.diff(from_snapshot_id=snap_before, to_snapshot_id=snap_after)
             if diff.moved_nodes:
-                assert_moves_sorted_by_final_path(diff.moved_nodes)
+                if self.model.spec_version < 3:
+                    assert_moves_sorted_by_final_path(diff.moved_nodes)
+                else:
+                    assert_moves_sorted_by_source_path(diff.moved_nodes)
         else:
             note("discarding moves")
             self.store = self.repo.writable_session("main").store

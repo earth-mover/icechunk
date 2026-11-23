@@ -1322,6 +1322,8 @@ fn merge_failed_message_is_capped() {
             path: path(&format!("/n{i}")),
             cause: Cause::CreatedOnBoth,
             chunks: None,
+            target_moved_to: None,
+            source_moved_to: None,
         })
         .collect();
     let err = RepositoryErrorKind::MergeFailed {
@@ -1598,7 +1600,9 @@ async fn assert_source_refs(
 
 /// The conflicts of merging `dev` into `main`, which must fail and leave both
 /// branches as they were.
-async fn merge_conflicts(repo: &Repository) -> TestResult<Vec<UnresolvedConflict>> {
+pub(crate) async fn merge_conflicts(
+    repo: &Repository,
+) -> TestResult<Vec<UnresolvedConflict>> {
     let (main_tip, dev_tip) =
         (repo.lookup_branch("main").await?, repo.lookup_branch("dev").await?);
     let err = merge(repo, "dev", "main").await.expect_err("conflicts");
@@ -1618,6 +1622,8 @@ fn same_chunks(p: &str, count: u64, first: &[Vec<u32>]) -> UnresolvedConflict {
             count,
             first: first.iter().map(|c| coords(c)).collect(),
         }),
+        target_moved_to: None,
+        source_moved_to: None,
     }
 }
 
@@ -1907,6 +1913,8 @@ async fn collisions_with_node_conflicts() -> TestResult {
         path: path("/g"),
         cause: Cause::MetadataChangedOnBoth,
         chunks: None,
+        target_moved_to: None,
+        source_moved_to: None,
     };
     assert_eq!(
         merge_conflicts(&repo).await?,
@@ -2681,8 +2689,13 @@ async fn resolutions_table() -> TestResult {
                     else {
                         panic!("{case}: MergeFailed expected, got {err}");
                     };
-                    let unresolved =
-                        UnresolvedConflict { path: path(p), cause: *cause, chunks: None };
+                    let unresolved = UnresolvedConflict {
+                        path: path(p),
+                        cause: *cause,
+                        chunks: None,
+                        target_moved_to: None,
+                        source_moved_to: None,
+                    };
                     assert_eq!(conflicts, [unresolved], "{case}");
                     assert_eq!(repo.lookup_branch("main").await?, t, "{case}");
                     assert_eq!(resolver.calls(), want_calls, "{case}");
@@ -3110,8 +3123,13 @@ async fn fail_lists_everything() -> TestResult {
     let RepositoryErrorKind::MergeFailed { conflicts, .. } = err.kind else {
         panic!("MergeFailed expected, got {err}");
     };
-    let unresolved =
-        |p: &str, cause| UnresolvedConflict { path: path(p), cause, chunks: None };
+    let unresolved = |p: &str, cause| UnresolvedConflict {
+        path: path(p),
+        cause,
+        chunks: None,
+        target_moved_to: None,
+        source_moved_to: None,
+    };
     assert_eq!(
         conflicts,
         [
@@ -3822,8 +3840,13 @@ async fn never_a_node_under_an_array() -> TestResult {
             let (main, dev) = (state(&repo, "main").await?, state(&repo, "dev").await?);
             let Some(answer) = answer else {
                 let conflicts = merge_conflicts(&repo).await?;
-                let want =
-                    [UnresolvedConflict { path: path(p), cause: *cause, chunks: None }];
+                let want = [UnresolvedConflict {
+                    path: path(p),
+                    cause: *cause,
+                    chunks: None,
+                    target_moved_to: None,
+                    source_moved_to: None,
+                }];
                 assert_eq!(conflicts, want, "{case}");
                 continue;
             };
@@ -3960,7 +3983,13 @@ async fn metadata_answers_dont_decide_chunks() -> TestResult {
         let RepositoryErrorKind::MergeFailed { conflicts, .. } = err.kind else {
             panic!("{name}: MergeFailed expected, got {err}");
         };
-        let want = [UnresolvedConflict { path: path(p), cause: *cause, chunks: None }];
+        let want = [UnresolvedConflict {
+            path: path(p),
+            cause: *cause,
+            chunks: None,
+            target_moved_to: None,
+            source_moved_to: None,
+        }];
         assert_eq!(conflicts, want, "{name}");
         assert_eq!(resolver.calls(), [Call::Node(p.to_string(), *cause)], "{name}");
         assert_eq!(repo.lookup_branch("main").await?, main_tip, "{name}");
@@ -4418,7 +4447,9 @@ mod review_1_edge_cases {
             [UnresolvedConflict {
                 path: path("/"),
                 cause: Cause::CreatedOnBoth,
-                chunks: None
+                chunks: None,
+                target_moved_to: None,
+                source_moved_to: None
             }]
         );
         for (answer, v) in
@@ -4563,7 +4594,9 @@ mod review_1_edge_cases {
             [UnresolvedConflict {
                 path: path("/w"),
                 cause: Cause::CreatedOnBoth,
-                chunks: None
+                chunks: None,
+                target_moved_to: None,
+                source_moved_to: None
             }]
         );
         Ok(())
@@ -4657,7 +4690,9 @@ mod review_1_edge_cases {
             [UnresolvedConflict {
                 path: path("/a"),
                 cause: Cause::MetadataVsChunks { metadata_changed_by: Side::Source },
-                chunks: None
+                chunks: None,
+                target_moved_to: None,
+                source_moved_to: None
             }]
         );
         // the source's metadata: its array

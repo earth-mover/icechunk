@@ -6,7 +6,9 @@ use icechunk::{
     Repository,
     config::Ic3Config,
     diff::Diff,
-    format::{ChunkIndices, Path, SnapshotId, v3::record::RecordRefs},
+    format::{
+        ChunkIndices, Move, Path, SnapshotId, snapshot::NodeType, v3::record::RecordRefs,
+    },
     new_in_memory_storage,
     repository::VersionInfo,
     session::Session,
@@ -355,5 +357,235 @@ async fn check_in_tree_updates(config: Ic3Config, embedded: bool) -> TestResult 
         ..Diff::default()
     };
     assert_eq!(diff(&repo, &c, &d).await?, expected);
+    Ok(())
+}
+
+/// `/`, `/a` (`{"n": 1}`) with `/a/x` (refs in its record), `/a/g` and `/a/g/y` (refs
+/// in the chunk-refs tree), and `/other`.
+async fn movable() -> TestResult<(Repository, SnapshotId)> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let snap = commit(&repo, "main", async |s| {
+        group(s, "/", serde_json::json!({})).await?;
+        group(s, "/a", serde_json::json!({"n": 1})).await?;
+        add_array(s, "/a/x", &[20, 20]).await?;
+        write_chunk(s, "/a/x", &[0, 1], chunk_bytes(0)).await?;
+        write_chunk(s, "/a/x", &[3, 2], chunk_bytes(1)).await?;
+        group(s, "/a/g", serde_json::json!({})).await?;
+        add_array(s, "/a/g/y", &[64, 64]).await?;
+        for (i, c) in random_coords(100, 64, 64).iter().enumerate() {
+            write_chunk(s, "/a/g/y", c, chunk_bytes(100 + i)).await?;
+        }
+        group(s, "/other", serde_json::json!({})).await
+    })
+    .await?;
+    assert!(!matches!(record_at(&repo, &snap, "/a/x").await?.refs, RecordRefs::InTree));
+    assert!(matches!(record_at(&repo, &snap, "/a/g/y").await?.refs, RecordRefs::InTree));
+    Ok((repo, snap))
+}
+
+/// Commits `moves` in a rearrange session of `main`.
+async fn commit_moves(
+    repo: &Repository,
+    moves: &[(&str, &str)],
+) -> TestResult<SnapshotId> {
+    let mut session = repo.rearrange_session("main").await?;
+    for (from, to) in moves {
+        session.move_node(path(from), path(to)).await?;
+    }
+    Ok(session.commit("moves").execute().await?)
+}
+
+/// The move to `to` of the node at `from` in `snap`.
+async fn moved(
+    repo: &Repository,
+    snap: &SnapshotId,
+    from: &str,
+    to: &str,
+) -> TestResult<Move> {
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(snap.clone())).await?;
+    let node = session.get_node(&path(from)).await?;
+    let node_type = node.node_type();
+    Ok(Move { from: path(from), to: path(to), node_id: node.id, node_type })
+}
+
+fn moves(moved_nodes: Vec<Move>) -> Diff {
+    Diff { moved_nodes, ..Diff::default() }
+}
+
+#[tokio_test]
+async fn diff_group_move() -> TestResult {
+    let (repo, s0) = movable().await?;
+    let s1 = commit_moves(&repo, &[("/a", "/b")]).await?;
+    let expected = moves(vec![moved(&repo, &s0, "/a", "/b").await?]);
+    assert_eq!(expected.moved_nodes[0].node_type, NodeType::Group);
+    assert_eq!(diff(&repo, &s0, &s1).await?, expected);
+    Ok(())
+}
+
+#[tokio_test]
+async fn diff_array_move_in_tree() -> TestResult {
+    let (repo, s0) = movable().await?;
+    let s1 = commit_moves(&repo, &[("/a/g/y", "/a/g/w")]).await?;
+    let expected = moves(vec![moved(&repo, &s0, "/a/g/y", "/a/g/w").await?]);
+    assert_eq!(expected.moved_nodes[0].node_type, NodeType::Array);
+    assert_eq!(diff(&repo, &s0, &s1).await?, expected);
+    Ok(())
+}
+
+/// Changes to moved nodes are listed under their new paths.
+#[tokio_test]
+async fn diff_move_then_changes() -> TestResult {
+    let (repo, s0) = movable().await?;
+    commit_moves(&repo, &[("/a", "/b")]).await?;
+    let s2 = commit(&repo, "main", async |s| {
+        let meta = array_meta(&[20, 20], &serde_json::json!({"new": true}));
+        s.update_array(&path("/b/x"), shape(&[20, 20]), dims(), meta).await?;
+        write_chunk(s, "/b/g/y", &[63, 63], chunk_bytes(9_999)).await?;
+        Ok(())
+    })
+    .await?;
+    let expected = Diff {
+        updated_arrays: paths(["/b/x"]),
+        updated_chunks: BTreeMap::from([(path("/b/g/y"), chunks(&[&[63, 63]]))]),
+        moved_nodes: vec![moved(&repo, &s0, "/a", "/b").await?],
+        ..Diff::default()
+    };
+    assert_eq!(diff(&repo, &s0, &s2).await?, expected);
+    Ok(())
+}
+
+/// The net change: moves across commits compose.
+#[tokio_test]
+async fn diff_chain_and_back() -> TestResult {
+    let (repo, s0) = movable().await?;
+    commit_moves(&repo, &[("/a", "/b")]).await?;
+    let s2 = commit_moves(&repo, &[("/b", "/c")]).await?;
+    let expected = moves(vec![moved(&repo, &s0, "/a", "/c").await?]);
+    assert_eq!(diff(&repo, &s0, &s2).await?, expected);
+
+    let (repo, s0) = movable().await?;
+    commit_moves(&repo, &[("/a", "/b")]).await?;
+    let s2 = commit_moves(&repo, &[("/b", "/a")]).await?;
+    assert_eq!(diff(&repo, &s0, &s2).await?, Diff::default());
+    Ok(())
+}
+
+#[tokio_test]
+async fn diff_nested_out() -> TestResult {
+    let (repo, s0) = movable().await?;
+    let s1 = commit_moves(&repo, &[("/a", "/b"), ("/b/x", "/other/x")]).await?;
+    let expected = moves(vec![
+        moved(&repo, &s0, "/a", "/b").await?,
+        moved(&repo, &s0, "/a/x", "/other/x").await?,
+    ]);
+    assert_eq!(diff(&repo, &s0, &s1).await?, expected);
+    Ok(())
+}
+
+/// Moved roots are in path order, not in node-key order (`/a/x` before `/a/g/y`).
+#[tokio_test]
+async fn diff_moves_sorted_by_path() -> TestResult {
+    let (repo, s0) = movable().await?;
+    let s1 = commit_moves(&repo, &[("/a/x", "/other/x"), ("/a/g/y", "/other/y")]).await?;
+    let expected = moves(vec![
+        moved(&repo, &s0, "/a/g/y", "/other/y").await?,
+        moved(&repo, &s0, "/a/x", "/other/x").await?,
+    ]);
+    assert_eq!(diff(&repo, &s0, &s1).await?, expected);
+    Ok(())
+}
+
+#[tokio_test]
+async fn diff_swap() -> TestResult {
+    let (repo, _) = movable().await?;
+    let s1 = commit(&repo, "main", async |s| {
+        add_array(s, "/p", &[4, 4]).await?;
+        write_chunk(s, "/p", &[0, 0], chunk_bytes(0)).await?;
+        let meta = array_meta(&[8, 8], &serde_json::json!({"q": true}));
+        s.add_array(path("/q"), shape(&[8, 8]), dims(), meta).await?;
+        write_chunk(s, "/q", &[1, 1], chunk_bytes(1)).await?;
+        Ok(())
+    })
+    .await?;
+    let s2 = commit_moves(&repo, &[("/p", "/t"), ("/q", "/p"), ("/t", "/q")]).await?;
+    let expected = moves(vec![
+        moved(&repo, &s1, "/p", "/q").await?,
+        moved(&repo, &s1, "/q", "/p").await?,
+    ]);
+    assert_eq!(diff(&repo, &s1, &s2).await?, expected);
+    Ok(())
+}
+
+/// A group at the same path on both sides is the same group: the new `/a` stands for the
+/// moved one, whose children moved on their own, and `/b` is new.
+#[tokio_test]
+async fn diff_move_and_recreate() -> TestResult {
+    let (repo, s0) = movable().await?;
+    commit_moves(&repo, &[("/a", "/b")]).await?;
+    let s2 = commit(&repo, "main", async |s| {
+        group(s, "/a", serde_json::json!({"n": 1})).await
+    })
+    .await?;
+    let expected = Diff {
+        new_groups: paths(["/b"]),
+        moved_nodes: vec![
+            moved(&repo, &s0, "/a/g", "/b/g").await?,
+            moved(&repo, &s0, "/a/x", "/b/x").await?,
+        ],
+        ..Diff::default()
+    };
+    assert_eq!(diff(&repo, &s0, &s2).await?, expected);
+    Ok(())
+}
+
+#[tokio_test]
+async fn diff_reverse() -> TestResult {
+    let (repo, s0) = movable().await?;
+    let s1 = commit_moves(&repo, &[("/a", "/b")]).await?;
+    let expected = moves(vec![moved(&repo, &s1, "/b", "/a").await?]);
+    assert_eq!(diff(&repo, &s1, &s0).await?, expected);
+    Ok(())
+}
+
+/// At `/a/x` the old record moved away and a new array took its place.
+#[tokio_test]
+async fn diff_move_then_create_at_old_path() -> TestResult {
+    let (repo, s0) = movable().await?;
+    commit_moves(&repo, &[("/a/x", "/other/x")]).await?;
+    let s2 = commit(&repo, "main", async |s| {
+        add_array(s, "/a/x", &[4, 4]).await?;
+        write_chunk(s, "/a/x", &[2, 3], chunk_bytes(7)).await?;
+        Ok(())
+    })
+    .await?;
+    let expected = Diff {
+        new_arrays: paths(["/a/x"]),
+        updated_chunks: BTreeMap::from([(path("/a/x"), chunks(&[&[2, 3]]))]),
+        moved_nodes: vec![moved(&repo, &s0, "/a/x", "/other/x").await?],
+        ..Diff::default()
+    };
+    assert_eq!(diff(&repo, &s0, &s2).await?, expected);
+    Ok(())
+}
+
+/// At `/other/z` the old array was deleted and another node moved in.
+#[tokio_test]
+async fn diff_delete_then_move_onto_path() -> TestResult {
+    let (repo, _) = movable().await?;
+    let s1 = commit(&repo, "main", async |s| {
+        add_array(s, "/other/z", &[4, 4]).await?;
+        write_chunk(s, "/other/z", &[1, 1], chunk_bytes(5)).await?;
+        Ok(())
+    })
+    .await?;
+    commit(&repo, "main", async |s| Ok(s.delete_array(path("/other/z")).await?)).await?;
+    let s3 = commit_moves(&repo, &[("/a/x", "/other/z")]).await?;
+    let expected = Diff {
+        deleted_arrays: paths(["/other/z"]),
+        moved_nodes: vec![moved(&repo, &s1, "/a/x", "/other/z").await?],
+        ..Diff::default()
+    };
+    assert_eq!(diff(&repo, &s1, &s3).await?, expected);
     Ok(())
 }
