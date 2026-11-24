@@ -196,6 +196,23 @@ async fn second_write_detached_is_read_only() -> TestResult {
     Ok(())
 }
 
+/// msgpack writes a session as an array of its fields; `detached` only when set, so
+/// other sessions serialize as before it existed.
+#[tokio_test]
+async fn only_detached_sessions_serialize_the_flag() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let attached = repo.writable_session("main").await?.as_bytes()?;
+    let detached = repo.detached_session(&b0).await?.as_bytes()?;
+    assert_eq!((attached[0], detached[0]), (0x90 | 10, 0x90 | 11));
+
+    let mut s = icechunk::session::Session::from_bytes(&attached)?;
+    let err = s.write_detached("task", None).await.expect_err("not detached");
+    assert!(matches!(err.kind, SessionErrorKind::NotADetachedSession), "{err}");
+    Ok(())
+}
+
 #[cfg(feature = "object-store-fs")]
 #[tokio_test]
 async fn a_serialized_detached_session_stays_detached() -> TestResult {

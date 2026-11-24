@@ -9,20 +9,25 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use icechunk::{
     Repository,
-    format::{Path, SnapshotId, format_constants::SpecVersionBin, repo_info::UpdateType},
+    format::{
+        Path, SnapshotId, format_constants::SpecVersionBin, repo_info::UpdateType,
+        snapshot::SnapshotProperties,
+    },
     ic3::{
         index::IndexDefinition,
         merge::{
             batch::{AbortOnConflict, MergeBatchOptions, SkipConflicting},
             resolver::{
                 BasicMergeConflictResolver, ChunksConflict, ChunksResolution,
-                MergeConflictResolver, Side, SolverContext, SolverResult,
+                MergeConflictResolver, Side, SolverContext, SolverError, SolverResult,
             },
         },
         query::{QueryExpr, QueryOutput, QueryResult},
     },
     new_in_memory_storage,
-    repository::RepositoryErrorKind,
+    repository::{RepositoryError, RepositoryErrorKind},
+    session::{SessionError, SessionErrorKind},
+    storage::StorageErrorKind,
 };
 use icechunk_macros::tokio_test;
 use pretty_assertions::assert_eq;
@@ -425,5 +430,266 @@ async fn indexes_stay_current() -> TestResult {
     };
     let want: Vec<Path> = ["/t/0", "/t/1", "/t/2"].iter().map(|p| path(p)).collect();
     assert_eq!(found, want);
+    Ok(())
+}
+
+#[tokio_test]
+async fn message_and_properties_are_used() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let properties: SnapshotProperties =
+        [("task".to_string(), serde_json::json!(42))].into_iter().collect();
+    let options = MergeBatchOptions {
+        message: Some("ingest batch 7".to_string()),
+        properties: Some(properties.clone()),
+        ..MergeBatchOptions::default()
+    };
+
+    let outcome = repo.merge_batch("main", &b0, &[s1], &SkipConflicting, options).await?;
+    let info = repo.lookup_snapshot(&outcome.tip.expect("a batch commit")).await?;
+    assert_eq!(info.message, "ingest batch 7");
+    assert_eq!(info.metadata, properties);
+    Ok(())
+}
+
+#[tokio_test]
+async fn skipped_source_in_the_middle() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let s2 = task(&repo, &b0, &[0, 1], 2).await?;
+    let s3 = task(&repo, &b0, &[2], 3).await?;
+
+    let outcome = repo
+        .merge_batch(
+            "main",
+            &b0,
+            &[s1.clone(), s2.clone(), s3.clone()],
+            &SkipConflicting,
+            opts(),
+        )
+        .await?;
+    assert_eq!(outcome.merged, [s1, s3]);
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.skipped[0].0, s2);
+    assert_eq!(repo.lookup_branch("main").await?, outcome.tip.expect("a batch commit"));
+    assert_eq!(chunks(&repo).await?, expected(&[(0, 1), (2, 3)]));
+    Ok(())
+}
+
+#[tokio_test]
+async fn source_without_parent_is_refused() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let initial = repo.lookup_branch("main").await?;
+    let b0 = setup(&repo).await?;
+
+    let err = repo
+        .merge_batch(
+            "main",
+            &b0,
+            std::slice::from_ref(&initial),
+            &SkipConflicting,
+            opts(),
+        )
+        .await
+        .expect_err("a source without a parent");
+    let RepositoryErrorKind::MergeBatchWrongBase { source_snapshot, base, parent } =
+        &err.kind
+    else {
+        panic!("MergeBatchWrongBase expected, got {err}");
+    };
+    assert_eq!((source_snapshot, base, parent), (&initial, &b0, &None));
+    assert_eq!(repo.lookup_branch("main").await?, b0);
+    Ok(())
+}
+
+#[tokio_test]
+async fn missing_source_is_not_found() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let missing = SnapshotId::random();
+
+    let err = repo
+        .merge_batch("main", &b0, &[s1, missing.clone()], &SkipConflicting, opts())
+        .await
+        .expect_err("a missing source");
+    let RepositoryErrorKind::SnapshotNotFound { id } = &err.kind else {
+        panic!("SnapshotNotFound expected, got {err}");
+    };
+    assert_eq!(id, &missing);
+    assert_eq!(repo.lookup_branch("main").await?, b0);
+    Ok(())
+}
+
+#[tokio_test]
+async fn missing_base_is_not_found() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let missing = SnapshotId::random();
+
+    let err = repo
+        .merge_batch("main", &missing, &[s1], &SkipConflicting, opts())
+        .await
+        .expect_err("a missing base");
+    let RepositoryErrorKind::SnapshotNotFound { id } = &err.kind else {
+        panic!("SnapshotNotFound expected, got {err}");
+    };
+    assert_eq!(id, &missing);
+    assert_eq!(repo.lookup_branch("main").await?, b0);
+    Ok(())
+}
+
+struct FailingResolver;
+
+#[async_trait]
+impl MergeConflictResolver for FailingResolver {
+    async fn resolve_chunks(
+        &self,
+        _ctx: &SolverContext<'_>,
+        _conflict: ChunksConflict<'_>,
+    ) -> SolverResult<ChunksResolution> {
+        Err("resolver exploded".into())
+    }
+}
+
+#[tokio_test]
+async fn failing_source_is_named() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let s2 = task(&repo, &b0, &[0], 2).await?;
+    let options = MergeBatchOptions {
+        resolver: Some(Arc::new(FailingResolver)),
+        ..MergeBatchOptions::default()
+    };
+
+    let err = repo
+        .merge_batch("main", &b0, &[s1, s2.clone()], &SkipConflicting, options)
+        .await
+        .expect_err("a failing resolver");
+    let RepositoryErrorKind::MergeBatchSourceFailed { source_snapshot, kind } = &err.kind
+    else {
+        panic!("MergeBatchSourceFailed expected, got {err}");
+    };
+    assert_eq!(source_snapshot, &s2);
+    assert!(matches!(**kind, RepositoryErrorKind::MergeResolverError(_)), "{err}");
+    assert!(err.to_string().contains(&s2.to_string()), "{err}");
+    assert!(err.to_string().contains("resolver exploded"), "{err}");
+    assert_eq!(repo.lookup_branch("main").await?, b0);
+    Ok(())
+}
+
+fn throttled() -> StorageErrorKind {
+    StorageErrorKind::Throttled {
+        code: "SlowDown".to_string(),
+        message: "slow".to_string(),
+    }
+}
+
+/// Fails `resolve_chunks` with the error `error` makes.
+struct ErrorResolver {
+    error: fn() -> SolverError,
+}
+
+#[async_trait]
+impl MergeConflictResolver for ErrorResolver {
+    async fn resolve_chunks(
+        &self,
+        _ctx: &SolverContext<'_>,
+        _conflict: ChunksConflict<'_>,
+    ) -> SolverResult<ChunksResolution> {
+        Err((self.error)())
+    }
+}
+
+#[tokio_test]
+async fn resolver_errors_keep_their_repository_kind() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let s2 = task(&repo, &b0, &[0], 2).await?;
+    let run = async |error: fn() -> SolverError| {
+        let options = MergeBatchOptions {
+            resolver: Some(Arc::new(ErrorResolver { error })),
+            ..MergeBatchOptions::default()
+        };
+        repo.merge_batch(
+            "main",
+            &b0,
+            &[s1.clone(), s2.clone()],
+            &SkipConflicting,
+            options,
+        )
+        .await
+        .expect_err("a failing resolver")
+    };
+
+    // transient errors the resolver passes on come back raw, for a retry
+    let transient: [fn() -> SolverError; 2] = [
+        || {
+            Box::new(RepositoryError::capture(RepositoryErrorKind::StorageError(
+                throttled(),
+            )))
+        },
+        || Box::new(SessionError::capture(SessionErrorKind::StorageError(throttled()))),
+    ];
+    for error in transient {
+        let err = run(error).await;
+        assert!(
+            matches!(
+                err.kind,
+                RepositoryErrorKind::StorageError(StorageErrorKind::Throttled { .. })
+            ),
+            "{err}"
+        );
+        assert_eq!(repo.lookup_branch("main").await?, b0);
+    }
+
+    // the resolver's own errors name the source
+    let err = run(|| Box::new(std::io::Error::other("resolver io"))).await;
+    let RepositoryErrorKind::MergeBatchSourceFailed { source_snapshot, kind } = &err.kind
+    else {
+        panic!("MergeBatchSourceFailed expected, got {err}");
+    };
+    assert_eq!(source_snapshot, &s2);
+    assert!(matches!(**kind, RepositoryErrorKind::MergeResolverError(_)), "{err}");
+    assert!(err.to_string().contains("resolver io"), "{err}");
+    assert_eq!(repo.lookup_branch("main").await?, b0);
+    Ok(())
+}
+
+#[tokio_test]
+async fn merging_a_source_again() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0], 1).await?;
+    let first = repo
+        .merge_batch("main", &b0, std::slice::from_ref(&s1), &SkipConflicting, opts())
+        .await?;
+    let t = first.tip.expect("a batch commit");
+    let before = state(&repo, "main").await?;
+
+    // the same changes on both sides don't conflict: a commit that changes nothing
+    let again = repo
+        .merge_batch("main", &b0, std::slice::from_ref(&s1), &SkipConflicting, opts())
+        .await?;
+    assert_eq!(again.merged, [s1]);
+    assert!(again.skipped.is_empty());
+    let t2 = again.tip.expect("a batch commit");
+    assert_ne!(t2, t);
+    assert_eq!(repo.lookup_snapshot(&t2).await?.parent_id, Some(t));
+    assert_eq!(state(&repo, "main").await?, before);
+    assert_eq!(chunks(&repo).await?, expected(&[(0, 1)]));
     Ok(())
 }

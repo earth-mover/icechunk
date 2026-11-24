@@ -12,6 +12,10 @@ pub enum BatchAction {
     Abort,
 }
 
+/// Decides what happens to a source that keeps conflicts after the resolver. When
+/// the target branch moves during the batch, the batch is redone from the new tip,
+/// so the resolver and the policy run again for the same sources: both should be
+/// deterministic and free of side effects.
 pub trait BatchConflictPolicy: Send + Sync {
     /// Called with the conflicts the resolver left unresolved for one source.
     fn on_unresolved(
@@ -48,7 +52,8 @@ pub struct MergeBatchOptions {
     pub properties: Option<SnapshotProperties>,
     /// `None`: the strict resolver.
     pub resolver: Option<Arc<dyn MergeConflictResolver>>,
-    /// Attempts when the target branch moves during the batch.
+    /// Attempts when the target branch moves during the batch. Each attempt merges
+    /// every source again from the new tip, running the resolver and the policy again.
     pub tries: NonZeroU16,
 }
 

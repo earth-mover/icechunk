@@ -672,7 +672,7 @@ pub struct Session {
     change_set: ChangeSet,
     default_commit_metadata: SnapshotProperties,
     /// Created by `Repository::detached_session`; only such sessions `write_detached`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detached: bool,
     /// Clones share it; every deserialization draws a new writer id.
     #[serde(skip, default = "ChunkWriterState::fresh")]
@@ -897,6 +897,10 @@ impl Session {
     /// read-only. Garbage collection deletes detached snapshots no branch reaches:
     /// merge them ([`Repository::merge_batch`](crate::Repository::merge_batch))
     /// before collecting garbage.
+    ///
+    /// Every detached snapshot on the same base gets the same generation, so their
+    /// node ids and commit stamps differ only in their random 56-bit salt; collisions
+    /// are negligible at the expected task counts.
     // FIXME(ic3): Python bindings
     pub async fn write_detached(
         &mut self,

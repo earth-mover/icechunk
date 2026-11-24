@@ -303,6 +303,8 @@ pub enum RepositoryErrorKind {
     MergeBatchBaseNotInBranch { base: SnapshotId, branch: String },
     #[error("snapshot {source_snapshot} is in the batch more than once")]
     MergeBatchDuplicateSource { source_snapshot: SnapshotId },
+    #[error("the batch merge failed at snapshot {source_snapshot}: {kind}")]
+    MergeBatchSourceFailed { source_snapshot: SnapshotId, kind: Box<RepositoryErrorKind> },
     /// The merge retries on its own; reaches the caller only from `do_commit_v2`.
     #[error(
         "the source branch {branch} moved during the merge, from {expected} to {actual}"
@@ -311,6 +313,83 @@ pub enum RepositoryErrorKind {
 }
 
 pub type RepositoryError = ICError<RepositoryErrorKind>;
+
+/// A missing snapshot object as `SnapshotNotFound`.
+fn snapshot_not_found(err: RepositoryError, id: &SnapshotId) -> RepositoryError {
+    match err.kind {
+        RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound) => {
+            RepositoryError {
+                kind: RepositoryErrorKind::SnapshotNotFound { id: id.clone() },
+                context: err.context,
+            }
+        }
+        _ => err,
+    }
+}
+
+/// Names `source` in an error of one batch source. Transient errors pass through:
+/// storage errors other than a missing object, and the concurrency and I/O kinds
+/// (except a panicked task), which say nothing about the source. So do kinds about
+/// the repository rather than the source's content.
+fn batch_source_failed(err: RepositoryError, source: &SnapshotId) -> RepositoryError {
+    use RepositoryErrorKind as K;
+    // no catch-all: a new kind must be classified here
+    let wrap = match &err.kind {
+        K::StorageError(StorageErrorKind::ObjectNotFound) => true,
+        K::StorageError(_) => false,
+        K::ConcurrencyError(join) => join.is_panic(),
+        K::SnapshotNotFound { id } => id != source,
+        K::FormatError(_)
+        | K::SerializationError(_)
+        | K::DeserializationError(_)
+        | K::ConflictingPathNotFound(_)
+        | K::Other(_)
+        | K::Unsupported(_)
+        | K::MergeFailed { .. }
+        | K::MergeIndexConflict { .. }
+        | K::InvalidMergeResolution { .. }
+        | K::MergeResolverError(_) => true,
+        K::AcquireError(_)
+        | K::IOError(_)
+        | K::PoisonLock
+        | K::Ref(_)
+        | K::InvalidAsOfSpec { .. }
+        | K::InvalidSnapshotId(_)
+        | K::Tag(_)
+        | K::ParentDirectoryNotClean
+        | K::EmptyPrefixCreation
+        | K::RepositoryDoesntExist
+        | K::ConfigDeserializationError(_)
+        | K::ConfigWasUpdated
+        | K::Conflict { .. }
+        | K::RepoInfoUpdated
+        | K::CannotDeleteMain
+        | K::ReadonlyStorage(_)
+        | K::ReadonlyRepository(_)
+        | K::NoAmendForInitialCommit
+        | K::RepoUpdateAttemptsLimit(_)
+        | K::BadRepoVersion { .. }
+        | K::StorageRefusesIc1
+        | K::MergeAttemptsExhausted { .. }
+        | K::MergeBaseAmbiguous { .. }
+        | K::MergeSourceMoved { .. }
+        | K::MergeBatchAborted { .. }
+        | K::MergeBatchWrongBase { .. }
+        | K::MergeBatchBaseNotInBranch { .. }
+        | K::MergeBatchDuplicateSource { .. }
+        | K::MergeBatchSourceFailed { .. } => false,
+    };
+    if !wrap {
+        return err;
+    }
+    RepositoryError {
+        kind: RepositoryErrorKind::MergeBatchSourceFailed {
+            source_snapshot: source.clone(),
+            kind: Box::new(err.kind),
+        },
+        context: err.context,
+    }
+}
 
 /// The first conflicts of a failed merge, by path and cause, and where move conflicts
 /// moved their node.
@@ -2183,18 +2262,10 @@ impl Repository {
             )
             .inject()?;
         }
-        match self.asset_manager.fetch_snapshot_v3(snapshot_id).await {
-            Ok(_) => {}
-            Err(RepositoryError {
-                kind: RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound),
-                ..
-            }) => {
-                return Err(RepositoryError::capture(
-                    RepositoryErrorKind::SnapshotNotFound { id: snapshot_id.clone() },
-                ));
-            }
-            Err(e) => return Err(e),
-        }
+        self.asset_manager
+            .fetch_snapshot_v3(snapshot_id)
+            .await
+            .map_err(|e| snapshot_not_found(e, snapshot_id))?;
         Ok(Session::create_writable_session(
             self.config.clone(),
             self.storage_settings.clone(),
@@ -2419,6 +2490,15 @@ impl Repository {
     /// into `into` as one commit, in order. A source that keeps conflicts after the
     /// resolver goes to `policy`. Every source's `parent_id` must be `base`, and
     /// `base` must be on `into`. Spec version 3 only.
+    ///
+    /// When `into` moves during the batch, the batch is redone from the new tip:
+    /// the resolver and `policy` run again for the same sources, so both should be
+    /// deterministic and free of side effects.
+    ///
+    /// A missing `base` or source fails with `SnapshotNotFound`. Other per-source
+    /// errors are wrapped in `MergeBatchSourceFailed`, except transient ones (storage
+    /// errors other than a missing object, and the concurrency and I/O kinds other
+    /// than a panicked task), which are returned unchanged so callers can retry.
     // FIXME(ic3): per-source base (the tip a task started from) for smaller late merges
     // FIXME(ic3): Python bindings
     #[instrument(skip(self, sources, policy, options))]
@@ -2455,10 +2535,18 @@ impl Repository {
             ));
         }
         let (base_snap, source_snaps) = try_join!(
-            self.asset_manager.fetch_snapshot_v3(base),
-            try_join_all(
-                sources.iter().map(|id| self.asset_manager.fetch_snapshot_v3(id))
-            )
+            async {
+                self.asset_manager
+                    .fetch_snapshot_v3(base)
+                    .await
+                    .map_err(|e| snapshot_not_found(e, base))
+            },
+            try_join_all(sources.iter().map(|id| async move {
+                self.asset_manager
+                    .fetch_snapshot_v3(id)
+                    .await
+                    .map_err(|e| batch_source_failed(snapshot_not_found(e, id), id))
+            }))
         )?;
         // a source on another base would turn the changes between the two into deletes
         if let Some(wrong) =
@@ -2521,7 +2609,8 @@ impl Repository {
                     message: &message,
                     properties: properties.clone(),
                 })
-                .await?;
+                .await
+                .map_err(|e| batch_source_failed(e, source))?;
                 match result {
                     MergeResult::Snapshot(snapshot) => {
                         target = snapshot;
@@ -5724,5 +5813,67 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_ic3_merge_batch_source_error_classification() {
+        let source = SnapshotId::random();
+
+        let join = {
+            let handle = tokio::spawn(std::future::pending::<()>());
+            handle.abort();
+            handle.await.expect_err("an aborted task fails")
+        };
+        let panicked = {
+            let handle = tokio::spawn(async { panic!("decode failed") });
+            handle.await.expect_err("a panicked task fails")
+        };
+        let acquire = {
+            let semaphore = tokio::sync::Semaphore::new(0);
+            semaphore.close();
+            semaphore.acquire().await.expect_err("a closed semaphore fails")
+        };
+        let passed_through = [
+            RepositoryErrorKind::StorageError(StorageErrorKind::Throttled {
+                code: "SlowDown".to_string(),
+                message: "slow down".to_string(),
+            }),
+            RepositoryErrorKind::ConcurrencyError(join),
+            RepositoryErrorKind::AcquireError(acquire),
+            RepositoryErrorKind::IOError(std::io::Error::other("io")),
+            RepositoryErrorKind::PoisonLock,
+            RepositoryErrorKind::SnapshotNotFound { id: source.clone() },
+        ];
+        for kind in passed_through {
+            let expected = kind.to_string();
+            let err = batch_source_failed(RepositoryError::capture(kind), &source);
+            assert!(
+                !matches!(err.kind, RepositoryErrorKind::MergeBatchSourceFailed { .. }),
+                "{expected} should pass through, got {}",
+                err.kind
+            );
+            assert_eq!(err.kind.to_string(), expected);
+        }
+
+        let wrapped = [
+            RepositoryErrorKind::FormatError(
+                IcechunkFormatErrorKind::InvalidMagicNumbers,
+            ),
+            RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound),
+            RepositoryErrorKind::MergeResolverError("resolver".to_string()),
+            RepositoryErrorKind::ConcurrencyError(panicked),
+            RepositoryErrorKind::SnapshotNotFound { id: SnapshotId::random() },
+        ];
+        for kind in wrapped {
+            let expected = kind.to_string();
+            let err = batch_source_failed(RepositoryError::capture(kind), &source);
+            match err.kind {
+                RepositoryErrorKind::MergeBatchSourceFailed { source_snapshot, kind } => {
+                    assert_eq!(source_snapshot, source);
+                    assert_eq!(kind.to_string(), expected);
+                }
+                other => panic!("{expected} should be wrapped, got {other}"),
+            }
+        }
     }
 }

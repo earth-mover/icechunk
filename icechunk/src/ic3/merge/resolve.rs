@@ -34,7 +34,11 @@ use crate::{
         logical::{in_tree, meta, same_node},
         read,
     },
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult,
+        session_to_repository_error,
+    },
+    session::SessionError,
     store::parse_zarr_json,
 };
 
@@ -46,8 +50,19 @@ pub(super) struct Resolving<'a> {
     asked: HashMap<Vec<u8>, NodeResolution>,
 }
 
-fn resolver_error(e: &SolverError) -> RepositoryError {
-    RepositoryError::capture(RepositoryErrorKind::MergeResolverError(e.to_string()))
+/// Repository and session errors the resolver passes on keep their kind, so callers
+/// can tell transient ones apart; anything else is the resolver's own failure.
+fn resolver_error(e: SolverError) -> RepositoryError {
+    let e = match e.downcast::<RepositoryError>() {
+        Ok(e) => return *e,
+        Err(e) => e,
+    };
+    match e.downcast::<SessionError>() {
+        Ok(e) => session_to_repository_error(*e),
+        Err(e) => RepositoryError::capture(RepositoryErrorKind::MergeResolverError(
+            e.to_string(),
+        )),
+    }
 }
 
 fn invalid_resolution(path: &Path, reason: impl Into<String>) -> RepositoryError {
@@ -79,7 +94,7 @@ impl<'a> Resolving<'a> {
             .resolver
             .resolve_node(self.ctx, conflict)
             .await
-            .map_err(|e| resolver_error(&e))?;
+            .map_err(resolver_error)?;
         self.asked.insert(key.to_vec(), answer);
         Ok(answer)
     }
@@ -88,20 +103,14 @@ impl<'a> Resolving<'a> {
         &self,
         conflict: &MetadataConflict<'_>,
     ) -> RepositoryResult<MetadataResolution> {
-        self.resolver
-            .resolve_metadata(self.ctx, conflict)
-            .await
-            .map_err(|e| resolver_error(&e))
+        self.resolver.resolve_metadata(self.ctx, conflict).await.map_err(resolver_error)
     }
 
     pub(super) async fn chunks(
         &self,
         conflict: ChunksConflict<'_>,
     ) -> RepositoryResult<ChunksResolution> {
-        self.resolver
-            .resolve_chunks(self.ctx, conflict)
-            .await
-            .map_err(|e| resolver_error(&e))
+        self.resolver.resolve_chunks(self.ctx, conflict).await.map_err(resolver_error)
     }
 
     pub(super) async fn chunk(
@@ -112,7 +121,7 @@ impl<'a> Resolving<'a> {
         self.resolver
             .resolve_chunk(self.ctx, array, collision)
             .await
-            .map_err(|e| resolver_error(&e))
+            .map_err(resolver_error)
     }
 }
 
