@@ -143,6 +143,12 @@ table Snapshot {
   chunk_refs: TreeRoot (required);
   indexes: [Index];          // by index id
   deltas: [Delta];           // oldest first
+  // The snapshot this one was written on: the session's snapshot for a commit,
+  // the target's tip for a merge, the amended commit's parent for an amend.
+  // Absent for the initial snapshot. The repo info's parent link is
+  // authoritative for snapshots in the repo info; this field also identifies
+  // the base of snapshots that are not.
+  parent_id: ObjectId12;
 }
 
 root_type Snapshot;

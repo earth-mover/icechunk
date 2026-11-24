@@ -112,6 +112,7 @@ pub async fn compact(
         metadata: Vec::new(),
         kind: SnapshotKind::Maintenance,
         generation,
+        parent_id: Some(tip.id().clone()),
         nodes: tip.data.nodes.clone(),
         chunk_refs: tip.data.chunk_refs.clone(),
         indexes,

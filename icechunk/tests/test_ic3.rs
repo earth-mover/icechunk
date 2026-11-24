@@ -40,7 +40,7 @@ use icechunk::{
         GCError,
         gc::{GCConfig, garbage_collect},
     },
-    repository::{RepositoryErrorKind, VersionInfo},
+    repository::{MergeOptions, MergeOutcome, RepositoryErrorKind, VersionInfo},
     session::{Session, SessionErrorKind, get_chunk},
     storage::{Settings, StorageContext, latency::LatencyStorage},
     store::Store,
@@ -1398,6 +1398,121 @@ async fn detached_flush_and_amend() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(read_chunk(&tip, "/a", &[0, 0]).await?, Some(chunk_bytes(0)));
     assert_eq!(read_chunk(&tip, "/a", &[0, 1]).await?, Some(chunk_bytes(2)));
     assert_eq!(read_chunk(&tip, "/a", &[1, 1]).await?, None);
+    Ok(())
+}
+
+async fn parent_of(
+    repo: &Repository,
+    snap: &SnapshotId,
+) -> Result<Option<SnapshotId>, Box<dyn std::error::Error>> {
+    Ok(repo.asset_manager().fetch_snapshot_v3(snap).await?.data.parent_id.clone())
+}
+
+#[tokio_test]
+async fn snapshots_record_their_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let initial = repo.lookup_branch("main").await?;
+    assert_eq!(parent_of(&repo, &initial).await?, None);
+
+    let mut s = repo.writable_session("main").await?;
+    add_array(&mut s, "/a", &[4]).await?;
+    let c1 = s.commit("c1").execute().await?;
+    assert_eq!(parent_of(&repo, &c1).await?, Some(initial.clone()));
+
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[0], Bytes::from_static(b"x")).await?;
+    let c2 = s.commit("c2").execute().await?;
+    assert_eq!(parent_of(&repo, &c2).await?, Some(c1.clone()));
+
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[2], Bytes::from_static(b"z")).await?;
+    let detached = s.commit("detached").anonymous().execute().await?;
+    assert_eq!(parent_of(&repo, &detached).await?, Some(c2.clone()));
+
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[1], Bytes::from_static(b"y")).await?;
+    let amended = s.commit("c2'").amend().execute().await?;
+    assert_eq!(parent_of(&repo, &amended).await?, Some(c1.clone()));
+
+    // amending an amended commit keeps the original parent
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[3], Bytes::from_static(b"w")).await?;
+    let amended = s.commit("c2''").amend().execute().await?;
+    assert_eq!(parent_of(&repo, &amended).await?, Some(c1));
+    Ok(())
+}
+
+/// Both merge paths (target unmoved since the base, and three-way) and a rebase
+/// write snapshots whose parent is the target's tip.
+#[tokio_test]
+async fn merges_and_rebases_record_the_target_tip()
+-> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut s = repo.writable_session("main").await?;
+    add_array(&mut s, "/a", &[4]).await?;
+    let m = s.commit("m").execute().await?;
+    repo.create_branch("dev", &m).await?;
+    let dev = VersionInfo::BranchTipRef("dev".to_string());
+
+    let mut s = repo.writable_session("dev").await?;
+    write_chunk(&mut s, "/a", &[0], Bytes::from_static(b"d0")).await?;
+    s.commit("dev 0").execute().await?;
+    let MergeOutcome::Merged(x) =
+        repo.merge(&dev, "main", MergeOptions::default()).await?
+    else {
+        panic!("a merge commit expected");
+    };
+    assert_eq!(parent_of(&repo, &x).await?, Some(m));
+
+    let mut s = repo.writable_session("dev").await?;
+    write_chunk(&mut s, "/a", &[1], Bytes::from_static(b"d1")).await?;
+    s.commit("dev 1").execute().await?;
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[2], Bytes::from_static(b"m2")).await?;
+    let t = s.commit("main 2").execute().await?;
+    let MergeOutcome::Merged(y) =
+        repo.merge(&dev, "main", MergeOptions::default()).await?
+    else {
+        panic!("a merge commit expected");
+    };
+    assert_eq!(parent_of(&repo, &y).await?, Some(t));
+
+    let mut behind = repo.writable_session("main").await?;
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[3], Bytes::from_static(b"m3")).await?;
+    let tip = s.commit("main 3").execute().await?;
+    write_chunk(&mut behind, "/a", &[0], Bytes::from_static(b"b0")).await?;
+    let rebased =
+        behind.commit("rebased").rebase_with_resolver(&Strict, 3).execute().await?;
+    assert_eq!(repo.lookup_snapshot(&rebased).await?.parent_id, Some(tip.clone()));
+    assert_eq!(parent_of(&repo, &rebased).await?, Some(tip));
+    Ok(())
+}
+
+#[tokio_test]
+async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(
+        &storage,
+        Ic3Config { delta_tiers: Some(1), ..Ic3Config::default() },
+    )
+    .await?;
+    let mut s = repo.writable_session("main").await?;
+    for p in ["/", "/2025", "/2025/07", "/2025/07/01"] {
+        s.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+    }
+    for def in granule_indexes() {
+        s.create_index(def).await?;
+    }
+    s.commit("indexes").execute().await?;
+    let mut s = repo.writable_session("main").await?;
+    s.add_group(granule_path(0), group_meta(&granule_attrs(0, 5))).await?;
+    let tip = s.commit("granule").execute().await?;
+
+    let compacted = repo.compact_indexes("main").await?.expect("a top-tier delta");
+    assert_eq!(parent_of(&repo, &compacted).await?, Some(tip));
     Ok(())
 }
 

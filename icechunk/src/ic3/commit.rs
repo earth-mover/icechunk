@@ -47,7 +47,7 @@ use crate::{
         },
     },
     repository::RepositoryResult,
-    session::{SessionError, SessionErrorKind, SessionResult},
+    session::{CommitMethod, SessionError, SessionErrorKind, SessionResult},
 };
 
 #[derive(Debug)]
@@ -55,6 +55,8 @@ pub struct CommitRequest<'a> {
     pub am: &'a Arc<AssetManager>,
     pub config: &'a RepositoryConfig,
     pub base: &'a SnapshotId,
+    /// An amend replaces `base`: the new snapshot gets `base`'s parent.
+    pub method: CommitMethod,
     pub change_set: &'a ChangeSet,
     pub message: &'a str,
     pub properties: SnapshotProperties,
@@ -72,7 +74,8 @@ pub struct CommitResult {
 /// Writes the pages and the snapshot of a commit on `req.base`; the repo info is
 /// left to the caller.
 pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResult> {
-    let CommitRequest { am, config, base, change_set, message, properties, kind } = req;
+    let CommitRequest { am, config, base, method, change_set, message, properties, kind } =
+        req;
 
     let base = am.fetch_snapshot_v3(base).await.inject()?;
     let stamp = CommitStamp::random(base.data.generation).or_repo().inject()?;
@@ -144,6 +147,10 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
         metadata,
         kind,
         generation,
+        parent_id: match method {
+            CommitMethod::NewCommit => Some(base.id().clone()),
+            CommitMethod::Amend => base.data.parent_id.clone(),
+        },
         nodes: nodes.root,
         chunk_refs,
         indexes,
@@ -902,6 +909,7 @@ mod tests {
             am: repo.asset_manager(),
             config: repo.config(),
             base: &base,
+            method: CommitMethod::NewCommit,
             change_set: &ChangeSet::Rearrange(moves),
             message: "overwrite",
             properties: SnapshotProperties::default(),

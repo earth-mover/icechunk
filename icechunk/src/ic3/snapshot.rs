@@ -103,6 +103,7 @@ impl SnapshotV3 {
             metadata: Vec::new(),
             kind: SnapshotKind::Commit,
             generation: 0,
+            parent_id: None,
             nodes: TreeSel::Nodes.empty_root(),
             chunk_refs: TreeSel::ChunkRefs.empty_root(),
             indexes: Vec::new(),

@@ -3897,6 +3897,7 @@ pub mod ic_3 {
         pub const VT_CHUNK_REFS: ::flatbuffers::VOffsetT = 18;
         pub const VT_INDEXES: ::flatbuffers::VOffsetT = 20;
         pub const VT_DELTAS: ::flatbuffers::VOffsetT = 22;
+        pub const VT_PARENT_ID: ::flatbuffers::VOffsetT = 24;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3915,6 +3916,9 @@ pub mod ic_3 {
             let mut builder = SnapshotBuilder::new(_fbb);
             builder.add_generation(args.generation);
             builder.add_flushed_at(args.flushed_at);
+            if let Some(x) = args.parent_id {
+                builder.add_parent_id(x);
+            }
             if let Some(x) = args.deltas {
                 builder.add_deltas(x);
             }
@@ -4060,6 +4064,13 @@ pub mod ic_3 {
                 >>(Snapshot::VT_DELTAS, None)
             }
         }
+        #[inline]
+        pub fn parent_id(&self) -> Option<&'a ObjectId12> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<ObjectId12>(Snapshot::VT_PARENT_ID, None) }
+        }
     }
 
     impl ::flatbuffers::Verifiable for Snapshot<'_> {
@@ -4100,6 +4111,7 @@ pub mod ic_3 {
                 .visit_field::<::flatbuffers::ForwardsUOffset<
                     ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Delta>>,
                 >>("deltas", Self::VT_DELTAS, false)?
+                .visit_field::<ObjectId12>("parent_id", Self::VT_PARENT_ID, false)?
                 .finish();
             Ok(())
         }
@@ -4130,6 +4142,7 @@ pub mod ic_3 {
                 ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Delta<'a>>>,
             >,
         >,
+        pub parent_id: Option<&'a ObjectId12>,
     }
     impl<'a> Default for SnapshotArgs<'a> {
         #[inline]
@@ -4145,6 +4158,7 @@ pub mod ic_3 {
                 chunk_refs: None, // required field
                 indexes: None,
                 deltas: None,
+                parent_id: None,
             }
         }
     }
@@ -4238,6 +4252,10 @@ pub mod ic_3 {
             );
         }
         #[inline]
+        pub fn add_parent_id(&mut self, parent_id: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(Snapshot::VT_PARENT_ID, parent_id);
+        }
+        #[inline]
         pub fn new(
             _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
         ) -> SnapshotBuilder<'a, 'b, A> {
@@ -4268,6 +4286,7 @@ pub mod ic_3 {
             ds.field("chunk_refs", &self.chunk_refs());
             ds.field("indexes", &self.indexes());
             ds.field("deltas", &self.deltas());
+            ds.field("parent_id", &self.parent_id());
             ds.finish()
         }
     }

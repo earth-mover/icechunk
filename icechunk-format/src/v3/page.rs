@@ -1266,6 +1266,8 @@ pub struct SnapshotData {
     pub metadata: Vec<(String, Vec<u8>)>,
     pub kind: SnapshotKind,
     pub generation: u64,
+    /// See `Snapshot.parent_id` in v3.fbs.
+    pub parent_id: Option<SnapshotId>,
     pub nodes: TreeRootData,
     pub chunk_refs: TreeRootData,
     /// By index id.
@@ -1478,6 +1480,7 @@ pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
         })
         .collect::<V3Result<Vec<_>>>()?;
     let deltas = fbb.create_vector(&deltas);
+    let parent_id = s.parent_id.as_ref().map(|p| fb::ObjectId12(p.0));
 
     let snapshot = fb::Snapshot::create(
         &mut fbb,
@@ -1495,6 +1498,7 @@ pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
             chunk_refs: Some(chunk_refs),
             indexes: Some(indexes),
             deltas: Some(deltas),
+            parent_id: parent_id.as_ref(),
         },
     );
     fbb.finish(snapshot, None);
@@ -1584,6 +1588,7 @@ pub fn decode_snapshot(payload: &[u8]) -> V3Result<SnapshotData> {
         metadata,
         kind,
         generation: s.generation(),
+        parent_id: s.parent_id().map(|p| SnapshotId::new(p.0)),
         nodes: read_tree_root(payload, s.nodes(), ObjectKind::NodeLeaf)?,
         chunk_refs: read_tree_root(payload, s.chunk_refs(), ObjectKind::ChunkRefsLeaf)?,
         indexes,
@@ -1922,6 +1927,7 @@ mod tests {
             ],
             kind: SnapshotKind::Maintenance,
             generation: 9,
+            parent_id: None,
             nodes: tree(0, LeafOrInternal::Leaf(LeafEntries::Node(node_records()))),
             chunk_refs: tree(
                 1,
@@ -1964,6 +1970,17 @@ mod tests {
         let object = encode_object(ObjectKind::Snapshot, &payload, 3).unwrap();
         let decoded = decode_object(ObjectKind::Snapshot, &object, CAP).unwrap();
         assert_eq!(decode_snapshot(&decoded).unwrap(), s);
+    }
+
+    #[test]
+    fn snapshot_parent_id_round_trips() -> V3Result<()> {
+        let parent = SnapshotId::random();
+        for parent_id in [None, Some(parent)] {
+            let data = SnapshotData { parent_id: parent_id.clone(), ..snapshot() };
+            let payload = encode_snapshot(&data)?;
+            assert_eq!(decode_snapshot(&payload)?.parent_id, parent_id);
+        }
+        Ok(())
     }
 
     #[test]
