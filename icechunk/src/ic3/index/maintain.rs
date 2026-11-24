@@ -3,7 +3,7 @@
 
 use std::pin::pin;
 
-use futures::TryStreamExt as _;
+use futures::{TryStreamExt as _, future::try_join_all};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{Extracted, IndexDefinition, IndexOp, invalid_def};
@@ -69,7 +69,6 @@ pub(crate) fn def_entries(
 
 /// Builds a new index tree from every record of the base node tree (scan, evaluate,
 /// sort, pack).
-// FIXME(ic3): holds every key in memory before packing; an external sort would bound it.
 pub async fn build_index(
     reader: &TreeReader<'_>,
     am: &AssetManager,
@@ -77,39 +76,55 @@ pub async fn build_index(
     def: &IndexDefinition,
     policy: &TreePolicy,
 ) -> SessionResult<TreeRootData> {
-    build_index_except(reader, am, id, def, policy, &[]).await
+    build_indexes_except(reader, am, &[(id, def)], policy, &[])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("an index build returned no tree"))
+        .inject()
 }
 
-/// [`build_index`], without enforcing `strict` on the records under `replaced`
-/// (sorted node keys): the commit replaces or deletes them.
-pub(crate) async fn build_index_except(
+/// Builds one index tree per definition, in `defs` order, from a single scan of the
+/// base node tree, without enforcing `strict` on the records under `replaced` (sorted
+/// node keys): the commit replaces or deletes them.
+// FIXME(ic3): holds every key in memory before packing; an external sort would bound it.
+pub(crate) async fn build_indexes_except(
     reader: &TreeReader<'_>,
     am: &AssetManager,
-    id: IndexId,
-    def: &IndexDefinition,
+    defs: &[(IndexId, &IndexDefinition)],
     policy: &TreePolicy,
     replaced: &[Vec<u8>],
-) -> SessionResult<TreeRootData> {
-    let mut keys = Vec::new();
-    let mut leaves = pin!(reader.scan(TreeSel::Nodes, Vec::new(), None));
-    while let Some((leaf, range)) = leaves.try_next().await.inject()? {
-        let records = match leaf.entries().inject()? {
-            LeafEntries::Node(records) => records,
-            other => {
-                return Err(malformed(format!("a {:?} in a node scan", other.kind())))
+) -> SessionResult<Vec<TreeRootData>> {
+    let mut keys: Vec<Vec<Vec<u8>>> = vec![Vec::new(); defs.len()];
+    if !defs.is_empty() {
+        let mut leaves = pin!(reader.scan(TreeSel::Nodes, Vec::new(), None));
+        while let Some((leaf, range)) = leaves.try_next().await.inject()? {
+            let records = match leaf.entries().inject()? {
+                LeafEntries::Node(records) => records,
+                other => {
+                    return Err(malformed(format!(
+                        "a {:?} in a node scan",
+                        other.kind()
+                    )))
                     .inject();
+                }
+            };
+            for rec in records.iter().take(range.end).skip(range.start) {
+                let path = rec.path().or_repo().inject()?;
+                let strict = replaced.binary_search(&rec.key).is_err();
+                for ((_, def), out) in defs.iter().zip(keys.iter_mut()) {
+                    def_entries(def, rec, &path, strict, |key| out.push(key))?;
+                }
             }
-        };
-        for rec in records.iter().take(range.end).skip(range.start) {
-            let path = rec.path().or_repo().inject()?;
-            let strict = replaced.binary_search(&rec.key).is_err();
-            def_entries(def, rec, &path, strict, |key| keys.push(key))?;
         }
     }
-    keys.sort_unstable();
-    keys.dedup();
-    tracing::debug!(index = ?id, entries = keys.len(), "building an index tree");
-    build_tree(am, TreeSel::Index(0), LeafEntries::Index(keys), policy).await.inject()
+    try_join_all(defs.iter().zip(keys).map(|((id, _), mut keys)| async move {
+        keys.sort_unstable();
+        keys.dedup();
+        tracing::debug!(index = ?id, entries = keys.len(), "building an index tree");
+        build_tree(am, TreeSel::Index(0), LeafEntries::Index(keys), policy).await.inject()
+    }))
+    .await
 }
 
 /// Where an index of [`plan_index_ops`] comes from.

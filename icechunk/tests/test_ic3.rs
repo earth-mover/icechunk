@@ -2082,6 +2082,112 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Three indexes created in one commit equal the same indexes created one per
+/// commit: the same entries and query answers. The commits also add, update and
+/// delete granules, one of them a record the strict index can't convert.
+#[tokio_test]
+async fn indexes_created_together_equal_one_per_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(
+        &storage,
+        Ic3Config {
+            node_leaf_target_bytes: Some(4 << 10),
+            index_leaf_target_bytes: Some(1 << 10),
+            internal_target_bytes: Some(1 << 10),
+            root_budget_bytes: Some(2 << 10),
+            ..Ic3Config::default()
+        },
+    )
+    .await?;
+    let mut session = repo.writable_session("main").await?;
+    for p in ["/", "/2025", "/2025/07"] {
+        session.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+    }
+    for d in 1..=28 {
+        let p = path(&format!("/2025/07/{d:02}"));
+        session.add_group(p, group_meta(&serde_json::json!({}))).await?;
+    }
+    let mut live = BTreeMap::new();
+    for i in 0..300 {
+        session
+            .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
+            .await?;
+        live.insert(i, i % 101);
+    }
+    let mut bad = granule_attrs(300, 1);
+    bad["datetime"] = serde_json::json!("yesterday");
+    session.add_group(granule_path(300), group_meta(&bad)).await?;
+    let base = session.commit("granules").execute().await?;
+    let base_snap = repo.asset_manager().fetch_snapshot_v3(&base).await?;
+    assert!(base_snap.data.nodes.object_count >= 3);
+    repo.create_branch("separate", &base).await?;
+
+    let changes =
+        async |session: &mut Session| -> Result<(), Box<dyn std::error::Error>> {
+            session.delete_group(granule_path(300)).await?;
+            for i in 0..10 {
+                session
+                    .update_group(
+                        &granule_path(i),
+                        group_meta(&granule_attrs(i, 100 - i)),
+                    )
+                    .await?;
+            }
+            for i in 10..15 {
+                session.delete_group(granule_path(i)).await?;
+            }
+            for i in 301..321 {
+                session
+                    .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
+                    .await?;
+            }
+            Ok(())
+        };
+    (0..10).for_each(|i| {
+        live.insert(i, 100 - i);
+    });
+    (10..15).for_each(|i| {
+        live.remove(&i);
+    });
+    (301..321).for_each(|i| {
+        live.insert(i, i % 101);
+    });
+
+    let mut s = repo.writable_session("main").await?;
+    changes(&mut s).await?;
+    for def in granule_indexes() {
+        s.create_index(def).await?;
+    }
+    let together = s.commit("together").execute().await?;
+
+    let mut separate = base;
+    for (n, def) in granule_indexes().into_iter().enumerate() {
+        let mut s = repo.writable_session("separate").await?;
+        if n == 0 {
+            changes(&mut s).await?;
+        }
+        s.create_index(def).await?;
+        separate = s.commit(format!("index {n}")).execute().await?;
+    }
+
+    let entries = async |id: &SnapshotId| -> Result<_, Box<dyn std::error::Error>> {
+        let snap = repo.asset_manager().fetch_snapshot_v3(id).await?;
+        let got = visible(&repo, &snap).await?;
+        assert_eq!(got, brute_force(&repo, &snap).await?);
+        Ok(got.into_iter().map(|(name, (_, keys))| (name, keys)).collect::<Vec<_>>())
+    };
+    let got = entries(&together).await?;
+    assert_eq!(got, entries(&separate).await?);
+    assert_eq!(
+        got.iter().map(|(name, keys)| (name.as_str(), keys.len())).collect::<Vec<_>>(),
+        [("cloud", live.len()), ("datetime", live.len()), ("tile", live.len())]
+    );
+    check_granule_queries(&repo, &together, &live).await?;
+    check_granule_queries(&repo, &separate, &live).await?;
+    Ok(())
+}
+
 fn eq(index: &str, value: serde_json::Value) -> QueryExpr {
     QueryExpr::Eq { index: index.to_string(), value }
 }

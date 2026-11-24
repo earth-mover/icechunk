@@ -18,7 +18,7 @@ use super::{
         IndexDefinition, IndexOp,
         delta::{DeltaEntry, merge_newest_wins, part_entries, tier_plan, write_delta},
         invalid_def,
-        maintain::{IndexOrigin, build_index_except, def_entries, plan_index_ops},
+        maintain::{IndexOrigin, build_indexes_except, def_entries, plan_index_ops},
     },
     invalid,
     pack::TreePolicy,
@@ -341,19 +341,30 @@ impl IndexPlan {
     ) -> SessionResult<(Vec<(IndexDefData, TreeRootData)>, Vec<DeltaData>)> {
         let cfg = config.ic3();
         let index_policy = TreePolicy::for_tree(cfg, TreeSel::Index(0));
-        let indexes = try_join_all(self.defs.into_iter().map(|(id, def, root)| {
-            let index_policy = &index_policy;
-            async move {
-                let root = match root {
-                    Some(root) => root,
-                    None => {
-                        build_index_except(reader, am, id, &def, index_policy, replaced)
-                            .await?
-                    }
-                };
-                Ok::<_, SessionError>((def.to_data(id), root))
-            }
-        }));
+        let defs = self.defs;
+        let indexes = async {
+            let created: Vec<(IndexId, &IndexDefinition)> = defs
+                .iter()
+                .filter(|(_, _, root)| root.is_none())
+                .map(|(id, def, _)| (*id, def))
+                .collect();
+            let mut built =
+                build_indexes_except(reader, am, &created, &index_policy, replaced)
+                    .await?
+                    .into_iter();
+            defs.into_iter()
+                .map(|(id, def, root)| {
+                    let root = match root {
+                        Some(root) => root,
+                        None => built
+                            .next()
+                            .ok_or_else(|| invalid("an index build returned no tree"))
+                            .inject()?,
+                    };
+                    Ok((def.to_data(id), root))
+                })
+                .collect::<SessionResult<Vec<_>>>()
+        };
 
         let deltas = async {
             let mut deltas = self.deltas;
