@@ -16,6 +16,7 @@ mod test_filesystem_storage;
 mod test_flaky_connections;
 mod test_gc;
 mod test_ic3;
+mod test_ic3_detached;
 mod test_ic3_diff;
 mod test_ic3_merge;
 mod test_ic3_merge_histories;

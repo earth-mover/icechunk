@@ -2122,6 +2122,56 @@ impl Repository {
         Ok(session)
     }
 
+    /// A writable session on `snapshot_id` that no branch follows. Its changes are
+    /// written with [`Session::write_detached`]. Spec version 3 only.
+    // FIXME(ic3): Python bindings
+    #[instrument(skip(self))]
+    pub async fn detached_session(
+        &self,
+        snapshot_id: &SnapshotId,
+    ) -> RepositoryResult<Session> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "detached sessions on a spec version {} repository",
+                self.spec_version as u8
+            ));
+        }
+        self.raise_if_cant_write("Cannot create detached session").await?;
+        if let Some(ri) =
+            self.fail_unless_modifiable("Cannot create detached session").await?
+        {
+            raise_if_feature_flag_disabled(
+                ri.as_ref(),
+                COMMIT_FLAG,
+                "create detached session",
+            )
+            .inject()?;
+        }
+        match self.asset_manager.fetch_snapshot_v3(snapshot_id).await {
+            Ok(_) => {}
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound),
+                ..
+            }) => {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::SnapshotNotFound { id: snapshot_id.clone() },
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(Session::create_writable_session(
+            self.config.clone(),
+            self.storage_settings.clone(),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.asset_manager),
+            Arc::clone(&self.virtual_resolver),
+            None,
+            snapshot_id.clone(),
+            self.default_commit_metadata.clone(),
+        )
+        .into_detached())
+    }
+
     /// Folds every top-tier index delta of the branch tip into the index trees and
     /// records the result as a maintenance snapshot on the branch (N§8.5).
     /// `Ok(None)` when the tip lists no top-tier delta. A branch that moved during

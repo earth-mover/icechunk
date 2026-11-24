@@ -103,7 +103,10 @@ pub(crate) async fn state(repo: &Repository, name: &str) -> TestResult<State> {
     state_at(repo, &branch(name)).await
 }
 
-async fn ancestry(repo: &Repository, name: &str) -> TestResult<Vec<SnapshotId>> {
+pub(crate) async fn ancestry(
+    repo: &Repository,
+    name: &str,
+) -> TestResult<Vec<SnapshotId>> {
     Ok(repo.ancestry(&branch(name)).await?.map_ok(|info| info.id).try_collect().await?)
 }
 

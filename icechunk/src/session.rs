@@ -135,6 +135,8 @@ pub enum SessionErrorKind {
         "cannot flush a forked session, merge the fork back into the base session and flush that instead. See https://icechunk.io/en/latest/parallel/ for more"
     )]
     CannotFlushForkSession,
+    #[error("only a detached session can write a detached snapshot")]
+    NotADetachedSession,
     #[error(
         "This session was created to rearrange the hierarchy, other write operations cannot be executed. Commit or abandon the sessions and create a regular writable session"
     )]
@@ -669,6 +671,9 @@ pub struct Session {
     snapshot_id: SnapshotId,
     change_set: ChangeSet,
     default_commit_metadata: SnapshotProperties,
+    /// Created by `Repository::detached_session`; only such sessions `write_detached`.
+    #[serde(default)]
+    detached: bool,
     /// Clones share it; every deserialization draws a new writer id.
     #[serde(skip, default = "ChunkWriterState::fresh")]
     chunk_writer: Arc<ChunkWriterState>,
@@ -697,6 +702,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_edits(),
             default_commit_metadata: SnapshotProperties::default(),
+            detached: false,
             chunk_writer: ChunkWriterState::fresh(),
         }
     }
@@ -731,6 +737,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_edits(),
             default_commit_metadata,
+            detached: false,
             chunk_writer: ChunkWriterState::fresh(),
         }
     }
@@ -760,8 +767,15 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_rearranging(),
             default_commit_metadata,
+            detached: false,
             chunk_writer: ChunkWriterState::fresh(),
         }
+    }
+
+    /// Marks this writable session as detached (see `Repository::detached_session`).
+    pub(crate) fn into_detached(mut self) -> Self {
+        self.detached = true;
+        self
     }
 
     #[instrument(skip(bytes))]
@@ -876,6 +890,30 @@ impl Session {
             snap,
             self.default_commit_metadata.clone(),
         ))
+    }
+
+    /// Writes this detached session's changes as a snapshot that is not in the repo
+    /// info, with this session's snapshot as its `parent_id`, and makes the session
+    /// read-only. Garbage collection deletes detached snapshots no branch reaches:
+    /// merge them ([`Repository::merge_batch`](crate::Repository::merge_batch))
+    /// before collecting garbage.
+    // FIXME(ic3): Python bindings
+    pub async fn write_detached(
+        &mut self,
+        message: &str,
+        properties: Option<SnapshotProperties>,
+    ) -> SessionResult<SnapshotId> {
+        if self.spec_version() < SpecVersionBin::V3 || !self.detached {
+            return Err(SessionError::capture(SessionErrorKind::NotADetachedSession));
+        }
+        if self.read_only() {
+            return Err(SessionError::capture(SessionErrorKind::ReadOnlySession));
+        }
+        let mut builder = self.commit(message).unregistered_anonymous();
+        if let Some(p) = properties {
+            builder = builder.properties(p);
+        }
+        builder.execute().await
     }
 
     /// Returns true if this is a fork session (writable, not attached to a branch).
