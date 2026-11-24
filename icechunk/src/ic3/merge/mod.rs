@@ -1,5 +1,6 @@
 //! Branch merges (design doc 021).
 
+pub mod batch;
 mod chunks;
 mod indexes;
 mod nodes;
@@ -53,6 +54,8 @@ pub struct MergeRequest<'a> {
     pub base: &'a SnapshotV3,
     pub target: &'a SnapshotV3,
     pub source: &'a SnapshotV3,
+    /// The snapshot the result follows in history; its `parent_id`.
+    pub parent: &'a SnapshotId,
     pub resolver: &'a dyn MergeConflictResolver,
     pub ctx: &'a SolverContext<'a>,
     pub message: &'a str,
@@ -65,6 +68,7 @@ impl std::fmt::Debug for MergeRequest<'_> {
             .field("base", self.base.id())
             .field("target", self.target.id())
             .field("source", self.source.id())
+            .field("parent", self.parent)
             .field("message", &self.message)
             .finish_non_exhaustive()
     }
@@ -98,7 +102,7 @@ fn generation_after(target: &SnapshotV3, source: &SnapshotV3) -> RepositoryResul
 
 /// M9: the target has nothing the source lacks, so the merge has the source's trees.
 async fn into_unmoved_target(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
-    let MergeRequest { am, target, source, message, properties, .. } = req;
+    let MergeRequest { am, target, source, parent, message, properties, .. } = req;
     let data = SnapshotData {
         id: SnapshotId::random(),
         // after the parent only: the source may come from a machine whose clock is ahead
@@ -107,7 +111,7 @@ async fn into_unmoved_target(req: MergeRequest<'_>) -> RepositoryResult<MergeRes
         metadata: stored_metadata(&properties)?,
         kind: SnapshotKind::Commit,
         generation: generation_after(target, source)?,
-        parent_id: Some(target.id().clone()),
+        parent_id: Some(parent.clone()),
         nodes: source.data.nodes.clone(),
         chunk_refs: source.data.chunk_refs.clone(),
         indexes: source.data.indexes.clone(),
@@ -143,11 +147,11 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
         base,
         target,
         source,
+        parent,
         resolver,
         ctx,
         message,
         properties,
-        ..
     } = req;
     let snaps = Snapshots { am, base, target, source };
     let generation = generation_after(target, source)?;
@@ -269,7 +273,7 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
         metadata: stored_metadata(&properties)?,
         kind: SnapshotKind::Commit,
         generation,
-        parent_id: Some(target.id().clone()),
+        parent_id: Some(parent.clone()),
         nodes: nodes.root,
         chunk_refs,
         indexes,

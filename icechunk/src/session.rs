@@ -2673,6 +2673,7 @@ impl Session {
                         base: &base,
                         target: &target,
                         source: &source,
+                        parent: &tip,
                         resolver,
                         ctx: &ctx,
                         message,

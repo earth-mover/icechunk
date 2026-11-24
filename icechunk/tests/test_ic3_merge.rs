@@ -4384,6 +4384,7 @@ async fn source_timestamp_ahead_of_the_clock() -> TestResult {
             base: &base,
             target: &target_snap,
             source: &ahead,
+            parent: &target,
             resolver: &resolver,
             ctx: &ctx,
             message: "merge",

@@ -20,6 +20,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use futures::{
     Stream, StreamExt as _, TryStreamExt as _,
+    future::try_join_all,
     stream::{self, FuturesOrdered, FuturesUnordered},
 };
 use itertools::Itertools as _;
@@ -60,7 +61,9 @@ use crate::{
     ic3::{
         self,
         merge::{
-            MergeRequest, MergeResult, merge_snapshots,
+            MergeRequest, MergeResult,
+            batch::{BatchAction, BatchConflictPolicy, BatchOutcome, MergeBatchOptions},
+            merge_snapshots,
             resolver::{
                 MergeConflictResolver, SolverContext, Strict, UnresolvedConflict,
                 moves_description,
@@ -281,6 +284,25 @@ pub enum RepositoryErrorKind {
         "the target or source branch moved during each of the {attempts} merge attempt(s): too many concurrent commits"
     )]
     MergeAttemptsExhausted { attempts: NonZeroU16 },
+    #[error(
+        "the batch merge stopped at snapshot {source_snapshot}, which left {} conflict(s) unresolved: {}",
+        conflicts.len(),
+        conflicts_summary(conflicts)
+    )]
+    MergeBatchAborted { source_snapshot: SnapshotId, conflicts: Vec<UnresolvedConflict> },
+    #[error(
+        "snapshot {source_snapshot} was not written on the batch base {base}: its parent is {}",
+        parent.as_ref().map_or_else(|| "none".to_string(), ToString::to_string)
+    )]
+    MergeBatchWrongBase {
+        source_snapshot: SnapshotId,
+        base: SnapshotId,
+        parent: Option<SnapshotId>,
+    },
+    #[error("the batch base {base} is not on branch {branch}")]
+    MergeBatchBaseNotInBranch { base: SnapshotId, branch: String },
+    #[error("snapshot {source_snapshot} is in the batch more than once")]
+    MergeBatchDuplicateSource { source_snapshot: SnapshotId },
     /// The merge retries on its own; reaches the caller only from `do_commit_v2`.
     #[error(
         "the source branch {branch} moved during the merge, from {expected} to {actual}"
@@ -321,6 +343,20 @@ pub(crate) fn ic3_unsupported_error(operation: &str) -> RepositoryError {
 
 pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
     Err(ic3_unsupported_error(operation))
+}
+
+/// Whether `snapshot` is `tip` or one of its parents, transitively.
+fn in_ancestry(
+    ri: &RepoInfo,
+    tip: &SnapshotId,
+    snapshot: &SnapshotId,
+) -> RepositoryResult<bool> {
+    for info in ri.ancestry(tip).inject()? {
+        if info.inject()?.id == *snapshot {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A session-level error of a repository operation; kinds without a repository
@@ -2245,16 +2281,7 @@ impl Repository {
             Some(ri) => ri,
             None => self.asset_manager.fetch_repo_info().await?.0,
         };
-        let mut required_flags = vec![
-            CommitFlag { id: COMMIT_FLAG, noun: None },
-            CommitFlag { id: MERGE_FLAG, noun: None },
-        ];
-        if !self.default_commit_metadata.is_empty() {
-            required_flags.push(CommitFlag {
-                id: SET_DEFAULT_COMMIT_METADATA_FLAG,
-                noun: Some("default commit metadata"),
-            });
-        }
+        let required_flags = self.merge_commit_flags();
         raise_if_commit_flags_disabled(ri.as_ref(), "merge", &required_flags).inject()?;
         let mut source_id = self.resolve_version_using(source, Some(&ri)).await?;
         let message = options.message.unwrap_or_else(|| {
@@ -2319,6 +2346,7 @@ impl Repository {
                 base: &base_snap,
                 target: &target_snap,
                 source: &source_snap,
+                parent: &tip,
                 resolver,
                 ctx: &ctx,
                 message: &message,
@@ -2363,6 +2391,184 @@ impl Repository {
                     ..
                 }) => {
                     debug!(into, %source_id, attempt, "The source branch moved, merging again");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(RepositoryError::capture(RepositoryErrorKind::MergeAttemptsExhausted {
+            attempts: options.tries,
+        }))
+    }
+
+    /// The flags a merge commit requires.
+    fn merge_commit_flags(&self) -> Vec<CommitFlag> {
+        let mut flags = vec![
+            CommitFlag { id: COMMIT_FLAG, noun: None },
+            CommitFlag { id: MERGE_FLAG, noun: None },
+        ];
+        if !self.default_commit_metadata.is_empty() {
+            flags.push(CommitFlag {
+                id: SET_DEFAULT_COMMIT_METADATA_FLAG,
+                noun: Some("default commit metadata"),
+            });
+        }
+        flags
+    }
+
+    /// Merges detached snapshots written on `base` (see [`Session::write_detached`])
+    /// into `into` as one commit, in order. A source that keeps conflicts after the
+    /// resolver goes to `policy`. Every source's `parent_id` must be `base`, and
+    /// `base` must be on `into`. Spec version 3 only.
+    // FIXME(ic3): per-source base (the tip a task started from) for smaller late merges
+    // FIXME(ic3): Python bindings
+    #[instrument(skip(self, sources, policy, options))]
+    pub async fn merge_batch(
+        &self,
+        into: &str,
+        base: &SnapshotId,
+        sources: &[SnapshotId],
+        policy: &dyn BatchConflictPolicy,
+        options: MergeBatchOptions,
+    ) -> RepositoryResult<BatchOutcome> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "merge_batch on a spec version {} repository",
+                self.spec_version as u8
+            ));
+        }
+        self.raise_if_cant_write("Cannot merge").await?;
+        let mut ri = match self.fail_unless_modifiable("Cannot merge").await? {
+            Some(ri) => ri,
+            None => self.asset_manager.fetch_repo_info().await?.0,
+        };
+        let required_flags = self.merge_commit_flags();
+        raise_if_commit_flags_disabled(ri.as_ref(), "merge", &required_flags).inject()?;
+        if sources.is_empty() {
+            return Ok(BatchOutcome { tip: None, merged: vec![], skipped: vec![] });
+        }
+        let mut seen = HashSet::new();
+        if let Some(dup) = sources.iter().find(|id| !seen.insert(*id)) {
+            return Err(RepositoryError::capture(
+                RepositoryErrorKind::MergeBatchDuplicateSource {
+                    source_snapshot: dup.clone(),
+                },
+            ));
+        }
+        let (base_snap, source_snaps) = try_join!(
+            self.asset_manager.fetch_snapshot_v3(base),
+            try_join_all(
+                sources.iter().map(|id| self.asset_manager.fetch_snapshot_v3(id))
+            )
+        )?;
+        // a source on another base would turn the changes between the two into deletes
+        if let Some(wrong) =
+            source_snaps.iter().find(|s| s.data.parent_id.as_ref() != Some(base))
+        {
+            return Err(RepositoryError::capture(
+                RepositoryErrorKind::MergeBatchWrongBase {
+                    source_snapshot: wrong.id().clone(),
+                    base: base.clone(),
+                    parent: wrong.data.parent_id.clone(),
+                },
+            ));
+        }
+        let message = options
+            .message
+            .unwrap_or_else(|| format!("Merge {} snapshots into {into}", sources.len()));
+        // as `Session::commit` does: the given properties override the defaults
+        let mut properties = self.default_commit_metadata.clone();
+        properties.extend(options.properties.unwrap_or_default());
+        let resolver: &dyn MergeConflictResolver =
+            options.resolver.as_deref().unwrap_or(&Strict);
+        let base_session = self.snapshot_session(base);
+        let source_sessions: Vec<_> =
+            sources.iter().map(|id| self.snapshot_session(id)).collect();
+
+        for attempt in 0..options.tries.get() {
+            if attempt > 0 {
+                ri = self.get_repo_info().await?.0;
+            }
+            let tip = self.lookup_branch_v2(into, Some(&ri)).await?;
+            if !in_ancestry(&ri, &tip, base)? {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::MergeBatchBaseNotInBranch {
+                        base: base.clone(),
+                        branch: into.to_string(),
+                    },
+                ));
+            }
+            let mut target = self.asset_manager.fetch_snapshot_v3(&tip).await?;
+            let mut merged = Vec::new();
+            let mut skipped = Vec::new();
+            for (source_snap, source_session) in source_snaps.iter().zip(&source_sessions)
+            {
+                let source = source_snap.id();
+                let target_session = self.snapshot_session(target.id());
+                let ctx = SolverContext {
+                    base: &base_session,
+                    target: &target_session,
+                    source: source_session,
+                };
+                let result = merge_snapshots(MergeRequest {
+                    am: &self.asset_manager,
+                    config: &self.config,
+                    base: &base_snap,
+                    target: &target,
+                    source: source_snap,
+                    parent: &tip,
+                    resolver,
+                    ctx: &ctx,
+                    message: &message,
+                    properties: properties.clone(),
+                })
+                .await?;
+                match result {
+                    MergeResult::Snapshot(snapshot) => {
+                        target = snapshot;
+                        merged.push(source.clone());
+                    }
+                    MergeResult::Unresolved(conflicts) => {
+                        match policy.on_unresolved(source, &conflicts) {
+                            BatchAction::Skip => {
+                                skipped.push((source.clone(), conflicts));
+                            }
+                            BatchAction::Abort => {
+                                return Err(RepositoryError::capture(
+                                    RepositoryErrorKind::MergeBatchAborted {
+                                        source_snapshot: source.clone(),
+                                        conflicts,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if merged.is_empty() {
+                return Ok(BatchOutcome { tip: None, merged, skipped });
+            }
+            match do_commit_v2(
+                Arc::clone(&self.asset_manager),
+                into,
+                &tip,
+                target.info(None),
+                CommitMethod::NewCommit,
+                &required_flags,
+                self.config.repo_update_retries(),
+                self.config.num_updates_per_repo_info_file(),
+                None,
+            )
+            .await
+            {
+                Ok(_) => {
+                    return Ok(BatchOutcome {
+                        tip: Some(target.id().clone()),
+                        merged,
+                        skipped,
+                    });
+                }
+                Err(ICError { kind: RepositoryErrorKind::Conflict { .. }, .. }) => {
+                    debug!(into, %tip, attempt, "The target branch moved, merging the batch again");
                 }
                 Err(err) => return Err(err),
             }
