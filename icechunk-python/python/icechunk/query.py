@@ -2,6 +2,7 @@
 
 import datetime
 import numbers
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -10,6 +11,7 @@ __all__ = [
     "Eq",
     "IndexDefinition",
     "IndexKind",
+    "Intersects",
     "Missing",
     "Or",
     "Query",
@@ -94,6 +96,22 @@ class Missing(QueryOps):
 
 
 @dataclass(frozen=True)
+class Intersects(QueryOps):
+    """Nodes whose box intersects `bbox`, on an index with an ``xz2`` transform.
+
+    `bbox` is ``[west, south, east, north]``; intervals are closed, and ``west >
+    east`` wraps around the x extent (the antimeridian).
+    """
+
+    index: str
+    bbox: Sequence[float]
+
+    def to_json(self) -> dict[str, Any]:
+        bbox = [query_value(v) for v in self.bbox]
+        return {"intersects": {"index": self.index, "bbox": bbox}}
+
+
+@dataclass(frozen=True)
 class And(QueryOps):
     """Nodes matching every item."""
 
@@ -113,7 +131,7 @@ class Or(QueryOps):
         return {"or": [i.to_json() for i in self.items]}
 
 
-type Query = Eq | Range | Missing | And | Or
+type Query = Eq | Range | Missing | Intersects | And | Or
 
 
 @dataclass(frozen=True)

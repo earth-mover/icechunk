@@ -2029,15 +2029,17 @@ impl Session {
     }
 
     /// Runs an index query (spec version 3) against the base snapshot; results come in
-    /// node-key order and `limit` keeps the first ones.
+    /// node-key order, start after the path `after` (exclusive) if given, and `limit`
+    /// keeps the first ones: a client pages with the last path of the previous page.
     #[instrument(skip(self))]
     pub async fn query(
         &self,
         expr: &QueryExpr,
         output: QueryOutput,
         limit: Option<u64>,
+        after: Option<&Path>,
     ) -> SessionResult<QueryResult> {
-        self.query_with(expr, output, limit, QueryStrategy::Auto).await
+        self.query_with(expr, output, limit, after, QueryStrategy::Auto).await
     }
 
     /// [`Session::query`] with a strategy for a top-level `And`.
@@ -2048,6 +2050,7 @@ impl Session {
         expr: &QueryExpr,
         output: QueryOutput,
         limit: Option<u64>,
+        after: Option<&Path>,
         strategy: QueryStrategy,
     ) -> SessionResult<QueryResult> {
         self.require_indexes("query")?;
@@ -2055,7 +2058,7 @@ impl Session {
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
         let reader = TreeReader::new(Arc::clone(&self.asset_manager), &snap);
-        ic3::query::run_query_with(&reader, expr, output, limit, strategy).await
+        ic3::query::run_query_with(&reader, expr, output, limit, after, strategy).await
     }
 
     fn require_indexes(&self, operation: &str) -> SessionResult<()> {

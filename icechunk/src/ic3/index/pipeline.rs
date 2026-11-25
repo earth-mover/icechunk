@@ -7,7 +7,10 @@ use chrono::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
-use super::{attr_value, check_pointer, doc_field, invalid_def};
+use super::{
+    attr_value, check_pointer, doc_field, invalid_def,
+    spatial::{DEFAULT_EXTENT, DEFAULT_LEVELS, Xz2, parse_box},
+};
 use crate::{
     format::{
         snapshot::DimensionName,
@@ -46,7 +49,7 @@ pub enum MetaField {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Transform {
     /// `"UTC"` or `±HH:MM`; the zone of naive timestamps.
     AssumeTz(String),
@@ -55,7 +58,34 @@ pub enum Transform {
     ParseTimestamp(String),
     /// Float to int64.
     Round(RoundMode),
+    /// A box to its XZ2 code (design doc 022), on an int64 index. It takes the whole
+    /// selected value: 4 or 6 numbers, or a `GeoJSON` geometry.
+    Xz2 {
+        /// Quadtree depth, 1 to 31.
+        #[serde(default = "default_levels")]
+        levels: u32,
+        #[serde(default)]
+        extent: Extent,
+    },
 }
+
+fn default_levels() -> u32 {
+    DEFAULT_LEVELS
+}
+
+/// `[xmin, ymin, xmax, ymax]` of an `xz2` grid; `[-180, -90, 180, 90]` by default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Extent(pub [f64; 4]);
+
+impl Default for Extent {
+    fn default() -> Self {
+        Self(DEFAULT_EXTENT)
+    }
+}
+
+// JSON numbers are finite, so equality is reflexive.
+impl Eq for Extent {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +109,7 @@ struct Steps<'a> {
     tz: FixedOffset,
     format: Option<&'a str>,
     round: Option<RoundMode>,
+    xz2: Option<Xz2>,
 }
 
 const TWO_63: f64 = 9_223_372_036_854_775_808.0;
@@ -137,6 +168,7 @@ impl Pipeline {
         let mut tz = None;
         let mut format = None;
         let mut round = None;
+        let mut xz2 = None;
         for t in &self.transforms {
             let (seen, needs) = match t {
                 Transform::AssumeTz(s) => {
@@ -158,6 +190,13 @@ impl Pipeline {
                 Transform::Round(mode) => {
                     (round.replace(*mode).is_some(), ValueType::Int64)
                 }
+                Transform::Xz2 { levels, extent } => {
+                    let grid = match Xz2::new(*levels, extent.0) {
+                        Ok(grid) => grid,
+                        Err(m) => return invalid_def(m),
+                    };
+                    (xz2.replace(grid).is_some(), ValueType::Int64)
+                }
             };
             if seen {
                 return invalid_def(format!("transform {t:?} given twice"));
@@ -166,35 +205,31 @@ impl Pipeline {
                 return invalid_def(format!("transform {t:?} needs a {needs:?} index"));
             }
         }
-        Ok(Steps { tz: tz.unwrap_or_else(|| Utc.fix()), format, round })
+        if round.is_some() && xz2.is_some() {
+            return invalid_def("xz2 can't be combined with round");
+        }
+        Ok(Steps { tz: tz.unwrap_or_else(|| Utc.fix()), format, round, xz2 })
     }
 
-    /// Values of a record (lists are multi-valued; missing/null → empty Values).
+    /// The grid of an `xz2` transform.
+    pub(crate) fn xz2(&self, vt: ValueType) -> SessionResult<Option<Xz2>> {
+        Ok(self.steps(vt)?.xz2)
+    }
+
+    /// Values of a record (lists are multi-valued, except under `xz2`; missing/null →
+    /// empty Values).
     pub fn extract(&self, vt: ValueType, rec: &NodeRecord) -> SessionResult<Extracted> {
         let steps = self.steps(vt)?;
-        let value = match (&self.selector, &rec.body) {
-            (Selector::Attr(pointer), _) => attr_value(rec, pointer)?,
-            (Selector::Meta(_), RecordBody::Group) => None,
-            (Selector::Meta(MetaField::Dtype), RecordBody::Array(_)) => {
-                doc_field(rec, "data_type")?
-            }
-            (Selector::Meta(MetaField::Shape), RecordBody::Array(meta)) => {
-                Some(Value::Array(
-                    meta.shape.iter().map(|d| Value::from(d.array_length())).collect(),
-                ))
-            }
-            (Selector::Meta(MetaField::DimensionNames), RecordBody::Array(meta)) => {
-                meta.dimension_names.as_ref().map(|names| {
-                    names
-                        .iter()
-                        .map(|n| match n {
-                            DimensionName::NotSpecified => Value::Null,
-                            DimensionName::Name(s) => Value::String(s.clone()),
-                        })
-                        .collect()
-                })
-            }
-        };
+        let value = self.select(rec)?;
+        if steps.xz2.is_some() {
+            return Ok(match value.filter(|v| !v.is_null()) {
+                None => Extracted { values: Vec::new(), skipped: 0 },
+                Some(v) => match convert_scalar(vt, &v, &steps, false) {
+                    Some(code) => Extracted { values: vec![code], skipped: 0 },
+                    None => Extracted { values: Vec::new(), skipped: 1 },
+                },
+            });
+        }
         let items = match &value {
             None | Some(Value::Null) => &[][..],
             Some(Value::Array(items)) => items.as_slice(),
@@ -217,6 +252,33 @@ impl Pipeline {
         Ok(Extracted { values: keyed.into_iter().map(|(_, v)| v).collect(), skipped })
     }
 
+    /// The selected value of a record, before conversion.
+    pub(crate) fn select(&self, rec: &NodeRecord) -> SessionResult<Option<Value>> {
+        Ok(match (&self.selector, &rec.body) {
+            (Selector::Attr(pointer), _) => attr_value(rec, pointer)?,
+            (Selector::Meta(_), RecordBody::Group) => None,
+            (Selector::Meta(MetaField::Dtype), RecordBody::Array(_)) => {
+                doc_field(rec, "data_type")?
+            }
+            (Selector::Meta(MetaField::Shape), RecordBody::Array(meta)) => {
+                Some(Value::Array(
+                    meta.shape.iter().map(|d| Value::from(d.array_length())).collect(),
+                ))
+            }
+            (Selector::Meta(MetaField::DimensionNames), RecordBody::Array(meta)) => {
+                meta.dimension_names.as_ref().map(|names| {
+                    names
+                        .iter()
+                        .map(|n| match n {
+                            DimensionName::NotSpecified => Value::Null,
+                            DimensionName::Name(s) => Value::String(s.clone()),
+                        })
+                        .collect()
+                })
+            }
+        })
+    }
+
     /// Converts a query value with the same transforms and defaults; with
     /// `parse_timestamp`, RFC 3339 is accepted too, so clients can pass typed
     /// datetimes.
@@ -232,6 +294,9 @@ fn convert_scalar(
     steps: &Steps<'_>,
     query: bool,
 ) -> Option<IndexValue> {
+    if let Some(grid) = &steps.xz2 {
+        return parse_box(v).map(|b| IndexValue::Int64(grid.code(&b)));
+    }
     match (vt, v) {
         (ValueType::Int64, Value::Number(n)) => {
             to_i64(n, steps.round).map(IndexValue::Int64)
@@ -662,6 +727,109 @@ mod tests {
             pipeline(&json!({"selector": {"attr": "/eo:cloud_cover"}, "transforms": []}));
         let rec = group("/g", json!({"eo:cloud_cover": 12.0}));
         assert_eq!(colon.extract(ValueType::Int64, &rec).unwrap(), ints(&[12]));
+    }
+
+    #[test]
+    fn xz2_transform() {
+        let world = [-180.0, -90.0, 180.0, 90.0];
+        let p = attr(&json!([{"xz2": {"levels": 20, "extent": world}}]));
+        assert_eq!(
+            p.transforms,
+            vec![Transform::Xz2 { levels: 20, extent: Extent(world) }]
+        );
+        // defaults
+        let bare: Pipeline = serde_json::from_value(
+            json!({"selector": {"attr": "/x"}, "transforms": [{"xz2": {}}]}),
+        )
+        .unwrap();
+        assert_eq!(bare, p);
+        let levels: Pipeline = serde_json::from_value(
+            json!({"selector": {"attr": "/x"}, "transforms": [{"xz2": {"levels": 20}}]}),
+        )
+        .unwrap();
+        assert_eq!(levels, p);
+        for bad in [
+            json!([{"xz2": {"level": 20}}]),
+            json!([{"xz2": {"levels": -1}}]),
+            json!([{"xz2": {"extent": [0, 0, 1]}}]),
+            json!([{"xz2": 20}]),
+        ] {
+            let v = json!({"selector": {"attr": "/x"}, "transforms": bad});
+            assert!(serde_json::from_value::<Pipeline>(v).is_err(), "{bad}");
+        }
+
+        let i = ValueType::Int64;
+        p.validate(i).unwrap();
+        attr(&json!([{"xz2": {"levels": 1, "extent": world}}])).validate(i).unwrap();
+        attr(&json!([{"xz2": {"levels": 31, "extent": [0.0, 0.0, 1.0, 1.0]}}]))
+            .validate(i)
+            .unwrap();
+        for (bad, vt) in [
+            (json!([{"xz2": {"levels": 20, "extent": world}}]), ValueType::Float64),
+            (json!([{"xz2": {"levels": 20, "extent": world}}]), ValueType::String),
+            (json!([{"xz2": {"levels": 0, "extent": world}}]), i),
+            (json!([{"xz2": {"levels": 32, "extent": world}}]), i),
+            (json!([{"xz2": {"levels": 20, "extent": [1.0, 0.0, 1.0, 1.0]}}]), i),
+            (json!([{"xz2": {"levels": 20, "extent": [0.0, 2.0, 1.0, 1.0]}}]), i),
+            (json!([{"xz2": {"levels": 20, "extent": world}}, {"round": "floor"}]), i),
+            (
+                json!([
+                    {"xz2": {"levels": 20, "extent": world}},
+                    {"xz2": {"levels": 10, "extent": world}},
+                ]),
+                i,
+            ),
+        ] {
+            assert!(attr(&bad).validate(vt).is_err(), "{bad} {vt:?}");
+        }
+
+        let grid = p.xz2(i).unwrap().unwrap();
+        assert_eq!(p_default().xz2(i).unwrap(), None);
+        let code = |b: [f64; 4]| {
+            vals(vec![IndexValue::Int64(grid.code(
+                &super::super::spatial::BBox::new(b[0], b[1], b[2], b[3]).unwrap(),
+            ))])
+        };
+        // the whole value is one box, not a list of values
+        assert_eq!(extract(&p, i, &json!([1, 2, 3, 4])), code([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(
+            extract(&p, i, &json!([1, 2, 0, 3, 4, 10])),
+            code([1.0, 2.0, 3.0, 4.0])
+        );
+        assert_eq!(
+            extract(&p, i, &json!([170, -5, -170, 5])),
+            code([170.0, -5.0, -170.0, 5.0])
+        );
+        let polygon =
+            json!({"type": "Polygon", "coordinates": [[[0, 0], [3, 1], [1, 4], [0, 0]]]});
+        assert_eq!(extract(&p, i, &polygon), code([0.0, 0.0, 3.0, 4.0]));
+        let with_bbox =
+            json!({"type": "Point", "bbox": [5, 6, 7, 8], "coordinates": [0, 0]});
+        assert_eq!(extract(&p, i, &with_bbox), code([5.0, 6.0, 7.0, 8.0]));
+        assert_eq!(
+            p.convert(i, &json!([1, 2, 3, 4])).unwrap(),
+            code([1.0, 2.0, 3.0, 4.0]).values.first().cloned()
+        );
+        for bad in [
+            json!(5),
+            json!("1,2,3,4"),
+            json!([1, 2, 3]),
+            json!([[1, 2, 3, 4]]),
+            json!([1, 4, 3, 2]),
+            json!({"type": "Point"}),
+            json!(true),
+        ] {
+            assert_eq!(extract(&p, i, &bad), SKIPPED, "{bad}");
+        }
+        assert_eq!(extract(&p, i, &json!(null)), vals(vec![]));
+        let missing = pipeline(&json!({
+            "selector": {"attr": "/nope"},
+            "transforms": [{"xz2": {"levels": 20, "extent": world}}],
+        }));
+        assert_eq!(
+            missing.extract(i, &group("/g", json!({"x": 1}))).unwrap(),
+            vals(vec![])
+        );
     }
 
     #[test]

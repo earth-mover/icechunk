@@ -2094,7 +2094,7 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
         session.create_index(tile).await,
         session.drop_index("tile").await,
         session.list_indexes().await.map(|_| ()),
-        session.query(&tile_eq, QueryOutput::Count, None).await.map(|_| ()),
+        session.query(&tile_eq, QueryOutput::Count, None, None).await.map(|_| ()),
     ] {
         assert!(matches!(
             result.map_err(|e| e.kind),
@@ -2337,6 +2337,7 @@ fn granule_matches(e: &QueryExpr, i: u32, cloud: u32) -> bool {
         }
         // every granule has every indexed attribute
         QueryExpr::Missing { .. } => false,
+        QueryExpr::Intersects { .. } => unreachable!("no spatial granule index"),
         QueryExpr::And(children) => children.iter().all(|c| granule_matches(c, i, cloud)),
         QueryExpr::Or(children) => children.iter().any(|c| granule_matches(c, i, cloud)),
     }
@@ -2371,13 +2372,13 @@ async fn check_query(
         );
     }
     for strategy in strategies {
-        let got = session.query_with(e, QueryOutput::Paths, None, strategy).await?;
+        let got = session.query_with(e, QueryOutput::Paths, None, None, strategy).await?;
         assert_eq!(got, QueryResult::Paths(paths.clone()), "{e:?} {strategy:?}");
     }
-    let count = session.query(e, QueryOutput::Count, None).await?;
+    let count = session.query(e, QueryOutput::Count, None, None).await?;
     assert_eq!(count, QueryResult::Count(expected.len() as u64), "{e:?}");
     let QueryResult::Records(records) =
-        session.query(e, QueryOutput::Records, None).await?
+        session.query(e, QueryOutput::Records, None, None).await?
     else {
         panic!("records expected");
     };
@@ -2403,8 +2404,10 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         let repo = &history.repo;
         let session = repo.readonly_session(&VersionInfo::SnapshotId(id.clone())).await?;
         if commit == 5 {
-            let err =
-                session.query(&tile(3), QueryOutput::Paths, None).await.unwrap_err();
+            let err = session
+                .query(&tile(3), QueryOutput::Paths, None, None)
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains(r#"unknown index "tile""#), "{err}");
             continue;
         }
@@ -2421,10 +2424,10 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         fn send<F: Send>(f: F) -> F {
             f
         }
-        let got = send(session.query(&all, QueryOutput::Paths, Some(7))).await?;
+        let got = send(session.query(&all, QueryOutput::Paths, Some(7), None)).await?;
         assert_eq!(got, QueryResult::Paths(expected[..7].to_vec()));
         // a limit doesn't apply to counts
-        let got = session.query(&all, QueryOutput::Count, Some(7)).await?;
+        let got = session.query(&all, QueryOutput::Count, Some(7), None).await?;
         assert_eq!(got, QueryResult::Count(history.live.len() as u64));
         let probed = QueryExpr::And(vec![tile(5), cloud(Some(0), Some(101))]);
         let expected: Vec<Path> = brute_force_query(&history.live, &probed)
@@ -2436,12 +2439,13 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
                 &probed,
                 QueryOutput::Paths,
                 Some(3),
+                None,
                 QueryStrategy::Probe { driver: Some(0) },
             )
             .await?;
         assert_eq!(got, QueryResult::Paths(expected[..3].to_vec()));
         let QueryResult::Records(records) =
-            session.query(&probed, QueryOutput::Records, Some(3)).await?
+            session.query(&probed, QueryOutput::Records, Some(3), None).await?
         else {
             panic!("records expected");
         };
@@ -2451,9 +2455,10 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let bad = eq("cloud", "cloudy".into());
-        let err = session.query(&bad, QueryOutput::Count, None).await.unwrap_err();
+        let err = session.query(&bad, QueryOutput::Count, None, None).await.unwrap_err();
         assert!(err.to_string().contains("doesn't convert"), "{err}");
-        let err = session.query(&QueryExpr::And(vec![]), QueryOutput::Count, None).await;
+        let err =
+            session.query(&QueryExpr::And(vec![]), QueryOutput::Count, None, None).await;
         assert!(err.is_err());
     }
     Ok(())
@@ -2674,7 +2679,7 @@ async fn count(
     session: &Session,
     q: QueryExpr,
 ) -> Result<u64, Box<dyn std::error::Error>> {
-    match session.query(&q, QueryOutput::Count, None).await? {
+    match session.query(&q, QueryOutput::Count, None, None).await? {
         QueryResult::Count(n) => Ok(n),
         other => Err(format!("a count expected, got {other:?}").into()),
     }
@@ -2695,7 +2700,7 @@ async fn check_paths(
         );
     }
     for strategy in strategies {
-        let got = session.query_with(e, QueryOutput::Paths, None, strategy).await?;
+        let got = session.query_with(e, QueryOutput::Paths, None, None, strategy).await?;
         assert_eq!(got, QueryResult::Paths(paths.clone()), "{e:?} {strategy:?}");
     }
     assert_eq!(count(session, e.clone()).await?, expected.len() as u64, "{e:?}");
@@ -2754,7 +2759,12 @@ async fn missing_values_are_indexed() -> Result<(), Box<dyn std::error::Error>> 
     )
     .await?;
     let err = session
-        .query(&QueryExpr::Missing { index: "campaign".into() }, QueryOutput::Count, None)
+        .query(
+            &QueryExpr::Missing { index: "campaign".into() },
+            QueryOutput::Count,
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("campaign"), "{err}");
@@ -2988,13 +2998,13 @@ async fn large_index_trees_are_not_embedded() -> Result<(), Box<dyn std::error::
         let session = main_session(&repo).await?;
         for v in [value(1234), later_value(1234)] {
             assert_eq!(
-                session.query(&eq("v", v), QueryOutput::Count, None).await?,
+                session.query(&eq("v", v), QueryOutput::Count, None, None).await?,
                 QueryResult::Count(1)
             );
         }
         let between = range("v", Some(value(1000)), Some(value(2000)));
         assert_eq!(
-            session.query(&between, QueryOutput::Count, None).await?,
+            session.query(&between, QueryOutput::Count, None, None).await?,
             QueryResult::Count(1_500)
         );
     }
@@ -3025,6 +3035,7 @@ fn multi_valued_matches(e: &QueryExpr, bands: &[i64], kind: &str) -> bool {
         }),
         // every node has bands and a kind
         QueryExpr::Missing { .. } => false,
+        QueryExpr::Intersects { .. } => unreachable!("no spatial index"),
         QueryExpr::And(children) => {
             children.iter().all(|c| multi_valued_matches(c, bands, kind))
         }
@@ -3124,7 +3135,8 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let fours = live.values().filter(|b| b.contains(&4)).count() as u64;
     assert!(fours > 0);
-    let got = session.query(&eq("bands", 4.into()), QueryOutput::Count, None).await?;
+    let got =
+        session.query(&eq("bands", 4.into()), QueryOutput::Count, None, None).await?;
     assert_eq!(got, QueryResult::Count(fours));
     // some node has two values in [3, 9)
     assert!(live.values().any(|b| b.iter().filter(|v| (3..9).contains(*v)).count() > 1));
@@ -3153,7 +3165,7 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     let id = session.commit("updates").execute().await?;
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let QueryResult::Paths(paths) =
-        session.query(&probe_back, QueryOutput::Paths, None).await?
+        session.query(&probe_back, QueryOutput::Paths, None, None).await?
     else {
         panic!("paths expected");
     };
@@ -3171,7 +3183,7 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     assert_eq!(deltas, [("bands", 2), ("kind", 1)]);
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let QueryResult::Paths(paths) =
-        session.query(&probe_back, QueryOutput::Paths, None).await?
+        session.query(&probe_back, QueryOutput::Paths, None, None).await?
     else {
         panic!("paths expected");
     };

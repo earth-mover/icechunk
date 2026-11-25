@@ -307,9 +307,10 @@ async fn queries() -> TestResult {
         let repo = doctored(how).await?;
         let session = repo.readonly_session(&tip("main")).await?;
         let eq = |index: &str, value| QueryExpr::Eq { index: index.into(), value };
-        let err = session.query(&eq("a", json!(3)), QueryOutput::Count, None).await;
+        let err = session.query(&eq("a", json!(3)), QueryOutput::Count, None, None).await;
         assert!(err.as_ref().is_err_and(unsupported_session), "{how:?}: {err:?}");
-        let count = session.query(&eq("b", json!(1)), QueryOutput::Count, None).await?;
+        let count =
+            session.query(&eq("b", json!(1)), QueryOutput::Count, None, None).await?;
         assert_eq!(count, QueryResult::Count(5), "{how:?}");
     }
     Ok(())

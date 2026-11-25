@@ -485,7 +485,7 @@ fn kind_index() -> TestResult<IndexDefinition> {
 async fn kind_paths(repo: &Repository, kind: &str) -> TestResult<Vec<String>> {
     let expr =
         QueryExpr::Eq { index: "kind".to_string(), value: serde_json::json!(kind) };
-    match main_session(repo).await?.query(&expr, QueryOutput::Paths, None).await? {
+    match main_session(repo).await?.query(&expr, QueryOutput::Paths, None, None).await? {
         QueryResult::Paths(paths) => {
             let mut out: Vec<String> = paths.iter().map(Path::to_string).collect();
             out.sort();
@@ -542,7 +542,11 @@ async fn missing_entries_follow_move() -> TestResult {
         }))?)
     };
     let query = async |expr: QueryExpr| -> TestResult<Vec<String>> {
-        match main_session(&repo).await?.query(&expr, QueryOutput::Paths, None).await? {
+        match main_session(&repo)
+            .await?
+            .query(&expr, QueryOutput::Paths, None, None)
+            .await?
+        {
             QueryResult::Paths(paths) => Ok(paths.iter().map(Path::to_string).collect()),
             other => panic!("paths expected, got {other:?}"),
         }

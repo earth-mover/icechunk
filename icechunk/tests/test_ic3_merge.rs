@@ -944,11 +944,11 @@ async fn index_stays_current() -> TestResult {
     let mut want: Vec<Path> = (0..20).map(|i| path(&format!("/d{i:02}"))).collect();
     want.push(path("/t"));
     assert_eq!(
-        session.query(&query("x"), QueryOutput::Paths, None).await?,
+        session.query(&query("x"), QueryOutput::Paths, None, None).await?,
         QueryResult::Paths(want)
     );
     assert_eq!(
-        session.query(&query("y"), QueryOutput::Paths, None).await?,
+        session.query(&query("y"), QueryOutput::Paths, None, None).await?,
         QueryResult::Paths(vec![path("/m")])
     );
     Ok(())

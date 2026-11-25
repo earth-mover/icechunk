@@ -2,7 +2,7 @@
 //! index trees, evaluated by scan or probe into sorted, distinct node keys, then
 //! counted, turned into paths, or into records read from the node tree.
 
-use std::{ops::Range, pin::pin};
+use std::{collections::BTreeMap, ops::Range, pin::pin};
 
 use bytes::Bytes;
 use futures::{TryStreamExt as _, future::BoxFuture, future::try_join_all};
@@ -16,6 +16,8 @@ use super::{
     index::{
         IndexDefinition, IndexKind, btree_data,
         delta::{overlapping_deltas, visible_entries},
+        maintain::def_entries,
+        spatial::{BBox, RANGE_BUDGET, intersects, parse_box},
     },
     invalid, malformed,
     snapshot::{SnapshotV3, TreeSel},
@@ -26,7 +28,8 @@ use crate::{
         Path,
         v3::{
             fields::reassemble,
-            keys::{path_from_node_key, prefix_successor},
+            keys::{node_key, path_from_node_key, prefix_successor},
+            record::NodeRecord,
             values::{
                 IndexValue, MISSING_PREFIX, PRESENT_PREFIX, ValueType, split_index_key,
                 value_prefix,
@@ -38,8 +41,9 @@ use crate::{
 
 /// A query over named indexes. JSON form: `{"eq": {"index": "tile", "value": "T01"}}`,
 /// `{"range": {"index": "cloud", "lo": 0, "hi": 10}}` (`lo ≤ v < hi`, an absent
-/// bound is open), `{"missing": {"index": "version"}}`, `{"and": [..]}`,
-/// `{"or": [..]}`.
+/// bound is open), `{"missing": {"index": "version"}}`,
+/// `{"intersects": {"index": "bbox", "bbox": [w, s, e, n]}}` (on an `xz2` index,
+/// closed intervals, `w > e` wraps), `{"and": [..]}`, `{"or": [..]}`.
 ///
 /// Query values go through the index's value pipeline, lossy transforms included, so
 /// they compare in the index's value space: on an index with `round(floor)`,
@@ -66,6 +70,11 @@ pub enum QueryExpr {
     Missing {
         index: String,
     },
+    /// The nodes whose box intersects `bbox`, on an index with an `xz2` transform.
+    Intersects {
+        index: String,
+        bbox: Value,
+    },
     And(Vec<QueryExpr>),
     Or(Vec<QueryExpr>),
 }
@@ -78,7 +87,8 @@ pub enum QueryOutput {
     Records,
 }
 
-/// Results in node-key order. `limit` applies to paths and records, never to `Count`.
+/// Results in node-key order, after the `after` path of the query if any. `limit`
+/// applies to paths and records, never to `Count`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryResult {
     Count(u64),
@@ -128,21 +138,53 @@ struct Leaf {
 #[derive(Debug)]
 enum Pred {
     Leaf(Leaf),
+    /// The code ranges of an `intersects`, one leaf each: a superset of the matches,
+    /// until the residual filter.
+    Intersects {
+        pos: usize,
+        bbox: BBox,
+        ranges: Vec<Leaf>,
+    },
     And(Vec<Pred>),
     Or(Vec<Pred>),
+}
+
+impl Pred {
+    fn has_intersects(&self) -> bool {
+        match self {
+            Pred::Leaf(_) => false,
+            Pred::Intersects { .. } => true,
+            Pred::And(children) | Pred::Or(children) => {
+                children.iter().any(Pred::has_intersects)
+            }
+        }
+    }
+
+    fn positions(&self, out: &mut Vec<usize>) {
+        match self {
+            Pred::Leaf(l) => out.push(l.pos),
+            Pred::Intersects { pos, .. } => out.push(*pos),
+            Pred::And(children) | Pred::Or(children) => {
+                children.iter().for_each(|c| c.positions(out));
+            }
+        }
+    }
 }
 
 fn invalid_query<T>(m: impl std::fmt::Display) -> SessionResult<T> {
     Err(invalid(format!("query: {m}"))).inject()
 }
 
+/// The nodes matching `expr`, after `after` in node-key order (exclusive), then the
+/// first `limit` of them.
 pub async fn run_query(
     reader: &TreeReader<'_>,
     expr: &QueryExpr,
     output: QueryOutput,
     limit: Option<u64>,
+    after: Option<&Path>,
 ) -> SessionResult<QueryResult> {
-    run_query_with(reader, expr, output, limit, QueryStrategy::Auto).await
+    run_query_with(reader, expr, output, limit, after, QueryStrategy::Auto).await
 }
 
 /// [`run_query`] with a strategy for a top-level `And`.
@@ -152,13 +194,14 @@ pub async fn run_query_with(
     expr: &QueryExpr,
     output: QueryOutput,
     limit: Option<u64>,
+    after: Option<&Path>,
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
     let pred = compile(reader.snap, expr)?;
     // Entry counts are node counts only where a node has at most one entry in range:
     // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
     // single-valued flag would allow `Range` too.
-    if let (QueryOutput::Count, Pred::Leaf(l)) = (output, &pred)
+    if let (QueryOutput::Count, Pred::Leaf(l), None) = (output, &pred, after)
         && l.eq
         && deltas(reader, l)?.is_empty()
     {
@@ -167,7 +210,7 @@ pub async fn run_query_with(
             reader.count(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).await.inject()?;
         return Ok(QueryResult::Count(n));
     }
-    let keys = match (&pred, strategy) {
+    let mut keys = match (&pred, strategy) {
         (Pred::And(children), QueryStrategy::Auto | QueryStrategy::Probe { .. }) => {
             evaluate_and(reader, children, strategy).await?
         }
@@ -176,9 +219,41 @@ pub async fn run_query_with(
             scan(reader, &pred).await?
         }
     };
-    let first = limit
-        .map_or(keys.len(), |l| keys.len().min(usize::try_from(l).unwrap_or(usize::MAX)));
-    let first = &keys[..first];
+    if let Some(after) = after {
+        let after = node_key(after);
+        keys.drain(..keys.partition_point(|k| *k <= after));
+    }
+    let take =
+        |n: usize| limit.map_or(n, |l| n.min(usize::try_from(l).unwrap_or(usize::MAX)));
+    if pred.has_intersects() {
+        debug!(candidates = keys.len(), "query plan: residual filter");
+        let defs = definitions(reader, &pred)?;
+        let docs = output == QueryOutput::Records;
+        // with a limit, candidates are filtered in growing batches until it is reached
+        let want = (output != QueryOutput::Count).then(|| take(keys.len()));
+        let mut matched = Vec::new();
+        let (mut start, mut batch) = (0, want.map_or(keys.len(), |n| n.max(64)));
+        while start < keys.len() && want.is_none_or(|n| matched.len() < n) {
+            let end = keys.len().min(start.saturating_add(batch));
+            matched
+                .extend(residual(reader, &pred, &keys[start..end], &defs, docs).await?);
+            (start, batch) = (end, batch.saturating_mul(2));
+        }
+        if output == QueryOutput::Count {
+            return Ok(QueryResult::Count(matched.len() as u64));
+        }
+        matched.truncate(take(matched.len()));
+        return Ok(match output {
+            QueryOutput::Records => QueryResult::Records(
+                matched
+                    .into_iter()
+                    .map(|(p, doc)| (p, doc.unwrap_or_default()))
+                    .collect(),
+            ),
+            _ => QueryResult::Paths(matched.into_iter().map(|(p, _)| p).collect()),
+        });
+    }
+    let first = &keys[..take(keys.len())];
     match output {
         QueryOutput::Count => Ok(QueryResult::Count(keys.len() as u64)),
         QueryOutput::Paths => first
@@ -213,9 +288,22 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
         let IndexKind::BTree(b) = &def.kind;
         b.value_type
     };
+    let xz2 = |def: &IndexDefinition| {
+        let IndexKind::BTree(b) = &def.kind;
+        b.pipeline.xz2(b.value_type)
+    };
+    let not_spatial = |name: &str, def: &IndexDefinition| -> SessionResult<()> {
+        if xz2(def)?.is_some() {
+            return invalid_query(format!(
+                "index {name:?} holds xz2 codes: query it with intersects"
+            ));
+        }
+        Ok(())
+    };
     match e {
         QueryExpr::Eq { index: name, value } => {
             let (pos, def) = index(name)?;
+            not_spatial(name, &def)?;
             let enc = value_prefix(&convert(&def, value)?);
             Ok(Pred::Leaf(Leaf {
                 pos,
@@ -228,6 +316,7 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
         }
         QueryExpr::Range { index: name, lo, hi } => {
             let (pos, def) = index(name)?;
+            not_spatial(name, &def)?;
             let lo = lo.as_ref().map(|v| convert(&def, v)).transpose()?;
             let hi = hi.as_ref().map(|v| convert(&def, v)).transpose()?;
             Ok(Pred::Leaf(range_leaf(pos, value_type(&def), lo.as_ref(), hi.as_ref())))
@@ -248,6 +337,29 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
                 values: Some(vec![MISSING_PREFIX.to_vec()]),
                 eq: true,
             }))
+        }
+        QueryExpr::Intersects { index: name, bbox } => {
+            let (pos, def) = index(name)?;
+            let Some(grid) = xz2(&def)? else {
+                return invalid_query(format!("index {name:?} has no xz2 transform"));
+            };
+            let Some(bbox) = parse_box(bbox) else {
+                return invalid_query(format!("bbox {bbox} is not a box"));
+            };
+            let vt = value_type(&def);
+            let ranges = grid
+                .ranges(&bbox, RANGE_BUDGET)
+                .into_iter()
+                .map(|(lo, hi)| Leaf {
+                    pos,
+                    vt,
+                    lo: value_prefix(&IndexValue::Int64(lo)),
+                    hi: Some(value_prefix(&IndexValue::Int64(hi.saturating_add(1)))),
+                    values: None,
+                    eq: false,
+                })
+                .collect();
+            Ok(Pred::Intersects { pos, bbox, ranges })
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -324,6 +436,9 @@ fn deltas(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Vec<TreeSel>> {
 fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
     match p {
         Pred::Leaf(l) => estimate(reader, l),
+        Pred::Intersects { ranges, .. } => ranges
+            .iter()
+            .try_fold(0u64, |acc, l| Ok(acc.saturating_add(estimate(reader, l)?))),
         Pred::Or(children) => children
             .iter()
             .try_fold(0u64, |acc, c| Ok(acc.saturating_add(estimate_pred(reader, c)?))),
@@ -369,6 +484,11 @@ fn scan<'a>(
     Box::pin(async move {
         match p {
             Pred::Leaf(l) => scan_leaf(reader, l).await,
+            Pred::Intersects { ranges, .. } => {
+                let lists =
+                    try_join_all(ranges.iter().map(|l| scan_leaf(reader, l))).await?;
+                Ok(unite(lists))
+            }
             Pred::And(children) => {
                 let lists =
                     try_join_all(children.iter().map(|c| scan(reader, c))).await?;
@@ -377,10 +497,7 @@ fn scan<'a>(
             Pred::Or(children) => {
                 let lists =
                     try_join_all(children.iter().map(|c| scan(reader, c))).await?;
-                let mut keys: Keys = lists.into_iter().flatten().collect();
-                keys.sort_unstable();
-                keys.dedup();
-                Ok(keys)
+                Ok(unite(lists))
             }
         }
     })
@@ -401,6 +518,13 @@ async fn scan_leaf(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Keys> {
         out.dedup();
     }
     Ok(out)
+}
+
+fn unite(lists: Vec<Keys>) -> Keys {
+    let mut keys: Keys = lists.into_iter().flatten().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 /// The elements of `x` in `y`, both sorted.
@@ -479,7 +603,7 @@ async fn evaluate_and(
     }
     let probes = rest.iter().filter_map(|&i| match &children[i] {
         Pred::Leaf(l) => l.values.as_ref().map(|values| (l, values)),
-        Pred::And(_) | Pred::Or(_) => None,
+        Pred::Intersects { .. } | Pred::And(_) | Pred::Or(_) => None,
     });
     let lists = try_join_all(probes.map(|(l, values)| {
         let candidates = &candidates;
@@ -550,6 +674,101 @@ async fn probe_leaf(
         }
     }
     Ok(candidates.into_iter().zip(keep).filter_map(|(c, k)| k.then_some(c)).collect())
+}
+
+/// The definitions of the indexes in `pred`, by position.
+fn definitions(
+    reader: &TreeReader<'_>,
+    pred: &Pred,
+) -> SessionResult<BTreeMap<usize, IndexDefinition>> {
+    let mut positions = Vec::new();
+    pred.positions(&mut positions);
+    let mut defs = BTreeMap::new();
+    for pos in positions {
+        if let Some(entry) = reader.snap.data.indexes.get(pos) {
+            defs.insert(pos, IndexDefinition::from_entry(entry)?);
+        }
+    }
+    Ok(defs)
+}
+
+/// The candidates whose record matches `pred`, with their path and, with `docs`, their
+/// `zarr.json`; records in one node leaf share one read.
+async fn residual(
+    reader: &TreeReader<'_>,
+    pred: &Pred,
+    keys: &[Vec<u8>],
+    defs: &BTreeMap<usize, IndexDefinition>,
+    docs: bool,
+) -> SessionResult<Vec<(Path, Option<Bytes>)>> {
+    let found = reader.find_many(TreeSel::Nodes, keys).await.inject()?;
+    let mut out = Vec::new();
+    for (key, f) in keys.iter().zip(found) {
+        let path = path_from_node_key(key).or_repo().inject()?;
+        let Some((leaf, i)) = f else {
+            return Err(malformed(format!("index entry of a missing node {path}")))
+                .inject();
+        };
+        let rec = leaf.node_record(i).inject()?;
+        if record_matches(pred, &rec, &path, defs)? {
+            let doc = docs.then(|| Bytes::from(reassemble(&rec.doc)));
+            out.push((path, doc));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a record matches `pred`: a leaf as its index holds it (the definition's
+/// `where` and pipeline, keys in the leaf's range, the missing key included), an
+/// `intersects` by the exact box test.
+fn record_matches(
+    pred: &Pred,
+    rec: &NodeRecord,
+    path: &Path,
+    defs: &BTreeMap<usize, IndexDefinition>,
+) -> SessionResult<bool> {
+    let def = |pos: &usize| match defs.get(pos) {
+        Some(d) => Ok(d),
+        None => Err(invalid(format!("no index at position {pos}"))).inject(),
+    };
+    match pred {
+        Pred::Leaf(l) => {
+            let mut hit = false;
+            def_entries(def(&l.pos)?, rec, path, false, |key| {
+                hit |= key >= l.lo && l.hi.as_ref().is_none_or(|hi| key < *hi);
+            })?;
+            Ok(hit)
+        }
+        Pred::Intersects { pos, bbox, .. } => {
+            let IndexKind::BTree(b) = &def(pos)?.kind;
+            if let Some(w) = &b.r#where
+                && !w.eval(rec, path)?
+            {
+                return Ok(false);
+            }
+            Ok(b.pipeline
+                .select(rec)?
+                .as_ref()
+                .and_then(parse_box)
+                .is_some_and(|x| intersects(&x, bbox)))
+        }
+        Pred::And(children) => {
+            for c in children {
+                if !record_matches(c, rec, path, defs)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Pred::Or(children) => {
+            for c in children {
+                if record_matches(c, rec, path, defs)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// Path and `zarr.json` of each node key, from the node tree: records in one leaf

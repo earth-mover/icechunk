@@ -2998,10 +2998,18 @@ class PySession:
     def list_indexes(self) -> list[tuple[str, str]]: ...
     async def list_indexes_async(self) -> list[tuple[str, str]]: ...
     def query(
-        self, query_json: str, output: str, limit: int | None = None
+        self,
+        query_json: str,
+        output: str,
+        limit: int | None = None,
+        after: str | None = None,
     ) -> int | list[str] | list[tuple[str, bytes]]: ...
     async def query_async(
-        self, query_json: str, output: str, limit: int | None = None
+        self,
+        query_json: str,
+        output: str,
+        limit: int | None = None,
+        after: str | None = None,
     ) -> int | list[str] | list[tuple[str, bytes]]: ...
     def index_stats(self) -> dict[str, Any]: ...
     async def index_stats_async(self) -> dict[str, Any]: ...

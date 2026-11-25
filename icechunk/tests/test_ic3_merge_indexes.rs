@@ -61,7 +61,7 @@ async fn kind_paths(
 ) -> TestResult<Vec<Path>> {
     let expr =
         QueryExpr::Eq { index: index.to_string(), value: serde_json::json!(value) };
-    match main_session(repo).await?.query(&expr, QueryOutput::Paths, None).await? {
+    match main_session(repo).await?.query(&expr, QueryOutput::Paths, None, None).await? {
         QueryResult::Paths(paths) => Ok(paths),
         other => panic!("paths expected, got {other:?}"),
     }
@@ -140,7 +140,11 @@ async fn missing_entries_through_a_merge() -> TestResult {
         Ok(())
     };
     let query = async |expr: QueryExpr| -> TestResult<Vec<String>> {
-        match main_session(&repo).await?.query(&expr, QueryOutput::Paths, None).await? {
+        match main_session(&repo)
+            .await?
+            .query(&expr, QueryOutput::Paths, None, None)
+            .await?
+        {
             QueryResult::Paths(found) => {
                 let mut out: Vec<String> = found.iter().map(Path::to_string).collect();
                 out.sort();

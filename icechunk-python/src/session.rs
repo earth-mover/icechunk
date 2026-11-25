@@ -929,35 +929,38 @@ impl PySession {
         pyo3_async_runtimes::tokio::future_into_py(py, Self::list_indexes_inner(session))
     }
 
-    #[pyo3(signature = (query_json, output, limit=None))]
+    #[pyo3(signature = (query_json, output, limit=None, after=None))]
     pub fn query(
         &self,
         py: Python<'_>,
         query_json: String,
         output: &str,
         limit: Option<u64>,
+        after: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let output = parse_query_output(output)?;
         let session = Arc::clone(&self.0);
         let res = py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(Self::query_inner(session, query_json, output, limit))
+                .block_on(Self::query_inner(session, query_json, output, limit, after))
         })?;
         query_result_to_py(py, res)
     }
 
-    #[pyo3(signature = (query_json, output, limit=None))]
+    #[pyo3(signature = (query_json, output, limit=None, after=None))]
     pub fn query_async<'py>(
         &'py self,
         py: Python<'py>,
         query_json: String,
         output: &str,
         limit: Option<u64>,
+        after: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let output = parse_query_output(output)?;
         let session = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let res = Self::query_inner(session, query_json, output, limit).await?;
+            let res =
+                Self::query_inner(session, query_json, output, limit, after).await?;
             Python::attach(|py| query_result_to_py(py, res))
         })
     }
@@ -1181,6 +1184,13 @@ fn parse_query_output(output: &str) -> PyResult<QueryOutput> {
     }
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "used with Option::map")]
+fn parse_query_after(after: String) -> PyResult<Path> {
+    Ok(Path::new(after.as_str())
+        .map_err(|e| StoreError::capture(StoreErrorKind::PathError(e)))
+        .map_err(PyIcechunkStoreError::StoreError)?)
+}
+
 impl PySession {
     async fn create_index_inner(
         session: Arc<RwLock<Session>>,
@@ -1267,13 +1277,15 @@ impl PySession {
         query_json: String,
         output: QueryOutput,
         limit: Option<u64>,
+        after: Option<String>,
     ) -> PyResult<QueryResult> {
         let expr: QueryExpr =
             serde_json::from_str(&query_json).map_err(|e| invalid_json("query", e))?;
+        let after = after.map(parse_query_after).transpose()?;
         Ok(session
             .read()
             .await
-            .query(&expr, output, limit)
+            .query(&expr, output, limit, after.as_ref())
             .await
             .map_err(PyIcechunkStoreError::SessionError)?)
     }

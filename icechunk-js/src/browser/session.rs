@@ -277,7 +277,7 @@ impl JsSession {
             let res = session
                 .read()
                 .await
-                .query(&q?, QueryOutput::Paths, limit.map(u64::from))
+                .query(&q?, QueryOutput::Paths, limit.map(u64::from), None)
                 .await
                 .js()?;
             to_js(&indexes::query_paths(res).map_err(js_error)?)
@@ -289,8 +289,12 @@ impl JsSession {
         let q = parse_query(&query);
         let session = Arc::clone(&self.0);
         spawn(async move {
-            let res =
-                session.read().await.query(&q?, QueryOutput::Count, None).await.js()?;
+            let res = session
+                .read()
+                .await
+                .query(&q?, QueryOutput::Count, None, None)
+                .await
+                .js()?;
             // a JS number, like napi's
             Ok(JsValue::from(indexes::query_count(res).map_err(js_error)? as f64))
         })
@@ -304,7 +308,7 @@ impl JsSession {
             let res = session
                 .read()
                 .await
-                .query(&q?, QueryOutput::Records, limit.map(u64::from))
+                .query(&q?, QueryOutput::Records, limit.map(u64::from), None)
                 .await
                 .js()?;
             to_js(&indexes::query_records(res).map_err(js_error)?)

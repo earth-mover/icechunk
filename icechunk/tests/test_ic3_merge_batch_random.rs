@@ -78,7 +78,7 @@ async fn numbered(repo: &Repository, name: &str) -> TestResult<QueryResult> {
         hi: None,
     };
     let session = repo.readonly_session(&branch(name)).await?;
-    Ok(session.query(&expr, QueryOutput::Paths, None).await?)
+    Ok(session.query(&expr, QueryOutput::Paths, None, None).await?)
 }
 
 fn skipped_of(outcome: &BatchOutcome) -> Vec<(SnapshotId, Vec<(Path, Cause)>)> {

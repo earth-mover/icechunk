@@ -261,7 +261,7 @@ impl JsSession {
             let res = session
                 .read()
                 .await
-                .query(&q?, QueryOutput::Paths, limit.map(u64::from))
+                .query(&q?, QueryOutput::Paths, limit.map(u64::from), None)
                 .await
                 .map_napi_err()?;
             indexes::query_paths(res).map_err(napi::Error::from_reason)
@@ -281,7 +281,7 @@ impl JsSession {
             let res = session
                 .read()
                 .await
-                .query(&q?, QueryOutput::Count, None)
+                .query(&q?, QueryOutput::Count, None, None)
                 .await
                 .map_napi_err()?;
             let n = indexes::query_count(res).map_err(napi::Error::from_reason)?;
@@ -307,7 +307,7 @@ impl JsSession {
             let res = session
                 .read()
                 .await
-                .query(&q?, QueryOutput::Records, limit.map(u64::from))
+                .query(&q?, QueryOutput::Records, limit.map(u64::from), None)
                 .await
                 .map_napi_err()?;
             indexes::query_records(res).map_err(napi::Error::from_reason)

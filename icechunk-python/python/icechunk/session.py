@@ -821,11 +821,34 @@ class Session:
         transforms : list[dict], optional
             Value transforms, for example ``[{"round": "floor"}]`` or
             ``[{"parse_timestamp": "%Y%jT%H%M%S"}, {"assume_tz": "UTC"}]``.
+
+            ``{"xz2": {"levels": 20, "extent": [-180, -90, 180, 90]}}`` (both
+            optional, these are the defaults) makes a spatial index on an ``"int64"``
+            index: the selected value, taken whole, is a box ``[xmin, ymin, xmax,
+            ymax]``, ``[xmin, ymin, zmin, xmax, ymax, zmax]`` or a GeoJSON geometry,
+            and ``xmin > xmax`` wraps around the antimeridian. Query it with
+            ``Intersects``; ``Eq`` and ``Range`` don't apply.
         strict : bool
             Fail the commit on values that don't convert, instead of skipping them.
         index_missing : bool
             Also index the nodes `where` selects that have no value, so that
             ``Missing`` finds them. Needs `where`.
+
+        Examples
+        --------
+        ```python
+        session.create_index(
+            "bbox",
+            "int64",
+            "/bbox",
+            where={"node_type": "group"},
+            transforms=[{"xz2": {"levels": 20}}],
+        )
+        session.commit("index boxes")
+        paths = repo.readonly_session("main").query(
+            ic.Intersects("bbox", [-10.0, 35.0, 5.0, 45.0])
+        )
+        ```
         """
         definition = definition_json(
             name, kind, value_type, selector, where, transforms, strict, index_missing
@@ -888,21 +911,38 @@ class Session:
 
     @overload
     def query(
-        self, q: Query, output: Literal["paths"] = "paths", limit: int | None = None
+        self,
+        q: Query,
+        output: Literal["paths"] = "paths",
+        limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> list[str]: ...
     @overload
     def query(
-        self, q: Query, output: Literal["count"], limit: int | None = None
+        self,
+        q: Query,
+        output: Literal["count"],
+        limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> int: ...
     @overload
     def query(
-        self, q: Query, output: Literal["records"], limit: int | None = None
+        self,
+        q: Query,
+        output: Literal["records"],
+        limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> list[tuple[str, dict[str, Any]]]: ...
     def query(
         self,
         q: Query,
         output: Literal["paths", "count", "records"] = "paths",
         limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
         """
         Query the indexes (spec version 3 repositories only).
@@ -913,41 +953,64 @@ class Session:
         Parameters
         ----------
         q : Query
-            ``Eq``, ``Range``, ``Missing``, ``And`` or ``Or`` over index names; combine
-            them with ``&`` and ``|``.
+            ``Eq``, ``Range``, ``Missing``, ``Intersects``, ``And`` or ``Or`` over index
+            names; combine them with ``&`` and ``|``.
         output : "paths" | "count" | "records"
             Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
         limit : int, optional
             Keep the first ``limit`` paths or records; the count ignores it.
+        after : str, optional
+            Only nodes after this path in node-key order (exclusive), applied before
+            ``limit`` and to the count too: pass the last path of a page to get the
+            next one.
 
         Returns
         -------
         Paths and records come in node-key order: a group's children, by name, come
         before the nodes deeper below it, so ``/a/c`` comes before ``/a/b/c``.
         """
-        res = self._session.query(json.dumps(q.to_json()), output, limit)
+        res = self._session.query(json.dumps(q.to_json()), output, limit, after)
         return query_output(output, res)
 
     @overload
     async def query_async(
-        self, q: Query, output: Literal["paths"] = "paths", limit: int | None = None
+        self,
+        q: Query,
+        output: Literal["paths"] = "paths",
+        limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> list[str]: ...
     @overload
     async def query_async(
-        self, q: Query, output: Literal["count"], limit: int | None = None
+        self,
+        q: Query,
+        output: Literal["count"],
+        limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> int: ...
     @overload
     async def query_async(
-        self, q: Query, output: Literal["records"], limit: int | None = None
+        self,
+        q: Query,
+        output: Literal["records"],
+        limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> list[tuple[str, dict[str, Any]]]: ...
     async def query_async(
         self,
         q: Query,
         output: Literal["paths", "count", "records"] = "paths",
         limit: int | None = None,
+        *,
+        after: str | None = None,
     ) -> list[str] | int | list[tuple[str, dict[str, Any]]]:
         """Query the indexes (async version of `query`)."""
-        res = await self._session.query_async(json.dumps(q.to_json()), output, limit)
+        res = await self._session.query_async(
+            json.dumps(q.to_json()), output, limit, after
+        )
         return query_output(output, res)
 
     def index_stats(self) -> dict[str, Any]:

@@ -513,7 +513,7 @@ async fn indexes_stay_current() -> TestResult {
     let expr =
         QueryExpr::Eq { index: "kind".to_string(), value: serde_json::json!("task") };
     let QueryResult::Paths(found) =
-        main_session(&repo).await?.query(&expr, QueryOutput::Paths, None).await?
+        main_session(&repo).await?.query(&expr, QueryOutput::Paths, None, None).await?
     else {
         panic!("paths expected");
     };
@@ -902,7 +902,7 @@ async fn site_count(
     let expr =
         QueryExpr::Eq { index: "site".to_string(), value: serde_json::json!(site) };
     let session = repo.readonly_session(&branch(name)).await?;
-    Ok(session.query(&expr, QueryOutput::Count, None).await?)
+    Ok(session.query(&expr, QueryOutput::Count, None, None).await?)
 }
 
 /// Indexed attributes of nodes merged in one pass are found by a query.

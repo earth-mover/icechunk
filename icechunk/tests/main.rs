@@ -27,6 +27,7 @@ mod test_ic3_merge_model;
 mod test_ic3_merge_moves;
 mod test_ic3_moves;
 mod test_ic3_rebase;
+mod test_ic3_spatial;
 mod test_key_layout;
 #[cfg(feature = "shuttle")]
 mod test_shuttle;

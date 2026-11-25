@@ -7,6 +7,7 @@ pub mod delta;
 pub mod maintain;
 pub mod pipeline;
 pub mod predicate;
+pub mod spatial;
 
 use std::fmt::Display;
 
@@ -28,7 +29,9 @@ use crate::{
 };
 
 pub use def::{BTreeDefinition, IndexDefinition, IndexKind, IndexListing, IndexOp};
-pub use pipeline::{Extracted, MetaField, Pipeline, RoundMode, Selector, Transform};
+pub use pipeline::{
+    Extent, Extracted, MetaField, Pipeline, RoundMode, Selector, Transform,
+};
 pub use predicate::{AttrTest, Predicate};
 
 /// Fails with `UnsupportedIndex` unless every index of `snap` has a definition this
