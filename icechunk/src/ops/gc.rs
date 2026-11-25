@@ -404,7 +404,10 @@ pub async fn garbage_collect(
     // FIXME(ic3): reachability must follow merge edges as well as parents, and keep
     // merge sources and lowest common ancestors (design-docs/021-merge.md, "Garbage
     // collection and expiration"); a merge base must never cross expired history
-    // (needs a history-cut mark first).
+    // (needs a history-cut mark first). Pages are shared across snapshots, detached
+    // ones included: a merge references the chunk-refs leaf pages of its sources' new
+    // arrays. Live pages are those the trees of the kept snapshots reach; a page must
+    // never be freed because the snapshot that wrote it is not in history.
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
         return Err(GCError::Repository(ic3_unsupported_error("garbage collection")));
     }

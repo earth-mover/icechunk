@@ -644,7 +644,7 @@ mod tests {
         },
         ic3::{
             snapshot::TreeSel,
-            test_utils::{metered_manager, tiny_policy},
+            test_utils::{metered_manager, tiny_policy, walk_tree},
         },
     };
 
@@ -659,69 +659,19 @@ mod tests {
             .collect()
     }
 
-    /// Walks the tree from its root, checking levels, first keys, entry counts, subtree
-    /// sizes and that no page exceeds the cap; returns the keys in order and the stored
-    /// pages.
+    /// [`walk_tree`], also checking that no page exceeds the cap; returns the keys in
+    /// order and the stored pages.
     async fn walk(
         am: &AssetManager,
         tree: TreeSel,
         root: &TreeRootData,
         policy: &TreePolicy,
     ) -> Result<(Vec<Vec<u8>>, Vec<Arc<Page>>), Box<dyn std::error::Error>> {
-        let mut keys = Vec::new();
-        let mut pages = Vec::new();
-        let children = match &root.root {
-            LeafOrInternal::Leaf(e) => {
-                assert_eq!(root.height, 0);
-                keys.extend((0..e.len()).map(|i| e.key(i).unwrap_or_default().to_vec()));
-                return Ok((keys, pages));
-            }
-            LeafOrInternal::Internal { level, children } => {
-                assert_eq!(*level, root.height);
-                assert_eq!(
-                    (root.object_count, root.stored_bytes),
-                    (
-                        children.iter().map(|c| c.objects).sum(),
-                        children.iter().map(|c| c.stored_bytes).sum()
-                    )
-                );
-                children.clone()
-            }
-        };
-        // Depth first, in key order.
-        let mut stack: Vec<(ChildRef, u8)> =
-            children.into_iter().rev().map(|c| (c, root.height - 1)).collect();
-        while let Some((child, level)) = stack.pop() {
-            let kind = if level == 0 { tree.leaf_kind() } else { ObjectKind::Internal };
-            let (page, stored_len) =
-                am.fetch_ic3_page_sized(tree.dir(), kind, &child.id).await?;
-            assert!(page.decoded_len() as u64 <= policy.leaf.decoded_cap);
-            assert_eq!(page.level(), level);
-            let first: Vec<u8> = page.keys()?.get(0)?;
-            assert_eq!(first, child.first_key);
-            if level == 0 {
-                assert_eq!(page.len() as u64, child.entries);
-                assert_eq!((child.objects, child.stored_bytes), (1, stored_len));
-                keys.extend(page.keys()?.iter_from(0).collect::<Result<Vec<_>, _>>()?);
-            } else {
-                let counts = page.child_entries()?;
-                assert_eq!(counts.iter().sum::<u64>(), child.entries);
-                let grandchildren: Vec<ChildRef> =
-                    (0..page.len()).map(|i| page.child(i)).collect::<Result<_, _>>()?;
-                assert_eq!(
-                    child.objects,
-                    1 + grandchildren.iter().map(|c| c.objects).sum::<u64>()
-                );
-                assert_eq!(
-                    child.stored_bytes,
-                    stored_len
-                        + grandchildren.iter().map(|c| c.stored_bytes).sum::<u64>()
-                );
-                stack.extend(grandchildren.into_iter().rev().map(|c| (c, level - 1)));
-            }
-            pages.push(page);
-        }
-        Ok((keys, pages))
+        let w = walk_tree(am, tree, root).await?;
+        assert!(
+            w.pages.iter().all(|p| p.decoded_len() as u64 <= policy.leaf.decoded_cap)
+        );
+        Ok((w.keys, w.pages))
     }
 
     #[tokio_test]

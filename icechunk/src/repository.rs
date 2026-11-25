@@ -63,7 +63,7 @@ use crate::{
         merge::{
             MergeRequest, MergeResult,
             batch::{BatchAction, BatchConflictPolicy, BatchOutcome, MergeBatchOptions},
-            group::{self, ApplyError, ApplyRequest, BATCH_TASKS, Group, Member, Plans},
+            group::{self, ApplyRequest, BATCH_TASKS, Group, Member, Plans},
             merge_snapshots,
             resolver::{
                 MergeConflictResolver, SolverContext, Strict, UnresolvedConflict,
@@ -329,14 +329,14 @@ fn snapshot_not_found(err: RepositoryError, id: &SnapshotId) -> RepositoryError 
     }
 }
 
-/// Names `source` in an error of one batch source. Transient errors pass through:
-/// storage errors other than a missing object, and the concurrency and I/O kinds
-/// (except a panicked task), which say nothing about the source. So do kinds about
-/// the repository rather than the source's content.
-fn batch_source_failed(err: RepositoryError, source: &SnapshotId) -> RepositoryError {
+/// Whether [`batch_source_failed`] names `source` in an error of this kind.
+/// Transient errors aren't named: storage errors other than a missing object, and the
+/// concurrency and I/O kinds (except a panicked task), which say nothing about the
+/// source. Nor are kinds about the repository rather than the source's content.
+fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
     use RepositoryErrorKind as K;
     // no catch-all: a new kind must be classified here
-    let wrap = match &err.kind {
+    match kind {
         K::StorageError(StorageErrorKind::ObjectNotFound) => true,
         K::StorageError(_) => false,
         K::ConcurrencyError(join) => join.is_panic(),
@@ -380,8 +380,13 @@ fn batch_source_failed(err: RepositoryError, source: &SnapshotId) -> RepositoryE
         | K::MergeBatchBaseNotInBranch { .. }
         | K::MergeBatchDuplicateSource { .. }
         | K::MergeBatchSourceFailed { .. } => false,
-    };
-    if !wrap {
+    }
+}
+
+/// Names `source` in an error of one batch source, unless [`names_the_source`] says
+/// otherwise.
+fn batch_source_failed(err: RepositoryError, source: &SnapshotId) -> RepositoryError {
+    if !names_the_source(&err.kind, source) {
         return err;
     }
     RepositoryError {
@@ -475,6 +480,8 @@ enum BatchStrategy {
 
 /// What every source merge of one attempt shares.
 struct BatchStep<'a> {
+    /// The branch merged into.
+    into: &'a str,
     base: &'a Arc<SnapshotV3>,
     base_session: &'a Session,
     tip: &'a SnapshotId,
@@ -2511,10 +2518,20 @@ impl Repository {
     /// `base` must be on `into`. Spec version 3 only.
     ///
     /// Sources whose changed paths don't overlap (none equals, is above or is below
-    /// another's) are merged together, in one pass. The result is that of merging the
-    /// sources one at a time, in order, except that a resolver asked about a source
-    /// sees a target that may already hold later sources of the batch whose changed
-    /// paths don't overlap its own.
+    /// another's) are merged together, in one pass. A source that changes index
+    /// definitions, has conflicts, or needs a chunk-by-chunk comparison (of an array
+    /// whose refs both sides changed) is merged on its own. The result is that of
+    /// merging the sources one at a time, in order, except that a resolver asked about
+    /// a source sees a target that may already hold later sources of the batch whose
+    /// changed paths don't overlap its own, and that the generation grows by one per
+    /// group of sources merged together and one per source merged on its own. Of two
+    /// sources with the same commit stamp, the second fails with
+    /// `MergeBatchSourceFailed`.
+    ///
+    /// The merge references the chunk-refs leaf pages of the sources' new arrays
+    /// instead of copying them: the sources' pages must exist and remain. The merge
+    /// doesn't read every one of them, so a source page missing from storage is not
+    /// always detected by the merge.
     ///
     /// When `into` moves during the batch, the batch is redone from the new tip:
     /// the resolver and `policy` run again for the same sources, so both should be
@@ -2522,8 +2539,12 @@ impl Repository {
     ///
     /// A missing `base` or source fails with `SnapshotNotFound`. Other per-source
     /// errors are wrapped in `MergeBatchSourceFailed`, except transient ones (storage
-    /// errors other than a missing object, and the concurrency and I/O kinds other
-    /// than a panicked task), which are returned unchanged so callers can retry.
+    /// errors other than a missing object, and the concurrency and I/O kinds), which
+    /// are returned unchanged as they occur so callers can retry; such an error may
+    /// precede an earlier source's failure or abort. A panic while merging a source
+    /// fails the batch with `MergeBatchSourceFailed` or reaches the caller; when it
+    /// happens while sources are merged together, it is logged and those sources are
+    /// merged again one at a time.
     // FIXME(ic3): per-source base (the tip a task started from) for smaller late merges
     // FIXME(ic3): Python bindings
     #[instrument(skip(self, sources, policy, options))]
@@ -2654,6 +2675,7 @@ impl Repository {
             let mut merged = Vec::new();
             let mut skipped = Vec::new();
             let step = BatchStep {
+                into,
                 base: &base_snap,
                 base_session: &base_session,
                 tip: &tip,
@@ -2664,16 +2686,14 @@ impl Repository {
             };
             match strategy {
                 BatchStrategy::OneAtATime => {
-                    for source in &source_snaps {
-                        self.merge_batch_source(
-                            &step,
-                            &mut target,
-                            source,
-                            &mut merged,
-                            &mut skipped,
-                        )
-                        .await?;
-                    }
+                    self.merge_batch_sources(
+                        &step,
+                        &mut target,
+                        &source_snaps,
+                        &mut merged,
+                        &mut skipped,
+                    )
+                    .await?;
                 }
                 BatchStrategy::Grouped => {
                     self.merge_batch_grouped(
@@ -2741,16 +2761,26 @@ impl Repository {
             })
             .buffered(BATCH_TASKS);
         let mut group = Group::default();
-        while let Some(member) = members.try_next().await? {
+        loop {
+            let member = match members.try_next().await {
+                Ok(Some(member)) => member,
+                Ok(None) => break,
+                Err(err) => {
+                    // the sources before the failing one fail or abort first
+                    let members = group.take();
+                    self.merge_batch_group(step, target, members, merged, skipped)
+                        .await?;
+                    return Err(err);
+                }
+            };
             if group::closes(&group, &member) {
                 let members = group.take();
-                self.merge_batch_group(step, target, sources, members, merged, skipped)
-                    .await?;
+                self.merge_batch_group(step, target, members, merged, skipped).await?;
             }
             group.push(member);
         }
         let members = group.take();
-        self.merge_batch_group(step, target, sources, members, merged, skipped).await?;
+        self.merge_batch_group(step, target, members, merged, skipped).await?;
         let position: HashMap<&SnapshotId, usize> =
             sources.iter().enumerate().map(|(i, s)| (s.id(), i)).collect();
         merged.sort_by_key(|id| position.get(id).copied());
@@ -2758,42 +2788,65 @@ impl Repository {
     }
 
     /// Merges a group's plain members into `target` in one pass when there are two or
-    /// more, then the others one at a time, in batch order.
+    /// more, then the others one at a time, in batch order. An error that names a
+    /// source, from the classification or the pass, may come from another member than
+    /// the one it surfaced in: the whole group is then merged one at a time, for the
+    /// one-at-a-time result.
     async fn merge_batch_group(
         &self,
         step: &BatchStep<'_>,
         target: &mut Arc<SnapshotV3>,
-        sources: &[Arc<SnapshotV3>],
         members: Vec<Member>,
         merged: &mut Vec<SnapshotId>,
         skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
     ) -> RepositoryResult<()> {
+        // in batch order
+        let sources: Vec<Arc<SnapshotV3>> =
+            members.iter().map(|m| Arc::clone(&m.source)).collect();
         if members.len() < 2 {
-            for m in members {
-                self.merge_batch_source(step, target, &m.source, merged, skipped).await?;
-            }
-            return Ok(());
+            return self
+                .merge_batch_sources(step, target, &sources, merged, skipped)
+                .await;
         }
+        let names_a_source = |err: &RepositoryError| {
+            sources.iter().any(|s| names_the_source(&err.kind, s.id()))
+        };
         let start = Arc::clone(target);
-        let classified: Vec<(Member, Option<Plans>)> = stream::iter(members)
-            .map(|m| {
-                let id = m.source.id().clone();
-                let task = group::plain_plans(
-                    Arc::clone(&self.asset_manager),
-                    Arc::clone(step.base),
-                    Arc::clone(&start),
-                    m,
+        let min_stored = group::reuse_threshold(&self.config);
+        let classified: RepositoryResult<Vec<(Member, Option<Plans>)>> =
+            stream::iter(members)
+                .map(|m| {
+                    group::spawned(group::plain_plans(
+                        Arc::clone(&self.asset_manager),
+                        Arc::clone(step.base),
+                        Arc::clone(&start),
+                        m,
+                        min_stored,
+                    ))
+                })
+                .buffered(BATCH_TASKS)
+                .try_collect()
+                .await;
+        let classified = match classified {
+            Ok(classified) => classified,
+            Err(err) if names_a_source(&err) => {
+                warn!(
+                    into = step.into,
+                    sources = sources.len(),
+                    %err,
+                    "Classifying a group of the batch failed, merging the group's sources \
+                     one at a time"
                 );
-                group::spawned(task).map_err(move |e| batch_source_failed(e, &id))
-            })
-            .buffered(BATCH_TASKS)
-            .try_collect()
-            .await?;
-        if classified.iter().filter(|(_, plans)| plans.is_some()).count() < 2 {
-            for (m, _) in classified {
-                self.merge_batch_source(step, target, &m.source, merged, skipped).await?;
+                return self
+                    .merge_batch_sources(step, target, &sources, merged, skipped)
+                    .await;
             }
-            return Ok(());
+            Err(err) => return Err(err),
+        };
+        if classified.iter().filter(|(_, plans)| plans.is_some()).count() < 2 {
+            return self
+                .merge_batch_sources(step, target, &sources, merged, skipped)
+                .await;
         }
         let (mut plain, mut rest) = (Vec::new(), Vec::new());
         for (m, plans) in classified {
@@ -2811,27 +2864,43 @@ impl Repository {
             message: step.message,
             properties: step.properties.clone(),
         };
-        let applied =
-            group::apply(req, plain).await.map_err(|ApplyError { member, error }| {
-                match member.and_then(|i| sources.get(i)) {
-                    Some(source) => batch_source_failed(*error, source.id()),
-                    None => *error,
-                }
-            })?;
+        let applied = match group::apply(req, plain).await {
+            Ok(applied) => applied,
+            Err(err) if names_a_source(&err) => {
+                warn!(
+                    into = step.into,
+                    sources = sources.len(),
+                    %err,
+                    "Merging a group of the batch in one pass failed, merging the group's \
+                     sources one at a time"
+                );
+                return self
+                    .merge_batch_sources(step, target, &sources, merged, skipped)
+                    .await;
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(snapshot) = applied.snapshot {
             *target = snapshot;
         }
-        merged.extend(
-            applied
-                .applied
-                .iter()
-                .filter_map(|i| sources.get(*i))
-                .map(|s| s.id().clone()),
-        );
+        merged.extend(applied.applied);
         rest.extend(applied.left);
         rest.sort_by_key(|m| m.index);
-        for m in rest {
-            self.merge_batch_source(step, target, &m.source, merged, skipped).await?;
+        let rest: Vec<Arc<SnapshotV3>> = rest.into_iter().map(|m| m.source).collect();
+        self.merge_batch_sources(step, target, &rest, merged, skipped).await
+    }
+
+    /// Merges `sources` into `target` one at a time, in order.
+    async fn merge_batch_sources(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        sources: &[Arc<SnapshotV3>],
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        for source in sources {
+            self.merge_batch_source(step, target, source, merged, skipped).await?;
         }
         Ok(())
     }

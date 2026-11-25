@@ -3,9 +3,9 @@
 pub mod batch;
 mod chunks;
 pub(crate) mod group;
-mod groups;
 mod indexes;
 mod nodes;
+mod path_set;
 mod resolve;
 pub mod resolver;
 
@@ -31,7 +31,6 @@ use super::{
     commit::{IndexPlan, flushed_after, stored_metadata},
     cow::{self, Mutation},
     invalid,
-    leaf_run::leaf_run,
     pack::TreePolicy,
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
@@ -41,7 +40,6 @@ use crate::{
     asset_manager::AssetManager,
     format::{
         SnapshotId,
-        manifest::ChunkPayload,
         snapshot::SnapshotProperties,
         v3::{
             ids::CommitStamp,
@@ -195,14 +193,9 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
     let mut batcher = RefsBatcher::new(Arc::clone(am), config, target)?;
     let discarded = AtomicBool::new(!unresolved.is_empty());
     if unresolved.is_empty() {
-        let reader = TreeReader::new(Arc::clone(am), source);
         let min_stored = chunks::reuse_threshold(config);
-        for (lo, hi) in runs {
-            let run =
-                leaf_run::<ChunkPayload>(&reader, TreeSel::ChunkRefs, lo, hi, min_stored)
-                    .await?;
-            batcher.push(Mutation::Run(run)).await?;
-        }
+        let runs = chunks::walk_runs(am, source, runs, min_stored).await?;
+        chunks::push_runs(&mut batcher, runs).await?;
     } else {
         batcher.discard();
     }

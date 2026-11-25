@@ -898,6 +898,13 @@ impl Session {
     /// merge them ([`Repository::merge_batch`](crate::Repository::merge_batch))
     /// before collecting garbage.
     ///
+    /// Pages are shared across snapshots, detached ones included: a merge references
+    /// the chunk-refs leaf pages of its sources' new arrays instead of copying them, so
+    /// pages a detached snapshot wrote stay live after the merge while the snapshot
+    /// stays outside history. Garbage collection must find live pages by walking the
+    /// trees of the snapshots it keeps, and must never free a page because the
+    /// snapshot that wrote it is not in history.
+    ///
     /// Every detached snapshot on the same base gets the same generation, so their
     /// node ids and commit stamps differ only in their random 56-bit salt; collisions
     /// are negligible at the expected task counts.

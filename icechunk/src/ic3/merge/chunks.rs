@@ -43,8 +43,9 @@ use crate::{
     ic3::{
         V3ResultExt as _,
         commit::{Placed, in_key_order, place, shrinks},
-        cow::{self, Mutation},
+        cow::{self, LeafRun, Mutation},
         invalid,
+        leaf_run::leaf_run,
         logical::{RefChange, array_meta, in_tree, ref_changes, same_stamp},
         pack::TreePolicy,
         read::{self, in_grid, record_refs},
@@ -206,10 +207,15 @@ async fn target_changes_at_most(
 }
 
 /// Applies chunk-refs mutations in key-sorted batches (M5) to an evolving chunk-refs
-/// root, starting with the target's. A batch rejects two mutations of one key; across
-/// batches nothing checks it: no job emits two mutations of one key, the jobs of
-/// different nodes touch different node ids, and no merge deletes the refs of an array
-/// it puts (`nodes::check_refs_kept`).
+/// root, starting with the target's. A batch rejects two mutations of one key and a
+/// run whose range holds another mutation's key; a run whose range holds a key of the
+/// tree fails, so a run meets the keys earlier batches wrote. Nothing else is checked
+/// across batches: the callers keep keys apart. In one merge, no job emits two
+/// mutations of one key, the jobs of different nodes touch different node ids, no job
+/// writes in a run's range, and no merge deletes the refs of an array it puts
+/// (`nodes::check_refs_kept`). A group shares one batcher among members whose written
+/// key ranges (runs, the records' refs, the dropped refs) are pairwise disjoint
+/// (`group::apply`).
 pub(super) struct RefsBatcher {
     am: Arc<AssetManager>,
     policy: TreePolicy,
@@ -594,7 +600,9 @@ fn stamp_of(id: &NodeId) -> &[u8] {
 
 /// Marks the plans that copy a created array whole as `InRun` and returns the key
 /// range of each run of consecutive such arrays in `created`. A run has one commit
-/// stamp: target ids of another stamp may sort between two stamps' ids.
+/// stamp: target ids of another stamp may sort between two stamps' ids. A run copies
+/// the source's keys as stored; this equals the per-ref copy because shrinking an
+/// array deletes its out-of-grid refs.
 pub(super) fn plan_runs(
     created: &[NodeId],
     planned: &mut [Planned],
@@ -619,9 +627,54 @@ pub(super) fn plan_runs(
     runs
 }
 
-/// 2/5 of the chunk-refs leaf target.
-pub(super) fn reuse_threshold(config: &RepositoryConfig) -> u64 {
-    config.ic3().chunk_refs_leaf_target_bytes().saturating_mul(2) / 5
+/// The stored size from which a leaf run keeps a source leaf by id.
+pub(crate) fn reuse_threshold(config: &RepositoryConfig) -> u64 {
+    cow::small_leaf_bytes(TreePolicy::for_tree(config.ic3(), TreeSel::ChunkRefs).leaf)
+}
+
+/// The leaf runs of `source`'s chunk-refs tree over `ranges`, keeping leaves that
+/// store at least `min_stored` bytes by id.
+pub(super) async fn walk_runs(
+    am: &Arc<AssetManager>,
+    source: &SnapshotV3,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    min_stored: u64,
+) -> RepositoryResult<Vec<LeafRun<ChunkPayload>>> {
+    let reader = TreeReader::new(Arc::clone(am), source);
+    let mut runs = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        runs.push(leaf_run(&reader, TreeSel::ChunkRefs, lo, hi, min_stored).await?);
+    }
+    Ok(runs)
+}
+
+/// Pushes `runs` into `batcher`, in order.
+pub(super) async fn push_runs(
+    batcher: &mut RefsBatcher,
+    runs: Vec<LeafRun<ChunkPayload>>,
+) -> RepositoryResult<()> {
+    for run in runs {
+        batcher.push(Mutation::Run(run)).await?;
+    }
+    Ok(())
+}
+
+/// The chunk-refs key ranges the refs jobs of `planned` may write: those of the array
+/// records put by a plan whose refs aren't in a run, and those of the arrays whose
+/// refs are dropped.
+pub(super) fn job_ranges(
+    planned: &[Planned],
+) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
+    planned.iter().flat_map(|plan| {
+        let put = match (&plan.action, plan.job) {
+            (_, RefsJob::InRun) => None,
+            (NodeAction::Put(rec), _) if matches!(rec.body, RecordBody::Array(_)) => {
+                Some(&rec.id)
+            }
+            _ => None,
+        };
+        put.into_iter().chain(plan.drop_refs.as_ref()).map(chunk_refs_range)
+    })
 }
 
 /// What a job read ahead of its turn.

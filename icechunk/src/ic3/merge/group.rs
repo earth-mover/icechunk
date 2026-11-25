@@ -1,6 +1,6 @@
 //! Batch merges a group at a time: the members of a group changed no overlapping
-//! paths, so the plain ones are classified against the group's starting snapshot and
-//! applied together into one snapshot.
+//! paths. Every member is classified against the group's starting snapshot, and the
+//! plain ones are applied together into one snapshot.
 
 use std::sync::Arc;
 
@@ -9,9 +9,9 @@ use icechunk_types::ICResultExt as _;
 use super::{
     Finish, Snapshots,
     chunks::{self, RefsBatcher},
-    groups::PathSet,
     indexes::{self, IndexMerge},
     nodes::{self, Classified, Planned, RefsJob},
+    path_set::PathSet,
     write_merged,
 };
 use crate::{
@@ -28,15 +28,16 @@ use crate::{
     },
     ic3::{
         V3ResultExt as _,
-        cow::Mutation,
+        cow::LeafRun,
         diff::Changed,
         invalid,
-        leaf_run::leaf_run,
         snapshot::{SnapshotV3, TreeSel},
         tree::{AbortOnDrop, TreeReader},
     },
-    repository::{RepositoryError, RepositoryResult},
+    repository::RepositoryResult,
 };
+
+pub(crate) use super::chunks::reuse_threshold;
 
 /// Spawned tasks run at once.
 pub(crate) const BATCH_TASKS: usize = 16;
@@ -124,20 +125,23 @@ pub(crate) fn closes(group: &Group, member: &Member) -> bool {
             || group.changes.saturating_add(member.changes.len()) > GROUP_MAX_CHANGES)
 }
 
-/// A plain member's plans, and the key ranges of its leaf runs.
+/// A plain member's plans and its leaf runs.
 #[derive(Debug)]
 pub(crate) struct Plans {
     planned: Vec<Planned>,
-    runs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Walked; `None` when the target holds a key in a run's range.
+    runs: Option<Vec<LeafRun<ChunkPayload>>>,
 }
 
 /// A member's plans against `target`; `None` when it has a conflict, a move
-/// conflict, a three-way refs job or an index merge that isn't empty.
+/// conflict, a three-way refs job or an index merge that isn't empty. Its leaf runs
+/// keep leaves storing at least `min_stored` bytes by id.
 pub(crate) async fn plain_plans(
     am: Arc<AssetManager>,
     base: Arc<SnapshotV3>,
     target: Arc<SnapshotV3>,
     mut member: Member,
+    min_stored: u64,
 ) -> RepositoryResult<(Member, Option<Plans>)> {
     let IndexMerge { ops, adopted, aliases } =
         indexes::merge_index_defs(&base, &target, &member.source)?;
@@ -159,7 +163,19 @@ pub(crate) async fn plain_plans(
         return Ok((member, None));
     }
     nodes::check_refs_kept(&planned)?;
-    let runs = chunks::plan_runs(&created, &mut planned);
+    let ranges = chunks::plan_runs(&created, &mut planned);
+    let in_target = TreeReader::new(Arc::clone(&am), &target);
+    let mut occupied = false;
+    for (lo, hi) in &ranges {
+        if in_target.count(TreeSel::ChunkRefs, lo, Some(hi)).await? > 0 {
+            occupied = true;
+            break;
+        }
+    }
+    let runs = match occupied {
+        true => None,
+        false => Some(chunks::walk_runs(&am, &member.source, ranges, min_stored).await?),
+    };
     Ok((member, Some(Plans { planned, runs })))
 }
 
@@ -167,6 +183,8 @@ pub(crate) struct ApplyRequest<'a> {
     pub am: &'a Arc<AssetManager>,
     pub config: &'a RepositoryConfig,
     pub base: &'a SnapshotV3,
+    /// The snapshot the members' plans were made against: [`plain_plans`] checked
+    /// their run ranges against it.
     pub target: &'a SnapshotV3,
     /// The snapshot the result follows in history; its `parent_id`.
     pub parent: &'a SnapshotId,
@@ -178,98 +196,75 @@ pub(crate) struct ApplyRequest<'a> {
 pub(crate) struct Applied {
     /// `None` when no member was applied.
     pub snapshot: Option<Arc<SnapshotV3>>,
-    /// Batch positions of the members applied, in batch order.
-    pub applied: Vec<usize>,
-    /// Members left to the one-at-a-time merge: a run range of theirs is occupied.
+    /// The sources of the members applied, in batch order.
+    pub applied: Vec<SnapshotId>,
+    /// Members left to the one-at-a-time merge: the target holds a key in a range of
+    /// their runs, or an earlier member writes a chunk-refs key range they write.
     pub left: Vec<Member>,
 }
 
-/// An error of one member (`member`: its batch position) or of the group.
-#[derive(Debug)]
-pub(crate) struct ApplyError {
-    pub member: Option<usize>,
-    pub error: Box<RepositoryError>,
+/// Whether two lists of key ranges `[lo, hi)` meet.
+fn meet(a: &[(Vec<u8>, Vec<u8>)], b: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    a.iter().any(|(lo, hi)| b.iter().any(|(l, h)| lo < h && l < hi))
 }
 
-/// One snapshot with the plans of every member applied to `target`, but those of the
-/// members whose run ranges are occupied, in `target` or by an earlier member's runs.
+/// One snapshot with the plans of every member applied to `target`, which must be the
+/// snapshot the plans were made against, but those of the members left (see
+/// [`Applied::left`]). An error may come from any member's pages: the members share
+/// one chunk-refs apply.
 pub(crate) async fn apply(
     req: ApplyRequest<'_>,
     plans: Vec<(Member, Plans)>,
-) -> Result<Applied, ApplyError> {
+) -> RepositoryResult<Applied> {
     let ApplyRequest { am, config, base, target, parent, message, properties } = req;
-    let of_group = |error| ApplyError { member: None, error: Box::new(error) };
     let top = plans
         .iter()
         .map(|(m, _)| m.source.data.generation)
         .fold(target.data.generation, u64::max);
-    let generation = top
-        .checked_add(1)
-        .ok_or_else(|| of_group(invalid("snapshot generation overflow")))?;
-    let stamp = CommitStamp::random(top).or_repo().map_err(of_group)?;
+    let generation =
+        top.checked_add(1).ok_or_else(|| invalid("snapshot generation overflow"))?;
+    let stamp = CommitStamp::random(top).or_repo()?;
 
-    let mut batcher =
-        RefsBatcher::new(Arc::clone(am), config, target).map_err(of_group)?;
-    let in_target = TreeReader::new(Arc::clone(am), target);
-    let min_stored = chunks::reuse_threshold(config);
+    let mut batcher = RefsBatcher::new(Arc::clone(am), config, target)?;
     let max_bytes = config.ic3().in_record_refs_max_bytes();
     let mut taken: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut applied = Vec::new();
     let mut left = Vec::new();
     let mut muts = Vec::new();
     for (member, Plans { planned, runs }) in plans {
-        let index = member.index;
-        let of_member =
-            move |error| ApplyError { member: Some(index), error: Box::new(error) };
-        let mut occupied = false;
-        for (lo, hi) in &runs {
-            occupied = taken.iter().any(|(l, h)| lo < h && l < hi)
-                || in_target
-                    .count(TreeSel::ChunkRefs, lo, Some(hi))
-                    .await
-                    .map_err(of_member)?
-                    > 0;
-            if occupied {
-                break;
-            }
-        }
-        if occupied {
+        let Some(runs) = runs else {
+            left.push(member);
+            continue;
+        };
+        let written: Vec<(Vec<u8>, Vec<u8>)> = runs
+            .iter()
+            .map(|run| (run.lo.clone(), run.hi.clone()))
+            .chain(chunks::job_ranges(&planned))
+            .collect();
+        if meet(&written, &taken) {
             left.push(member);
             continue;
         }
-        let source = TreeReader::new(Arc::clone(am), &member.source);
-        for (lo, hi) in &runs {
-            let run = leaf_run::<ChunkPayload>(
-                &source,
-                TreeSel::ChunkRefs,
-                lo.clone(),
-                hi.clone(),
-                min_stored,
-            )
-            .await
-            .map_err(of_member)?;
-            batcher.push(Mutation::Run(run)).await.map_err(of_member)?;
-        }
+        chunks::push_runs(&mut batcher, runs).await?;
         let snaps = Snapshots { am, base, target, source: &member.source };
         let done =
             chunks::run_plain_jobs(&snaps, &mut batcher, max_bytes, stamp, planned)
-                .await
-                .map_err(of_member)?;
+                .await?;
         muts.extend(nodes::node_mutations(done));
-        taken.extend(runs);
-        applied.push(index);
+        taken.extend(written);
+        applied.push(member.source.id().clone());
     }
     if applied.is_empty() {
         return Ok(Applied { snapshot: None, applied, left });
     }
 
-    let chunk_refs = batcher.finish().await.map_err(of_group)?;
+    let chunk_refs = batcher.finish().await?;
     muts.sort_by(|a, b| a.key().cmp(b.key()));
     if let Some(w) = muts.windows(2).find(|w| w[0].key() == w[1].key()) {
-        return Err(of_group(invalid(format!(
+        return Err(invalid(format!(
             "two node mutations of {:?} in a group",
             w[0].key()
-        ))));
+        )));
     }
     let index_merge =
         IndexMerge { ops: Vec::new(), adopted: Vec::new(), aliases: Vec::new() };
@@ -286,19 +281,25 @@ pub(crate) async fn apply(
         message,
         properties,
     })
-    .await
-    .map_err(of_group)?;
+    .await?;
     Ok(Applied { snapshot: Some(snapshot), applied, left })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use bytes::Bytes;
 
     use super::*;
     use crate::{
         Repository,
-        format::{ChunkIndices, format_constants::SpecVersionBin, snapshot::ArrayShape},
+        config::Ic3Config,
+        format::{
+            ChunkIndices, format_constants::SpecVersionBin, snapshot::ArrayShape,
+            v3::page::SnapshotData,
+        },
+        ic3::{merge::batch::SkipConflicting, test_utils::walk_tree},
         new_in_memory_storage,
     };
 
@@ -367,12 +368,12 @@ mod tests {
         assert!(!closes(&g, &member(&["/a"], false)));
     }
 
-    /// A member whose run range an earlier member of the apply took, or the target
-    /// holds, is left to the one-at-a-time merge.
-    #[tokio::test]
-    async fn members_with_occupied_run_ranges_are_left()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const ROWS: u32 = 300;
+    const ROWS: u32 = 300;
+
+    /// A repository whose `main` is `m` (the root group) then `d` (`/a`, with `ROWS`
+    /// in-tree refs).
+    async fn with_array()
+    -> Result<(Repository, SnapshotId, SnapshotId), Box<dyn std::error::Error>> {
         let repo = Repository::create(new_in_memory_storage().await?)
             .spec_version(SpecVersionBin::V3)
             .execute()
@@ -391,55 +392,205 @@ mod tests {
         let shape = ArrayShape::new([(u64::from(ROWS), ROWS)]).ok_or("shape")?;
         s.add_array(Path::new("/a")?, shape, None, Bytes::from(array)).await?;
         for i in 0..ROWS {
-            let payload = ChunkPayload::Inline(Bytes::from(i.to_be_bytes().to_vec()));
-            s.set_chunk_ref(Path::new("/a")?, ChunkIndices(vec![i]), Some(payload))
+            s.set_chunk_ref(Path::new("/a")?, ChunkIndices(vec![i]), Some(inline(i)))
                 .await?;
         }
         let d = s.commit("d").execute().await?;
+        Ok((repo, m, d))
+    }
+
+    fn inline(i: u32) -> ChunkPayload {
+        ChunkPayload::Inline(Bytes::from(i.to_be_bytes().to_vec()))
+    }
+
+    /// The member of `source` at `index` and its plans against `target`, which must be
+    /// plain.
+    async fn plain(
+        repo: &Repository,
+        base: &Arc<SnapshotV3>,
+        target: &Arc<SnapshotV3>,
+        index: usize,
+        source: &Arc<SnapshotV3>,
+    ) -> RepositoryResult<(Member, Plans)> {
+        let am = repo.asset_manager();
+        let m =
+            super::member(Arc::clone(am), Arc::clone(base), index, Arc::clone(source))
+                .await?;
+        let min_stored = reuse_threshold(repo.config());
+        let (m, plans) = plain_plans(
+            Arc::clone(am),
+            Arc::clone(base),
+            Arc::clone(target),
+            m,
+            min_stored,
+        )
+        .await?;
+        Ok((m, plans.expect("a plain member")))
+    }
+
+    fn request<'a>(
+        repo: &'a Repository,
+        base: &'a SnapshotV3,
+        target: &'a SnapshotV3,
+        parent: &'a SnapshotId,
+    ) -> ApplyRequest<'a> {
+        ApplyRequest {
+            am: repo.asset_manager(),
+            config: repo.config(),
+            base,
+            target,
+            parent,
+            message: "group",
+            properties: SnapshotProperties::default(),
+        }
+    }
+
+    /// A member whose run range an earlier member of the apply took, or the target
+    /// holds, is left to the one-at-a-time merge.
+    #[tokio::test]
+    async fn members_with_occupied_run_ranges_are_left()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, m, d) = with_array().await?;
         let am = repo.asset_manager();
         let (base, source) =
             (am.fetch_snapshot_v3(&m).await?, am.fetch_snapshot_v3(&d).await?);
-        let plain = async |index, target: &Arc<SnapshotV3>| {
-            let m = super::member(
-                Arc::clone(am),
-                Arc::clone(&base),
-                index,
-                Arc::clone(&source),
-            )
-            .await?;
-            let (m, plans) =
-                plain_plans(Arc::clone(am), Arc::clone(&base), Arc::clone(target), m)
-                    .await?;
-            let plans = plans.expect("a plain member");
-            assert_eq!(plans.runs.len(), 1);
-            RepositoryResult::Ok((m, plans))
-        };
-        let req = |target| ApplyRequest {
-            am,
-            config: repo.config(),
-            base: &base,
-            target,
-            parent: &m,
-            message: "group",
-            properties: SnapshotProperties::default(),
-        };
-        let to_repo = |e: ApplyError| e.error;
 
         // the second member's range is the first's
-        let plans = vec![plain(0, &base).await?, plain(1, &base).await?];
-        let applied = apply(req(&base), plans).await.map_err(to_repo)?;
-        assert_eq!(applied.applied, [0]);
+        let plans = vec![
+            plain(&repo, &base, &base, 0, &source).await?,
+            plain(&repo, &base, &base, 1, &source).await?,
+        ];
+        assert!(plans.iter().all(|(_, p)| p.runs.as_ref().map(Vec::len) == Some(1)));
+        let applied = apply(request(&repo, &base, &base, &m), plans).await?;
+        assert_eq!(applied.applied, std::slice::from_ref(&d));
         assert_eq!(applied.left.iter().map(|m| m.index).collect::<Vec<_>>(), [1]);
         let snapshot = applied.snapshot.expect("a snapshot");
         assert_eq!(snapshot.data.chunk_refs.entry_count, u64::from(ROWS));
         assert_eq!(snapshot.data.parent_id.as_ref(), Some(&m));
 
-        // the target holds the range
-        let plans = vec![plain(0, &base).await?];
-        let applied = apply(req(&source), plans).await.map_err(to_repo)?;
+        // the target holds the range: the base's nodes, the source's refs
+        let target = Arc::new(SnapshotV3::new(SnapshotData {
+            nodes: base.data.nodes.clone(),
+            ..source.data.clone()
+        })?);
+        let plans = vec![plain(&repo, &base, &target, 0, &source).await?];
+        assert!(plans[0].1.runs.is_none());
+        let applied = apply(request(&repo, &base, &target, &m), plans).await?;
         assert!(applied.applied.is_empty());
         assert_eq!(applied.left.iter().map(|m| m.index).collect::<Vec<_>>(), [0]);
         assert!(applied.snapshot.is_none());
+        Ok(())
+    }
+
+    /// A member writing the refs of an array whose refs an earlier member of the
+    /// apply writes or drops is left to the one-at-a-time merge.
+    #[tokio::test]
+    async fn members_writing_taken_refs_ranges_are_left()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, _, d) = with_array().await?;
+        let am = repo.asset_manager();
+        let base = am.fetch_snapshot_v3(&d).await?;
+        let edit = async |i: u32| {
+            let mut s = repo.detached_session(&d).await?;
+            s.set_chunk_ref(Path::new("/a")?, ChunkIndices(vec![i]), Some(inline(i + 1)))
+                .await?;
+            let id = s.write_detached("edit", None).await?;
+            Ok::<_, Box<dyn std::error::Error>>(am.fetch_snapshot_v3(&id).await?)
+        };
+        let (e1, e2) = (edit(0).await?, edit(1).await?);
+        let mut s = repo.detached_session(&d).await?;
+        s.delete_array(Path::new("/a")?).await?;
+        let deleted =
+            am.fetch_snapshot_v3(&s.write_detached("delete", None).await?).await?;
+
+        for (first, second) in [(&e1, &e2), (&deleted, &e1)] {
+            let plans = vec![
+                plain(&repo, &base, &base, 0, first).await?,
+                plain(&repo, &base, &base, 1, second).await?,
+            ];
+            let applied = apply(request(&repo, &base, &base, &d), plans).await?;
+            assert_eq!(applied.applied, std::slice::from_ref(first.id()));
+            assert_eq!(applied.left.iter().map(|m| m.index).collect::<Vec<_>>(), [1]);
+            assert!(applied.snapshot.is_some());
+        }
+        Ok(())
+    }
+
+    /// A grouped batch onto a target whose chunk-refs tree has internal pages keeps
+    /// every child's sizes and the root's totals exact, and reuses source leaves.
+    #[tokio::test]
+    async fn grouped_merges_keep_exact_tree_sizes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = RepositoryConfig {
+            ic3: Some(Ic3Config {
+                in_record_refs_max_bytes: Some(64),
+                chunk_refs_leaf_target_bytes: Some(256),
+                internal_target_bytes: Some(256),
+                root_budget_bytes: Some(256),
+                ..Ic3Config::default()
+            }),
+            ..RepositoryConfig::default()
+        };
+        let repo = Repository::create(new_in_memory_storage().await?)
+            .spec_version(SpecVersionBin::V3)
+            .config(config)
+            .execute()
+            .await?;
+        let array = |rows: u32| {
+            let meta = format!(
+                r#"{{"zarr_format":3,"node_type":"array","shape":[{rows}],
+                "data_type":"int32",
+                "chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[1]}}}},
+                "chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},
+                "fill_value":0,"codecs":[{{"name":"bytes"}}],"attributes":{{}}}}"#
+            );
+            let shape = ArrayShape::new([(u64::from(rows), rows)]).ok_or("shape");
+            shape.map(|shape| (shape, Bytes::from(meta)))
+        };
+        let fill = async |s: &mut crate::session::Session, p: &str, n: u32| {
+            let (shape, meta) = array(2 * n)?;
+            s.add_array(Path::new(p)?, shape, None, meta).await?;
+            for i in 0..n {
+                s.set_chunk_ref(Path::new(p)?, ChunkIndices(vec![i]), Some(inline(i)))
+                    .await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let mut s = repo.writable_session("main").await?;
+        let group = br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#;
+        s.add_group(Path::root(), Bytes::from_static(group)).await?;
+        fill(&mut s, "/t", 1_500).await?;
+        let base = s.commit("base").execute().await?;
+        let am = repo.asset_manager();
+        let target = am.fetch_snapshot_v3(&base).await?;
+        assert!(target.data.chunk_refs.height >= 2, "{:?}", target.data.chunk_refs);
+
+        let mut sources = Vec::new();
+        let mut source_leaves = HashSet::new();
+        let mut top = target.data.generation;
+        for n in 0..3 {
+            let mut s = repo.detached_session(&base).await?;
+            fill(&mut s, &format!("/s{n}"), 300).await?;
+            let id = s.write_detached("task", None).await?;
+            let snap = am.fetch_snapshot_v3(&id).await?;
+            top = top.max(snap.data.generation);
+            source_leaves.extend(
+                walk_tree(am, TreeSel::ChunkRefs, &snap.data.chunk_refs).await?.leaves,
+            );
+            sources.push(id);
+        }
+        let outcome = repo
+            .merge_batch("main", &base, &sources, &SkipConflicting, Default::default())
+            .await?;
+        assert_eq!(outcome.merged, sources);
+        let tip = am.fetch_snapshot_v3(&outcome.tip.ok_or("a batch commit")?).await?;
+        let root = &tip.data.chunk_refs;
+        let walked = walk_tree(am, TreeSel::ChunkRefs, root).await?;
+        assert_eq!(walked.keys.len() as u64, root.entry_count);
+        assert_eq!(root.entry_count, 1_500 + 3 * 300);
+        assert!(walked.leaves.iter().any(|id| source_leaves.contains(id)));
+        // one snapshot for the group: one at a time grows the generation per source
+        assert_eq!(tip.data.generation, top + 1);
         Ok(())
     }
 }

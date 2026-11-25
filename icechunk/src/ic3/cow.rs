@@ -108,9 +108,9 @@ pub enum RunPiece<I> {
 /// piece's keys must lie in the range and before the next piece's keys.
 #[derive(Debug)]
 pub struct LeafRun<I> {
-    pub lo: Vec<u8>,
-    pub hi: Vec<u8>,
-    pub pieces: Vec<RunPiece<I>>,
+    pub(crate) lo: Vec<u8>,
+    pub(crate) hi: Vec<u8>,
+    pub(crate) pieces: Vec<RunPiece<I>>,
 }
 
 /// Keyed entries, in key order.
@@ -386,7 +386,7 @@ async fn capture_inner<I: CowItem>(
             LeafInput::Embedded(_) => None,
         })
         .fold((0, 0), |(b, n), (pb, pn)| (b + pb, n + pn));
-    let groups = runs(&leaves, |l| l.parent);
+    let groups = sibling_spans(&leaves, |l| l.parent);
     let mut muts: Vec<Option<Mutation<I>>> = muts.into_iter().map(Some).collect();
     let mut leaves: Vec<Option<Reached>> = leaves.into_iter().map(Some).collect();
     let mut jobs = Vec::with_capacity(groups.len());
@@ -397,15 +397,16 @@ async fn capture_inner<I: CowItem>(
             continue;
         };
         let parent = first.parent.map(|(pi, c)| (pi, c..c + stretch.len()));
-        let run_muts =
+        let stretch_muts =
             take_muts(&mut muts, &bounds, first.muts.start..last.muts.end).inject()?;
         let (inputs, lens): (Vec<ChildRef>, Vec<u64>) = stretch
             .iter()
             .filter_map(|l| l.child.clone().map(|c| (c, l.stored_len)))
             .unzip();
         let leaves: Vec<LeafInput> = stretch.into_iter().map(|l| l.leaf).collect();
-        let merged =
-            reader.am.run_blocking(move || Ok(merge_stretch(leaves, run_muts, keep_new)));
+        let merged = reader
+            .am
+            .run_blocking(move || Ok(merge_stretch(leaves, stretch_muts, keep_new)));
         jobs.push(async move {
             let merged = merged.await.inject()??;
             Ok::<_, crate::session::SessionError>((parent, inputs, lens, merged))
@@ -686,9 +687,9 @@ fn take_muts<I>(
     Ok(out)
 }
 
-/// Maximal runs of adjacent items with the same parent page and consecutive child
-/// indices, as ranges of `items`; items without a parent form one run.
-fn runs<T>(
+/// Maximal spans of adjacent items with the same parent page and consecutive child
+/// indices, as ranges of `items`; items without a parent form one span.
+fn sibling_spans<T>(
     items: &[T],
     parent: impl Fn(&T) -> Option<(usize, usize)>,
 ) -> Vec<Range<usize>> {
@@ -1208,9 +1209,9 @@ impl PackedStretch {
 }
 
 /// The stored size under which a leaf is too small to stand alone among the leaves of
-/// another tree: 2/5 of the leaf target.
+/// another tree: 2/5 of the leaf target, rounded up.
 pub(crate) fn small_leaf_bytes(policy: ClosePolicy) -> u64 {
-    policy.stored_target.saturating_mul(2) / 5
+    policy.stored_target.saturating_mul(2).div_ceil(5)
 }
 
 /// Uploads groups of pages together; returns each group's children.
@@ -1532,20 +1533,20 @@ async fn rebuild<I: CowItem>(
         let lists = splice(pages, std::mem::take(&mut repl));
         let mut parents = Vec::new();
         let mut jobs = Vec::new();
-        for run in runs(&lists, |(i, _)| pages[*i].parent) {
-            let run = &lists[run];
+        for span in sibling_spans(&lists, |(i, _)| pages[*i].parent) {
+            let span = &lists[span];
             let (pi, c) =
-                run.first().and_then(|(i, _)| pages[*i].parent).ok_or_else(|| {
+                span.first().and_then(|(i, _)| pages[*i].parent).ok_or_else(|| {
                     malformed("an internal page below the root without a parent")
                 })?;
-            parents.push((pi, c..c + run.len()));
-            for (i, _) in run {
+            parents.push((pi, c..c + span.len()));
+            for (i, _) in span {
                 replaced.0 += 1;
                 replaced.1 += pages[*i].stored_len;
             }
             let children: Vec<ChildRef> =
-                run.iter().flat_map(|(_, list)| list.iter().cloned()).collect();
-            let level = pages[run[0].0].level;
+                span.iter().flat_map(|(_, list)| list.iter().cloned()).collect();
+            let level = pages[span[0].0].level;
             jobs.push(am.run_blocking(move || {
                 let src = InternalSource { level, children: &children };
                 let packed = pack_rebalanced(&src, internal_policy, 2).or_repo()?;
@@ -1635,12 +1636,12 @@ async fn rebuild<I: CowItem>(
 /// target is re-split with the one before it into two even halves. A stretch split by
 /// runs is packed per segment, between the reused and kept leaves; in a stored tree, a
 /// segment packed into one leaf under 2/5 of the leaf target is packed again with the
-/// stored leaf after it, else the one before it. Internal pages
-/// with a changed child are re-packed the same way with the `internal` policy, up to
-/// the root; emptied leaves and pages leave their parents. The root follows §4.3: the
-/// whole tree, embedded, if it fits the root budget as one leaf; else the top child
-/// list if it fits, else more levels. Counts stay exact: entries from the merges, and
-/// objects and stored bytes as the input's minus the pages replaced plus the new ones.
+/// stored leaf after it, else the one before it. Internal pages with a changed child
+/// are re-packed the same way with the `internal` policy, up to the root; emptied
+/// leaves and pages leave their parents. The root follows §4.3: the whole tree,
+/// embedded, if it fits the root budget as one leaf; else the top child list if it
+/// fits, else more levels. Counts stay exact: entries from the merges, and objects and
+/// stored bytes as the input's minus the pages replaced plus the new ones.
 pub async fn finish<I: CowItem>(
     am: &AssetManager,
     captured: Captured<I>,
@@ -1688,7 +1689,7 @@ mod tests {
         ic3::{
             pack::build_tree,
             snapshot::SnapshotV3,
-            test_utils::{metered_manager, tiny_policy},
+            test_utils::{metered_manager, tiny_policy, walk_tree},
             tree::LeafRef,
         },
         repository::RepositoryErrorKind,
@@ -1788,69 +1789,6 @@ mod tests {
         storage.snapshot().per_op.get("get_object_range").map_or(0, |s| s.requests)
     }
 
-    struct Walked {
-        keys: Vec<Key>,
-        leaves: Vec<PageId>,
-        objects: u64,
-        stored_bytes: u64,
-    }
-
-    /// Walks the stored tree, checking levels, first keys, entry counts, subtree sizes
-    /// and key order.
-    async fn walk(
-        am: &AssetManager,
-        tree: TreeSel,
-        root: &TreeRootData,
-    ) -> TestResult<Walked> {
-        let mut w =
-            Walked { keys: Vec::new(), leaves: Vec::new(), objects: 0, stored_bytes: 0 };
-        let children = match &root.root {
-            LeafOrInternal::Leaf(e) => {
-                assert_eq!(root.height, 0);
-                w.keys.extend((0..e.len()).filter_map(|i| e.key(i).map(<[u8]>::to_vec)));
-                return Ok(w);
-            }
-            LeafOrInternal::Internal { level, children } => {
-                assert_eq!(*level, root.height);
-                assert!(!children.is_empty());
-                children.clone()
-            }
-        };
-        let mut stack: Vec<(ChildRef, u8)> =
-            children.into_iter().rev().map(|c| (c, root.height - 1)).collect();
-        while let Some((child, level)) = stack.pop() {
-            let kind = if level == 0 { tree.leaf_kind() } else { ObjectKind::Internal };
-            let (page, stored_len) =
-                am.fetch_ic3_page_sized(tree.dir(), kind, &child.id).await?;
-            w.objects += 1;
-            w.stored_bytes += stored_len;
-            assert_eq!(page.level(), level);
-            assert!(!page.is_empty());
-            assert_eq!(page.keys()?.get(0)?, child.first_key);
-            if level == 0 {
-                assert_eq!(page.len() as u64, child.entries);
-                assert_eq!((child.objects, child.stored_bytes), (1, stored_len));
-                w.keys.extend(page.keys()?.iter_from(0).collect::<Result<Vec<_>, _>>()?);
-                w.leaves.push(child.id);
-            } else {
-                assert_eq!(page.child_entries()?.iter().sum::<u64>(), child.entries);
-                let grandchildren = internal_children(&page)?;
-                assert_eq!(
-                    child.objects,
-                    1 + grandchildren.iter().map(|c| c.objects).sum::<u64>()
-                );
-                assert_eq!(
-                    child.stored_bytes,
-                    stored_len
-                        + grandchildren.iter().map(|c| c.stored_bytes).sum::<u64>()
-                );
-                stack.extend(grandchildren.into_iter().rev().map(|c| (c, level - 1)));
-            }
-        }
-        assert!(w.keys.windows(2).all(|p| p[0] < p[1]), "keys out of order");
-        Ok(w)
-    }
-
     /// The tree holds the model, its totals are exact and its root follows §4.3.
     async fn check_tree<I: TestItem>(
         am: &Arc<AssetManager>,
@@ -1860,20 +1798,10 @@ mod tests {
         policy: &TreePolicy,
     ) -> TestResult {
         let tree = I::TREE;
-        let w = walk(am, tree, root).await?;
+        let w = walk_tree(am, tree, root).await?;
         let keys: Vec<Key> = model.keys().cloned().collect();
         assert_eq!(w.keys, keys);
         assert_eq!(root.entry_count, model.len() as u64);
-        assert_eq!((root.object_count, root.stored_bytes), (w.objects, w.stored_bytes));
-        if let LeafOrInternal::Internal { children, .. } = &root.root {
-            assert_eq!(
-                (root.object_count, root.stored_bytes),
-                (
-                    children.iter().map(|c| c.objects).sum(),
-                    children.iter().map(|c| c.stored_bytes).sum()
-                )
-            );
-        }
 
         let snap = I::snapshot(root.clone());
         let reader = TreeReader::new(Arc::clone(am), &snap);
@@ -2296,7 +2224,7 @@ mod tests {
         let root = snap.data.indexes[0].1.clone();
         let height = u64::from(root.height);
         assert!(height >= 2, "height {height}");
-        let before = walk(&am, tree, &root).await?;
+        let before = walk_tree(&am, tree, &root).await?;
 
         let mut new_key = keys[50_000].clone();
         new_key.push(0);
@@ -2314,7 +2242,7 @@ mod tests {
         assert_eq!(gets(&storage), height);
         assert!(puts(&storage) <= height + 1, "{} puts", puts(&storage));
 
-        let after = walk(&am, tree, &out.root).await?;
+        let after = walk_tree(&am, tree, &out.root).await?;
         let kept: HashSet<&PageId> = after.leaves.iter().collect();
         let gone = before.leaves.iter().filter(|id| !kept.contains(id)).count();
         assert_eq!(gone, 1);
@@ -2516,7 +2444,7 @@ mod tests {
     ) -> TestResult<Vec<(PageId, Entries<I>)>> {
         let tree = I::TREE;
         let mut out = Vec::new();
-        for id in walk(am, tree, root).await?.leaves {
+        for id in walk_tree(am, tree, root).await?.leaves {
             let page = am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await?;
             out.push((id, I::decompose(page.entries()?)?));
         }
@@ -2552,7 +2480,7 @@ mod tests {
         let tree = ChunkPayload::TREE;
         let model = model_of::<ChunkPayload>(prefixed(&[2], 2_000));
         let src = build::<ChunkPayload>(&am, &model, &policy).await?;
-        let src_leaves = walk(&am, tree, &src).await?.leaves;
+        let src_leaves = walk_tree(&am, tree, &src).await?.leaves;
         let dest = build::<ChunkPayload>(&am, &Model::new(), &policy).await?;
         let run = whole_leaf_run::<ChunkPayload>(&am, &src, vec![2], vec![3]).await?;
         assert_eq!(run.pieces.len(), src_leaves.len());
@@ -2560,7 +2488,7 @@ mod tests {
         storage.reset();
         let out = apply_to(&am, &dest, vec![Mutation::Run(run)], &policy).await?;
         assert!(out.changed && out.old.is_empty());
-        let after = walk(&am, tree, &out.root).await?;
+        let after = walk_tree(&am, tree, &out.root).await?;
         assert_eq!(after.leaves, src_leaves);
         // Only internal pages are written.
         assert_eq!(puts(&storage), after.objects - after.leaves.len() as u64);
@@ -2579,13 +2507,13 @@ mod tests {
         let src_model = model_of::<()>(prefixed(&[2], 2_000));
         let dest = build::<()>(&am, &dest_model, &policy).await?;
         let src = build::<()>(&am, &src_model, &policy).await?;
-        let before = walk(&am, tree, &dest).await?;
-        let src_leaves = walk(&am, tree, &src).await?.leaves;
+        let before = walk_tree(&am, tree, &dest).await?;
+        let src_leaves = walk_tree(&am, tree, &src).await?.leaves;
         let run = whole_leaf_run::<()>(&am, &src, vec![2], vec![3]).await?;
 
         storage.reset();
         let out = apply_to(&am, &dest, vec![Mutation::Run(run)], &policy).await?;
-        let after = walk(&am, tree, &out.root).await?;
+        let after = walk_tree(&am, tree, &out.root).await?;
         let all: Vec<PageId> = before.leaves.into_iter().chain(src_leaves).collect();
         assert_eq!(after.leaves, all);
         assert!(puts(&storage) <= after.objects - after.leaves.len() as u64);
@@ -2624,8 +2552,8 @@ mod tests {
         let mid = model_of::<()>(prefixed(&[2], 500));
         let between_src = build::<()>(&am, &between, &policy).await?;
         let mid_src = build::<()>(&am, &mid, &policy).await?;
-        let between_leaves = walk(&am, tree, &between_src).await?.leaves;
-        let mid_leaves = walk(&am, tree, &mid_src).await?.leaves;
+        let between_leaves = walk_tree(&am, tree, &between_src).await?.leaves;
+        let mid_leaves = walk_tree(&am, tree, &mid_src).await?.leaves;
         assert!(between_leaves.len() > 1 && mid_leaves.len() > 1);
         let muts: Vec<Mutation<()>> = vec![
             Mutation::Run(whole_leaf_run(&am, &between_src, between_lo, first_1).await?),
@@ -2634,7 +2562,7 @@ mod tests {
 
         let out = apply_to(&am, &dest, muts, &policy).await?;
         let after: HashSet<PageId> =
-            walk(&am, tree, &out.root).await?.leaves.into_iter().collect();
+            walk_tree(&am, tree, &out.root).await?.leaves.into_iter().collect();
         for (i, (id, _)) in leaves.iter().enumerate() {
             assert_eq!(after.contains(id), i != split, "leaf {i}");
         }
@@ -2970,7 +2898,7 @@ mod tests {
         let out = apply_to(&am, &dest, vec![Mutation::Run(run)], &policy).await?;
         assert_eq!(gets(&storage), 0);
         assert!(matches!(out.root.root, LeafOrInternal::Internal { .. }));
-        assert!(walk(&am, tree, &out.root).await?.leaves.contains(&leaf_id));
+        assert!(walk_tree(&am, tree, &out.root).await?.leaves.contains(&leaf_id));
         let model: Model =
             dest_model.into_iter().chain(entries_model).chain(leaf_model).collect();
         check_tree::<()>(&am, &out.root, &model, &[], &policy).await?;
@@ -3020,8 +2948,8 @@ mod tests {
         let by_puts =
             apply_to(&am, &dest, put.into_values().collect(), &policy).await?.root;
         assert_eq!(
-            walk(&am, tree, &by_runs).await?.keys,
-            walk(&am, tree, &by_puts).await?.keys
+            walk_tree(&am, tree, &by_runs).await?.keys,
+            walk_tree(&am, tree, &by_puts).await?.keys
         );
         assert_eq!(first_keys(&am, &by_runs).await?, first_keys(&am, &by_puts).await?);
         let mut model = dest_model.clone();
@@ -3047,8 +2975,10 @@ mod tests {
         let by_runs = apply_to(&am, &dest, runs, &policy).await?.root;
         let by_puts =
             apply_to(&am, &dest, put.into_values().collect(), &policy).await?.root;
-        let (w_runs, w_puts) =
-            (walk(&am, tree, &by_runs).await?, walk(&am, tree, &by_puts).await?);
+        let (w_runs, w_puts) = (
+            walk_tree(&am, tree, &by_runs).await?,
+            walk_tree(&am, tree, &by_puts).await?,
+        );
         assert_eq!(w_runs.keys, w_puts.keys);
         // Leaf 5 becomes its keys up to the gap with the entries put there, packed as
         // one sequence, the reused leaves, and the rest packed as one sequence.
@@ -3079,7 +3009,7 @@ mod tests {
             .chain(all_leaves[6..].iter().cloned())
             .collect();
         assert_eq!(first_keys(&am, &by_runs).await?, expected);
-        let src_leaves = walk(&am, tree, &src).await?.leaves;
+        let src_leaves = walk_tree(&am, tree, &src).await?.leaves;
         let kept: HashSet<&PageId> = w_runs.leaves.iter().collect();
         assert!(src_leaves.iter().all(|id| kept.contains(id)));
         model.extend(model_of::<()>(gap_keys(2, 1, 3)));
@@ -3095,21 +3025,21 @@ mod tests {
         let (_, am) = metered_manager().await;
         let am = Arc::new(am);
         let tree = TreeSel::Index(0);
-        // A page stores about 100 bytes of overhead: a target of 256 bytes puts the
-        // threshold below any leaf.
+        // A page stores about 100 bytes of overhead: a target of 1024 bytes puts the
+        // threshold (410 bytes) above the destination's one leaf and its pieces.
         let policy = tiny_policy(1024, 1024, 2048);
         let dest_model = model_of::<()>((0..5u8).flat_map(|i| [vec![1, i], vec![3, i]]));
         let dest = build::<()>(&am, &dest_model, &tiny_policy(1024, 1024, 0)).await?;
-        assert_eq!(walk(&am, tree, &dest).await?.leaves.len(), 1);
+        assert_eq!(walk_tree(&am, tree, &dest).await?.leaves.len(), 1);
         let src_model = model_of::<()>(prefixed(&[2], 2_000));
         let src = build::<()>(&am, &src_model, &policy).await?;
-        let src_leaves = walk(&am, tree, &src).await?.leaves;
+        let src_leaves = walk_tree(&am, tree, &src).await?.leaves;
         let run = whole_leaf_run::<()>(&am, &src, vec![2], vec![3]).await?;
 
         let out = apply_to(&am, &dest, vec![Mutation::Run(run)], &policy).await?;
         let model: Model = dest_model.into_iter().chain(src_model).collect();
         check_tree::<()>(&am, &out.root, &model, &[], &policy).await?;
-        let leaves = walk(&am, tree, &out.root).await?.leaves;
+        let leaves = walk_tree(&am, tree, &out.root).await?.leaves;
         let from_src: HashSet<&PageId> = src_leaves.iter().collect();
         let mut beside = 0;
         for (i, id) in leaves.iter().enumerate() {
@@ -3124,7 +3054,8 @@ mod tests {
             beside += 1;
             let (_, stored) =
                 am.fetch_ic3_page_sized(tree.dir(), tree.leaf_kind(), id).await?;
-            assert!(stored >= 2 * 1024 / 5, "leaf {i} stores {stored} bytes");
+            let small = small_leaf_bytes(policy.leaf);
+            assert!(stored >= small, "leaf {i} stores {stored} bytes");
         }
         assert!(beside >= 2);
         let kept = leaves.iter().filter(|id| from_src.contains(id)).count();
