@@ -29,7 +29,8 @@ use crate::{
     },
     ic3::{
         V3ResultExt as _,
-        diff::diff_trees,
+        cow::Mutation,
+        diff::{Changed, diff_trees},
         invalid,
         logical::{Ident, ident, in_tree, meta, same_node, same_stamp},
         moves::{GroupIds, MovedNode, Moves},
@@ -138,24 +139,36 @@ pub(super) struct Classified {
 pub(super) const REFS_COMPARISONS: usize = 16;
 
 /// The source's changes since the base, with the target's records at their keys, in
-/// key order (M5: in memory). An array whose only change is its in-tree refs is found
-/// because commits and merges renew its `refs_stamp` then.
+/// key order (M5: in memory).
 pub(super) async fn source_changes(
     snaps: &Snapshots<'_>,
 ) -> RepositoryResult<Vec<Triple>> {
+    let changes = source_diff(snaps.am, snaps.base, snaps.source).await?;
+    with_target(snaps.am, snaps.target, changes).await
+}
+
+/// The source's node changes since the base, in key order. An array whose only change
+/// is its in-tree refs is found because commits and merges renew its `refs_stamp`
+/// then.
+pub(super) async fn source_diff(
+    am: &Arc<AssetManager>,
+    base: &SnapshotV3,
+    source: &SnapshotV3,
+) -> RepositoryResult<Vec<Changed<NodeRecord>>> {
     // FIXME(ic3): collected in memory (M5); stream them for huge merges.
-    let changes: Vec<_> = diff_trees::<NodeRecord>(
-        snaps.am,
-        snaps.base,
-        snaps.source,
-        TreeSel::Nodes,
-        Vec::new(),
-        None,
-    )
-    .try_collect()
-    .await?;
+    diff_trees::<NodeRecord>(am, base, source, TreeSel::Nodes, Vec::new(), None)
+        .try_collect()
+        .await
+}
+
+/// The changes with the target's records at their keys.
+pub(super) async fn with_target(
+    am: &Arc<AssetManager>,
+    target: &SnapshotV3,
+    changes: Vec<Changed<NodeRecord>>,
+) -> RepositoryResult<Vec<Triple>> {
     let keys: Vec<Vec<u8>> = changes.iter().map(|c| c.key.clone()).collect();
-    let reader = TreeReader::new(Arc::clone(snaps.am), snaps.target);
+    let reader = TreeReader::new(Arc::clone(am), target);
     let found = reader.find_many(TreeSel::Nodes, &keys).await?;
     changes
         .into_iter()
@@ -1269,6 +1282,19 @@ pub(super) fn check_refs_kept(planned: &[Planned]) -> RepositoryResult<()> {
         }
         None => Ok(()),
     }
+}
+
+/// The node mutations of finished plans.
+pub(super) fn node_mutations(planned: Vec<Planned>) -> Vec<Mutation<NodeRecord>> {
+    planned
+        .into_iter()
+        .filter_map(|plan| match plan.action {
+            NodeAction::Keep => None,
+            NodeAction::Put(rec) if plan.triple.target.as_ref() == Some(&rec) => None,
+            NodeAction::Put(rec) => Some(Mutation::Put(plan.triple.key, rec)),
+            NodeAction::Delete => Some(Mutation::Delete(plan.triple.key)),
+        })
+        .collect()
 }
 
 /// Classifies every triple (design doc 021): the source-deleted

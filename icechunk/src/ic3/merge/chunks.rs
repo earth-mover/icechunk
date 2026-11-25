@@ -13,13 +13,13 @@ use std::{
 
 use async_stream::try_stream;
 use futures::{
-    StreamExt as _, TryStreamExt as _,
+    FutureExt as _, StreamExt as _, TryStreamExt as _,
     stream::{self, BoxStream},
 };
 
 use super::{
     SessionResultExt as _, Snapshots,
-    nodes::{NodeAction, Planned, RefsJob, Triple},
+    nodes::{NodeAction, Planned, REFS_COMPARISONS, RefsJob, Triple},
     resolve::Resolving,
     resolver::{
         ArrayRef, Cause, ChunkCollision, ChunkConflicts, ChunkResolution, ChunksConflict,
@@ -720,7 +720,63 @@ pub(super) async fn run_job(
     plan: &mut Planned,
     ahead: RepositoryResult<Ahead>,
 ) -> RepositoryResult<Option<ChunkConflicts>> {
-    let Ahead { detected, applied } = ahead?;
+    match run_without_resolver(snaps, batcher, max_bytes, stamp, plan, ahead?).await? {
+        None => Ok(None),
+        Some(detected) => {
+            three_way_job(snaps, batcher, resolving, max_bytes, stamp, plan, detected)
+                .await
+        }
+    }
+}
+
+/// Runs the refs jobs of plans without a `ThreeWay` job into `batcher`, in order,
+/// reading ahead as [`run_job`]'s caller does; a `ThreeWay` job is `invalid`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "batch merges do not apply groups of sources yet")
+)]
+pub(super) async fn run_plain_jobs(
+    snaps: &Snapshots<'_>,
+    batcher: &mut RefsBatcher,
+    max_bytes: u64,
+    stamp: CommitStamp,
+    planned: Vec<Planned>,
+) -> RepositoryResult<Vec<Planned>> {
+    let three_way = || invalid("a three-way refs job among plain jobs");
+    if planned.iter().any(|plan| plan.job == RefsJob::ThreeWay) {
+        return Err(three_way());
+    }
+    // nothing here discards the batcher
+    let discarded = AtomicBool::new(batcher.discarded());
+    let mut jobs = pin!(
+        stream::iter(planned)
+            .map(|plan| read_ahead(snaps, max_bytes, stamp, &discarded, plan).boxed())
+            .buffered(REFS_COMPARISONS)
+    );
+    let mut done = Vec::new();
+    while let Some((mut plan, ahead)) = jobs.next().await {
+        let run =
+            run_without_resolver(snaps, batcher, max_bytes, stamp, &mut plan, ahead?);
+        if run.await?.is_some() {
+            return Err(three_way());
+        }
+        done.push(plan);
+    }
+    Ok(done)
+}
+
+/// The part of a job's turn that needs no resolver: its deletion of in-tree refs,
+/// then what [`read_ahead`] read, or else a job other than `ThreeWay`. Returns the
+/// detection of a `ThreeWay` job still to run.
+async fn run_without_resolver(
+    snaps: &Snapshots<'_>,
+    batcher: &mut RefsBatcher,
+    max_bytes: u64,
+    stamp: CommitStamp,
+    plan: &mut Planned,
+    ahead: Ahead,
+) -> RepositoryResult<Option<Detected>> {
+    let Ahead { detected, applied } = ahead;
     if let Some(id) = plan.drop_refs.as_ref() {
         let (lo, hi) = chunk_refs_range(id);
         batcher.push(Mutation::DeleteRange(lo, hi)).await?;
@@ -749,10 +805,7 @@ pub(super) async fn run_job(
             in_turn(done.await)?;
             Ok(None)
         }
-        Some(detected) => {
-            three_way_job(snaps, batcher, resolving, max_bytes, stamp, plan, detected)
-                .await
-        }
+        Some(detected) => Ok(Some(detected)),
     }
 }
 
@@ -1126,8 +1179,9 @@ mod tests {
         Repository,
         format::{
             format_constants::SpecVersionBin,
-            v3::{ids::node_id, keys::node_key},
+            v3::{ids::node_id, keys::node_key, page::SnapshotData},
         },
+        ic3::merge::nodes::{Classified, classify, source_changes},
         new_in_memory_storage,
     };
 
@@ -1297,6 +1351,83 @@ mod tests {
         assert_eq!(jobs(&planned), [RefsJob::InRun; 3]);
         let (t_lo, t_hi) = chunk_refs_range(&t.id);
         assert!(runs.iter().all(|(lo, hi)| t_hi <= *lo || *hi <= t_lo), "{runs:?}");
+        Ok(())
+    }
+
+    /// Plain jobs give the merge the source's refs; a `ThreeWay` job among them is a
+    /// caller mistake.
+    #[tokio::test]
+    async fn run_plain_jobs_copy_the_sources_refs() -> TestResult {
+        const ROWS: u32 = 300;
+        let repo = Repository::create(new_in_memory_storage().await?)
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let mut s = repo.writable_session("main").await?;
+        let group = br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#;
+        s.add_group(Path::root(), Bytes::from_static(group)).await?;
+        let m = s.commit("m").execute().await?;
+        let array = format!(
+            r#"{{"zarr_format":3,"node_type":"array","shape":[{ROWS}],"data_type":"int32",
+            "chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[1]}}}},
+            "chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},
+            "fill_value":0,"codecs":[{{"name":"bytes"}}],"attributes":{{}}}}"#
+        );
+        let mut s = repo.writable_session("main").await?;
+        let shape = ArrayShape::new([(u64::from(ROWS), ROWS)]).ok_or("shape")?;
+        s.add_array(Path::new("/a")?, shape, None, Bytes::from(array)).await?;
+        for i in 0..ROWS {
+            let payload = ChunkPayload::Inline(Bytes::from(i.to_be_bytes().to_vec()));
+            s.set_chunk_ref(Path::new("/a")?, ChunkIndices(vec![i]), Some(payload))
+                .await?;
+        }
+        let d = s.commit("d").execute().await?;
+
+        let am = repo.asset_manager();
+        let (base, source) =
+            (am.fetch_snapshot_v3(&m).await?, am.fetch_snapshot_v3(&d).await?);
+        let snaps = Snapshots { am, base: &base, target: &base, source: &source };
+        let triples = source_changes(&snaps).await?;
+        let Classified { planned, conflicts, moves, .. } =
+            classify(&snaps, triples).await?;
+        assert!(conflicts.is_empty() && moves.is_empty());
+        assert_eq!(jobs(&planned), [RefsJob::CopyAll]);
+
+        let config = repo.config();
+        let max_bytes = config.ic3().in_record_refs_max_bytes();
+        let stamp = CommitStamp::new(source.data.generation, 7)?;
+        let mut batcher = RefsBatcher::new(Arc::clone(am), config, &base)?;
+        let mut planned =
+            run_plain_jobs(&snaps, &mut batcher, max_bytes, stamp, planned).await?;
+        let chunk_refs = batcher.finish().await?;
+        let merged = SnapshotV3::new(SnapshotData { chunk_refs, ..base.data.clone() })?;
+        let [plan] = planned.as_mut_slice() else { panic!("one plan") };
+        let NodeAction::Put(rec) = &plan.action else { panic!("not a put") };
+        assert!(in_tree(rec));
+        let merged_refs: Vec<_> =
+            read::existing_chunks(am, &merged, rec.clone()).try_collect().await?;
+        let source_refs: Vec<_> =
+            read::existing_chunks(am, &source, rec.clone()).try_collect().await?;
+        assert_eq!(merged_refs.len(), ROWS as usize);
+        assert_eq!(merged_refs, source_refs);
+
+        plan.job = RefsJob::ThreeWay;
+        let mut batcher = RefsBatcher::new(Arc::clone(am), config, &base)?;
+        let err = run_plain_jobs(&snaps, &mut batcher, max_bytes, stamp, planned)
+            .await
+            .err()
+            .ok_or("a three-way job must be refused")?;
+        assert!(
+            matches!(
+                err.kind,
+                crate::repository::RepositoryErrorKind::FormatError(
+                    crate::format::IcechunkFormatErrorKind::V3(
+                        crate::format::v3::V3Error::Invalid(_)
+                    )
+                )
+            ),
+            "{err}"
+        );
         Ok(())
     }
 }

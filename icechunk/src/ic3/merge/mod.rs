@@ -24,7 +24,8 @@ use futures::{FutureExt as _, StreamExt as _, stream, try_join};
 
 use self::{
     chunks::RefsBatcher,
-    nodes::{Classified, NodeAction, REFS_COMPARISONS},
+    indexes::IndexMerge,
+    nodes::{Classified, REFS_COMPARISONS},
     resolve::Resolving,
     resolver::{Cause, MergeConflictResolver, SolverContext, UnresolvedConflict},
 };
@@ -48,7 +49,8 @@ use crate::{
         v3::{
             ids::CommitStamp,
             keys::path_from_node_key,
-            page::{SnapshotData, SnapshotKind},
+            page::{SnapshotData, SnapshotKind, TreeRootData},
+            record::NodeRecord,
         },
     },
     repository::{RepositoryResult, session_to_repository_error},
@@ -248,15 +250,53 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
     }
     let chunk_refs = batcher.finish().await?;
 
-    let muts: Vec<Mutation<_>> = planned
-        .into_iter()
-        .filter_map(|plan| match plan.action {
-            NodeAction::Keep => None,
-            NodeAction::Put(rec) if plan.triple.target.as_ref() == Some(&rec) => None,
-            NodeAction::Put(rec) => Some(Mutation::Put(plan.triple.key, rec)),
-            NodeAction::Delete => Some(Mutation::Delete(plan.triple.key)),
-        })
-        .collect();
+    let merged = write_merged(Finish {
+        am,
+        config,
+        target,
+        parent,
+        generation,
+        stamp,
+        chunk_refs,
+        muts: nodes::node_mutations(planned),
+        index_merge: &index_merge,
+        message,
+        properties,
+    });
+    Ok(MergeResult::Snapshot(merged.await?))
+}
+
+/// The trees and snapshot of a merge whose refs are merged.
+struct Finish<'a> {
+    am: &'a Arc<AssetManager>,
+    config: &'a RepositoryConfig,
+    target: &'a SnapshotV3,
+    parent: &'a SnapshotId,
+    generation: u64,
+    stamp: CommitStamp,
+    chunk_refs: TreeRootData,
+    muts: Vec<Mutation<NodeRecord>>,
+    index_merge: &'a IndexMerge,
+    message: &'a str,
+    properties: SnapshotProperties,
+}
+
+/// Writes the node tree with `muts` applied to the target's, the indexes and the
+/// snapshot.
+async fn write_merged(f: Finish<'_>) -> RepositoryResult<Arc<SnapshotV3>> {
+    let Finish {
+        am,
+        config,
+        target,
+        parent,
+        generation,
+        stamp,
+        chunk_refs,
+        muts,
+        index_merge,
+        message,
+        properties,
+    } = f;
     let reader = TreeReader::new(Arc::clone(am), target);
     let indexes = IndexPlan::new(
         target,
@@ -298,5 +338,5 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
         indexes,
         deltas,
     };
-    Ok(MergeResult::Snapshot(am.write_snapshot_v3(&data).await?))
+    am.write_snapshot_v3(&data).await
 }
