@@ -98,116 +98,6 @@ pub mod ic_3 {
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
-    pub const ENUM_MIN_VALUE_TYPE: u8 = 0;
-    #[deprecated(
-        since = "2.0.0",
-        note = "Use associated constants instead. This will no longer be generated in 2021."
-    )]
-    pub const ENUM_MAX_VALUE_TYPE: u8 = 5;
-    #[deprecated(
-        since = "2.0.0",
-        note = "Use associated constants instead. This will no longer be generated in 2021."
-    )]
-    #[allow(non_camel_case_types)]
-    pub const ENUM_VALUES_VALUE_TYPE: [ValueType; 6] = [
-        ValueType::Int64,
-        ValueType::Float64,
-        ValueType::Timestamp,
-        ValueType::Bool,
-        ValueType::String,
-        ValueType::Cell,
-    ];
-
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-    #[repr(transparent)]
-    pub struct ValueType(pub u8);
-    #[allow(non_upper_case_globals)]
-    impl ValueType {
-        pub const Int64: Self = Self(0);
-        pub const Float64: Self = Self(1);
-        pub const Timestamp: Self = Self(2);
-        pub const Bool: Self = Self(3);
-        pub const String: Self = Self(4);
-        pub const Cell: Self = Self(5);
-
-        pub const ENUM_MIN: u8 = 0;
-        pub const ENUM_MAX: u8 = 5;
-        pub const ENUM_VALUES: &'static [Self] = &[
-            Self::Int64,
-            Self::Float64,
-            Self::Timestamp,
-            Self::Bool,
-            Self::String,
-            Self::Cell,
-        ];
-        /// Returns the variant's name or "" if unknown.
-        pub fn variant_name(self) -> Option<&'static str> {
-            match self {
-                Self::Int64 => Some("Int64"),
-                Self::Float64 => Some("Float64"),
-                Self::Timestamp => Some("Timestamp"),
-                Self::Bool => Some("Bool"),
-                Self::String => Some("String"),
-                Self::Cell => Some("Cell"),
-                _ => None,
-            }
-        }
-    }
-    impl ::core::fmt::Debug for ValueType {
-        fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-            if let Some(name) = self.variant_name() {
-                f.write_str(name)
-            } else {
-                f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
-            }
-        }
-    }
-    impl<'a> ::flatbuffers::Follow<'a> for ValueType {
-        type Inner = Self;
-        #[inline]
-        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            let b = unsafe { ::flatbuffers::read_scalar_at::<u8>(buf, loc) };
-            Self(b)
-        }
-    }
-
-    impl ::flatbuffers::Push for ValueType {
-        type Output = ValueType;
-        #[inline]
-        unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
-            unsafe { ::flatbuffers::emplace_scalar::<u8>(dst, self.0) };
-        }
-    }
-
-    impl ::flatbuffers::EndianScalar for ValueType {
-        type Scalar = u8;
-        #[inline]
-        fn to_little_endian(self) -> u8 {
-            self.0.to_le()
-        }
-        #[inline]
-        #[allow(clippy::wrong_self_convention)]
-        fn from_little_endian(v: u8) -> Self {
-            let b = u8::from_le(v);
-            Self(b)
-        }
-    }
-
-    impl<'a> ::flatbuffers::Verifiable for ValueType {
-        #[inline]
-        fn run_verifier(
-            v: &mut ::flatbuffers::Verifier,
-            pos: usize,
-        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
-            u8::run_verifier(v, pos)
-        }
-    }
-
-    impl ::flatbuffers::SimpleToVerifyInSlice for ValueType {}
-    #[deprecated(
-        since = "2.0.0",
-        note = "Use associated constants instead. This will no longer be generated in 2021."
-    )]
     pub const ENUM_MIN_PAGE: u8 = 0;
     #[deprecated(
         since = "2.0.0",
@@ -223,8 +113,8 @@ pub mod ic_3 {
         Page::NONE,
         Page::NodeLeaf,
         Page::ChunkRefsLeaf,
-        Page::IndexLeaf,
-        Page::DeltaLeaf,
+        Page::BTreeLeaf,
+        Page::BTreeDeltaLeaf,
         Page::InternalPage,
     ];
 
@@ -236,8 +126,8 @@ pub mod ic_3 {
         pub const NONE: Self = Self(0);
         pub const NodeLeaf: Self = Self(1);
         pub const ChunkRefsLeaf: Self = Self(2);
-        pub const IndexLeaf: Self = Self(3);
-        pub const DeltaLeaf: Self = Self(4);
+        pub const BTreeLeaf: Self = Self(3);
+        pub const BTreeDeltaLeaf: Self = Self(4);
         pub const InternalPage: Self = Self(5);
 
         pub const ENUM_MIN: u8 = 0;
@@ -246,8 +136,8 @@ pub mod ic_3 {
             Self::NONE,
             Self::NodeLeaf,
             Self::ChunkRefsLeaf,
-            Self::IndexLeaf,
-            Self::DeltaLeaf,
+            Self::BTreeLeaf,
+            Self::BTreeDeltaLeaf,
             Self::InternalPage,
         ];
         /// Returns the variant's name or "" if unknown.
@@ -256,8 +146,8 @@ pub mod ic_3 {
                 Self::NONE => Some("NONE"),
                 Self::NodeLeaf => Some("NodeLeaf"),
                 Self::ChunkRefsLeaf => Some("ChunkRefsLeaf"),
-                Self::IndexLeaf => Some("IndexLeaf"),
-                Self::DeltaLeaf => Some("DeltaLeaf"),
+                Self::BTreeLeaf => Some("BTreeLeaf"),
+                Self::BTreeDeltaLeaf => Some("BTreeDeltaLeaf"),
                 Self::InternalPage => Some("InternalPage"),
                 _ => None,
             }
@@ -315,6 +205,97 @@ pub mod ic_3 {
 
     impl ::flatbuffers::SimpleToVerifyInSlice for Page {}
     pub struct PageUnionTableOffset {}
+
+    #[deprecated(
+        since = "2.0.0",
+        note = "Use associated constants instead. This will no longer be generated in 2021."
+    )]
+    pub const ENUM_MIN_INDEX_DATA: u8 = 0;
+    #[deprecated(
+        since = "2.0.0",
+        note = "Use associated constants instead. This will no longer be generated in 2021."
+    )]
+    pub const ENUM_MAX_INDEX_DATA: u8 = 1;
+    #[deprecated(
+        since = "2.0.0",
+        note = "Use associated constants instead. This will no longer be generated in 2021."
+    )]
+    #[allow(non_camel_case_types)]
+    pub const ENUM_VALUES_INDEX_DATA: [IndexData; 2] =
+        [IndexData::NONE, IndexData::BTreeIndex];
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    #[repr(transparent)]
+    pub struct IndexData(pub u8);
+    #[allow(non_upper_case_globals)]
+    impl IndexData {
+        pub const NONE: Self = Self(0);
+        pub const BTreeIndex: Self = Self(1);
+
+        pub const ENUM_MIN: u8 = 0;
+        pub const ENUM_MAX: u8 = 1;
+        pub const ENUM_VALUES: &'static [Self] = &[Self::NONE, Self::BTreeIndex];
+        /// Returns the variant's name or "" if unknown.
+        pub fn variant_name(self) -> Option<&'static str> {
+            match self {
+                Self::NONE => Some("NONE"),
+                Self::BTreeIndex => Some("BTreeIndex"),
+                _ => None,
+            }
+        }
+    }
+    impl ::core::fmt::Debug for IndexData {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+            if let Some(name) = self.variant_name() {
+                f.write_str(name)
+            } else {
+                f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+            }
+        }
+    }
+    impl<'a> ::flatbuffers::Follow<'a> for IndexData {
+        type Inner = Self;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            let b = unsafe { ::flatbuffers::read_scalar_at::<u8>(buf, loc) };
+            Self(b)
+        }
+    }
+
+    impl ::flatbuffers::Push for IndexData {
+        type Output = IndexData;
+        #[inline]
+        unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+            unsafe { ::flatbuffers::emplace_scalar::<u8>(dst, self.0) };
+        }
+    }
+
+    impl ::flatbuffers::EndianScalar for IndexData {
+        type Scalar = u8;
+        #[inline]
+        fn to_little_endian(self) -> u8 {
+            self.0.to_le()
+        }
+        #[inline]
+        #[allow(clippy::wrong_self_convention)]
+        fn from_little_endian(v: u8) -> Self {
+            let b = u8::from_le(v);
+            Self(b)
+        }
+    }
+
+    impl<'a> ::flatbuffers::Verifiable for IndexData {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            u8::run_verifier(v, pos)
+        }
+    }
+
+    impl ::flatbuffers::SimpleToVerifyInSlice for IndexData {}
+    pub struct IndexDataUnionTableOffset {}
 
     // struct ObjectId12, aligned to 1
     #[repr(transparent)]
@@ -2443,27 +2424,27 @@ pub mod ic_3 {
             ds.finish()
         }
     }
-    pub enum IndexLeafOffset {}
+    pub enum BTreeLeafOffset {}
     #[derive(Copy, Clone, PartialEq)]
 
-    pub struct IndexLeaf<'a> {
+    pub struct BTreeLeaf<'a> {
         pub _tab: ::flatbuffers::Table<'a>,
     }
 
-    impl<'a> ::flatbuffers::Follow<'a> for IndexLeaf<'a> {
-        type Inner = IndexLeaf<'a>;
+    impl<'a> ::flatbuffers::Follow<'a> for BTreeLeaf<'a> {
+        type Inner = BTreeLeaf<'a>;
         #[inline]
         unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
             Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
         }
     }
 
-    impl<'a> IndexLeaf<'a> {
+    impl<'a> BTreeLeaf<'a> {
         pub const VT_KEYS: ::flatbuffers::VOffsetT = 4;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
-            IndexLeaf { _tab: table }
+            BTreeLeaf { _tab: table }
         }
         #[allow(unused_mut)]
         pub fn create<
@@ -2473,9 +2454,9 @@ pub mod ic_3 {
             A: ::flatbuffers::Allocator + 'bldr,
         >(
             _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-            args: &'args IndexLeafArgs<'args>,
-        ) -> ::flatbuffers::WIPOffset<IndexLeaf<'bldr>> {
-            let mut builder = IndexLeafBuilder::new(_fbb);
+            args: &'args BTreeLeafArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<BTreeLeaf<'bldr>> {
+            let mut builder = BTreeLeafBuilder::new(_fbb);
             if let Some(x) = args.keys {
                 builder.add_keys(x);
             }
@@ -2489,13 +2470,13 @@ pub mod ic_3 {
             // which contains a valid value in this slot
             unsafe {
                 self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<Keys>>(IndexLeaf::VT_KEYS, None)
+                    .get::<::flatbuffers::ForwardsUOffset<Keys>>(BTreeLeaf::VT_KEYS, None)
                     .unwrap()
             }
         }
     }
 
-    impl ::flatbuffers::Verifiable for IndexLeaf<'_> {
+    impl ::flatbuffers::Verifiable for BTreeLeaf<'_> {
         #[inline]
         fn run_verifier(
             v: &mut ::flatbuffers::Verifier,
@@ -2511,74 +2492,74 @@ pub mod ic_3 {
             Ok(())
         }
     }
-    pub struct IndexLeafArgs<'a> {
+    pub struct BTreeLeafArgs<'a> {
         pub keys: Option<::flatbuffers::WIPOffset<Keys<'a>>>,
     }
-    impl<'a> Default for IndexLeafArgs<'a> {
+    impl<'a> Default for BTreeLeafArgs<'a> {
         #[inline]
         fn default() -> Self {
-            IndexLeafArgs {
+            BTreeLeafArgs {
       keys: None, // required field
     }
         }
     }
 
-    pub struct IndexLeafBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    pub struct BTreeLeafBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
         fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
         start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
     }
-    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> IndexLeafBuilder<'a, 'b, A> {
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> BTreeLeafBuilder<'a, 'b, A> {
         #[inline]
         pub fn add_keys(&mut self, keys: ::flatbuffers::WIPOffset<Keys<'b>>) {
             self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<Keys>>(
-                IndexLeaf::VT_KEYS,
+                BTreeLeaf::VT_KEYS,
                 keys,
             );
         }
         #[inline]
         pub fn new(
             _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-        ) -> IndexLeafBuilder<'a, 'b, A> {
+        ) -> BTreeLeafBuilder<'a, 'b, A> {
             let start = _fbb.start_table();
-            IndexLeafBuilder { fbb_: _fbb, start_: start }
+            BTreeLeafBuilder { fbb_: _fbb, start_: start }
         }
         #[inline]
-        pub fn finish(self) -> ::flatbuffers::WIPOffset<IndexLeaf<'a>> {
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<BTreeLeaf<'a>> {
             let o = self.fbb_.end_table(self.start_);
-            self.fbb_.required(o, IndexLeaf::VT_KEYS, "keys");
+            self.fbb_.required(o, BTreeLeaf::VT_KEYS, "keys");
             ::flatbuffers::WIPOffset::new(o.value())
         }
     }
 
-    impl ::core::fmt::Debug for IndexLeaf<'_> {
+    impl ::core::fmt::Debug for BTreeLeaf<'_> {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            let mut ds = f.debug_struct("IndexLeaf");
+            let mut ds = f.debug_struct("BTreeLeaf");
             ds.field("keys", &self.keys());
             ds.finish()
         }
     }
-    pub enum DeltaLeafOffset {}
+    pub enum BTreeDeltaLeafOffset {}
     #[derive(Copy, Clone, PartialEq)]
 
-    pub struct DeltaLeaf<'a> {
+    pub struct BTreeDeltaLeaf<'a> {
         pub _tab: ::flatbuffers::Table<'a>,
     }
 
-    impl<'a> ::flatbuffers::Follow<'a> for DeltaLeaf<'a> {
-        type Inner = DeltaLeaf<'a>;
+    impl<'a> ::flatbuffers::Follow<'a> for BTreeDeltaLeaf<'a> {
+        type Inner = BTreeDeltaLeaf<'a>;
         #[inline]
         unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
             Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
         }
     }
 
-    impl<'a> DeltaLeaf<'a> {
+    impl<'a> BTreeDeltaLeaf<'a> {
         pub const VT_KEYS: ::flatbuffers::VOffsetT = 4;
         pub const VT_PUTS: ::flatbuffers::VOffsetT = 6;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
-            DeltaLeaf { _tab: table }
+            BTreeDeltaLeaf { _tab: table }
         }
         #[allow(unused_mut)]
         pub fn create<
@@ -2588,9 +2569,9 @@ pub mod ic_3 {
             A: ::flatbuffers::Allocator + 'bldr,
         >(
             _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-            args: &'args DeltaLeafArgs<'args>,
-        ) -> ::flatbuffers::WIPOffset<DeltaLeaf<'bldr>> {
-            let mut builder = DeltaLeafBuilder::new(_fbb);
+            args: &'args BTreeDeltaLeafArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<BTreeDeltaLeaf<'bldr>> {
+            let mut builder = BTreeDeltaLeafBuilder::new(_fbb);
             if let Some(x) = args.puts {
                 builder.add_puts(x);
             }
@@ -2607,7 +2588,10 @@ pub mod ic_3 {
             // which contains a valid value in this slot
             unsafe {
                 self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<Keys>>(DeltaLeaf::VT_KEYS, None)
+                    .get::<::flatbuffers::ForwardsUOffset<Keys>>(
+                        BTreeDeltaLeaf::VT_KEYS,
+                        None,
+                    )
                     .unwrap()
             }
         }
@@ -2619,14 +2603,14 @@ pub mod ic_3 {
             unsafe {
                 self._tab
                     .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                        DeltaLeaf::VT_PUTS,
+                        BTreeDeltaLeaf::VT_PUTS,
                         None,
                     )
             }
         }
     }
 
-    impl ::flatbuffers::Verifiable for DeltaLeaf<'_> {
+    impl ::flatbuffers::Verifiable for BTreeDeltaLeaf<'_> {
         #[inline]
         fn run_verifier(
             v: &mut ::flatbuffers::Verifier,
@@ -2639,29 +2623,29 @@ pub mod ic_3 {
             Ok(())
         }
     }
-    pub struct DeltaLeafArgs<'a> {
+    pub struct BTreeDeltaLeafArgs<'a> {
         pub keys: Option<::flatbuffers::WIPOffset<Keys<'a>>>,
         pub puts: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
     }
-    impl<'a> Default for DeltaLeafArgs<'a> {
+    impl<'a> Default for BTreeDeltaLeafArgs<'a> {
         #[inline]
         fn default() -> Self {
-            DeltaLeafArgs {
+            BTreeDeltaLeafArgs {
                 keys: None, // required field
                 puts: None,
             }
         }
     }
 
-    pub struct DeltaLeafBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    pub struct BTreeDeltaLeafBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
         fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
         start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
     }
-    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DeltaLeafBuilder<'a, 'b, A> {
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> BTreeDeltaLeafBuilder<'a, 'b, A> {
         #[inline]
         pub fn add_keys(&mut self, keys: ::flatbuffers::WIPOffset<Keys<'b>>) {
             self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<Keys>>(
-                DeltaLeaf::VT_KEYS,
+                BTreeDeltaLeaf::VT_KEYS,
                 keys,
             );
         }
@@ -2671,28 +2655,28 @@ pub mod ic_3 {
             puts: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
         ) {
             self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                DeltaLeaf::VT_PUTS,
+                BTreeDeltaLeaf::VT_PUTS,
                 puts,
             );
         }
         #[inline]
         pub fn new(
             _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-        ) -> DeltaLeafBuilder<'a, 'b, A> {
+        ) -> BTreeDeltaLeafBuilder<'a, 'b, A> {
             let start = _fbb.start_table();
-            DeltaLeafBuilder { fbb_: _fbb, start_: start }
+            BTreeDeltaLeafBuilder { fbb_: _fbb, start_: start }
         }
         #[inline]
-        pub fn finish(self) -> ::flatbuffers::WIPOffset<DeltaLeaf<'a>> {
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<BTreeDeltaLeaf<'a>> {
             let o = self.fbb_.end_table(self.start_);
-            self.fbb_.required(o, DeltaLeaf::VT_KEYS, "keys");
+            self.fbb_.required(o, BTreeDeltaLeaf::VT_KEYS, "keys");
             ::flatbuffers::WIPOffset::new(o.value())
         }
     }
 
-    impl ::core::fmt::Debug for DeltaLeaf<'_> {
+    impl ::core::fmt::Debug for BTreeDeltaLeaf<'_> {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            let mut ds = f.debug_struct("DeltaLeaf");
+            let mut ds = f.debug_struct("BTreeDeltaLeaf");
             ds.field("keys", &self.keys());
             ds.field("puts", &self.puts());
             ds.finish()
@@ -2828,13 +2812,13 @@ pub mod ic_3 {
 
         #[inline]
         #[allow(non_snake_case)]
-        pub fn root_as_index_leaf(&self) -> Option<IndexLeaf<'a>> {
-            if self.root_type() == Page::IndexLeaf {
+        pub fn root_as_btree_leaf(&self) -> Option<BTreeLeaf<'a>> {
+            if self.root_type() == Page::BTreeLeaf {
                 let u = self.root();
                 // Safety:
                 // Created from a valid Table for this object
                 // Which contains a valid union in this slot
-                Some(unsafe { IndexLeaf::init_from_table(u) })
+                Some(unsafe { BTreeLeaf::init_from_table(u) })
             } else {
                 None
             }
@@ -2842,13 +2826,13 @@ pub mod ic_3 {
 
         #[inline]
         #[allow(non_snake_case)]
-        pub fn root_as_delta_leaf(&self) -> Option<DeltaLeaf<'a>> {
-            if self.root_type() == Page::DeltaLeaf {
+        pub fn root_as_btree_delta_leaf(&self) -> Option<BTreeDeltaLeaf<'a>> {
+            if self.root_type() == Page::BTreeDeltaLeaf {
                 let u = self.root();
                 // Safety:
                 // Created from a valid Table for this object
                 // Which contains a valid union in this slot
-                Some(unsafe { DeltaLeaf::init_from_table(u) })
+                Some(unsafe { BTreeDeltaLeaf::init_from_table(u) })
             } else {
                 None
             }
@@ -2881,8 +2865,8 @@ pub mod ic_3 {
         match key {
           Page::NodeLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<NodeLeaf>>("Page::NodeLeaf", pos),
           Page::ChunkRefsLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<ChunkRefsLeaf>>("Page::ChunkRefsLeaf", pos),
-          Page::IndexLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<IndexLeaf>>("Page::IndexLeaf", pos),
-          Page::DeltaLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<DeltaLeaf>>("Page::DeltaLeaf", pos),
+          Page::BTreeLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<BTreeLeaf>>("Page::BTreeLeaf", pos),
+          Page::BTreeDeltaLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<BTreeDeltaLeaf>>("Page::BTreeDeltaLeaf", pos),
           Page::InternalPage => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<InternalPage>>("Page::InternalPage", pos),
           _ => Ok(()),
         }
@@ -2984,15 +2968,15 @@ pub mod ic_3 {
                         ds.field("root", &"InvalidFlatbuffer: Union discriminant does not match value.")
                     }
                 }
-                Page::IndexLeaf => {
-                    if let Some(x) = self.root_as_index_leaf() {
+                Page::BTreeLeaf => {
+                    if let Some(x) = self.root_as_btree_leaf() {
                         ds.field("root", &x)
                     } else {
                         ds.field("root", &"InvalidFlatbuffer: Union discriminant does not match value.")
                     }
                 }
-                Page::DeltaLeaf => {
-                    if let Some(x) = self.root_as_delta_leaf() {
+                Page::BTreeDeltaLeaf => {
+                    if let Some(x) = self.root_as_btree_delta_leaf() {
                         ds.field("root", &x)
                     } else {
                         ds.field("root", &"InvalidFlatbuffer: Union discriminant does not match value.")
@@ -3034,10 +3018,9 @@ pub mod ic_3 {
     impl<'a> IndexDef<'a> {
         pub const VT_ID: ::flatbuffers::VOffsetT = 4;
         pub const VT_NAME: ::flatbuffers::VOffsetT = 6;
-        pub const VT_VALUE_TYPE: ::flatbuffers::VOffsetT = 8;
-        pub const VT_WHERE_: ::flatbuffers::VOffsetT = 10;
-        pub const VT_PIPELINE: ::flatbuffers::VOffsetT = 12;
-        pub const VT_STRICT: ::flatbuffers::VOffsetT = 14;
+        pub const VT_KIND: ::flatbuffers::VOffsetT = 8;
+        pub const VT_KIND_VERSION: ::flatbuffers::VOffsetT = 10;
+        pub const VT_DEFINITION: ::flatbuffers::VOffsetT = 12;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3054,11 +3037,11 @@ pub mod ic_3 {
             args: &'args IndexDefArgs<'args>,
         ) -> ::flatbuffers::WIPOffset<IndexDef<'bldr>> {
             let mut builder = IndexDefBuilder::new(_fbb);
-            if let Some(x) = args.pipeline {
-                builder.add_pipeline(x);
+            if let Some(x) = args.definition {
+                builder.add_definition(x);
             }
-            if let Some(x) = args.where_ {
-                builder.add_where_(x);
+            if let Some(x) = args.kind {
+                builder.add_kind(x);
             }
             if let Some(x) = args.name {
                 builder.add_name(x);
@@ -3066,8 +3049,7 @@ pub mod ic_3 {
             if let Some(x) = args.id {
                 builder.add_id(x);
             }
-            builder.add_strict(args.strict);
-            builder.add_value_type(args.value_type);
+            builder.add_kind_version(args.kind_version);
             builder.finish()
         }
 
@@ -3090,48 +3072,36 @@ pub mod ic_3 {
             }
         }
         #[inline]
-        pub fn value_type(&self) -> ValueType {
+        pub fn kind(&self) -> &'a str {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
             unsafe {
                 self._tab
-                    .get::<ValueType>(IndexDef::VT_VALUE_TYPE, Some(ValueType::Int64))
+                    .get::<::flatbuffers::ForwardsUOffset<&str>>(IndexDef::VT_KIND, None)
                     .unwrap()
             }
         }
         #[inline]
-        pub fn where_(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+        pub fn kind_version(&self) -> u8 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u8>(IndexDef::VT_KIND_VERSION, Some(0)).unwrap() }
+        }
+        #[inline]
+        pub fn definition(&self) -> ::flatbuffers::Vector<'a, u8> {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
             unsafe {
                 self._tab
                     .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                        IndexDef::VT_WHERE_,
+                        IndexDef::VT_DEFINITION,
                         None,
                     )
+                    .unwrap()
             }
-        }
-        #[inline]
-        pub fn pipeline(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                        IndexDef::VT_PIPELINE,
-                        None,
-                    )
-            }
-        }
-        #[inline]
-        pub fn strict(&self) -> bool {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe { self._tab.get::<bool>(IndexDef::VT_STRICT, Some(false)).unwrap() }
         }
     }
 
@@ -3144,10 +3114,9 @@ pub mod ic_3 {
             v.visit_table(pos)?
      .visit_field::<IndexId16>("id", Self::VT_ID, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("name", Self::VT_NAME, true)?
-     .visit_field::<ValueType>("value_type", Self::VT_VALUE_TYPE, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("where_", Self::VT_WHERE_, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("pipeline", Self::VT_PIPELINE, false)?
-     .visit_field::<bool>("strict", Self::VT_STRICT, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("kind", Self::VT_KIND, true)?
+     .visit_field::<u8>("kind_version", Self::VT_KIND_VERSION, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("definition", Self::VT_DEFINITION, true)?
      .finish();
             Ok(())
         }
@@ -3155,10 +3124,9 @@ pub mod ic_3 {
     pub struct IndexDefArgs<'a> {
         pub id: Option<&'a IndexId16>,
         pub name: Option<::flatbuffers::WIPOffset<&'a str>>,
-        pub value_type: ValueType,
-        pub where_: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
-        pub pipeline: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
-        pub strict: bool,
+        pub kind: Option<::flatbuffers::WIPOffset<&'a str>>,
+        pub kind_version: u8,
+        pub definition: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
     }
     impl<'a> Default for IndexDefArgs<'a> {
         #[inline]
@@ -3166,10 +3134,9 @@ pub mod ic_3 {
             IndexDefArgs {
                 id: None,   // required field
                 name: None, // required field
-                value_type: ValueType::Int64,
-                where_: None,
-                pipeline: None,
-                strict: false,
+                kind: None, // required field
+                kind_version: 0,
+                definition: None, // required field
             }
         }
     }
@@ -3189,36 +3156,23 @@ pub mod ic_3 {
                 .push_slot_always::<::flatbuffers::WIPOffset<_>>(IndexDef::VT_NAME, name);
         }
         #[inline]
-        pub fn add_value_type(&mut self, value_type: ValueType) {
-            self.fbb_.push_slot::<ValueType>(
-                IndexDef::VT_VALUE_TYPE,
-                value_type,
-                ValueType::Int64,
-            );
+        pub fn add_kind(&mut self, kind: ::flatbuffers::WIPOffset<&'b str>) {
+            self.fbb_
+                .push_slot_always::<::flatbuffers::WIPOffset<_>>(IndexDef::VT_KIND, kind);
         }
         #[inline]
-        pub fn add_where_(
+        pub fn add_kind_version(&mut self, kind_version: u8) {
+            self.fbb_.push_slot::<u8>(IndexDef::VT_KIND_VERSION, kind_version, 0);
+        }
+        #[inline]
+        pub fn add_definition(
             &mut self,
-            where_: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
+            definition: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
         ) {
             self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                IndexDef::VT_WHERE_,
-                where_,
+                IndexDef::VT_DEFINITION,
+                definition,
             );
-        }
-        #[inline]
-        pub fn add_pipeline(
-            &mut self,
-            pipeline: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
-        ) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                IndexDef::VT_PIPELINE,
-                pipeline,
-            );
-        }
-        #[inline]
-        pub fn add_strict(&mut self, strict: bool) {
-            self.fbb_.push_slot::<bool>(IndexDef::VT_STRICT, strict, false);
         }
         #[inline]
         pub fn new(
@@ -3232,6 +3186,8 @@ pub mod ic_3 {
             let o = self.fbb_.end_table(self.start_);
             self.fbb_.required(o, IndexDef::VT_ID, "id");
             self.fbb_.required(o, IndexDef::VT_NAME, "name");
+            self.fbb_.required(o, IndexDef::VT_KIND, "kind");
+            self.fbb_.required(o, IndexDef::VT_DEFINITION, "definition");
             ::flatbuffers::WIPOffset::new(o.value())
         }
     }
@@ -3241,10 +3197,413 @@ pub mod ic_3 {
             let mut ds = f.debug_struct("IndexDef");
             ds.field("id", &self.id());
             ds.field("name", &self.name());
-            ds.field("value_type", &self.value_type());
-            ds.field("where_", &self.where_());
-            ds.field("pipeline", &self.pipeline());
-            ds.field("strict", &self.strict());
+            ds.field("kind", &self.kind());
+            ds.field("kind_version", &self.kind_version());
+            ds.field("definition", &self.definition());
+            ds.finish()
+        }
+    }
+    pub enum BTreeDeltaOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct BTreeDelta<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for BTreeDelta<'a> {
+        type Inner = BTreeDelta<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> BTreeDelta<'a> {
+        pub const VT_ID: ::flatbuffers::VOffsetT = 4;
+        pub const VT_TIER: ::flatbuffers::VOffsetT = 6;
+        pub const VT_TREE: ::flatbuffers::VOffsetT = 8;
+        pub const VT_MIN_KEY: ::flatbuffers::VOffsetT = 10;
+        pub const VT_MAX_KEY: ::flatbuffers::VOffsetT = 12;
+        pub const VT_PUTS: ::flatbuffers::VOffsetT = 14;
+        pub const VT_TOMBSTONES: ::flatbuffers::VOffsetT = 16;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            BTreeDelta { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args BTreeDeltaArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<BTreeDelta<'bldr>> {
+            let mut builder = BTreeDeltaBuilder::new(_fbb);
+            builder.add_tombstones(args.tombstones);
+            builder.add_puts(args.puts);
+            if let Some(x) = args.max_key {
+                builder.add_max_key(x);
+            }
+            if let Some(x) = args.min_key {
+                builder.add_min_key(x);
+            }
+            if let Some(x) = args.tree {
+                builder.add_tree(x);
+            }
+            if let Some(x) = args.id {
+                builder.add_id(x);
+            }
+            builder.add_tier(args.tier);
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn id(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<ObjectId12>(BTreeDelta::VT_ID, None).unwrap() }
+        }
+        #[inline]
+        pub fn tier(&self) -> u8 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u8>(BTreeDelta::VT_TIER, Some(0)).unwrap() }
+        }
+        #[inline]
+        pub fn tree(&self) -> TreeRoot<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
+                        BTreeDelta::VT_TREE,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn min_key(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
+                        BTreeDelta::VT_MIN_KEY,
+                        None,
+                    )
+            }
+        }
+        #[inline]
+        pub fn max_key(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
+                        BTreeDelta::VT_MAX_KEY,
+                        None,
+                    )
+            }
+        }
+        #[inline]
+        pub fn puts(&self) -> u64 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u64>(BTreeDelta::VT_PUTS, Some(0)).unwrap() }
+        }
+        #[inline]
+        pub fn tombstones(&self) -> u64 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u64>(BTreeDelta::VT_TOMBSTONES, Some(0)).unwrap() }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for BTreeDelta<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+     .visit_field::<ObjectId12>("id", Self::VT_ID, true)?
+     .visit_field::<u8>("tier", Self::VT_TIER, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<TreeRoot>>("tree", Self::VT_TREE, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("min_key", Self::VT_MIN_KEY, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("max_key", Self::VT_MAX_KEY, false)?
+     .visit_field::<u64>("puts", Self::VT_PUTS, false)?
+     .visit_field::<u64>("tombstones", Self::VT_TOMBSTONES, false)?
+     .finish();
+            Ok(())
+        }
+    }
+    pub struct BTreeDeltaArgs<'a> {
+        pub id: Option<&'a ObjectId12>,
+        pub tier: u8,
+        pub tree: Option<::flatbuffers::WIPOffset<TreeRoot<'a>>>,
+        pub min_key: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+        pub max_key: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+        pub puts: u64,
+        pub tombstones: u64,
+    }
+    impl<'a> Default for BTreeDeltaArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            BTreeDeltaArgs {
+                id: None, // required field
+                tier: 0,
+                tree: None, // required field
+                min_key: None,
+                max_key: None,
+                puts: 0,
+                tombstones: 0,
+            }
+        }
+    }
+
+    pub struct BTreeDeltaBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> BTreeDeltaBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_id(&mut self, id: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(BTreeDelta::VT_ID, id);
+        }
+        #[inline]
+        pub fn add_tier(&mut self, tier: u8) {
+            self.fbb_.push_slot::<u8>(BTreeDelta::VT_TIER, tier, 0);
+        }
+        #[inline]
+        pub fn add_tree(&mut self, tree: ::flatbuffers::WIPOffset<TreeRoot<'b>>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<TreeRoot>>(
+                BTreeDelta::VT_TREE,
+                tree,
+            );
+        }
+        #[inline]
+        pub fn add_min_key(
+            &mut self,
+            min_key: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                BTreeDelta::VT_MIN_KEY,
+                min_key,
+            );
+        }
+        #[inline]
+        pub fn add_max_key(
+            &mut self,
+            max_key: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                BTreeDelta::VT_MAX_KEY,
+                max_key,
+            );
+        }
+        #[inline]
+        pub fn add_puts(&mut self, puts: u64) {
+            self.fbb_.push_slot::<u64>(BTreeDelta::VT_PUTS, puts, 0);
+        }
+        #[inline]
+        pub fn add_tombstones(&mut self, tombstones: u64) {
+            self.fbb_.push_slot::<u64>(BTreeDelta::VT_TOMBSTONES, tombstones, 0);
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> BTreeDeltaBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            BTreeDeltaBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<BTreeDelta<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_.required(o, BTreeDelta::VT_ID, "id");
+            self.fbb_.required(o, BTreeDelta::VT_TREE, "tree");
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for BTreeDelta<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("BTreeDelta");
+            ds.field("id", &self.id());
+            ds.field("tier", &self.tier());
+            ds.field("tree", &self.tree());
+            ds.field("min_key", &self.min_key());
+            ds.field("max_key", &self.max_key());
+            ds.field("puts", &self.puts());
+            ds.field("tombstones", &self.tombstones());
+            ds.finish()
+        }
+    }
+    pub enum BTreeIndexOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct BTreeIndex<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for BTreeIndex<'a> {
+        type Inner = BTreeIndex<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> BTreeIndex<'a> {
+        pub const VT_TREE: ::flatbuffers::VOffsetT = 4;
+        pub const VT_DELTAS: ::flatbuffers::VOffsetT = 6;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            BTreeIndex { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args BTreeIndexArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<BTreeIndex<'bldr>> {
+            let mut builder = BTreeIndexBuilder::new(_fbb);
+            if let Some(x) = args.deltas {
+                builder.add_deltas(x);
+            }
+            if let Some(x) = args.tree {
+                builder.add_tree(x);
+            }
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn tree(&self) -> TreeRoot<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
+                        BTreeIndex::VT_TREE,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn deltas(
+            &self,
+        ) -> Option<
+            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<BTreeDelta<'a>>>,
+        > {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<BTreeDelta>>,
+                >>(BTreeIndex::VT_DELTAS, None)
+            }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for BTreeIndex<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+                .visit_field::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
+                    "tree",
+                    Self::VT_TREE,
+                    true,
+                )?
+                .visit_field::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<BTreeDelta>>,
+                >>("deltas", Self::VT_DELTAS, false)?
+                .finish();
+            Ok(())
+        }
+    }
+    pub struct BTreeIndexArgs<'a> {
+        pub tree: Option<::flatbuffers::WIPOffset<TreeRoot<'a>>>,
+        pub deltas: Option<
+            ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<BTreeDelta<'a>>>,
+            >,
+        >,
+    }
+    impl<'a> Default for BTreeIndexArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            BTreeIndexArgs {
+                tree: None, // required field
+                deltas: None,
+            }
+        }
+    }
+
+    pub struct BTreeIndexBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> BTreeIndexBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_tree(&mut self, tree: ::flatbuffers::WIPOffset<TreeRoot<'b>>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<TreeRoot>>(
+                BTreeIndex::VT_TREE,
+                tree,
+            );
+        }
+        #[inline]
+        pub fn add_deltas(
+            &mut self,
+            deltas: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<BTreeDelta<'b>>>,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                BTreeIndex::VT_DELTAS,
+                deltas,
+            );
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> BTreeIndexBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            BTreeIndexBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<BTreeIndex<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_.required(o, BTreeIndex::VT_TREE, "tree");
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for BTreeIndex<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("BTreeIndex");
+            ds.field("tree", &self.tree());
+            ds.field("deltas", &self.deltas());
             ds.finish()
         }
     }
@@ -3265,7 +3624,8 @@ pub mod ic_3 {
 
     impl<'a> Index<'a> {
         pub const VT_DEF: ::flatbuffers::VOffsetT = 4;
-        pub const VT_TREE: ::flatbuffers::VOffsetT = 6;
+        pub const VT_DATA_TYPE: ::flatbuffers::VOffsetT = 6;
+        pub const VT_DATA: ::flatbuffers::VOffsetT = 8;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3282,12 +3642,13 @@ pub mod ic_3 {
             args: &'args IndexArgs<'args>,
         ) -> ::flatbuffers::WIPOffset<Index<'bldr>> {
             let mut builder = IndexBuilder::new(_fbb);
-            if let Some(x) = args.tree {
-                builder.add_tree(x);
+            if let Some(x) = args.data {
+                builder.add_data(x);
             }
             if let Some(x) = args.def {
                 builder.add_def(x);
             }
+            builder.add_data_type(args.data_type);
             builder.finish()
         }
 
@@ -3303,14 +3664,40 @@ pub mod ic_3 {
             }
         }
         #[inline]
-        pub fn tree(&self) -> TreeRoot<'a> {
+        pub fn data_type(&self) -> IndexData {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
             unsafe {
                 self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<TreeRoot>>(Index::VT_TREE, None)
+                    .get::<IndexData>(Index::VT_DATA_TYPE, Some(IndexData::NONE))
                     .unwrap()
+            }
+        }
+        #[inline]
+        pub fn data(&self) -> Option<::flatbuffers::Table<'a>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Table<'a>>>(
+                    Index::VT_DATA,
+                    None,
+                )
+            }
+        }
+        #[inline]
+        #[allow(non_snake_case)]
+        pub fn data_as_btree_index(&self) -> Option<BTreeIndex<'a>> {
+            if self.data_type() == IndexData::BTreeIndex {
+                self.data().map(|t| {
+                    // Safety:
+                    // Created from a valid Table for this object
+                    // Which contains a valid union in this slot
+                    unsafe { BTreeIndex::init_from_table(t) }
+                })
+            } else {
+                None
             }
         }
     }
@@ -3322,30 +3709,29 @@ pub mod ic_3 {
             pos: usize,
         ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
             v.visit_table(pos)?
-                .visit_field::<::flatbuffers::ForwardsUOffset<IndexDef>>(
-                    "def",
-                    Self::VT_DEF,
-                    true,
-                )?
-                .visit_field::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
-                    "tree",
-                    Self::VT_TREE,
-                    true,
-                )?
-                .finish();
+     .visit_field::<::flatbuffers::ForwardsUOffset<IndexDef>>("def", Self::VT_DEF, true)?
+     .visit_union::<IndexData, _>("data_type", Self::VT_DATA_TYPE, "data", Self::VT_DATA, false, |key, v, pos| {
+        match key {
+          IndexData::BTreeIndex => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<BTreeIndex>>("IndexData::BTreeIndex", pos),
+          _ => Ok(()),
+        }
+     })?
+     .finish();
             Ok(())
         }
     }
     pub struct IndexArgs<'a> {
         pub def: Option<::flatbuffers::WIPOffset<IndexDef<'a>>>,
-        pub tree: Option<::flatbuffers::WIPOffset<TreeRoot<'a>>>,
+        pub data_type: IndexData,
+        pub data: Option<::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>>,
     }
     impl<'a> Default for IndexArgs<'a> {
         #[inline]
         fn default() -> Self {
             IndexArgs {
-                def: None,  // required field
-                tree: None, // required field
+                def: None, // required field
+                data_type: IndexData::NONE,
+                data: None,
             }
         }
     }
@@ -3363,11 +3749,20 @@ pub mod ic_3 {
             );
         }
         #[inline]
-        pub fn add_tree(&mut self, tree: ::flatbuffers::WIPOffset<TreeRoot<'b>>) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<TreeRoot>>(
-                Index::VT_TREE,
-                tree,
+        pub fn add_data_type(&mut self, data_type: IndexData) {
+            self.fbb_.push_slot::<IndexData>(
+                Index::VT_DATA_TYPE,
+                data_type,
+                IndexData::NONE,
             );
+        }
+        #[inline]
+        pub fn add_data(
+            &mut self,
+            data: ::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>,
+        ) {
+            self.fbb_
+                .push_slot_always::<::flatbuffers::WIPOffset<_>>(Index::VT_DATA, data);
         }
         #[inline]
         pub fn new(
@@ -3380,7 +3775,6 @@ pub mod ic_3 {
         pub fn finish(self) -> ::flatbuffers::WIPOffset<Index<'a>> {
             let o = self.fbb_.end_table(self.start_);
             self.fbb_.required(o, Index::VT_DEF, "def");
-            self.fbb_.required(o, Index::VT_TREE, "tree");
             ::flatbuffers::WIPOffset::new(o.value())
         }
     }
@@ -3389,395 +3783,20 @@ pub mod ic_3 {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             let mut ds = f.debug_struct("Index");
             ds.field("def", &self.def());
-            ds.field("tree", &self.tree());
-            ds.finish()
-        }
-    }
-    pub enum DeltaPartOffset {}
-    #[derive(Copy, Clone, PartialEq)]
-
-    pub struct DeltaPart<'a> {
-        pub _tab: ::flatbuffers::Table<'a>,
-    }
-
-    impl<'a> ::flatbuffers::Follow<'a> for DeltaPart<'a> {
-        type Inner = DeltaPart<'a>;
-        #[inline]
-        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
-        }
-    }
-
-    impl<'a> DeltaPart<'a> {
-        pub const VT_INDEX: ::flatbuffers::VOffsetT = 4;
-        pub const VT_TREE: ::flatbuffers::VOffsetT = 6;
-        pub const VT_MIN_KEY: ::flatbuffers::VOffsetT = 8;
-        pub const VT_MAX_KEY: ::flatbuffers::VOffsetT = 10;
-        pub const VT_PUTS: ::flatbuffers::VOffsetT = 12;
-        pub const VT_TOMBSTONES: ::flatbuffers::VOffsetT = 14;
-
-        #[inline]
-        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
-            DeltaPart { _tab: table }
-        }
-        #[allow(unused_mut)]
-        pub fn create<
-            'bldr: 'args,
-            'args: 'mut_bldr,
-            'mut_bldr,
-            A: ::flatbuffers::Allocator + 'bldr,
-        >(
-            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-            args: &'args DeltaPartArgs<'args>,
-        ) -> ::flatbuffers::WIPOffset<DeltaPart<'bldr>> {
-            let mut builder = DeltaPartBuilder::new(_fbb);
-            builder.add_tombstones(args.tombstones);
-            builder.add_puts(args.puts);
-            if let Some(x) = args.max_key {
-                builder.add_max_key(x);
-            }
-            if let Some(x) = args.min_key {
-                builder.add_min_key(x);
-            }
-            if let Some(x) = args.tree {
-                builder.add_tree(x);
-            }
-            if let Some(x) = args.index {
-                builder.add_index(x);
-            }
-            builder.finish()
-        }
-
-        #[inline]
-        pub fn index(&self) -> &'a IndexId16 {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe { self._tab.get::<IndexId16>(DeltaPart::VT_INDEX, None).unwrap() }
-        }
-        #[inline]
-        pub fn tree(&self) -> TreeRoot<'a> {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
-                        DeltaPart::VT_TREE,
-                        None,
-                    )
-                    .unwrap()
-            }
-        }
-        #[inline]
-        pub fn min_key(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                        DeltaPart::VT_MIN_KEY,
-                        None,
-                    )
-            }
-        }
-        #[inline]
-        pub fn max_key(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab
-                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
-                        DeltaPart::VT_MAX_KEY,
-                        None,
-                    )
-            }
-        }
-        #[inline]
-        pub fn puts(&self) -> u64 {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe { self._tab.get::<u64>(DeltaPart::VT_PUTS, Some(0)).unwrap() }
-        }
-        #[inline]
-        pub fn tombstones(&self) -> u64 {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe { self._tab.get::<u64>(DeltaPart::VT_TOMBSTONES, Some(0)).unwrap() }
-        }
-    }
-
-    impl ::flatbuffers::Verifiable for DeltaPart<'_> {
-        #[inline]
-        fn run_verifier(
-            v: &mut ::flatbuffers::Verifier,
-            pos: usize,
-        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
-            v.visit_table(pos)?
-     .visit_field::<IndexId16>("index", Self::VT_INDEX, true)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<TreeRoot>>("tree", Self::VT_TREE, true)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("min_key", Self::VT_MIN_KEY, false)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("max_key", Self::VT_MAX_KEY, false)?
-     .visit_field::<u64>("puts", Self::VT_PUTS, false)?
-     .visit_field::<u64>("tombstones", Self::VT_TOMBSTONES, false)?
-     .finish();
-            Ok(())
-        }
-    }
-    pub struct DeltaPartArgs<'a> {
-        pub index: Option<&'a IndexId16>,
-        pub tree: Option<::flatbuffers::WIPOffset<TreeRoot<'a>>>,
-        pub min_key: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
-        pub max_key: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
-        pub puts: u64,
-        pub tombstones: u64,
-    }
-    impl<'a> Default for DeltaPartArgs<'a> {
-        #[inline]
-        fn default() -> Self {
-            DeltaPartArgs {
-                index: None, // required field
-                tree: None,  // required field
-                min_key: None,
-                max_key: None,
-                puts: 0,
-                tombstones: 0,
-            }
-        }
-    }
-
-    pub struct DeltaPartBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
-        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
-    }
-    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DeltaPartBuilder<'a, 'b, A> {
-        #[inline]
-        pub fn add_index(&mut self, index: &IndexId16) {
-            self.fbb_.push_slot_always::<&IndexId16>(DeltaPart::VT_INDEX, index);
-        }
-        #[inline]
-        pub fn add_tree(&mut self, tree: ::flatbuffers::WIPOffset<TreeRoot<'b>>) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<TreeRoot>>(
-                DeltaPart::VT_TREE,
-                tree,
-            );
-        }
-        #[inline]
-        pub fn add_min_key(
-            &mut self,
-            min_key: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
-        ) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                DeltaPart::VT_MIN_KEY,
-                min_key,
-            );
-        }
-        #[inline]
-        pub fn add_max_key(
-            &mut self,
-            max_key: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
-        ) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                DeltaPart::VT_MAX_KEY,
-                max_key,
-            );
-        }
-        #[inline]
-        pub fn add_puts(&mut self, puts: u64) {
-            self.fbb_.push_slot::<u64>(DeltaPart::VT_PUTS, puts, 0);
-        }
-        #[inline]
-        pub fn add_tombstones(&mut self, tombstones: u64) {
-            self.fbb_.push_slot::<u64>(DeltaPart::VT_TOMBSTONES, tombstones, 0);
-        }
-        #[inline]
-        pub fn new(
-            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-        ) -> DeltaPartBuilder<'a, 'b, A> {
-            let start = _fbb.start_table();
-            DeltaPartBuilder { fbb_: _fbb, start_: start }
-        }
-        #[inline]
-        pub fn finish(self) -> ::flatbuffers::WIPOffset<DeltaPart<'a>> {
-            let o = self.fbb_.end_table(self.start_);
-            self.fbb_.required(o, DeltaPart::VT_INDEX, "index");
-            self.fbb_.required(o, DeltaPart::VT_TREE, "tree");
-            ::flatbuffers::WIPOffset::new(o.value())
-        }
-    }
-
-    impl ::core::fmt::Debug for DeltaPart<'_> {
-        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            let mut ds = f.debug_struct("DeltaPart");
-            ds.field("index", &self.index());
-            ds.field("tree", &self.tree());
-            ds.field("min_key", &self.min_key());
-            ds.field("max_key", &self.max_key());
-            ds.field("puts", &self.puts());
-            ds.field("tombstones", &self.tombstones());
-            ds.finish()
-        }
-    }
-    pub enum DeltaOffset {}
-    #[derive(Copy, Clone, PartialEq)]
-
-    pub struct Delta<'a> {
-        pub _tab: ::flatbuffers::Table<'a>,
-    }
-
-    impl<'a> ::flatbuffers::Follow<'a> for Delta<'a> {
-        type Inner = Delta<'a>;
-        #[inline]
-        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
-        }
-    }
-
-    impl<'a> Delta<'a> {
-        pub const VT_ID: ::flatbuffers::VOffsetT = 4;
-        pub const VT_TIER: ::flatbuffers::VOffsetT = 6;
-        pub const VT_PARTS: ::flatbuffers::VOffsetT = 8;
-
-        #[inline]
-        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
-            Delta { _tab: table }
-        }
-        #[allow(unused_mut)]
-        pub fn create<
-            'bldr: 'args,
-            'args: 'mut_bldr,
-            'mut_bldr,
-            A: ::flatbuffers::Allocator + 'bldr,
-        >(
-            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-            args: &'args DeltaArgs<'args>,
-        ) -> ::flatbuffers::WIPOffset<Delta<'bldr>> {
-            let mut builder = DeltaBuilder::new(_fbb);
-            if let Some(x) = args.parts {
-                builder.add_parts(x);
-            }
-            if let Some(x) = args.id {
-                builder.add_id(x);
-            }
-            builder.add_tier(args.tier);
-            builder.finish()
-        }
-
-        #[inline]
-        pub fn id(&self) -> &'a ObjectId12 {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe { self._tab.get::<ObjectId12>(Delta::VT_ID, None).unwrap() }
-        }
-        #[inline]
-        pub fn tier(&self) -> u8 {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe { self._tab.get::<u8>(Delta::VT_TIER, Some(0)).unwrap() }
-        }
-        #[inline]
-        pub fn parts(
-            &self,
-        ) -> Option<
-            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<DeltaPart<'a>>>,
-        > {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab.get::<::flatbuffers::ForwardsUOffset<
-                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<DeltaPart>>,
-                >>(Delta::VT_PARTS, None)
-            }
-        }
-    }
-
-    impl ::flatbuffers::Verifiable for Delta<'_> {
-        #[inline]
-        fn run_verifier(
-            v: &mut ::flatbuffers::Verifier,
-            pos: usize,
-        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
-            v.visit_table(pos)?
-                .visit_field::<ObjectId12>("id", Self::VT_ID, true)?
-                .visit_field::<u8>("tier", Self::VT_TIER, false)?
-                .visit_field::<::flatbuffers::ForwardsUOffset<
-                    ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<DeltaPart>>,
-                >>("parts", Self::VT_PARTS, false)?
-                .finish();
-            Ok(())
-        }
-    }
-    pub struct DeltaArgs<'a> {
-        pub id: Option<&'a ObjectId12>,
-        pub tier: u8,
-        pub parts: Option<
-            ::flatbuffers::WIPOffset<
-                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<DeltaPart<'a>>>,
-            >,
-        >,
-    }
-    impl<'a> Default for DeltaArgs<'a> {
-        #[inline]
-        fn default() -> Self {
-            DeltaArgs {
-                id: None, // required field
-                tier: 0,
-                parts: None,
-            }
-        }
-    }
-
-    pub struct DeltaBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
-        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
-    }
-    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DeltaBuilder<'a, 'b, A> {
-        #[inline]
-        pub fn add_id(&mut self, id: &ObjectId12) {
-            self.fbb_.push_slot_always::<&ObjectId12>(Delta::VT_ID, id);
-        }
-        #[inline]
-        pub fn add_tier(&mut self, tier: u8) {
-            self.fbb_.push_slot::<u8>(Delta::VT_TIER, tier, 0);
-        }
-        #[inline]
-        pub fn add_parts(
-            &mut self,
-            parts: ::flatbuffers::WIPOffset<
-                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<DeltaPart<'b>>>,
-            >,
-        ) {
-            self.fbb_
-                .push_slot_always::<::flatbuffers::WIPOffset<_>>(Delta::VT_PARTS, parts);
-        }
-        #[inline]
-        pub fn new(
-            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
-        ) -> DeltaBuilder<'a, 'b, A> {
-            let start = _fbb.start_table();
-            DeltaBuilder { fbb_: _fbb, start_: start }
-        }
-        #[inline]
-        pub fn finish(self) -> ::flatbuffers::WIPOffset<Delta<'a>> {
-            let o = self.fbb_.end_table(self.start_);
-            self.fbb_.required(o, Delta::VT_ID, "id");
-            ::flatbuffers::WIPOffset::new(o.value())
-        }
-    }
-
-    impl ::core::fmt::Debug for Delta<'_> {
-        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-            let mut ds = f.debug_struct("Delta");
-            ds.field("id", &self.id());
-            ds.field("tier", &self.tier());
-            ds.field("parts", &self.parts());
+            ds.field("data_type", &self.data_type());
+            match self.data_type() {
+                IndexData::BTreeIndex => {
+                    if let Some(x) = self.data_as_btree_index() {
+                        ds.field("data", &x)
+                    } else {
+                        ds.field("data", &"InvalidFlatbuffer: Union discriminant does not match value.")
+                    }
+                }
+                _ => {
+                    let x: Option<()> = None;
+                    ds.field("data", &x)
+                }
+            };
             ds.finish()
         }
     }
@@ -3952,8 +3971,7 @@ pub mod ic_3 {
         pub const VT_NODES: ::flatbuffers::VOffsetT = 16;
         pub const VT_CHUNK_REFS: ::flatbuffers::VOffsetT = 18;
         pub const VT_INDEXES: ::flatbuffers::VOffsetT = 20;
-        pub const VT_DELTAS: ::flatbuffers::VOffsetT = 22;
-        pub const VT_PARENT_ID: ::flatbuffers::VOffsetT = 24;
+        pub const VT_PARENT_ID: ::flatbuffers::VOffsetT = 22;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -3974,9 +3992,6 @@ pub mod ic_3 {
             builder.add_flushed_at(args.flushed_at);
             if let Some(x) = args.parent_id {
                 builder.add_parent_id(x);
-            }
-            if let Some(x) = args.deltas {
-                builder.add_deltas(x);
             }
             if let Some(x) = args.indexes {
                 builder.add_indexes(x);
@@ -4107,20 +4122,6 @@ pub mod ic_3 {
             }
         }
         #[inline]
-        pub fn deltas(
-            &self,
-        ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Delta<'a>>>>
-        {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab.get::<::flatbuffers::ForwardsUOffset<
-                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Delta>>,
-                >>(Snapshot::VT_DELTAS, None)
-            }
-        }
-        #[inline]
         pub fn parent_id(&self) -> Option<&'a ObjectId12> {
             // Safety:
             // Created from valid Table for this object
@@ -4164,9 +4165,6 @@ pub mod ic_3 {
                 .visit_field::<::flatbuffers::ForwardsUOffset<
                     ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Index>>,
                 >>("indexes", Self::VT_INDEXES, false)?
-                .visit_field::<::flatbuffers::ForwardsUOffset<
-                    ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Delta>>,
-                >>("deltas", Self::VT_DELTAS, false)?
                 .visit_field::<ObjectId12>("parent_id", Self::VT_PARENT_ID, false)?
                 .finish();
             Ok(())
@@ -4193,11 +4191,6 @@ pub mod ic_3 {
                 ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Index<'a>>>,
             >,
         >,
-        pub deltas: Option<
-            ::flatbuffers::WIPOffset<
-                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Delta<'a>>>,
-            >,
-        >,
         pub parent_id: Option<&'a ObjectId12>,
     }
     impl<'a> Default for SnapshotArgs<'a> {
@@ -4213,7 +4206,6 @@ pub mod ic_3 {
                 nodes: None,      // required field
                 chunk_refs: None, // required field
                 indexes: None,
-                deltas: None,
                 parent_id: None,
             }
         }
@@ -4296,18 +4288,6 @@ pub mod ic_3 {
             );
         }
         #[inline]
-        pub fn add_deltas(
-            &mut self,
-            deltas: ::flatbuffers::WIPOffset<
-                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<Delta<'b>>>,
-            >,
-        ) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                Snapshot::VT_DELTAS,
-                deltas,
-            );
-        }
-        #[inline]
         pub fn add_parent_id(&mut self, parent_id: &ObjectId12) {
             self.fbb_.push_slot_always::<&ObjectId12>(Snapshot::VT_PARENT_ID, parent_id);
         }
@@ -4341,7 +4321,6 @@ pub mod ic_3 {
             ds.field("nodes", &self.nodes());
             ds.field("chunk_refs", &self.chunk_refs());
             ds.field("indexes", &self.indexes());
-            ds.field("deltas", &self.deltas());
             ds.field("parent_id", &self.parent_id());
             ds.finish()
         }

@@ -7,7 +7,9 @@ from icechunk.config import RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.query import (
     IndexDefinition,
+    IndexKind,
     Query,
+    UnsupportedIndex,
     ValueType,
     definition_from_json,
     definition_json,
@@ -752,6 +754,7 @@ class Session:
         value_type: ValueType,
         selector: str | dict[str, str],
         *,
+        kind: IndexKind = "btree",
         where: dict[str, Any] | None = None,
         transforms: list[dict[str, Any]] | None = None,
         strict: bool = False,
@@ -768,6 +771,8 @@ class Session:
         selector : str | dict
             An attribute JSON Pointer such as ``"/proj/epsg"``, or ``{"meta": "dtype"}``,
             ``{"meta": "shape"}``, ``{"meta": "dimension_names"}`` for array metadata.
+        kind : "btree"
+            The kind of index.
         where : dict, optional
             A predicate selecting the indexed nodes, for example
             ``{"and": [{"node_type": "group"}, {"path_glob": "/*/*"}]}``.
@@ -778,7 +783,7 @@ class Session:
             Fail the commit on values that don't convert, instead of skipping them.
         """
         definition = definition_json(
-            name, value_type, selector, where, transforms, strict
+            name, kind, value_type, selector, where, transforms, strict
         )
         self._session.create_index(json.dumps(definition))
 
@@ -788,13 +793,14 @@ class Session:
         value_type: ValueType,
         selector: str | dict[str, str],
         *,
+        kind: IndexKind = "btree",
         where: dict[str, Any] | None = None,
         transforms: list[dict[str, Any]] | None = None,
         strict: bool = False,
     ) -> None:
         """Create an index (async version of `create_index`)."""
         definition = definition_json(
-            name, value_type, selector, where, transforms, strict
+            name, kind, value_type, selector, where, transforms, strict
         )
         await self._session.create_index_async(json.dumps(definition))
 
@@ -814,14 +820,20 @@ class Session:
         """Rename an index (async version of `rename_index`)."""
         await self._session.rename_index_async(old, new)
 
-    def list_indexes(self) -> list[IndexDefinition]:
-        """The index definitions of the session's base snapshot (spec version 3)."""
+    def list_indexes(self) -> list[IndexDefinition | UnsupportedIndex]:
+        """
+        The indexes of the session's base snapshot (spec version 3 repositories only).
+
+        An index this version of Icechunk doesn't understand comes back as an
+        ``UnsupportedIndex``: it can't be queried, and no commit can be made on the
+        branch.
+        """
         return [
             definition_from_json(index_id, json.loads(d))
             for index_id, d in self._session.list_indexes()
         ]
 
-    async def list_indexes_async(self) -> list[IndexDefinition]:
+    async def list_indexes_async(self) -> list[IndexDefinition | UnsupportedIndex]:
         """The index definitions (async version of `list_indexes`)."""
         return [
             definition_from_json(index_id, json.loads(d))
@@ -899,11 +911,14 @@ class Session:
         Returns
         -------
         dict
-            ``{"indexes": [...], "deltas": [...]}``. Each index has ``name``, ``id``,
-            ``value_type`` and its index tree's ``entries``, ``height``, ``objects``,
-            ``stored_bytes``. Deltas are oldest first; each has ``id``, ``tier`` and
-            ``parts``, one per index with ``index`` (name, ``None`` if dropped),
-            ``index_id``, ``puts``, ``tombstones`` and the part tree's statistics.
+            ``{"indexes": [...]}``. Each index has ``name``, ``id``, ``kind``,
+            ``kind_version`` and ``unsupported``, true exactly when `list_indexes`
+            returns the index as an ``UnsupportedIndex``. ``value_type`` is there
+            when ``unsupported`` is false. Unless this version of Icechunk doesn't
+            know the index's kind or kind version, it also has its index tree's
+            ``entries``, ``height``, ``objects``, ``stored_bytes``, and its
+            ``deltas``, oldest first; each delta has ``id``, ``tier``, ``puts``,
+            ``tombstones`` and its tree's statistics.
         """
         return self._session.index_stats()
 

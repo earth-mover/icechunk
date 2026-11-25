@@ -7,7 +7,7 @@ use std::sync::Arc;
 use icechunk_types::ICResultExt as _;
 
 use super::{
-    Finish, Snapshots,
+    Finish, SessionResultExt as _, Snapshots,
     chunks::{self, RefsBatcher},
     indexes::{self, IndexMerge},
     nodes::{self, Classified, Planned, RefsJob},
@@ -30,6 +30,7 @@ use crate::{
         V3ResultExt as _,
         cow::LeafRun,
         diff::Changed,
+        index::ensure_indexes_supported,
         invalid,
         snapshot::{SnapshotV3, TreeSel},
         tree::{AbortOnDrop, TreeReader},
@@ -84,7 +85,7 @@ pub(crate) async fn member(
 }
 
 fn index_defs(snap: &SnapshotV3) -> impl Iterator<Item = &IndexDefData> {
-    snap.data.indexes.iter().map(|(def, _)| def)
+    snap.data.indexes.iter().map(|i| &i.def)
 }
 
 /// Sources merged in one pass: no changed path of a member equals, is above or is
@@ -217,6 +218,11 @@ pub(crate) async fn apply(
     plans: Vec<(Member, Plans)>,
 ) -> RepositoryResult<Applied> {
     let ApplyRequest { am, config, base, target, parent, message, properties } = req;
+    [base, target]
+        .into_iter()
+        .chain(plans.iter().map(|(m, _)| m.source.as_ref()))
+        .try_for_each(ensure_indexes_supported)
+        .or_repository()?;
     let top = plans
         .iter()
         .map(|(m, _)| m.source.data.generation)

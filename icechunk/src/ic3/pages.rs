@@ -204,7 +204,7 @@ mod tests {
             assert_eq!(gets(&storage), 1, "cache sizes {cache:?}");
             assert!(
                 reader
-                    .fetch_ic3_page(PageDir::Nodes, ObjectKind::IndexLeaf, &stored.id)
+                    .fetch_ic3_page(PageDir::Nodes, ObjectKind::BTreeLeaf, &stored.id)
                     .await
                     .is_err()
             );

@@ -1,5 +1,5 @@
-//! Index compaction (N§8.5): the deltas of a snapshot folded into its index trees,
-//! recorded as a maintenance snapshot.
+//! Index compaction (N§8.5): the deltas of a snapshot's indexes folded into their
+//! trees, recorded as a maintenance snapshot.
 
 use std::sync::Arc;
 
@@ -9,7 +9,11 @@ use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{
     cow::{self, Mutation},
-    index::delta::{DeltaEntry, merge_newest_wins, part_entries},
+    index::{
+        btree_data,
+        delta::{DeltaEntry, delta_entries, merge_newest_wins},
+        ensure_indexes_supported,
+    },
     invalid, malformed,
     pack::TreePolicy,
     snapshot::{SnapshotV3, TreeSel},
@@ -20,14 +24,16 @@ use crate::{
     asset_manager::AssetManager,
     format::{
         SnapshotId,
-        v3::page::{SnapshotData, SnapshotKind},
+        v3::page::{
+            BTreeIndexData, IndexData, IndexEntryData, SnapshotData, SnapshotKind,
+        },
     },
     session::{SessionError, SessionErrorKind, SessionResult},
 };
 
 pub const COMPACTION_MESSAGE: &str = "compaction";
 
-/// Which deltas a compaction folds into the index trees.
+/// Which deltas of each index a compaction folds into its tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CompactionScope {
     /// Every delta: queries read only the index trees afterwards.
@@ -37,12 +43,12 @@ pub enum CompactionScope {
     TopTier,
 }
 
-/// Folds the deltas of `tip` that `scope` selects into its index trees: per index, the
-/// parts of those deltas merge newest wins, keeping tombstones; a put is inserted if
-/// absent and a tombstone deletes its key. Returns the maintenance snapshot on `tip`,
-/// with the node and chunk-refs roots of `tip` and its delta list without the consumed
-/// deltas; `None` when `scope` selects no delta. Writes the index pages, not the
-/// snapshot.
+/// Folds the deltas of `tip` that `scope` selects into their index trees, index by
+/// index: the selected deltas of an index merge newest wins, keeping tombstones; a
+/// put is inserted if absent and a tombstone deletes its key. Returns the maintenance
+/// snapshot on `tip`, with the node and chunk-refs roots of `tip` and each index's
+/// deltas without the folded ones; `None` when `scope` selects no delta of any index.
+/// Writes the index pages, not the snapshot.
 pub async fn compact(
     am: &Arc<AssetManager>,
     config: &RepositoryConfig,
@@ -52,53 +58,61 @@ pub async fn compact(
     let cfg = config.ic3();
     // `>=`: deltas above the top tier remain after the tier count is lowered
     let top = cfg.delta_tiers().saturating_sub(1);
-    let deltas = &tip.data.deltas;
-    let consumed = match scope {
-        CompactionScope::All => deltas.len(),
-        CompactionScope::TopTier => deltas.iter().take_while(|d| d.tier >= top).count(),
-    };
-    if consumed == 0 {
+    ensure_indexes_supported(tip)?;
+    // per index: its deltas, and how many of them, from the oldest, are folded
+    let folded = (0..tip.data.indexes.len())
+        .map(|pos| {
+            let btree = btree_data(tip, pos)?;
+            let deltas = &btree.deltas;
+            let folded = match scope {
+                CompactionScope::All => deltas.len(),
+                CompactionScope::TopTier => {
+                    deltas.iter().take_while(|d| d.tier >= top).count()
+                }
+            };
+            // folding a delta while an older one stays would reorder them
+            if deltas[folded..].iter().any(|d| d.tier >= top) {
+                return Err(malformed("a top-tier delta follows a lower-tier one"))
+                    .inject();
+            }
+            Ok((btree, folded))
+        })
+        .collect::<SessionResult<Vec<_>>>()?;
+    if folded.iter().all(|(_, n)| *n == 0) {
         return Ok(None);
-    }
-    // folding a delta while an older one stays would reorder them
-    if deltas[consumed..].iter().any(|d| d.tier >= top) {
-        return Err(malformed("a top-tier delta follows a lower-tier one")).inject();
-    }
-
-    let indexes = &tip.data.indexes;
-    let mut sources: Vec<Vec<TreeSel>> = vec![Vec::new(); indexes.len()];
-    for (delta, d) in deltas[..consumed].iter().enumerate() {
-        for (part, p) in d.parts.iter().enumerate() {
-            let pos = indexes
-                .iter()
-                .position(|(def, _)| def.id == p.index)
-                .ok_or_else(|| {
-                    malformed(format!("a delta part of no index: {:?}", p.index))
-                })
-                .inject()?;
-            sources[pos].push(TreeSel::DeltaPart { delta, part });
-        }
     }
 
     let reader = TreeReader::new(Arc::clone(am), tip);
     let policy = TreePolicy::for_tree(cfg, TreeSel::Index(0));
-    let indexes = try_join_all(indexes.iter().zip(sources).enumerate().map(
-        |(i, ((def, root), parts))| {
+    let indexes = try_join_all(tip.data.indexes.iter().zip(folded).enumerate().map(
+        |(index, (entry, (btree, folded)))| {
             let (reader, policy) = (&reader, &policy);
             async move {
-                if parts.is_empty() {
-                    return Ok((def.clone(), root.clone()));
-                }
-                let inputs = try_join_all(
-                    parts.into_iter().map(|t| part_entries(reader, t, Vec::new(), None)),
-                )
-                .await?;
-                let muts = am
-                    .run_blocking(move || Ok(merge_newest_wins(inputs).map(mutations)))
-                    .await
-                    .inject()??;
-                let out = cow::apply(reader, am, TreeSel::Index(i), muts, policy).await?;
-                Ok::<_, SessionError>((def.clone(), out.root))
+                let tree = if folded == 0 {
+                    btree.tree.clone()
+                } else {
+                    let inputs = try_join_all((0..folded).map(|delta| {
+                        let tree = TreeSel::Delta { index, delta };
+                        delta_entries(reader, tree, Vec::new(), None)
+                    }))
+                    .await?;
+                    let muts = am
+                        .run_blocking(
+                            move || Ok(merge_newest_wins(inputs).map(mutations)),
+                        )
+                        .await
+                        .inject()??;
+                    cow::apply(reader, am, TreeSel::Index(index), muts, policy)
+                        .await?
+                        .root
+                };
+                Ok::<_, SessionError>(IndexEntryData {
+                    def: entry.def.clone(),
+                    data: IndexData::BTree(BTreeIndexData {
+                        tree,
+                        deltas: btree.deltas[folded..].to_vec(),
+                    }),
+                })
             }
         },
     ))
@@ -131,7 +145,6 @@ pub async fn compact(
         nodes: tip.data.nodes.clone(),
         chunk_refs: tip.data.chunk_refs.clone(),
         indexes,
-        deltas: deltas[consumed..].to_vec(),
     }))
 }
 

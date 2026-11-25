@@ -6,7 +6,7 @@ use std::pin::pin;
 use futures::{TryStreamExt as _, future::try_join_all};
 use icechunk_types::error::ICResultCtxExt as _;
 
-use super::{Extracted, IndexDefinition, IndexOp, invalid_def};
+use super::{Extracted, IndexDefinition, IndexKind, IndexOp, invalid_def};
 use crate::{
     asset_manager::AssetManager,
     format::{
@@ -50,16 +50,17 @@ pub(crate) fn def_entries(
     enforce_strict: bool,
     mut out: impl FnMut(Vec<u8>),
 ) -> SessionResult<()> {
-    if let Some(w) = &def.r#where
+    let IndexKind::BTree(b) = &def.kind;
+    if let Some(w) = &b.r#where
         && !w.eval(rec, path)?
     {
         return Ok(());
     }
-    let Extracted { values, skipped } = def.pipeline.extract(def.value_type, rec)?;
-    if enforce_strict && def.strict && skipped > 0 {
+    let Extracted { values, skipped } = b.pipeline.extract(b.value_type, rec)?;
+    if enforce_strict && b.strict && skipped > 0 {
         return Err(invalid(format!(
             "strict index {:?}: {skipped} value(s) of node {path} don't convert to {:?}",
-            def.name, def.value_type
+            def.name, b.value_type
         )))
         .inject();
     }
@@ -122,7 +123,7 @@ pub(crate) async fn build_indexes_except(
         keys.sort_unstable();
         keys.dedup();
         tracing::debug!(index = ?id, entries = keys.len(), "building an index tree");
-        build_tree(am, TreeSel::Index(0), LeafEntries::Index(keys), policy).await.inject()
+        build_tree(am, TreeSel::Index(0), LeafEntries::BTree(keys), policy).await.inject()
     }))
     .await
 }

@@ -30,6 +30,7 @@ use super::{
     V3ResultExt as _,
     commit::{IndexPlan, flushed_after, stored_metadata},
     cow::{self, Mutation},
+    index::ensure_indexes_supported,
     invalid,
     pack::TreePolicy,
     snapshot::{SnapshotV3, TreeSel},
@@ -87,6 +88,10 @@ pub enum MergeResult {
 /// Writes the pages and the snapshot of the merge of `source` into `target`; the
 /// repo info is left to the caller.
 pub async fn merge_snapshots(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
+    [req.base, req.target, req.source]
+        .into_iter()
+        .try_for_each(ensure_indexes_supported)
+        .or_repository()?;
     if req.base.id() == req.target.id() {
         into_unmoved_target(req).await
     } else {
@@ -119,7 +124,6 @@ async fn into_unmoved_target(req: MergeRequest<'_>) -> RepositoryResult<MergeRes
         nodes: source.data.nodes.clone(),
         chunk_refs: source.data.chunk_refs.clone(),
         indexes: source.data.indexes.clone(),
-        deltas: source.data.deltas.clone(),
     };
     Ok(MergeResult::Snapshot(am.write_snapshot_v3(&data).await?))
 }
@@ -309,7 +313,7 @@ async fn write_merged(f: Finish<'_>) -> RepositoryResult<Arc<SnapshotV3>> {
         false => Vec::new(),
     };
     let node_policy = TreePolicy::for_tree(config.ic3(), TreeSel::Nodes);
-    let (nodes, (indexes, deltas)) = try_join!(
+    let (nodes, indexes) = try_join!(
         cow::finish(am, captured, &node_policy),
         indexes.write(&reader, am, config, index_entries, &replaced)
     )
@@ -326,7 +330,6 @@ async fn write_merged(f: Finish<'_>) -> RepositoryResult<Arc<SnapshotV3>> {
         nodes: nodes.root,
         chunk_refs,
         indexes,
-        deltas,
     };
     am.write_snapshot_v3(&data).await
 }

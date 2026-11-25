@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BinaryHeap, binary_heap::PeekMut},
+    collections::{BinaryHeap, binary_heap::PeekMut},
     pin::pin,
 };
 
@@ -15,13 +15,11 @@ use crate::{
     asset_manager::AssetManager,
     format::{
         SnapshotId,
-        v3::{
-            ids::IndexId,
-            page::{DeltaData, DeltaPartData, LeafEntries},
-        },
+        v3::page::{BTreeDeltaData, LeafEntries},
     },
     ic3::{
-        invalid, malformed,
+        index::btree_data,
+        malformed,
         pack::{TreePolicy, build_tree},
         snapshot::TreeSel,
         tree::TreeReader,
@@ -115,22 +113,22 @@ fn advance(
     Ok(())
 }
 
-/// What a commit does to the delta list, decided from the base's list alone.
+/// What a commit does to an index's delta list, decided from the base's list alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TierPlan {
-    /// Positions in the base delta list merged into the new delta, ascending (empty:
-    /// the commit's entries become a tier-0 delta).
+    /// Positions in the index's delta list merged into the new delta, ascending
+    /// (empty: the commit's entries become a tier-0 delta).
     pub consumed: Vec<usize>,
     /// The new delta's tier.
     pub tier: u8,
 }
 
-/// N§8.4: the commit's entries enter tier 0; while a tier below the top would reach
-/// `fanout` deltas, its deltas and the entries move up one tier. The top tier
-/// (`tiers - 1`) never merges inline.
-pub fn tier_plan(base: &[DeltaData], fanout: u8, tiers: u8) -> TierPlan {
+/// N§8.4, over one index's deltas, oldest first: the commit's entries enter tier 0;
+/// while a tier below the top would reach `fanout` deltas, its deltas and the entries
+/// move up one tier. The top tier (`tiers - 1`) never merges inline.
+pub fn tier_plan(deltas: &[BTreeDeltaData], fanout: u8, tiers: u8) -> TierPlan {
     let top = tiers.saturating_sub(1);
-    let in_tier = |t: u8| base.iter().enumerate().filter(move |(_, d)| d.tier == t);
+    let in_tier = |t: u8| deltas.iter().enumerate().filter(move |(_, d)| d.tier == t);
     let mut consumed = Vec::new();
     let mut tier = 0u8;
     while tier < top && in_tier(tier).count() + 1 >= usize::from(fanout) {
@@ -141,47 +139,39 @@ pub fn tier_plan(base: &[DeltaData], fanout: u8, tiers: u8) -> TierPlan {
     TierPlan { consumed, tier }
 }
 
-/// Builds one delta (one part per index with entries) from per-index sorted entries;
-/// `None` when no index has entries. Part roots are embedded within `root_budget`.
+/// One delta from one index's sorted entries; `None` when there are none. The root
+/// is embedded within `root_budget`.
 pub async fn write_delta(
     am: &AssetManager,
-    parts: BTreeMap<IndexId, Vec<DeltaEntry>>,
+    entries: Vec<DeltaEntry>,
     tier: u8,
     policy: &TreePolicy,
     root_budget: u64,
-) -> SessionResult<Option<DeltaData>> {
+) -> SessionResult<Option<BTreeDeltaData>> {
+    let (min_key, max_key) = match (entries.first(), entries.last()) {
+        (Some(first), Some(last)) => (first.key.clone(), last.key.clone()),
+        _ => return Ok(None),
+    };
     let policy = TreePolicy { root_budget, ..*policy };
-    let parts = try_join_all(parts.into_iter().filter(|(_, e)| !e.is_empty()).map(
-        |(index, entries)| async move {
-            let puts = entries.iter().filter(|e| e.put).count() as u64;
-            let n = entries.len() as u64;
-            let (min_key, max_key) = match (entries.first(), entries.last()) {
-                (Some(first), Some(last)) => (first.key.clone(), last.key.clone()),
-                _ => return Err(invalid("a delta part without entries")).inject(),
-            };
-            let leaf =
-                LeafEntries::Delta(entries.into_iter().map(|e| (e.key, e.put)).collect());
-            let tree = TreeSel::DeltaPart { delta: 0, part: 0 };
-            let tree = build_tree(am, tree, leaf, &policy).await.inject()?;
-            Ok(DeltaPartData {
-                index,
-                tree,
-                min_key,
-                max_key,
-                puts,
-                tombstones: n - puts,
-            })
-        },
-    ))
-    .await?;
-    if parts.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(DeltaData { id: SnapshotId::random(), tier, parts }))
+    let puts = entries.iter().filter(|e| e.put).count() as u64;
+    let n = entries.len() as u64;
+    let leaf =
+        LeafEntries::BTreeDelta(entries.into_iter().map(|e| (e.key, e.put)).collect());
+    let tree = TreeSel::Delta { index: 0, delta: 0 };
+    let tree = build_tree(am, tree, leaf, &policy).await.inject()?;
+    Ok(Some(BTreeDeltaData {
+        id: SnapshotId::random(),
+        tier,
+        tree,
+        min_key,
+        max_key,
+        puts,
+        tombstones: n - puts,
+    }))
 }
 
-/// The entries of delta part `tree` of the reader's snapshot in `[lo, hi)`.
-pub(crate) async fn part_entries(
+/// The entries of delta `tree` of the reader's snapshot in `[lo, hi)`.
+pub(crate) async fn delta_entries(
     reader: &TreeReader<'_>,
     tree: TreeSel,
     lo: Vec<u8>,
@@ -199,30 +189,27 @@ pub(crate) async fn part_entries(
     Ok(out)
 }
 
-/// The delta parts of index `id` overlapping `[lo, hi)`, oldest first.
-pub(crate) fn overlapping_parts(
-    deltas: &[DeltaData],
-    id: &IndexId,
+/// The deltas of the index at position `index` overlapping `[lo, hi)`, oldest first.
+pub(crate) fn overlapping_deltas(
+    index: usize,
+    deltas: &[BTreeDeltaData],
     lo: &[u8],
     hi: Option<&[u8]>,
 ) -> Vec<TreeSel> {
-    let mut out = Vec::new();
-    for (delta, d) in deltas.iter().enumerate() {
-        for (part, p) in d.parts.iter().enumerate() {
-            let outside = p.max_key.as_slice() < lo
-                || hi.is_some_and(|hi| p.min_key.as_slice() >= hi);
-            if p.index == *id && !outside {
-                out.push(TreeSel::DeltaPart { delta, part });
-            }
-        }
-    }
-    out
+    deltas
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            d.max_key.as_slice() >= lo && hi.is_none_or(|hi| d.min_key.as_slice() < hi)
+        })
+        .map(|(delta, _)| TreeSel::Delta { index, delta })
+        .collect()
 }
 
 /// Entries of an index visible in a snapshot over [lo, hi): index tree merged with
-/// every overlapping delta part, newest wins, tombstones removed. The overlapping
-/// parts are read in full before the first entry, concurrently with the start of
-/// the index-tree scan.
+/// every overlapping delta of that index, newest wins, tombstones removed. The
+/// overlapping deltas are read in full before the first entry, concurrently with the
+/// start of the index-tree scan.
 pub fn visible_entries<'a>(
     reader: &'a TreeReader<'a>,
     index: usize,
@@ -230,22 +217,16 @@ pub fn visible_entries<'a>(
     hi: Option<Vec<u8>>,
 ) -> impl Stream<Item = SessionResult<Vec<u8>>> + 'a {
     try_stream! {
-        let data = &reader.snap.data;
-        let id = data
-            .indexes
-            .get(index)
-            .map(|(def, _)| def.id)
-            .ok_or_else(|| invalid(format!("no index at position {index}")))
-            .inject()?;
-        let parts = overlapping_parts(&data.deltas, &id, &lo, hi.as_deref());
+        let btree = btree_data(reader.snap, index)?;
+        let deltas = overlapping_deltas(index, &btree.deltas, &lo, hi.as_deref());
         let mut leaves =
             pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());
         // peeking starts the scan, whose reads then continue in the background
         let (inputs, _) = futures::join!(
             try_join_all(
-                parts
+                deltas
                     .into_iter()
-                    .map(|tree| part_entries(reader, tree, lo.clone(), hi.clone())),
+                    .map(|tree| delta_entries(reader, tree, lo.clone(), hi.clone())),
             ),
             leaves.as_mut().peek(),
         );
@@ -303,17 +284,40 @@ mod tests {
         Ok(())
     }
 
-    fn delta(tier: u8) -> DeltaData {
-        DeltaData { id: SnapshotId::random(), tier, parts: Vec::new() }
+    fn delta(tier: u8) -> BTreeDeltaData {
+        BTreeDeltaData {
+            id: SnapshotId::random(),
+            tier,
+            tree: TreeSel::Delta { index: 0, delta: 0 }.empty_root(),
+            min_key: Vec::new(),
+            max_key: Vec::new(),
+            puts: 0,
+            tombstones: 0,
+        }
+    }
+
+    #[icechunk_macros::test]
+    fn overlapping_deltas_of_one_index() {
+        let ranged = |min: &str, max: &str| BTreeDeltaData {
+            min_key: min.as_bytes().to_vec(),
+            max_key: max.as_bytes().to_vec(),
+            ..delta(0)
+        };
+        let deltas = [ranged("a", "c"), ranged("d", "f"), ranged("g", "g")];
+        let sel = |delta| TreeSel::Delta { index: 4, delta };
+        assert_eq!(overlapping_deltas(4, &deltas, b"c", Some(b"g")), [sel(0), sel(1)]);
+        assert_eq!(overlapping_deltas(4, &deltas, b"d", None), [sel(1), sel(2)]);
+        assert_eq!(overlapping_deltas(4, &deltas, b"c1", Some(b"d")), []);
+        assert_eq!(overlapping_deltas(4, &[], b"", None), []);
     }
 
     /// The deltas per tier after each of `commits` commits that follow their plan.
     fn simulate(commits: usize, fanout: u8, tiers: u8) -> Vec<Vec<usize>> {
-        let mut list: Vec<DeltaData> = Vec::new();
+        let mut list: Vec<BTreeDeltaData> = Vec::new();
         let mut counts = Vec::new();
         for _ in 0..commits {
             let plan = tier_plan(&list, fanout, tiers);
-            let mut next: Vec<DeltaData> = list
+            let mut next: Vec<BTreeDeltaData> = list
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !plan.consumed.contains(i))
@@ -330,7 +334,7 @@ mod tests {
     #[icechunk_macros::test]
     fn tier_plans_cascade() {
         // 9 tier-0 deltas + 1 → one tier-1
-        let mut base: Vec<DeltaData> = (0..9).map(|_| delta(0)).collect();
+        let mut base: Vec<BTreeDeltaData> = (0..9).map(|_| delta(0)).collect();
         assert_eq!(
             tier_plan(&base, 10, 3),
             TierPlan { consumed: (0..9).collect(), tier: 1 }

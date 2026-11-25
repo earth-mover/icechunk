@@ -47,7 +47,7 @@ async fn indexes(repo: &Repository, branch: &str) -> TestResult<Vec<(String, Ind
         .list_indexes()
         .await?
         .into_iter()
-        .map(|(id, def)| (def.name, id))
+        .map(|(id, def)| (def.name().to_string(), id))
         .collect();
     out.sort();
     Ok(out)

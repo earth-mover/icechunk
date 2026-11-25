@@ -110,7 +110,7 @@ impl LeafRef<'_> {
 
     pub fn delta_put(&self, i: usize) -> RepositoryResult<bool> {
         match self {
-            LeafRef::Embedded(LeafEntries::Delta(v)) => {
+            LeafRef::Embedded(LeafEntries::BTreeDelta(v)) => {
                 v.get(i).map(|(_, put)| *put).ok_or_else(|| out_of_range(i, v.len()))
             }
             LeafRef::Embedded(e) => Err(wrong_leaf(e.kind(), "delta put")),
@@ -200,8 +200,8 @@ impl LeafRef<'_> {
         Ok(match leaf {
             LeafEntries::Node(v) => LeafEntries::Node(slice(v, range)?),
             LeafEntries::ChunkRefs(v) => LeafEntries::ChunkRefs(slice(v, range)?),
-            LeafEntries::Index(v) => LeafEntries::Index(slice(v, range)?),
-            LeafEntries::Delta(v) => LeafEntries::Delta(slice(v, range)?),
+            LeafEntries::BTree(v) => LeafEntries::BTree(slice(v, range)?),
+            LeafEntries::BTreeDelta(v) => LeafEntries::BTreeDelta(slice(v, range)?),
         })
     }
 
@@ -678,17 +678,29 @@ mod tests {
     };
 
     fn snapshot_with_index(root: crate::format::v3::page::TreeRootData) -> SnapshotV3 {
-        use crate::format::v3::{ids::IndexId, page::IndexDefData, values::ValueType};
+        use crate::format::v3::{
+            ids::IndexId,
+            page::{BTREE_KIND, BTREE_KIND_VERSION, IndexDefData},
+        };
         let mut data: SnapshotData = SnapshotV3::initial();
         let def = IndexDefData {
             id: IndexId([1; 16]),
             name: "i".to_string(),
-            value_type: ValueType::Int64,
-            where_json: b"null".to_vec(),
-            pipeline_json: b"[]".to_vec(),
-            strict: false,
+            kind: BTREE_KIND.to_string(),
+            kind_version: BTREE_KIND_VERSION,
+            definition:
+                br#"{"value_type":"int64","pipeline":{"selector":{"attr":"/i"}}}"#
+                    .to_vec(),
         };
-        data.indexes.push((def, root));
+        data.indexes.push(crate::format::v3::page::IndexEntryData {
+            def,
+            data: crate::format::v3::page::IndexData::BTree(
+                crate::format::v3::page::BTreeIndexData {
+                    tree: root,
+                    deltas: Vec::new(),
+                },
+            ),
+        });
         SnapshotV3::new(data).unwrap()
     }
 
@@ -721,7 +733,7 @@ mod tests {
         let am = Arc::new(am);
         let tree = TreeSel::Index(0);
         let policy = tiny_policy(policy.0, policy.1, policy.2);
-        let entries = LeafEntries::Index(keys.iter().cloned().collect());
+        let entries = LeafEntries::BTree(keys.iter().cloned().collect());
         let root = build_tree(&am, tree, entries, &policy)
             .await
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -924,7 +936,7 @@ mod tests {
         keys.sort();
         let policy = tiny_policy(2048, 2048, 4096);
         let root =
-            build_tree(&am, tree, LeafEntries::Index(keys.clone()), &policy).await?;
+            build_tree(&am, tree, LeafEntries::BTree(keys.clone()), &policy).await?;
         let height = root.height;
         assert!(height >= 2, "height {height}");
         let snap = snapshot_with_index(root);

@@ -45,7 +45,7 @@ pub struct TreePolicy {
 }
 
 impl TreePolicy {
-    /// Delta parts use the index leaf target.
+    /// Deltas use the index leaf target.
     pub fn for_tree(cfg: &Ic3Config, tree: TreeSel) -> Self {
         let close = |stored_target| ClosePolicy {
             stored_target,
@@ -57,8 +57,10 @@ impl TreePolicy {
             TreeSel::ChunkRefs => {
                 (cfg.chunk_refs_leaf_target_bytes(), cfg.root_budget_bytes())
             }
-            TreeSel::Index(_) => (cfg.index_leaf_target_bytes(), cfg.root_budget_bytes()),
-            TreeSel::DeltaPart { .. } => {
+            TreeSel::Index(_) => {
+                (cfg.index_leaf_target_bytes(), cfg.index_root_budget_bytes())
+            }
+            TreeSel::Delta { .. } => {
                 (cfg.index_leaf_target_bytes(), cfg.delta_root_budget_bytes())
             }
         };
@@ -180,7 +182,7 @@ impl PageSource for LeafEntries {
         let payload = match self {
             LeafEntries::Node(v) => v.get(i).map_or(0, node_estimate),
             LeafEntries::ChunkRefs(v) => v.get(i).map_or(0, |(_, p)| payload_estimate(p)),
-            LeafEntries::Index(_) | LeafEntries::Delta(_) => 2,
+            LeafEntries::BTree(_) | LeafEntries::BTreeDelta(_) => 2,
         };
         PageSource::key(self, i).len() as u64 + payload
     }
@@ -674,6 +676,23 @@ mod tests {
         Ok((w.keys, w.pages))
     }
 
+    #[icechunk_macros::test]
+    fn index_trees_have_their_own_root_budget() {
+        let cfg = Ic3Config {
+            root_budget_bytes: Some(1 << 20),
+            index_root_budget_bytes: Some(4096),
+            ..Ic3Config::default()
+        };
+        assert_eq!(TreePolicy::for_tree(&cfg, TreeSel::Index(0)).root_budget, 4096);
+        assert_eq!(TreePolicy::for_tree(&cfg, TreeSel::Nodes).root_budget, 1 << 20);
+        assert_eq!(TreePolicy::for_tree(&cfg, TreeSel::ChunkRefs).root_budget, 1 << 20);
+        let default = Ic3Config::default();
+        assert_eq!(
+            TreePolicy::for_tree(&default, TreeSel::Index(0)).root_budget,
+            16 << 10
+        );
+    }
+
     #[tokio_test]
     async fn index_trees_grow_levels() -> Result<(), Box<dyn std::error::Error>> {
         let policy = tiny_policy(2 << 10, 2 << 10, 4 << 10);
@@ -684,7 +703,7 @@ mod tests {
             let (storage, am) = metered_manager().await;
             let keys = index_keys(n);
             let root =
-                build_tree(&am, tree, LeafEntries::Index(keys.clone()), &policy).await?;
+                build_tree(&am, tree, LeafEntries::BTree(keys.clone()), &policy).await?;
             assert!(
                 (min_height..=max_height).contains(&root.height),
                 "{n} keys: height {}",
@@ -707,7 +726,7 @@ mod tests {
     async fn trees_within_the_root_budget_are_embedded()
     -> Result<(), Box<dyn std::error::Error>> {
         let keys = index_keys(2_000);
-        let entries = LeafEntries::Index(keys.clone());
+        let entries = LeafEntries::BTree(keys.clone());
         let whole = build_leaf_range(&entries, 0..keys.len())?.len() as u64;
         // The stored-size policy alone would close many leaves.
         let leaf_target = 256;
@@ -744,7 +763,7 @@ mod tests {
     async fn leaves_close_on_stored_size() -> Result<(), Box<dyn std::error::Error>> {
         const TARGET: u64 = 8 << 10;
         let keys = index_keys(50_000);
-        let entries = LeafEntries::Index(keys.clone());
+        let entries = LeafEntries::BTree(keys.clone());
         let mut closer = Closer::new(ClosePolicy {
             stored_target: TARGET,
             decoded_cap: 1 << 30,
@@ -901,16 +920,16 @@ mod tests {
     async fn build_rejects_bad_input() -> Result<(), Box<dyn std::error::Error>> {
         let (_, am) = metered_manager().await;
         let policy = tiny_policy(1024, 1024, 1024);
-        let unsorted = LeafEntries::Index(vec![b"b".to_vec(), b"a".to_vec()]);
+        let unsorted = LeafEntries::BTree(vec![b"b".to_vec(), b"a".to_vec()]);
         assert!(build_tree(&am, TreeSel::Index(0), unsorted, &policy).await.is_err());
-        let dup = LeafEntries::Index(vec![b"a".to_vec(), b"a".to_vec()]);
+        let dup = LeafEntries::BTree(vec![b"a".to_vec(), b"a".to_vec()]);
         assert!(build_tree(&am, TreeSel::Index(0), dup, &policy).await.is_err());
-        let wrong_kind = LeafEntries::Index(vec![b"a".to_vec()]);
+        let wrong_kind = LeafEntries::BTree(vec![b"a".to_vec()]);
         assert!(build_tree(&am, TreeSel::Nodes, wrong_kind, &policy).await.is_err());
         // An entry larger than the cap.
         let mut policy = policy;
         policy.leaf.decoded_cap = 64;
-        let huge = LeafEntries::Index(vec![vec![7; 1000]]);
+        let huge = LeafEntries::BTree(vec![vec![7; 1000]]);
         assert!(build_tree(&am, TreeSel::Index(0), huge, &policy).await.is_err());
         Ok(())
     }

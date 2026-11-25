@@ -19,6 +19,8 @@ pub mod repo_d;
 mod request_count_tests;
 pub mod snapshot;
 pub mod tree;
+#[cfg(test)]
+mod unsupported_index_tests;
 
 use std::fmt::Display;
 

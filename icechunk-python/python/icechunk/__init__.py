@@ -110,7 +110,15 @@ from icechunk.merge import (
     UnresolvedMergeConflict,
 )
 from icechunk.ops import GCSummary, Update, UpdateType
-from icechunk.query import And, Eq, IndexDefinition, Or, Query, Range
+from icechunk.query import (
+    And,
+    Eq,
+    IndexDefinition,
+    Or,
+    Query,
+    Range,
+    UnsupportedIndex,
+)
 from icechunk.repository import Repository
 from icechunk.session import ForkSession, Session
 from icechunk.snapshots import (
@@ -254,6 +262,7 @@ __all__ = [
     "StorageSettings",
     "StorageTimeoutSettings",
     "UnresolvedMergeConflict",
+    "UnsupportedIndex",
     "Update",
     "UpdateType",
     "VersionSelection",

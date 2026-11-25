@@ -11,6 +11,7 @@ import pytest
 import icechunk as ic
 import xarray as xr
 import zarr
+from icechunk.query import definition_from_json
 from icechunk.xarray import to_icechunk
 
 UTC = datetime.UTC
@@ -228,6 +229,7 @@ def test_list_rename_drop_indexes(granules: Granules) -> None:
         transforms=[],
         strict=True,
     )
+    assert isinstance(cloud_def, ic.IndexDefinition)
     assert (cloud_def.value_type, cloud_def.selector, cloud_def.strict) == (
         "int64",
         "/cloud",
@@ -249,6 +251,97 @@ def test_list_rename_drop_indexes(granules: Granules) -> None:
         session.query(ic.Eq("tile", "T03"))
     with pytest.raises(ic.IcechunkError):
         session.query(ic.Eq("cloud", 3), output="count")
+
+
+@pytest.fixture
+def repo() -> ic.Repository:
+    return ic.Repository.create(ic.in_memory_storage(), spec_version=3)
+
+
+def test_kind_defaults_to_btree(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    session.create_index("cloud", "int64", "/cloud")
+    session.create_index("tile", "string", "/tile", kind="btree")
+    session.commit("indexes")
+    defs = {d.name: d for d in repo.readonly_session("main").list_indexes()}
+    assert isinstance(defs["cloud"], ic.IndexDefinition)
+    assert defs["cloud"].kind == "btree"
+    assert defs["tile"].kind == "btree"
+
+
+def test_unknown_kind_is_rejected(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    with pytest.raises(ic.IcechunkError, match="ivf_rq"):
+        session.create_index("emb", "int64", "/emb", kind="ivf_rq")  # type: ignore[arg-type]
+
+
+def test_unsupported_listing_from_json() -> None:
+    d = definition_from_json(
+        "00ff",
+        {
+            "name": "emb",
+            "kind": "ivf_rq",
+            "kind_version": 7,
+            "unsupported": True,
+            "reason": "unknown kind",
+            "definition": "{}",
+        },
+    )
+    assert d == ic.UnsupportedIndex(
+        id="00ff",
+        name="emb",
+        kind="ivf_rq",
+        kind_version=7,
+        definition="{}",
+        reason="unknown kind",
+    )
+
+
+def test_definition_from_json_without_kind_is_btree() -> None:
+    d = definition_from_json(
+        "00ff",
+        {"name": "c", "value_type": "int64", "pipeline": {"selector": {"attr": "/c"}}},
+    )
+    assert isinstance(d, ic.IndexDefinition)
+    assert d.kind == "btree"
+
+
+def test_index_stats(granules: Granules) -> None:
+    session = granules.repo.readonly_session("main")
+    defs = {d.name: d for d in session.list_indexes()}
+    stats = session.index_stats()
+    assert set(stats) == {"indexes"}
+    for index in stats["indexes"]:
+        assert set(index) == {
+            "id",
+            "name",
+            "kind",
+            "kind_version",
+            "unsupported",
+            "value_type",
+            "entries",
+            "height",
+            "objects",
+            "stored_bytes",
+            "deltas",
+        }
+        d = defs[index["name"]]
+        assert isinstance(d, ic.IndexDefinition)
+        assert (index["id"], index["kind"], index["kind_version"]) == (d.id, "btree", 1)
+        assert (index["unsupported"], index["value_type"]) == (False, d.value_type)
+        assert index["entries"] > 0
+        assert index["deltas"]
+        for delta in index["deltas"]:
+            assert set(delta) == {
+                "id",
+                "tier",
+                "puts",
+                "tombstones",
+                "entries",
+                "height",
+                "objects",
+                "stored_bytes",
+            }
 
 
 def test_index_transforms_and_meta_selector() -> None:
@@ -280,7 +373,10 @@ def test_index_transforms_and_meta_selector() -> None:
     taken = datetime.datetime(2025, 7, 15, 10, 30, tzinfo=UTC)
     assert session.query(ic.Eq("taken", taken)) == ["/a"]
     assert session.query(ic.Eq("dtype", "uint8")) == ["/x"]
-    by_name = {d.name: d for d in session.list_indexes()}
+    by_name = {
+        d.name: d for d in session.list_indexes() if isinstance(d, ic.IndexDefinition)
+    }
+    assert set(by_name) == {"cover", "taken", "dtype"}
     assert by_name["dtype"].selector == {"meta": "dtype"}
     assert by_name["taken"].transforms == [
         {"parse_timestamp": "%Y%jT%H%M%S"},
@@ -300,8 +396,11 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     repo = granules.repo
     paths = sorted(granules.attrs)
 
+    def deltas(stats: dict[str, Any]) -> list[dict[str, Any]]:
+        return [d for i in stats["indexes"] for d in i["deltas"]]
+
     def top_tier(stats: dict[str, Any]) -> int:
-        return max((d["tier"] for d in stats["deltas"]), default=-1)
+        return max((d["tier"] for d in deltas(stats)), default=-1)
 
     assert repo.compact_indexes("main", scope="top_tier") is None
     with pytest.raises(ValueError):
@@ -324,10 +423,6 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     check_queries(granules, session)
     before = session.index_stats()
     assert {i["name"] for i in before["indexes"]} == {"datetime", "tile", "cloud"}
-    assert all(
-        {p["index"] for p in d["parts"]} <= {"datetime", "tile", "cloud"}
-        for d in before["deltas"]
-    )
     tip = session.snapshot_id
 
     snapshot = repo.compact_indexes("main", scope="top_tier")
@@ -338,9 +433,13 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     session = repo.readonly_session("main")
     after = session.index_stats()
     assert top_tier(after) < 2
-    assert 0 < len(after["deltas"]) < len(before["deltas"])
+    assert 0 < len(deltas(after)) < len(deltas(before))
+    # only cloud, the index the updates touch, has deltas in the top tier
     entries = {i["name"]: i["entries"] for i in after["indexes"]}
-    assert entries["tile"] == len(granules.attrs)
+    assert entries["cloud"] == len(granules.attrs)
+    assert [i for i in after["indexes"] if i["name"] != "cloud"] == [
+        i for i in before["indexes"] if i["name"] != "cloud"
+    ]
     check_queries(granules, session)
     assert repo.compact_indexes("main", scope="top_tier") is None
 
@@ -349,7 +448,9 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     ancestry = list(repo.ancestry(branch="main"))
     assert (ancestry[0].id, ancestry[1].id) == (snapshot_all, snapshot)
     session = repo.readonly_session("main")
-    assert session.index_stats()["deltas"] == []
+    stats = session.index_stats()
+    assert deltas(stats) == []
+    assert all(i["entries"] == len(granules.attrs) for i in stats["indexes"])
     check_queries(granules, session)
     assert repo.compact_indexes("main") is None
 
@@ -370,7 +471,7 @@ async def test_async_variants(granules: Granules) -> None:
     assert await repo.compact_indexes_async("main") is not None
     assert await repo.compact_indexes_async("main") is None
     session = repo.readonly_session("main")
-    assert session.index_stats()["deltas"] == []
+    assert all(i["deltas"] == [] for i in session.index_stats()["indexes"])
     assert session.query(q) == oracle(granules, q)
 
     w = repo.writable_session("main")

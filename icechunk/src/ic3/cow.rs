@@ -177,35 +177,35 @@ impl CowItem for ChunkPayload {
 
 impl CowItem for () {
     fn leaf_kind() -> ObjectKind {
-        ObjectKind::IndexLeaf
+        ObjectKind::BTreeLeaf
     }
 
     fn decompose(leaf: LeafEntries) -> RepositoryResult<Entries<Self>> {
         match leaf {
-            LeafEntries::Index(v) => Ok(v.into_iter().map(|k| (k, ())).collect()),
+            LeafEntries::BTree(v) => Ok(v.into_iter().map(|k| (k, ())).collect()),
             other => wrong_leaf(&other, Self::leaf_kind()),
         }
     }
 
     fn compose(entries: Entries<Self>) -> RepositoryResult<LeafEntries> {
-        Ok(LeafEntries::Index(entries.into_iter().map(|(k, ())| k).collect()))
+        Ok(LeafEntries::BTree(entries.into_iter().map(|(k, ())| k).collect()))
     }
 }
 
 impl CowItem for bool {
     fn leaf_kind() -> ObjectKind {
-        ObjectKind::DeltaLeaf
+        ObjectKind::BTreeDeltaLeaf
     }
 
     fn decompose(leaf: LeafEntries) -> RepositoryResult<Entries<Self>> {
         match leaf {
-            LeafEntries::Delta(v) => Ok(v),
+            LeafEntries::BTreeDelta(v) => Ok(v),
             other => wrong_leaf(&other, Self::leaf_kind()),
         }
     }
 
     fn compose(entries: Entries<Self>) -> RepositoryResult<LeafEntries> {
-        Ok(LeafEntries::Delta(entries))
+        Ok(LeafEntries::BTreeDelta(entries))
     }
 }
 
@@ -1681,9 +1681,8 @@ mod tests {
                 fields::split_doc,
                 ids::{IndexId, WriterId},
                 keys::node_key,
-                page::{IndexDefData, build_leaf},
+                page::{BTREE_KIND, BTREE_KIND_VERSION, IndexDefData, build_leaf},
                 record::RecordBody,
-                values::ValueType,
             },
         },
         ic3::{
@@ -1737,12 +1736,21 @@ mod tests {
                 let def = IndexDefData {
                     id: IndexId([1; 16]),
                     name: "i".to_string(),
-                    value_type: ValueType::Int64,
-                    where_json: b"null".to_vec(),
-                    pipeline_json: b"[]".to_vec(),
-                    strict: false,
+                    kind: BTREE_KIND.to_string(),
+                    kind_version: BTREE_KIND_VERSION,
+                    definition:
+                        br#"{"value_type":"int64","pipeline":{"selector":{"attr":"/i"}}}"#
+                            .to_vec(),
                 };
-                data.indexes.push((def, root));
+                data.indexes.push(crate::format::v3::page::IndexEntryData {
+                    def,
+                    data: crate::format::v3::page::IndexData::BTree(
+                        crate::format::v3::page::BTreeIndexData {
+                            tree: root,
+                            deltas: Vec::new(),
+                        },
+                    ),
+                });
             })
         }
     }
@@ -2166,7 +2174,7 @@ mod tests {
         policy: &TreePolicy,
     ) -> TestResult<SnapshotV3> {
         let root =
-            build_tree(am, TreeSel::Index(0), LeafEntries::Index(keys.to_vec()), policy)
+            build_tree(am, TreeSel::Index(0), LeafEntries::BTree(keys.to_vec()), policy)
                 .await?;
         Ok(<() as TestItem>::snapshot(root))
     }
@@ -2182,7 +2190,7 @@ mod tests {
                 (0..n).map(|i| format!("k{:06}", i * 2).into_bytes()).collect();
             let snap = index_tree(&am, &keys, &policy).await?;
             let reader = TreeReader::new(Arc::clone(&am), &snap);
-            let root = snap.data.indexes[0].1.clone();
+            let root = snap.btree(0).expect("an index").tree.clone();
             assert_eq!(root.height > 0, n > 10);
             storage.reset();
 
@@ -2221,7 +2229,7 @@ mod tests {
         let policy = tiny_policy(2048, 2048, 4096);
         let keys = hashed_keys(100_000);
         let snap = index_tree(&am, &keys, &policy).await?;
-        let root = snap.data.indexes[0].1.clone();
+        let root = snap.btree(0).expect("an index").tree.clone();
         let height = u64::from(root.height);
         assert!(height >= 2, "height {height}");
         let before = walk_tree(&am, tree, &root).await?;
@@ -2277,7 +2285,7 @@ mod tests {
             snap = <() as TestItem>::snapshot(out.root);
         }
         let model: Model = keys.iter().map(|k| (k.clone(), 0)).collect();
-        let root = snap.data.indexes[0].1.clone();
+        let root = snap.btree(0).expect("an index").tree.clone();
         check_tree::<()>(&am, &root, &model, &[], &policy).await?;
         assert!(
             heights.windows(2).all(|h| h[0] <= h[1]) && heights[9] >= 2,
@@ -2889,7 +2897,7 @@ mod tests {
         let entries: Entries<()> =
             entries_model.keys().map(|k| (k.clone(), ())).collect();
         let decoded =
-            build_leaf(&LeafEntries::Index(entries_model.keys().cloned().collect()))?;
+            build_leaf(&LeafEntries::BTree(entries_model.keys().cloned().collect()))?;
         assert!(decoded.len() as u64 > 2 * policy.root_budget);
         run.pieces.insert(0, RunPiece::Entries(entries));
 
@@ -2984,7 +2992,7 @@ mod tests {
         // one sequence, the reused leaves, and the rest packed as one sequence.
         let packed_keys = |mut keys: Vec<Key>| -> TestResult<Vec<Key>> {
             keys.sort();
-            let pages = pack_rebalanced(&LeafEntries::Index(keys), policy.leaf, 1)?;
+            let pages = pack_rebalanced(&LeafEntries::BTree(keys), policy.leaf, 1)?;
             Ok(pages.into_iter().map(|p| p.first_key).collect())
         };
         let before: Vec<Key> = keys[..=2]

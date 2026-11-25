@@ -9,13 +9,16 @@ __all__ = [
     "And",
     "Eq",
     "IndexDefinition",
+    "IndexKind",
     "Or",
     "Query",
     "Range",
+    "UnsupportedIndex",
     "ValueType",
 ]
 
 type ValueType = Literal["int64", "float64", "timestamp", "bool", "string"]
+type IndexKind = Literal["btree"]
 
 
 def query_value(value: Any) -> Any:
@@ -117,10 +120,28 @@ class IndexDefinition:
     where: dict[str, Any] | None
     transforms: list[dict[str, Any]]
     strict: bool
+    kind: IndexKind = "btree"
+
+
+@dataclass(frozen=True)
+class UnsupportedIndex:
+    """An index this version of Icechunk can't use: it can't be queried, and the branch can't be committed to.
+
+    `definition` is the stored definition as text; `reason` says why it isn't
+    understood.
+    """
+
+    id: str
+    name: str
+    kind: str
+    kind_version: int
+    definition: str
+    reason: str
 
 
 def definition_json(
     name: str,
+    kind: IndexKind,
     value_type: ValueType,
     selector: str | dict[str, str],
     where: dict[str, Any] | None,
@@ -130,6 +151,7 @@ def definition_json(
     sel = {"attr": selector} if isinstance(selector, str) else selector
     d: dict[str, Any] = {
         "name": name,
+        "kind": kind,
         "value_type": value_type,
         "pipeline": {"selector": sel, "transforms": transforms or []},
         "strict": strict,
@@ -139,7 +161,18 @@ def definition_json(
     return d
 
 
-def definition_from_json(index_id: str, d: dict[str, Any]) -> IndexDefinition:
+def definition_from_json(
+    index_id: str, d: dict[str, Any]
+) -> IndexDefinition | UnsupportedIndex:
+    if d.get("unsupported", False):
+        return UnsupportedIndex(
+            id=index_id,
+            name=d["name"],
+            kind=d["kind"],
+            kind_version=d["kind_version"],
+            definition=d["definition"],
+            reason=d["reason"],
+        )
     sel = d["pipeline"]["selector"]
     return IndexDefinition(
         id=index_id,
@@ -149,4 +182,5 @@ def definition_from_json(index_id: str, d: dict[str, Any]) -> IndexDefinition:
         where=d.get("where"),
         transforms=d["pipeline"].get("transforms", []),
         strict=d.get("strict", False),
+        kind=d.get("kind", "btree"),
     )

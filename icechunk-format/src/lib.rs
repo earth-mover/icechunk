@@ -538,8 +538,8 @@ pub mod format_constants {
         // 7 was FilesystemStub on the fs-storage branch; it stays retired.
         V3NodeLeaf = 8,
         V3ChunkRefsLeaf = 9,
-        V3IndexLeaf = 10,
-        V3DeltaLeaf = 11,
+        V3BTreeLeaf = 10,
+        V3BTreeDeltaLeaf = 11,
         V3Internal = 12,
     }
 
@@ -560,8 +560,10 @@ pub mod format_constants {
                 n if n == FileTypeBin::V3ChunkRefsLeaf as u8 => {
                     Ok(FileTypeBin::V3ChunkRefsLeaf)
                 }
-                n if n == FileTypeBin::V3IndexLeaf as u8 => Ok(FileTypeBin::V3IndexLeaf),
-                n if n == FileTypeBin::V3DeltaLeaf as u8 => Ok(FileTypeBin::V3DeltaLeaf),
+                n if n == FileTypeBin::V3BTreeLeaf as u8 => Ok(FileTypeBin::V3BTreeLeaf),
+                n if n == FileTypeBin::V3BTreeDeltaLeaf as u8 => {
+                    Ok(FileTypeBin::V3BTreeDeltaLeaf)
+                }
                 n if n == FileTypeBin::V3Internal as u8 => Ok(FileTypeBin::V3Internal),
                 n => Err(format!("Bad file type code: {n}")),
             }

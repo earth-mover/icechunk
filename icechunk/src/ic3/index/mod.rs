@@ -13,22 +13,47 @@ use std::fmt::Display;
 use icechunk_types::error::ICResultCtxExt as _;
 use serde_json::Value;
 
-use super::invalid;
+use super::{invalid, snapshot::SnapshotV3};
 use crate::{
     format::{
         IcechunkFormatErrorKind,
         v3::{
             V3Error,
             fields::{Scope, attribute},
+            page::{BTreeIndexData, IndexData},
             record::NodeRecord,
         },
     },
     session::{SessionError, SessionErrorKind, SessionResult},
 };
 
-pub use def::{IndexDefinition, IndexOp};
+pub use def::{BTreeDefinition, IndexDefinition, IndexKind, IndexListing, IndexOp};
 pub use pipeline::{Extracted, MetaField, Pipeline, RoundMode, Selector, Transform};
 pub use predicate::{AttrTest, Predicate};
+
+/// Fails with `UnsupportedIndex` unless every index of `snap` has a definition this
+/// client parses and data it decoded. Every write over a snapshot calls it.
+pub(crate) fn ensure_indexes_supported(snap: &SnapshotV3) -> SessionResult<()> {
+    snap.data.indexes.iter().try_for_each(|i| IndexDefinition::from_entry(i).map(|_| ()))
+}
+
+/// The data of the index at `pos` of `snap`; `UnsupportedIndex` when this client
+/// didn't decode it.
+pub(crate) fn btree_data(
+    snap: &SnapshotV3,
+    pos: usize,
+) -> SessionResult<&BTreeIndexData> {
+    let entry = snap
+        .data
+        .indexes
+        .get(pos)
+        .ok_or_else(|| invalid(format!("no index at position {pos}")))
+        .inject()?;
+    match &entry.data {
+        IndexData::BTree(b) => Ok(b),
+        IndexData::Unsupported => Err(def::undecoded(&entry.def)),
+    }
+}
 
 pub(crate) fn invalid_def<T>(m: impl Display) -> SessionResult<T> {
     Err(invalid(format!("index definition: {m}"))).inject()

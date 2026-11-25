@@ -75,7 +75,7 @@ use crate::{
     },
     ic3::{
         self,
-        index::{IndexDefinition, IndexOp},
+        index::{IndexDefinition, IndexListing, IndexOp},
         merge::{
             MergeRequest, MergeResult, merge_snapshots,
             resolver::{MergeConflictResolver, SolverContext, UnresolvedConflict},
@@ -269,6 +269,10 @@ pub enum SessionErrorKind {
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
+    #[error(
+        "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
+    )]
+    UnsupportedIndex { name: String, kind: Box<str>, kind_version: u8, reason: Box<str> },
 }
 
 pub type SessionError = ICError<SessionErrorKind>;
@@ -2010,16 +2014,17 @@ impl Session {
         self.add_index_op("rename_index", op).await
     }
 
-    /// The index definitions of the base snapshot, by id (spec version 3).
+    /// Every index of the base snapshot, by id (spec version 3); those this client
+    /// doesn't understand come back `Unsupported`.
     #[instrument(skip(self))]
-    pub async fn list_indexes(&self) -> SessionResult<Vec<(IndexId, IndexDefinition)>> {
+    pub async fn list_indexes(&self) -> SessionResult<Vec<(IndexId, IndexListing)>> {
         self.require_indexes("list_indexes")?;
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
         snap.data
             .indexes
             .iter()
-            .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+            .map(|i| Ok((i.def.id, IndexListing::from_entry(i)?)))
             .collect()
     }
 
@@ -2070,7 +2075,14 @@ impl Session {
         if self.read_only() {
             return Err(SessionError::capture(SessionErrorKind::ReadOnlySession));
         }
-        let base = self.list_indexes().await?;
+        let snap =
+            self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+        let base = snap
+            .data
+            .indexes
+            .iter()
+            .map(|i| Ok((i.def.id, IndexDefinition::from_entry(i)?)))
+            .collect::<SessionResult<Vec<_>>>()?;
         let ops: Vec<IndexOp> =
             self.change_set().index_ops().iter().cloned().chain([op.clone()]).collect();
         ic3::index::maintain::plan_index_ops(&base, &ops)?;
@@ -2691,7 +2703,27 @@ impl Session {
                         properties: with_attempt(attempt),
                     })
                     .await
-                    .inject()?;
+                    .map_err(|err| match err {
+                        RepositoryError {
+                            kind:
+                                RepositoryErrorKind::UnsupportedIndex {
+                                    name,
+                                    kind,
+                                    kind_version,
+                                    reason,
+                                },
+                            context,
+                        } => ICError {
+                            kind: SessionErrorKind::UnsupportedIndex {
+                                name,
+                                kind,
+                                kind_version,
+                                reason,
+                            },
+                            context,
+                        },
+                        err => err.inject(),
+                    })?;
                     info = match merged {
                         MergeResult::Snapshot(merged) => merged.info(None),
                         MergeResult::Unresolved(conflicts) => {

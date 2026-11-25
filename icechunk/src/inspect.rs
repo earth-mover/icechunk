@@ -66,8 +66,8 @@ impl From<FileHeader> for FileHeaderInspect {
                 FileTypeBin::Chunk => "chunk",
                 FileTypeBin::V3NodeLeaf => "node-leaf",
                 FileTypeBin::V3ChunkRefsLeaf => "chunk-refs-leaf",
-                FileTypeBin::V3IndexLeaf => "index-leaf",
-                FileTypeBin::V3DeltaLeaf => "delta-leaf",
+                FileTypeBin::V3BTreeLeaf => "btree-leaf",
+                FileTypeBin::V3BTreeDeltaLeaf => "btree-delta-leaf",
                 FileTypeBin::V3Internal => "internal-page",
             }
             .to_string(),

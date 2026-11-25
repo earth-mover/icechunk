@@ -3,7 +3,7 @@
 //
 // Every object is the Icechunk 2 binary header followed by one zstd frame holding
 // one of the root tables below: Snapshot, or a page (NodeLeaf, ChunkRefsLeaf,
-// IndexLeaf, DeltaLeaf, InternalPage). The tables are thin containers for byte
+// BTreeLeaf, BTreeDeltaLeaf, InternalPage). The tables are thin containers for byte
 // sections; the encodings inside the sections are described next to each field.
 
 namespace ic3;
@@ -14,7 +14,6 @@ struct IndexId16 { bytes: [ubyte:16]; }
 struct WriterId16 { bytes: [ubyte:16]; }
 
 enum SnapshotKind : ubyte { Commit = 0, Maintenance = 1 }
-enum ValueType : ubyte { Int64 = 0, Float64 = 1, Timestamp = 2, Bool = 3, String = 4, Cell = 5 }
 
 // Front-coded keys: per key varint shared, varint unshared, unshared bytes.
 // Every `interval`-th key, from the first, is a restart point (shared = 0).
@@ -92,14 +91,14 @@ table ChunkRefsLeaf {
   locations: [Location];
 }
 
-table IndexLeaf { keys: Keys (required); }
+table BTreeLeaf { keys: Keys (required); }
 
-table DeltaLeaf {
+table BTreeDeltaLeaf {
   keys: Keys (required);
   puts: [ubyte];             // bit i (LSB first) = 1: put, 0: tombstone; ceil(count / 8) bytes
 }
 
-union Page { NodeLeaf, ChunkRefsLeaf, IndexLeaf, DeltaLeaf, InternalPage }
+union Page { NodeLeaf, ChunkRefsLeaf, BTreeLeaf, BTreeDeltaLeaf, InternalPage }
 
 table TreeRoot {
   height: ubyte;             // 0: the embedded root is the only leaf
@@ -112,22 +111,23 @@ table TreeRoot {
 table IndexDef {
   id: IndexId16 (required);
   name: string (required);
-  value_type: ValueType;
-  where: [ubyte];            // JSON
-  pipeline: [ubyte];         // JSON
-  strict: bool;
+  kind: string (required);         // "btree"
+  kind_version: ubyte;             // 1 for btree; 0 is invalid
+  definition: [ubyte] (required);  // JSON; its schema is set by (kind, kind_version)
 }
-table Index { def: IndexDef (required); tree: TreeRoot (required); }
 
-table DeltaPart {
-  index: IndexId16 (required);
+table BTreeDelta {
+  id: ObjectId12 (required);
+  tier: ubyte;
   tree: TreeRoot (required);
   min_key: [ubyte];
   max_key: [ubyte];
   puts: ulong;
   tombstones: ulong;
 }
-table Delta { id: ObjectId12 (required); tier: ubyte; parts: [DeltaPart]; }
+table BTreeIndex { tree: TreeRoot (required); deltas: [BTreeDelta]; }  // deltas oldest first
+union IndexData { BTreeIndex }
+table Index { def: IndexDef (required); data: IndexData; }
 
 table MetadataItem {
   name: string (required);
@@ -144,7 +144,6 @@ table Snapshot {
   nodes: TreeRoot (required);
   chunk_refs: TreeRoot (required);
   indexes: [Index];          // by index id
-  deltas: [Delta];           // oldest first
   // The snapshot this one was written on: the session's snapshot for a commit,
   // the target's tip for a merge, the amended commit's parent for an amend,
   // the branch tip for an index compaction. Absent for the initial snapshot.

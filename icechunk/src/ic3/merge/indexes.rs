@@ -31,7 +31,8 @@ fn defs_of(snap: &SnapshotV3) -> RepositoryResult<BTreeMap<IndexId, IndexDefinit
     snap.data
         .indexes
         .iter()
-        .map(|(d, _)| {
+        .map(|i| &i.def)
+        .map(|d| {
             Ok((
                 d.id,
                 IndexDefinition::from_data(d).map_err(session_to_repository_error)?,

@@ -190,6 +190,8 @@ pub struct Ic3Config {
     #[serde(default)]
     pub delta_root_budget_bytes: Option<u64>,
     #[serde(default)]
+    pub index_root_budget_bytes: Option<u64>,
+    #[serde(default)]
     pub in_record_refs_max_bytes: Option<u64>,
     #[serde(default)]
     pub delta_fanout: Option<u8>,
@@ -233,6 +235,10 @@ impl Ic3Config {
     }
     pub fn delta_root_budget_bytes(&self) -> u64 {
         self.delta_root_budget_bytes.unwrap_or(16 << 10)
+    }
+    /// Decoded size up to which an index tree's top level is embedded in the snapshot.
+    pub fn index_root_budget_bytes(&self) -> u64 {
+        self.index_root_budget_bytes.unwrap_or(16 << 10)
     }
     /// Packed size of an array's refs up to which they stay in its node record.
     pub fn in_record_refs_max_bytes(&self) -> u64 {
@@ -306,6 +312,9 @@ impl Ic3Config {
             delta_root_budget_bytes: other
                 .delta_root_budget_bytes
                 .or(self.delta_root_budget_bytes),
+            index_root_budget_bytes: other
+                .index_root_budget_bytes
+                .or(self.index_root_budget_bytes),
             in_record_refs_max_bytes: other
                 .in_record_refs_max_bytes
                 .or(self.in_record_refs_max_bytes),
@@ -1344,6 +1353,7 @@ mod tests {
         assert_eq!(c.decoded_cap_bytes(), 16 << 20);
         assert_eq!(c.root_budget_bytes(), 1 << 20);
         assert_eq!(c.delta_root_budget_bytes(), 16 << 10);
+        assert_eq!(c.index_root_budget_bytes(), 16 << 10);
         assert_eq!(c.in_record_refs_max_bytes(), 1024);
         assert_eq!(c.delta_fanout(), 10);
         assert_eq!(c.delta_tiers(), 3);
@@ -1391,6 +1401,7 @@ mod tests {
         let other = Ic3Config {
             zstd_level: Some(5),
             root_budget_bytes: Some(4096),
+            index_root_budget_bytes: Some(2048),
             ..Ic3Config::default()
         };
         let merged = with
@@ -1400,6 +1411,7 @@ mod tests {
             zstd_level: Some(5),
             delta_fanout: Some(4),
             root_budget_bytes: Some(4096),
+            index_root_budget_bytes: Some(2048),
             ..Ic3Config::default()
         };
         assert_eq!(merged.ic3, Some(expected));

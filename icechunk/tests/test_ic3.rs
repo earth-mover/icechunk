@@ -23,13 +23,17 @@ use icechunk::{
         v3::{
             ids::{IndexId, REPO_D_DIR, chunk_name, is_handle, node_generation},
             keys::node_key,
-            page::SnapshotKind,
+            page::{
+                BTreeDeltaData, BTreeIndexData, IndexEntryData, PageId, SnapshotKind,
+            },
             record::{ArrayMeta, RecordBody, RecordRefs},
         },
     },
     ic3::{
         compact::CompactionScope,
-        index::{IndexDefinition, delta::visible_entries, maintain::record_entries},
+        index::{
+            IndexDefinition, IndexKind, delta::visible_entries, maintain::record_entries,
+        },
         merge::resolver::Strict,
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
         read::{existing_descendants, existing_record},
@@ -1679,6 +1683,15 @@ impl Lcg {
 
 type IndexEntriesByName = BTreeMap<String, (IndexId, Vec<Vec<u8>>)>;
 
+fn btree(entry: &IndexEntryData) -> &BTreeIndexData {
+    entry.data.btree().expect("a btree index")
+}
+
+/// The deltas of every index of a snapshot, index by index.
+fn all_deltas(snap: &SnapshotV3) -> impl Iterator<Item = &BTreeDeltaData> {
+    snap.data.indexes.iter().flat_map(|i| &btree(i).deltas)
+}
+
 /// Every index's entries visible in a snapshot: its tree merged with its deltas.
 async fn visible(
     repo: &Repository,
@@ -1686,7 +1699,7 @@ async fn visible(
 ) -> Result<IndexEntriesByName, Box<dyn std::error::Error>> {
     let reader = TreeReader::new(Arc::clone(repo.asset_manager()), snap);
     let mut out = BTreeMap::new();
-    for (pos, (def, _)) in snap.data.indexes.iter().enumerate() {
+    for (pos, IndexEntryData { def, .. }) in snap.data.indexes.iter().enumerate() {
         let entries: Vec<Vec<u8>> =
             visible_entries(&reader, pos, Vec::new(), None).try_collect().await?;
         out.insert(def.name.clone(), (def.id, entries));
@@ -1703,7 +1716,7 @@ async fn brute_force(
         .data
         .indexes
         .iter()
-        .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+        .map(|i| Ok((i.def.id, IndexDefinition::from_data(&i.def)?)))
         .collect::<Result<_, icechunk::session::SessionError>>()?;
     let mut by_id: BTreeMap<IndexId, Vec<Vec<u8>>> =
         defs.iter().map(|(id, _)| (*id, Vec::new())).collect();
@@ -1747,6 +1760,7 @@ impl GranuleHistory {
                 index_leaf_target_bytes: Some(1 << 10),
                 internal_target_bytes: Some(1 << 10),
                 root_budget_bytes: Some(2 << 10),
+                index_root_budget_bytes: Some(2 << 10),
                 delta_root_budget_bytes: Some(256),
                 delta_fanout: Some(GRANULE_FANOUT),
                 delta_tiers: Some(GRANULE_TIERS),
@@ -1824,20 +1838,20 @@ impl GranuleHistory {
 
 /// Indexes created after 10 commits of granules, then 15 commits of new, updated and
 /// deleted granules: after every commit each index's tree merged with its deltas
-/// equals the entries of the current records, and the delta list stays within the
-/// N§8.4 bound while deltas merge up the tiers.
+/// equals the entries of the current records, and each index's delta list stays within
+/// the N§8.4 bound while deltas merge up the tiers.
 #[tokio_test]
 async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Error>> {
     let (fanout, tiers) = (GRANULE_FANOUT, GRANULE_TIERS);
     let storage = new_in_memory_storage().await?;
     let mut history = GranuleHistory::new(&storage).await?;
-    let (mut max_tier, mut paged_parts, mut paged_trees) = (0u8, false, false);
+    let (mut max_tier, mut paged_deltas, mut paged_trees) = (0u8, false, false);
     for commit in 1..=25u32 {
         let id = history.commit(commit).await?;
         let repo = &history.repo;
         let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
         if commit <= 10 {
-            assert!(snap.data.indexes.is_empty() && snap.data.deltas.is_empty());
+            assert!(snap.data.indexes.is_empty());
             continue;
         }
         let got = visible(repo, &snap).await?;
@@ -1846,22 +1860,26 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
         for (name, (_, entries)) in &got {
             assert_eq!(entries.len(), history.live.len(), "{name} after commit {commit}");
         }
-        let below_top = snap.data.deltas.iter().filter(|d| d.tier < tiers - 1).count();
-        assert!(below_top <= usize::from(tiers - 1) * usize::from(fanout - 1));
-        assert!(snap.data.deltas.windows(2).all(|w| w[0].tier >= w[1].tier));
-        max_tier =
-            snap.data.deltas.iter().map(|d| d.tier).max().unwrap_or(0).max(max_tier);
-        paged_parts |=
-            snap.data.deltas.iter().flat_map(|d| &d.parts).any(|p| p.tree.height > 0);
-        paged_trees |= snap.data.indexes.iter().any(|(_, t)| t.height > 0);
+        for deltas in snap.data.indexes.iter().map(|i| &btree(i).deltas) {
+            let below_top = deltas.iter().filter(|d| d.tier < tiers - 1).count();
+            assert!(below_top <= usize::from(tiers - 1) * usize::from(fanout - 1));
+            assert!(deltas.windows(2).all(|w| w[0].tier >= w[1].tier));
+        }
+        max_tier = all_deltas(&snap).map(|d| d.tier).max().unwrap_or(0).max(max_tier);
+        paged_deltas |= all_deltas(&snap).any(|d| d.tree.height > 0);
+        paged_trees |= snap.data.indexes.iter().any(|i| btree(i).tree.height > 0);
     }
     assert_eq!((history.updated, history.deleted), (200, 100));
     assert_eq!(history.live.len(), 1900);
     assert_eq!(max_tier, tiers - 1);
-    assert!(paged_parts && paged_trees);
+    assert!(paged_deltas && paged_trees);
     let session = main_session(&history.repo).await?;
-    let listed: Vec<String> =
-        session.list_indexes().await?.into_iter().map(|(_, d)| d.name).collect();
+    let listed: Vec<String> = session
+        .list_indexes()
+        .await?
+        .into_iter()
+        .map(|(_, d)| d.name().to_string())
+        .collect();
     assert_eq!(
         listed.into_iter().sorted().collect::<Vec<_>>(),
         ["cloud", "datetime", "tile"]
@@ -1927,8 +1945,8 @@ async fn indexed_granules(
     Ok((repo, id))
 }
 
-/// A dropped index loses its tree and its delta parts, the others keep their
-/// entries; a renamed index keeps its id and entries.
+/// A dropped index loses its tree and its deltas, the others keep their entries and
+/// deltas; a renamed index keeps its id and entries.
 #[tokio_test]
 async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
@@ -1937,18 +1955,15 @@ async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     let before = visible(&repo, &before_snap).await?;
     assert_eq!(before, brute_force(&repo, &before_snap).await?);
     let cloud = before["cloud"].0;
-    assert!(before_snap.data.deltas.iter().any(|d| d.tier == 1));
-    assert!(
-        before_snap.data.deltas.iter().all(|d| d.parts.iter().any(|p| p.index == cloud))
-    );
+    assert!(all_deltas(&before_snap).any(|d| d.tier == 1));
+    let cloud_entry = before_snap.data.indexes.iter().find(|i| i.def.id == cloud);
+    assert!(!btree(cloud_entry.expect("cloud")).deltas.is_empty());
 
     let mut session = repo.writable_session("main").await?;
     session.drop_index("cloud").await?;
     let id = session.commit("drop cloud").execute().await?;
     let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-    assert!(snap.data.indexes.iter().all(|(d, _)| d.id != cloud && d.name != "cloud"));
-    assert!(snap.data.deltas.iter().flat_map(|d| &d.parts).all(|p| p.index != cloud));
-    assert_eq!(snap.data.deltas.len(), before_snap.data.deltas.len());
+    assert!(snap.data.indexes.iter().all(|i| i.def.id != cloud && i.def.name != "cloud"));
     let mut expected = before.clone();
     expected.remove("cloud");
     assert_eq!(visible(&repo, &snap).await?, expected);
@@ -1958,7 +1973,7 @@ async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
             .data
             .indexes
             .iter()
-            .filter(|(d, _)| d.id != cloud)
+            .filter(|i| i.def.id != cloud)
             .cloned()
             .collect::<Vec<_>>()
     );
@@ -1973,8 +1988,12 @@ async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!renamed.contains_key("tile"));
     assert_eq!(renamed, brute_force(&repo, &snap).await?);
     let session = main_session(&repo).await?;
-    let listed: BTreeMap<String, IndexId> =
-        session.list_indexes().await?.into_iter().map(|(id, d)| (d.name, id)).collect();
+    let listed: BTreeMap<String, IndexId> = session
+        .list_indexes()
+        .await?
+        .into_iter()
+        .map(|(id, d)| (d.name().to_string(), id))
+        .collect();
     assert_eq!(listed["mgrs"], expected["tile"].0);
     assert_eq!(listed.len(), 2);
 
@@ -2005,7 +2024,8 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
     assert!(session.rename_index("tile", "x").await.is_err());
     assert!(session.rename_index("cloud", "").await.is_err());
     let mut invalid = tile.clone();
-    invalid.r#where = serde_json::from_value(serde_json::json!({"path_glob": "x"}))?;
+    let IndexKind::BTree(b) = &mut invalid.kind;
+    b.r#where = serde_json::from_value(serde_json::json!({"path_glob": "x"}))?;
     assert!(session.create_index(invalid).await.is_err());
     // only the valid operation was recorded
     session.commit("cloud").execute().await?;
@@ -2098,6 +2118,7 @@ async fn indexes_created_together_equal_one_per_commit()
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
             root_budget_bytes: Some(2 << 10),
+            index_root_budget_bytes: Some(2 << 10),
             ..Ic3Config::default()
         },
     )
@@ -2386,7 +2407,7 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-        assert!(!snap.data.deltas.is_empty());
+        assert!(all_deltas(&snap).next().is_some());
         for q in &queries {
             check_query(&session, q, &brute_force_query(&history.live, q)).await?;
         }
@@ -2461,14 +2482,14 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     let mut history = GranuleHistory::new(&storage).await?;
     let top = GRANULE_TIERS - 1;
     let mut untouched_with_deltas = 0;
-    // tiers after commit 29: [2, 2, 0]
+    // each index's tiers after commit 29: [2, 2, 0]
     for commit in 1..=29u32 {
         let id = history.commit(commit).await?;
         let snap = history.repo.asset_manager().fetch_snapshot_v3(&id).await?;
-        if snap.data.deltas.iter().all(|d| d.tier < top) {
+        if all_deltas(&snap).all(|d| d.tier < top) {
             assert_eq!(history.repo.compact_indexes("main", TOP).await?, None);
             assert_eq!(history.repo.lookup_branch("main").await?, id);
-            untouched_with_deltas += usize::from(!snap.data.deltas.is_empty());
+            untouched_with_deltas += usize::from(all_deltas(&snap).next().is_some());
         }
     }
     assert!(untouched_with_deltas > 0);
@@ -2477,7 +2498,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     let tip_id = repo.lookup_branch("main").await?;
     let tip = repo.asset_manager().fetch_snapshot_v3(&tip_id).await?;
     let (consumed, kept): (Vec<_>, Vec<_>) =
-        tip.data.deltas.iter().partition(|d| d.tier == top);
+        all_deltas(&tip).partition(|d| d.tier == top);
     assert!(consumed.len() > 1 && !kept.is_empty());
     let before = visible(repo, &tip).await?;
     check_granule_queries(repo, &tip_id, &history.live).await?;
@@ -2502,15 +2523,13 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     assert!(snap.data.flushed_at > tip.data.flushed_at);
     assert_eq!(snap.data.nodes, tip.data.nodes);
     assert_eq!(snap.data.chunk_refs, tip.data.chunk_refs);
-    assert_eq!(snap.data.deltas.iter().collect::<Vec<_>>(), kept);
-    assert!(snap.data.deltas.len() < tip.data.deltas.len());
+    assert_eq!(all_deltas(&snap).collect::<Vec<_>>(), kept);
+    assert!(all_deltas(&snap).count() < all_deltas(&tip).count());
     assert_eq!(snap.data.indexes.len(), tip.data.indexes.len());
-    for ((def, root), (old_def, old_root)) in
-        snap.data.indexes.iter().zip(&tip.data.indexes)
-    {
-        assert_eq!(def, old_def);
-        let folded = consumed.iter().flat_map(|d| &d.parts).any(|p| p.index == def.id);
-        assert_eq!(root != old_root, folded, "index {}", def.name);
+    for (new, old) in snap.data.indexes.iter().zip(&tip.data.indexes) {
+        assert_eq!(new.def, old.def);
+        let folded = btree(old).deltas.iter().any(|d| d.tier == top);
+        assert_eq!(btree(new).tree != btree(old).tree, folded, "index {}", new.def.name);
     }
     let after = visible(repo, &snap).await?;
     assert_eq!(after, before);
@@ -2523,7 +2542,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(top_id));
     let all = repo.asset_manager().fetch_snapshot_v3(&id).await?;
     assert_eq!(all.data.kind, SnapshotKind::Maintenance);
-    assert!(all.data.deltas.is_empty());
+    assert!(all_deltas(&all).next().is_none());
     assert_eq!(
         (&all.data.nodes, &all.data.chunk_refs),
         (&tip.data.nodes, &tip.data.chunk_refs)
@@ -2570,7 +2589,7 @@ async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> 
             let tip = repo.lookup_branch("main").await?;
             let tip = repo.asset_manager().fetch_snapshot_v3(&tip).await?;
             // tier 1 is the top
-            if tip.data.deltas.iter().any(|d| d.tier == 1) {
+            if all_deltas(&tip).any(|d| d.tier == 1) {
                 break;
             }
             update(&repo).await?.commit("more").execute().await?;
@@ -2600,6 +2619,213 @@ async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> 
             }
             other => panic!("one of them must win: {other:?}"),
         }
+    }
+    Ok(())
+}
+
+/// Indexes "a" on `/a` of the groups `/a*` and "b" on `/b` of the groups `/b*`,
+/// fanout 3 and 2 tiers. Commit 0 creates them, commit 1 adds `/b0`, commits 2–4
+/// add `/a0`–`/a2`; the snapshot of each commit, in order.
+async fn two_index_history(
+    storage: &Arc<dyn Storage + Send + Sync>,
+) -> Result<(Repository, Vec<SnapshotId>), Box<dyn std::error::Error>> {
+    let repo = create_v3_with(
+        storage,
+        Ic3Config { delta_fanout: Some(3), delta_tiers: Some(2), ..Ic3Config::default() },
+    )
+    .await?;
+    let def = |name: &str| -> IndexDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "int64",
+            "where": {"path_glob": format!("/{name}*")},
+            "pipeline": {"selector": {"attr": format!("/{name}")}},
+        }))
+        .expect("index definition")
+    };
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    session.create_index(def("a")).await?;
+    session.create_index(def("b")).await?;
+    let mut snaps = vec![session.commit("indexes").execute().await?];
+    for (name, n) in [("b", 1), ("a", 0), ("a", 1), ("a", 2)] {
+        let mut session = repo.writable_session("main").await?;
+        let attrs = serde_json::json!({ name: n });
+        session.add_group(path(&format!("/{name}{n}")), group_meta(&attrs)).await?;
+        snaps.push(session.commit(format!("{name}{n}")).execute().await?);
+    }
+    Ok((repo, snaps))
+}
+
+/// Id and tier of each delta of index `name` in snapshot `snap`.
+async fn deltas_of(
+    repo: &Repository,
+    snap: &SnapshotId,
+    name: &str,
+) -> Result<Vec<(PageId, u8)>, Box<dyn std::error::Error>> {
+    let snap = repo.asset_manager().fetch_snapshot_v3(snap).await?;
+    let entry =
+        snap.data.indexes.iter().find(|i| i.def.name == name).ok_or("no index")?;
+    Ok(btree(entry).deltas.iter().map(|d| (d.id.clone(), d.tier)).collect())
+}
+
+async fn count(
+    session: &Session,
+    q: QueryExpr,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    match session.query(&q, QueryOutput::Count, None).await? {
+        QueryResult::Count(n) => Ok(n),
+        other => Err(format!("a count expected, got {other:?}").into()),
+    }
+}
+
+/// Tiers are per index: commits that only add entries to "a" merge a's deltas and
+/// leave b's delta untouched.
+#[tokio_test]
+async fn tiers_are_per_index() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, snaps) = two_index_history(&storage).await?;
+    assert!(deltas_of(&repo, &snaps[1], "a").await?.is_empty());
+    let a_before = deltas_of(&repo, &snaps[3], "a").await?;
+    assert_eq!(a_before.iter().map(|(_, tier)| *tier).collect::<Vec<_>>(), [0, 0]);
+    assert_ne!(a_before[0].0, a_before[1].0);
+    let b_before = deltas_of(&repo, &snaps[3], "b").await?;
+    let a_after = deltas_of(&repo, &snaps[4], "a").await?;
+    let b_after = deltas_of(&repo, &snaps[4], "b").await?;
+    assert_eq!(a_after.iter().map(|(_, tier)| *tier).collect::<Vec<_>>(), [1]);
+    assert_eq!(b_after, b_before);
+    assert_eq!(b_after.len(), 1);
+    assert_eq!(b_after, deltas_of(&repo, &snaps[1], "b").await?);
+    let session4 =
+        repo.readonly_session(&VersionInfo::SnapshotId(snaps[4].clone())).await?;
+    assert_eq!(count(&session4, eq("a", 2.into())).await?, 1);
+    assert_eq!(count(&session4, eq("a", 0.into())).await?, 1);
+    assert_eq!(count(&session4, eq("b", 1.into())).await?, 1);
+    Ok(())
+}
+
+/// Compaction applies its scope index by index.
+#[tokio_test]
+async fn compaction_is_per_index() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, snaps) = two_index_history(&storage).await?;
+    let tip = repo.asset_manager().fetch_snapshot_v3(&snaps[4]).await?;
+    let check = async |id: &SnapshotId| -> Result<(), Box<dyn std::error::Error>> {
+        let snap = repo.asset_manager().fetch_snapshot_v3(id).await?;
+        assert_eq!(visible(&repo, &snap).await?, brute_force(&repo, &snap).await?);
+        let session = repo.readonly_session(&VersionInfo::SnapshotId(id.clone())).await?;
+        for (name, n) in [("a", 0), ("a", 1), ("a", 2), ("b", 1)] {
+            assert_eq!(count(&session, eq(name, n.into())).await?, 1, "{name} {n}");
+        }
+        Ok(())
+    };
+
+    // a's tier-1 delta is the top tier with 2 tiers; b's tier-0 delta isn't
+    let top = repo.compact_indexes("main", CompactionScope::TopTier).await?.expect("a");
+    assert!(deltas_of(&repo, &top, "a").await?.is_empty());
+    assert_eq!(
+        deltas_of(&repo, &top, "b").await?,
+        deltas_of(&repo, &snaps[4], "b").await?
+    );
+    let snap = repo.asset_manager().fetch_snapshot_v3(&top).await?;
+    let tree = |s: &SnapshotV3, name: &str| {
+        let (pos, _) = s.index_by_name(name).expect("an index");
+        btree(&s.data.indexes[pos]).tree.clone()
+    };
+    assert_ne!(tree(&snap, "a"), tree(&tip, "a"));
+    assert_eq!(tree(&snap, "b"), tree(&tip, "b"));
+    check(&top).await?;
+    assert_eq!(repo.compact_indexes("main", CompactionScope::TopTier).await?, None);
+
+    let all = repo.compact_indexes("main", CompactionScope::All).await?.expect("b");
+    let snap = repo.asset_manager().fetch_snapshot_v3(&all).await?;
+    assert!(all_deltas(&snap).next().is_none());
+    assert_ne!(tree(&snap, "b"), tree(&tip, "b"));
+    check(&all).await?;
+    assert_eq!(repo.compact_indexes("main", CompactionScope::All).await?, None);
+    Ok(())
+}
+
+/// The data of the only index in `snap`.
+async fn only_btree_index(
+    repo: &Repository,
+    snap: &SnapshotId,
+) -> Result<BTreeIndexData, Box<dyn std::error::Error>> {
+    let stored = repo.asset_manager().fetch_snapshot_v3(snap).await?;
+    let [entry] = stored.data.indexes.as_slice() else {
+        panic!("one index expected");
+    };
+    Ok(btree(entry).clone())
+}
+
+/// An index tree larger than its budget lives outside the snapshot, whether built by
+/// the commit that creates the index or by compaction; queries agree.
+#[tokio_test]
+async fn large_index_trees_are_not_embedded() -> Result<(), Box<dyn std::error::Error>> {
+    let value = |i: u32| serde_json::json!(format!("value-{i:04}"));
+    // sorts right after `value(i)`
+    let later_value = |i: u32| serde_json::json!(format!("value-{i:04}x"));
+    let def: IndexDefinition = serde_json::from_value(serde_json::json!({
+        "name": "v", "value_type": "string", "strict": false,
+        "where": {"node_type": "group"},
+        "pipeline": {"selector": {"attr": "/v"}},
+    }))?;
+    for (index_root_budget_bytes, embedded) in [(None, false), (Some(1 << 20), true)] {
+        let storage = new_in_memory_storage().await?;
+        let repo = create_v3_with(
+            &storage,
+            Ic3Config { index_root_budget_bytes, ..Ic3Config::default() },
+        )
+        .await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+        for i in 0..3_000 {
+            let attrs = serde_json::json!({"v": value(i)});
+            session.add_group(path(&format!("/g{i:04}")), group_meta(&attrs)).await?;
+        }
+        session.commit("groups").execute().await?;
+
+        let mut session = repo.writable_session("main").await?;
+        session.create_index(def.clone()).await?;
+        let created = session.commit("index").execute().await?;
+        let index = only_btree_index(&repo, &created).await?;
+        assert_eq!(index.tree.entry_count, 3_000);
+        assert!(index.deltas.is_empty());
+        let height = index.tree.height;
+        assert_eq!(height == 0, embedded, "{index_root_budget_bytes:?}: built {height}");
+
+        let mut session = repo.writable_session("main").await?;
+        for i in 1_000..1_500 {
+            let attrs = serde_json::json!({"v": later_value(i)});
+            session.add_group(path(&format!("/h{i:04}")), group_meta(&attrs)).await?;
+        }
+        let later = session.commit("later groups").execute().await?;
+        assert_eq!(only_btree_index(&repo, &later).await?.deltas.len(), 1);
+        let compacted = repo
+            .compact_indexes("main", CompactionScope::All)
+            .await?
+            .expect("a compacted snapshot");
+        let index = only_btree_index(&repo, &compacted).await?;
+        assert_eq!(index.tree.entry_count, 3_500);
+        assert!(index.deltas.is_empty());
+        let height = index.tree.height;
+        assert_eq!(
+            height == 0,
+            embedded,
+            "{index_root_budget_bytes:?}: compacted {height}"
+        );
+
+        let session = main_session(&repo).await?;
+        for v in [value(1234), later_value(1234)] {
+            assert_eq!(
+                session.query(&eq("v", v), QueryOutput::Count, None).await?,
+                QueryResult::Count(1)
+            );
+        }
+        let between = range("v", Some(value(1000)), Some(value(2000)));
+        assert_eq!(
+            session.query(&between, QueryOutput::Count, None).await?,
+            QueryResult::Count(1_500)
+        );
     }
     Ok(())
 }
@@ -2647,6 +2873,7 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
             root_budget_bytes: Some(2 << 10),
+            index_root_budget_bytes: Some(2 << 10),
             delta_root_budget_bytes: Some(256),
             ..Ic3Config::default()
         },
@@ -2719,8 +2946,8 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     session.create_index(def("kind", "string", "/kind")).await?;
     let id = session.commit("indexes").execute().await?;
     let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-    assert!(snap.data.deltas.is_empty());
-    assert!(snap.data.indexes.iter().any(|(_, t)| t.height > 0));
+    assert!(all_deltas(&snap).next().is_none());
+    assert!(snap.data.indexes.iter().any(|i| btree(i).tree.height > 0));
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let fours = live.values().filter(|b| b.contains(&4)).count() as u64;
     assert!(fours > 0);
@@ -2765,7 +2992,10 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     live.insert(0, original);
     let id = session.commit("back").execute().await?;
     let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-    assert_eq!(snap.data.deltas.len(), 2);
+    // "back" changes no `kind` entry
+    let deltas: Vec<_> =
+        snap.data.indexes.iter().map(|i| (&*i.def.name, btree(i).deltas.len())).collect();
+    assert_eq!(deltas, [("bands", 2), ("kind", 1)]);
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let QueryResult::Paths(paths) =
         session.query(&probe_back, QueryOutput::Paths, None).await?

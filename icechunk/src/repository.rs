@@ -62,6 +62,7 @@ use crate::{
         self,
         compact::CompactionScope,
         diff::LazyDiff,
+        index::ensure_indexes_supported,
         merge::{
             MergeRequest, MergeResult,
             batch::{BatchAction, BatchConflictPolicy, BatchOutcome, MergeBatchOptions},
@@ -265,6 +266,10 @@ pub enum RepositoryErrorKind {
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
     #[error(
+        "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
+    )]
+    UnsupportedIndex { name: String, kind: Box<str>, kind_version: u8, reason: Box<str> },
+    #[error(
         "merging snapshot {source_snapshot} into snapshot {target_snapshot} left {} conflict(s) unresolved: {}",
         conflicts.len(),
         conflicts_summary(conflicts)
@@ -349,6 +354,7 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::ConflictingPathNotFound(_)
         | K::Other(_)
         | K::Unsupported(_)
+        | K::UnsupportedIndex { .. }
         | K::MergeFailed { .. }
         | K::MergeIndexConflict { .. }
         | K::InvalidMergeResolution { .. }
@@ -458,6 +464,9 @@ pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError 
         SessionErrorKind::RefError(kind) => RepositoryErrorKind::Ref(kind),
         SessionErrorKind::Unsupported(operation) => {
             RepositoryErrorKind::Unsupported(operation)
+        }
+        SessionErrorKind::UnsupportedIndex { name, kind, kind_version, reason } => {
+            RepositoryErrorKind::UnsupportedIndex { name, kind, kind_version, reason }
         }
         other => RepositoryErrorKind::Other(other.to_string()),
     };
@@ -2560,7 +2569,9 @@ impl Repository {
     /// the resolver and `policy` run again for the same sources, so both should be
     /// deterministic and free of side effects.
     ///
-    /// A missing `base` or source fails with `SnapshotNotFound`. Other per-source
+    /// A missing `base` or source fails with `SnapshotNotFound`. An index this client
+    /// doesn't understand fails the batch with `UnsupportedIndex` when `base` or the
+    /// tip of `into` has it, before any source is merged. Other per-source
     /// errors are wrapped in `MergeBatchSourceFailed`, except transient ones (storage
     /// errors other than a missing object, and the concurrency and I/O kinds), which
     /// are returned unchanged as they occur so callers can retry; such an error may
@@ -2659,6 +2670,8 @@ impl Repository {
                     .map_err(|e| batch_source_failed(snapshot_not_found(e, id), id))
             }))
         )?;
+        // here, not in the per-source merges, which would name a source
+        ensure_indexes_supported(&base_snap).map_err(session_to_repository_error)?;
         // a source on another base would turn the changes between the two into deletes
         if let Some(wrong) =
             source_snaps.iter().find(|s| s.data.parent_id.as_ref() != Some(base))
@@ -2695,6 +2708,7 @@ impl Repository {
                 ));
             }
             let mut target = self.asset_manager.fetch_snapshot_v3(&tip).await?;
+            ensure_indexes_supported(&target).map_err(session_to_repository_error)?;
             let mut merged = Vec::new();
             let mut skipped = Vec::new();
             let step = BatchStep {

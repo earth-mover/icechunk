@@ -26,7 +26,6 @@ use super::{
         LocationEntry, PackedRefsSection, PackedRefsSlices, PackedRefsView,
         PackedRefsWriter,
     },
-    values::ValueType,
 };
 use crate::{
     NodeId, SnapshotId,
@@ -45,8 +44,8 @@ pub enum ObjectKind {
     Snapshot,
     NodeLeaf,
     ChunkRefsLeaf,
-    IndexLeaf,
-    DeltaLeaf,
+    BTreeLeaf,
+    BTreeDeltaLeaf,
     Internal,
 }
 
@@ -56,8 +55,8 @@ impl ObjectKind {
             ObjectKind::Snapshot => FileTypeBin::Snapshot,
             ObjectKind::NodeLeaf => FileTypeBin::V3NodeLeaf,
             ObjectKind::ChunkRefsLeaf => FileTypeBin::V3ChunkRefsLeaf,
-            ObjectKind::IndexLeaf => FileTypeBin::V3IndexLeaf,
-            ObjectKind::DeltaLeaf => FileTypeBin::V3DeltaLeaf,
+            ObjectKind::BTreeLeaf => FileTypeBin::V3BTreeLeaf,
+            ObjectKind::BTreeDeltaLeaf => FileTypeBin::V3BTreeDeltaLeaf,
             ObjectKind::Internal => FileTypeBin::V3Internal,
         }
     }
@@ -166,9 +165,9 @@ pub struct ChildRef {
 pub enum LeafEntries {
     Node(Vec<NodeRecord>),
     ChunkRefs(Vec<(Vec<u8>, ChunkPayload)>),
-    Index(Vec<Vec<u8>>),
+    BTree(Vec<Vec<u8>>),
     /// `true`: a put, `false`: a tombstone.
-    Delta(Vec<(Vec<u8>, bool)>),
+    BTreeDelta(Vec<(Vec<u8>, bool)>),
 }
 
 impl LeafEntries {
@@ -176,8 +175,8 @@ impl LeafEntries {
         match self {
             LeafEntries::Node(_) => ObjectKind::NodeLeaf,
             LeafEntries::ChunkRefs(_) => ObjectKind::ChunkRefsLeaf,
-            LeafEntries::Index(_) => ObjectKind::IndexLeaf,
-            LeafEntries::Delta(_) => ObjectKind::DeltaLeaf,
+            LeafEntries::BTree(_) => ObjectKind::BTreeLeaf,
+            LeafEntries::BTreeDelta(_) => ObjectKind::BTreeDeltaLeaf,
         }
     }
 
@@ -185,8 +184,8 @@ impl LeafEntries {
         match self {
             LeafEntries::Node(v) => v.len(),
             LeafEntries::ChunkRefs(v) => v.len(),
-            LeafEntries::Index(v) => v.len(),
-            LeafEntries::Delta(v) => v.len(),
+            LeafEntries::BTree(v) => v.len(),
+            LeafEntries::BTreeDelta(v) => v.len(),
         }
     }
 
@@ -199,8 +198,8 @@ impl LeafEntries {
         match self {
             LeafEntries::Node(v) => v.get(i).map(|r| r.key.as_slice()),
             LeafEntries::ChunkRefs(v) => v.get(i).map(|(k, _)| k.as_slice()),
-            LeafEntries::Index(v) => v.get(i).map(Vec::as_slice),
-            LeafEntries::Delta(v) => v.get(i).map(|(k, _)| k.as_slice()),
+            LeafEntries::BTree(v) => v.get(i).map(Vec::as_slice),
+            LeafEntries::BTreeDelta(v) => v.get(i).map(|(k, _)| k.as_slice()),
         }
     }
 }
@@ -375,27 +374,27 @@ fn write_chunk_refs_leaf<'a>(
     ))
 }
 
-fn write_index_leaf<'a>(
+fn write_btree_leaf<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     keys: &[Vec<u8>],
-) -> V3Result<WIPOffset<fb::IndexLeaf<'a>>> {
+) -> V3Result<WIPOffset<fb::BTreeLeaf<'a>>> {
     let keys = write_keys(fbb, keys.iter().map(Vec::as_slice))?;
-    Ok(fb::IndexLeaf::create(fbb, &fb::IndexLeafArgs { keys: Some(keys) }))
+    Ok(fb::BTreeLeaf::create(fbb, &fb::BTreeLeafArgs { keys: Some(keys) }))
 }
 
-fn write_delta_leaf<'a>(
+fn write_btree_delta_leaf<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     entries: &[(Vec<u8>, bool)],
-) -> V3Result<WIPOffset<fb::DeltaLeaf<'a>>> {
+) -> V3Result<WIPOffset<fb::BTreeDeltaLeaf<'a>>> {
     let mut puts = vec![0u8; entries.len().div_ceil(8)];
     for (i, _) in entries.iter().enumerate().filter(|(_, (_, put))| *put) {
         puts[i / 8] |= 1 << (i % 8);
     }
     let keys = write_keys(fbb, entries.iter().map(|(k, _)| k.as_slice()))?;
     let puts = fbb.create_vector(&puts);
-    Ok(fb::DeltaLeaf::create(
+    Ok(fb::BTreeDeltaLeaf::create(
         fbb,
-        &fb::DeltaLeafArgs { keys: Some(keys), puts: Some(puts) },
+        &fb::BTreeDeltaLeafArgs { keys: Some(keys), puts: Some(puts) },
     ))
 }
 
@@ -458,13 +457,13 @@ fn write_leaf_range(
             fb::Page::ChunkRefsLeaf,
             write_chunk_refs_leaf(fbb, part(e, range)?)?.as_union_value(),
         ),
-        LeafEntries::Index(k) => (
-            fb::Page::IndexLeaf,
-            write_index_leaf(fbb, part(k, range)?)?.as_union_value(),
+        LeafEntries::BTree(k) => (
+            fb::Page::BTreeLeaf,
+            write_btree_leaf(fbb, part(k, range)?)?.as_union_value(),
         ),
-        LeafEntries::Delta(e) => (
-            fb::Page::DeltaLeaf,
-            write_delta_leaf(fbb, part(e, range)?)?.as_union_value(),
+        LeafEntries::BTreeDelta(e) => (
+            fb::Page::BTreeDeltaLeaf,
+            write_btree_delta_leaf(fbb, part(e, range)?)?.as_union_value(),
         ),
     })
 }
@@ -584,8 +583,8 @@ enum Body {
     },
     Node(Box<NodeCols>),
     ChunkRefs(RefsCols),
-    Index,
-    Delta {
+    BTree,
+    BTreeDelta {
         puts: Range<usize>,
     },
 }
@@ -783,15 +782,15 @@ fn parse_chunk_refs_leaf(base: &[u8], l: fb::ChunkRefsLeaf<'_>) -> V3Result<Page
     Ok(PageCols { kind: ObjectKind::ChunkRefsLeaf, keys, body: Body::ChunkRefs(refs) })
 }
 
-fn parse_index_leaf(base: &[u8], l: fb::IndexLeaf<'_>) -> V3Result<PageCols> {
+fn parse_btree_leaf(base: &[u8], l: fb::BTreeLeaf<'_>) -> V3Result<PageCols> {
     Ok(PageCols {
-        kind: ObjectKind::IndexLeaf,
+        kind: ObjectKind::BTreeLeaf,
         keys: parse_keys(base, l.keys())?,
-        body: Body::Index,
+        body: Body::BTree,
     })
 }
 
-fn parse_delta_leaf(base: &[u8], l: fb::DeltaLeaf<'_>) -> V3Result<PageCols> {
+fn parse_btree_delta_leaf(base: &[u8], l: fb::BTreeDeltaLeaf<'_>) -> V3Result<PageCols> {
     let keys = parse_keys(base, l.keys())?;
     let n = keys.count as usize;
     let puts = bytes_of(l.puts());
@@ -801,9 +800,9 @@ fn parse_delta_leaf(base: &[u8], l: fb::DeltaLeaf<'_>) -> V3Result<PageCols> {
         return Err(malformed(format!("{} put bytes for {n} keys", puts.len())));
     }
     Ok(PageCols {
-        kind: ObjectKind::DeltaLeaf,
+        kind: ObjectKind::BTreeDeltaLeaf,
         keys,
-        body: Body::Delta { puts: span(base, puts)? },
+        body: Body::BTreeDelta { puts: span(base, puts)? },
     })
 }
 
@@ -1092,7 +1091,7 @@ impl<'a> PageRef<'a> {
     }
 
     fn delta_put(&self, i: usize) -> V3Result<bool> {
-        let Body::Delta { puts } = &self.cols.body else {
+        let Body::BTreeDelta { puts } = &self.cols.body else {
             return Err(wrong_kind(self.cols.kind, "delta entry"));
         };
         self.check_index(i)?;
@@ -1124,8 +1123,8 @@ impl<'a> PageRef<'a> {
                 }
                 LeafEntries::ChunkRefs(out)
             }
-            Body::Index => LeafEntries::Index(keys.collect::<V3Result<_>>()?),
-            Body::Delta { .. } => LeafEntries::Delta(
+            Body::BTree => LeafEntries::BTree(keys.collect::<V3Result<_>>()?),
+            Body::BTreeDelta { .. } => LeafEntries::BTreeDelta(
                 keys.enumerate()
                     .map(|(i, k)| Ok((k?, self.delta_put(i)?)))
                     .collect::<V3Result<_>>()?,
@@ -1163,12 +1162,13 @@ impl Page {
             ObjectKind::ChunkRefsLeaf => {
                 parse_chunk_refs_leaf(&payload, root::<fb::ChunkRefsLeaf<'_>>(&payload)?)?
             }
-            ObjectKind::IndexLeaf => {
-                parse_index_leaf(&payload, root::<fb::IndexLeaf<'_>>(&payload)?)?
+            ObjectKind::BTreeLeaf => {
+                parse_btree_leaf(&payload, root::<fb::BTreeLeaf<'_>>(&payload)?)?
             }
-            ObjectKind::DeltaLeaf => {
-                parse_delta_leaf(&payload, root::<fb::DeltaLeaf<'_>>(&payload)?)?
-            }
+            ObjectKind::BTreeDeltaLeaf => parse_btree_delta_leaf(
+                &payload,
+                root::<fb::BTreeDeltaLeaf<'_>>(&payload)?,
+            )?,
             ObjectKind::Internal => {
                 parse_internal(&payload, root::<fb::InternalPage<'_>>(&payload)?)?
             }
@@ -1290,19 +1290,23 @@ pub enum SnapshotKind {
     Maintenance,
 }
 
+pub const BTREE_KIND: &str = "btree";
+pub const BTREE_KIND_VERSION: u8 = 1;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexDefData {
     pub id: IndexId,
     pub name: String,
-    pub value_type: ValueType,
-    pub where_json: Vec<u8>,
-    pub pipeline_json: Vec<u8>,
-    pub strict: bool,
+    pub kind: String,
+    pub kind_version: u8,
+    /// JSON; its schema is set by `(kind, kind_version)`.
+    pub definition: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct DeltaPartData {
-    pub index: IndexId,
+pub struct BTreeDeltaData {
+    pub id: PageId,
+    pub tier: u8,
     pub tree: TreeRootData,
     pub min_key: Vec<u8>,
     pub max_key: Vec<u8>,
@@ -1311,11 +1315,32 @@ pub struct DeltaPartData {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct DeltaData {
-    pub id: PageId,
-    pub tier: u8,
-    /// By index id.
-    pub parts: Vec<DeltaPartData>,
+pub struct BTreeIndexData {
+    pub tree: TreeRootData,
+    /// Oldest first.
+    pub deltas: Vec<BTreeDeltaData>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum IndexData {
+    BTree(BTreeIndexData),
+    /// An index of a kind or kind version this client doesn't know; its data is not decoded.
+    Unsupported,
+}
+
+impl IndexData {
+    pub fn btree(&self) -> Option<&BTreeIndexData> {
+        match self {
+            IndexData::BTree(b) => Some(b),
+            IndexData::Unsupported => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexEntryData {
+    pub def: IndexDefData,
+    pub data: IndexData,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1333,31 +1358,37 @@ pub struct SnapshotData {
     pub nodes: TreeRootData,
     pub chunk_refs: TreeRootData,
     /// By index id.
-    pub indexes: Vec<(IndexDefData, TreeRootData)>,
-    /// Oldest first.
-    pub deltas: Vec<DeltaData>,
+    pub indexes: Vec<IndexEntryData>,
 }
 
-fn value_type_to_fb(v: ValueType) -> fb::ValueType {
-    match v {
-        ValueType::Int64 => fb::ValueType::Int64,
-        ValueType::Float64 => fb::ValueType::Float64,
-        ValueType::Timestamp => fb::ValueType::Timestamp,
-        ValueType::Bool => fb::ValueType::Bool,
-        ValueType::String => fb::ValueType::String,
+fn write_index_def<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    d: &IndexDefData,
+) -> V3Result<WIPOffset<fb::IndexDef<'a>>> {
+    if d.kind_version == 0 {
+        return Err(V3Error::Invalid(format!("index {:?}: kind version 0", d.name)));
     }
+    let args = fb::IndexDefArgs {
+        id: Some(&fb::IndexId16(d.id.0)),
+        name: Some(fbb.create_string(&d.name)),
+        kind: Some(fbb.create_string(&d.kind)),
+        kind_version: d.kind_version,
+        definition: Some(fbb.create_vector(&d.definition)),
+    };
+    Ok(fb::IndexDef::create(fbb, &args))
 }
 
-fn value_type_from_fb(v: fb::ValueType) -> V3Result<ValueType> {
-    match v {
-        fb::ValueType::Int64 => Ok(ValueType::Int64),
-        fb::ValueType::Float64 => Ok(ValueType::Float64),
-        fb::ValueType::Timestamp => Ok(ValueType::Timestamp),
-        fb::ValueType::Bool => Ok(ValueType::Bool),
-        fb::ValueType::String => Ok(ValueType::String),
-        // FIXME(ic3): spatial (Cell) indexes are not implemented.
-        v => Err(malformed(format!("index value type {}", v.0))),
+fn read_index_def(d: fb::IndexDef<'_>) -> V3Result<IndexDefData> {
+    if d.kind_version() == 0 {
+        return Err(malformed(format!("index {:?}: kind version 0", d.name())));
     }
+    Ok(IndexDefData {
+        id: IndexId(d.id().0),
+        name: d.name().to_string(),
+        kind: d.kind().to_string(),
+        kind_version: d.kind_version(),
+        definition: d.definition().bytes().to_vec(),
+    })
 }
 
 fn check_ascending<'a>(
@@ -1418,12 +1449,13 @@ fn read_tree_root(
         fb::Page::ChunkRefsLeaf => {
             parse_chunk_refs_leaf(base, t.root_as_chunk_refs_leaf().ok_or_else(missing)?)?
         }
-        fb::Page::IndexLeaf => {
-            parse_index_leaf(base, t.root_as_index_leaf().ok_or_else(missing)?)?
+        fb::Page::BTreeLeaf => {
+            parse_btree_leaf(base, t.root_as_btree_leaf().ok_or_else(missing)?)?
         }
-        fb::Page::DeltaLeaf => {
-            parse_delta_leaf(base, t.root_as_delta_leaf().ok_or_else(missing)?)?
-        }
+        fb::Page::BTreeDeltaLeaf => parse_btree_delta_leaf(
+            base,
+            t.root_as_btree_delta_leaf().ok_or_else(missing)?,
+        )?,
         fb::Page::InternalPage => {
             parse_internal(base, t.root_as_internal_page().ok_or_else(missing)?)?
         }
@@ -1451,16 +1483,91 @@ fn read_tree_root(
     })
 }
 
+fn write_btree_index<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    b: &BTreeIndexData,
+) -> V3Result<WIPOffset<fb::BTreeIndex<'a>>> {
+    let tree = write_tree_root(fbb, &b.tree, ObjectKind::BTreeLeaf)?;
+    let deltas = b
+        .deltas
+        .iter()
+        .map(|d| {
+            let tree = write_tree_root(fbb, &d.tree, ObjectKind::BTreeDeltaLeaf)?;
+            let args = fb::BTreeDeltaArgs {
+                id: Some(&fb::ObjectId12(d.id.0)),
+                tier: d.tier,
+                tree: Some(tree),
+                min_key: Some(fbb.create_vector(&d.min_key)),
+                max_key: Some(fbb.create_vector(&d.max_key)),
+                puts: d.puts,
+                tombstones: d.tombstones,
+            };
+            Ok(fb::BTreeDelta::create(fbb, &args))
+        })
+        .collect::<V3Result<Vec<_>>>()?;
+    let deltas = fbb.create_vector(&deltas);
+    Ok(fb::BTreeIndex::create(
+        fbb,
+        &fb::BTreeIndexArgs { tree: Some(tree), deltas: Some(deltas) },
+    ))
+}
+
+/// Decodes the data of an index whose `(kind, kind_version)` this client knows, and
+/// nothing of the others.
+fn read_index_data(
+    base: &[u8],
+    def: &IndexDefData,
+    i: fb::Index<'_>,
+) -> V3Result<IndexData> {
+    if (def.kind.as_str(), def.kind_version) != (BTREE_KIND, BTREE_KIND_VERSION) {
+        return Ok(IndexData::Unsupported);
+    }
+    match i.data_type() {
+        fb::IndexData::BTreeIndex => {
+            let b = i.data_as_btree_index().ok_or_else(|| {
+                malformed(format!("index {:?} without its data", def.name))
+            })?;
+            let deltas = b
+                .deltas()
+                .map(|v| {
+                    v.iter()
+                        .map(|d| {
+                            Ok(BTreeDeltaData {
+                                id: PageId::new(d.id().0),
+                                tier: d.tier(),
+                                tree: read_tree_root(
+                                    base,
+                                    d.tree(),
+                                    ObjectKind::BTreeDeltaLeaf,
+                                )?,
+                                min_key: bytes_of(d.min_key()).to_vec(),
+                                max_key: bytes_of(d.max_key()).to_vec(),
+                                puts: d.puts(),
+                                tombstones: d.tombstones(),
+                            })
+                        })
+                        .collect::<V3Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            Ok(IndexData::BTree(BTreeIndexData {
+                tree: read_tree_root(base, b.tree(), ObjectKind::BTreeLeaf)?,
+                deltas,
+            }))
+        }
+        fb::IndexData::NONE => {
+            Err(malformed(format!("index {:?} without its data", def.name)))
+        }
+        t => Err(malformed(format!(
+            "index {:?} of kind {:?} version {} holds data type {}",
+            def.name, def.kind, def.kind_version, t.0
+        ))),
+    }
+}
+
 /// `FlatBuffers` payload of a snapshot.
 pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
-    check_ascending(s.indexes.iter().map(|(d, _)| &d.id), "indexes", V3Error::Invalid)?;
-    for d in &s.deltas {
-        check_ascending(
-            d.parts.iter().map(|p| &p.index),
-            "delta parts",
-            V3Error::Invalid,
-        )?;
-    }
+    check_ascending(s.indexes.iter().map(|i| &i.def.id), "indexes", V3Error::Invalid)?;
     if !s.flushed_at.timestamp_subsec_nanos().is_multiple_of(1000) {
         return Err(V3Error::Invalid(format!(
             "flushed_at {} is not a whole number of µs",
@@ -1491,57 +1598,27 @@ pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
     let indexes = s
         .indexes
         .iter()
-        .map(|(def, tree)| {
-            let args = fb::IndexDefArgs {
-                id: Some(&fb::IndexId16(def.id.0)),
-                name: Some(fbb.create_string(&def.name)),
-                value_type: value_type_to_fb(def.value_type),
-                where_: Some(fbb.create_vector(&def.where_json)),
-                pipeline: Some(fbb.create_vector(&def.pipeline_json)),
-                strict: def.strict,
+        .map(|IndexEntryData { def, data }| {
+            let (data_type, data) = match data {
+                IndexData::BTree(b) => (
+                    fb::IndexData::BTreeIndex,
+                    write_btree_index(&mut fbb, b)?.as_union_value(),
+                ),
+                IndexData::Unsupported => {
+                    return Err(V3Error::Invalid(format!(
+                        "index {:?} of kind {:?} version {} has no data to write",
+                        def.name, def.kind, def.kind_version
+                    )));
+                }
             };
-            let def = fb::IndexDef::create(&mut fbb, &args);
-            let tree = write_tree_root(&mut fbb, tree, ObjectKind::IndexLeaf)?;
+            let def = write_index_def(&mut fbb, def)?;
             Ok(fb::Index::create(
                 &mut fbb,
-                &fb::IndexArgs { def: Some(def), tree: Some(tree) },
+                &fb::IndexArgs { def: Some(def), data_type, data: Some(data) },
             ))
         })
         .collect::<V3Result<Vec<_>>>()?;
     let indexes = fbb.create_vector(&indexes);
-
-    let deltas = s
-        .deltas
-        .iter()
-        .map(|d| {
-            let parts = d
-                .parts
-                .iter()
-                .map(|p| {
-                    let tree = write_tree_root(&mut fbb, &p.tree, ObjectKind::DeltaLeaf)?;
-                    let args = fb::DeltaPartArgs {
-                        index: Some(&fb::IndexId16(p.index.0)),
-                        tree: Some(tree),
-                        min_key: Some(fbb.create_vector(&p.min_key)),
-                        max_key: Some(fbb.create_vector(&p.max_key)),
-                        puts: p.puts,
-                        tombstones: p.tombstones,
-                    };
-                    Ok(fb::DeltaPart::create(&mut fbb, &args))
-                })
-                .collect::<V3Result<Vec<_>>>()?;
-            let parts = fbb.create_vector(&parts);
-            Ok(fb::Delta::create(
-                &mut fbb,
-                &fb::DeltaArgs {
-                    id: Some(&fb::ObjectId12(d.id.0)),
-                    tier: d.tier,
-                    parts: Some(parts),
-                },
-            ))
-        })
-        .collect::<V3Result<Vec<_>>>()?;
-    let deltas = fbb.create_vector(&deltas);
     let parent_id = s.parent_id.as_ref().map(|p| fb::ObjectId12(p.0));
 
     let snapshot = fb::Snapshot::create(
@@ -1559,7 +1636,6 @@ pub fn encode_snapshot(s: &SnapshotData) -> V3Result<Vec<u8>> {
             nodes: Some(nodes),
             chunk_refs: Some(chunk_refs),
             indexes: Some(indexes),
-            deltas: Some(deltas),
             parent_id: parent_id.as_ref(),
         },
     );
@@ -1589,60 +1665,15 @@ pub fn decode_snapshot(payload: &[u8]) -> V3Result<SnapshotData> {
         .map(|v| {
             v.iter()
                 .map(|i| {
-                    let d = i.def();
-                    let def = IndexDefData {
-                        id: IndexId(d.id().0),
-                        name: d.name().to_string(),
-                        value_type: value_type_from_fb(d.value_type())?,
-                        where_json: bytes_of(d.where_()).to_vec(),
-                        pipeline_json: bytes_of(d.pipeline()).to_vec(),
-                        strict: d.strict(),
-                    };
-                    Ok((def, read_tree_root(payload, i.tree(), ObjectKind::IndexLeaf)?))
+                    let def = read_index_def(i.def())?;
+                    let data = read_index_data(payload, &def, i)?;
+                    Ok(IndexEntryData { def, data })
                 })
                 .collect::<V3Result<Vec<_>>>()
         })
         .transpose()?
         .unwrap_or_default();
-    check_ascending(indexes.iter().map(|(d, _)| &d.id), "indexes", V3Error::Malformed)?;
-    let deltas = s
-        .deltas()
-        .map(|v| {
-            v.iter()
-                .map(|d| {
-                    let parts = d
-                        .parts()
-                        .map(|p| {
-                            p.iter()
-                                .map(|p| {
-                                    Ok(DeltaPartData {
-                                        index: IndexId(p.index().0),
-                                        tree: read_tree_root(
-                                            payload,
-                                            p.tree(),
-                                            ObjectKind::DeltaLeaf,
-                                        )?,
-                                        min_key: bytes_of(p.min_key()).to_vec(),
-                                        max_key: bytes_of(p.max_key()).to_vec(),
-                                        puts: p.puts(),
-                                        tombstones: p.tombstones(),
-                                    })
-                                })
-                                .collect::<V3Result<Vec<_>>>()
-                        })
-                        .transpose()?
-                        .unwrap_or_default();
-                    check_ascending(
-                        parts.iter().map(|p| &p.index),
-                        "delta parts",
-                        V3Error::Malformed,
-                    )?;
-                    Ok(DeltaData { id: PageId::new(d.id().0), tier: d.tier(), parts })
-                })
-                .collect::<V3Result<Vec<_>>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
+    check_ascending(indexes.iter().map(|i| &i.def.id), "indexes", V3Error::Malformed)?;
     Ok(SnapshotData {
         id: SnapshotId::new(s.id().0),
         flushed_at,
@@ -1654,7 +1685,6 @@ pub fn decode_snapshot(payload: &[u8]) -> V3Result<SnapshotData> {
         nodes: read_tree_root(payload, s.nodes(), ObjectKind::NodeLeaf)?,
         chunk_refs: read_tree_root(payload, s.chunk_refs(), ObjectKind::ChunkRefsLeaf)?,
         indexes,
-        deltas,
     })
 }
 
@@ -1817,8 +1847,8 @@ mod tests {
     fn empty_leaves_round_trip() {
         round_trip(&LeafEntries::Node(vec![]));
         round_trip(&LeafEntries::ChunkRefs(vec![]));
-        round_trip(&LeafEntries::Index(vec![]));
-        round_trip(&LeafEntries::Delta(vec![]));
+        round_trip(&LeafEntries::BTree(vec![]));
+        round_trip(&LeafEntries::BTreeDelta(vec![]));
     }
 
     fn chunk_refs(n: u32) -> Vec<(Vec<u8>, ChunkPayload)> {
@@ -1852,15 +1882,15 @@ mod tests {
     }
 
     #[test]
-    fn index_and_delta_leaves_round_trip() {
+    fn btree_and_btree_delta_leaves_round_trip() {
         let keys: Vec<Vec<u8>> = (0..37u32).map(|i| i.to_be_bytes().to_vec()).collect();
-        let page = round_trip(&LeafEntries::Index(keys.clone()));
+        let page = round_trip(&LeafEntries::BTree(keys.clone()));
         assert_eq!(page.keys().unwrap().get(20).unwrap(), keys[20]);
         assert!(page.delta_put(0).is_err());
 
         let delta: Vec<(Vec<u8>, bool)> =
             keys.into_iter().enumerate().map(|(i, k)| (k, i % 3 != 1)).collect();
-        let page = round_trip(&LeafEntries::Delta(delta.clone()));
+        let page = round_trip(&LeafEntries::BTreeDelta(delta.clone()));
         for (i, (_, put)) in delta.iter().enumerate() {
             assert_eq!(page.delta_put(i).unwrap(), *put);
         }
@@ -1996,7 +2026,7 @@ mod tests {
 
     #[test]
     fn page_decode_rejects_another_kind() {
-        let payload = build_leaf(&LeafEntries::Index(vec![b"a".to_vec()])).unwrap();
+        let payload = build_leaf(&LeafEntries::BTree(vec![b"a".to_vec()])).unwrap();
         assert!(Page::decode(ObjectKind::Snapshot, payload.clone()).is_err());
         assert!(Page::decode(ObjectKind::Internal, payload).is_err());
     }
@@ -2013,22 +2043,57 @@ mod tests {
 
     fn snapshot() -> SnapshotData {
         let stamp = CommitStamp::new(9, 1).unwrap();
-        let index_def = |counter: u32, name: &str, value_type| IndexDefData {
+        let index_def = |counter: u32, name: &str, value_type: &str| IndexDefData {
             id: IndexId::new(&stamp, counter),
             name: name.into(),
-            value_type,
-            where_json: br#"{"path_glob":"/**"}"#.to_vec(),
-            pipeline_json: br#"{"attribute":"datetime"}"#.to_vec(),
-            strict: counter == 0,
+            kind: BTREE_KIND.into(),
+            kind_version: BTREE_KIND_VERSION,
+            definition: serde_json::to_vec(&serde_json::json!({
+                "value_type": value_type,
+                "where": {"path_glob": "/**"},
+                "pipeline": {"selector": {"attr": "/datetime"}},
+                "strict": counter == 0,
+            }))
+            .unwrap(),
         };
-        let delta_part = |counter: u32, root| DeltaPartData {
-            index: IndexId::new(&stamp, counter),
+        let delta = |root| BTreeDeltaData {
+            id: PageId::new([8; 12]),
+            tier: 1,
             tree: tree(0, root),
             min_key: b"a".to_vec(),
             max_key: b"z".to_vec(),
             puts: 3,
             tombstones: 1,
         };
+        snapshot_with(vec![
+            IndexEntryData {
+                def: index_def(0, "datetime", "timestamp"),
+                data: IndexData::BTree(BTreeIndexData {
+                    tree: tree(
+                        0,
+                        LeafOrInternal::Leaf(LeafEntries::BTree(vec![b"k".to_vec()])),
+                    ),
+                    deltas: vec![delta(LeafOrInternal::Leaf(LeafEntries::BTreeDelta(
+                        vec![(b"a".to_vec(), true), (b"z".to_vec(), false)],
+                    )))],
+                }),
+            },
+            IndexEntryData {
+                def: index_def(1, "cloud", "float64"),
+                data: IndexData::BTree(BTreeIndexData {
+                    tree: tree(
+                        2,
+                        LeafOrInternal::Internal { level: 2, children: children(2) },
+                    ),
+                    deltas: vec![delta(LeafOrInternal::Leaf(LeafEntries::BTreeDelta(
+                        vec![],
+                    )))],
+                }),
+            },
+        ])
+    }
+
+    fn snapshot_with(indexes: Vec<IndexEntryData>) -> SnapshotData {
         SnapshotData {
             id: SnapshotId::new([4; 12]),
             flushed_at: DateTime::from_timestamp_micros(1_762_600_000_123_456).unwrap(),
@@ -2045,34 +2110,161 @@ mod tests {
                 1,
                 LeafOrInternal::Internal { level: 1, children: children(3) },
             ),
-            indexes: vec![
-                (
-                    index_def(0, "datetime", ValueType::Timestamp),
-                    tree(
-                        0,
-                        LeafOrInternal::Leaf(LeafEntries::Index(vec![b"k".to_vec()])),
-                    ),
-                ),
-                (
-                    index_def(1, "cloud", ValueType::Float64),
-                    tree(2, LeafOrInternal::Internal { level: 2, children: children(2) }),
-                ),
-            ],
-            deltas: vec![DeltaData {
-                id: PageId::new([8; 12]),
-                tier: 1,
-                parts: vec![
-                    delta_part(
-                        0,
-                        LeafOrInternal::Leaf(LeafEntries::Delta(vec![
-                            (b"a".to_vec(), true),
-                            (b"z".to_vec(), false),
-                        ])),
-                    ),
-                    delta_part(1, LeafOrInternal::Leaf(LeafEntries::Delta(vec![]))),
-                ],
-            }],
+            indexes,
         }
+    }
+
+    /// The fixture's first index definition under id `n`.
+    fn index_def(n: u32) -> IndexDefData {
+        let stamp = CommitStamp::new(9, 1).unwrap();
+        IndexDefData {
+            id: IndexId::new(&stamp, n),
+            name: format!("index{n}"),
+            ..snapshot().indexes[0].def.clone()
+        }
+    }
+
+    fn index_tree(keys: &[&str]) -> TreeRootData {
+        let keys = keys.iter().map(|k| k.as_bytes().to_vec()).collect();
+        tree(0, LeafOrInternal::Leaf(LeafEntries::BTree(keys)))
+    }
+
+    fn delta(tier: u8, keys: &[&str]) -> BTreeDeltaData {
+        let entries = keys.iter().map(|k| (k.as_bytes().to_vec(), true)).collect();
+        BTreeDeltaData {
+            id: PageId::random(),
+            tier,
+            tree: tree(0, LeafOrInternal::Leaf(LeafEntries::BTreeDelta(entries))),
+            min_key: keys.first().map(|k| k.as_bytes().to_vec()).unwrap_or_default(),
+            max_key: keys.last().map(|k| k.as_bytes().to_vec()).unwrap_or_default(),
+            puts: keys.len() as u64,
+            tombstones: 0,
+        }
+    }
+
+    #[icechunk_macros::test]
+    fn snapshot_round_trips_per_index_deltas() -> V3Result<()> {
+        let s = snapshot_with(vec![
+            IndexEntryData {
+                def: index_def(1),
+                data: IndexData::BTree(BTreeIndexData {
+                    tree: index_tree(&["a", "b"]),
+                    deltas: vec![],
+                }),
+            },
+            IndexEntryData {
+                def: index_def(2),
+                data: IndexData::BTree(BTreeIndexData {
+                    tree: index_tree(&["c"]),
+                    deltas: vec![delta(1, &["d", "e"]), delta(0, &["f"])],
+                }),
+            },
+        ]);
+        let back = decode_snapshot(&encode_snapshot(&s)?)?;
+        assert_eq!(back, s);
+        let d = back.indexes[1].data.btree().expect("btree");
+        assert_eq!(d.deltas.iter().map(|d| d.tier).collect::<Vec<_>>(), [1, 0]);
+        Ok(())
+    }
+
+    fn btree_entry(n: u32) -> IndexEntryData {
+        IndexEntryData {
+            def: index_def(n),
+            data: IndexData::BTree(BTreeIndexData {
+                tree: index_tree(&["a", "b"]),
+                deltas: vec![delta(0, &["c"])],
+            }),
+        }
+    }
+
+    /// A snapshot with one index whose union discriminant is `data`; the union value,
+    /// when there is one, is a valid `BTreeIndex` table whatever the discriminant says.
+    fn raw_snapshot(
+        kind: &str,
+        kind_version: u8,
+        data: Option<fb::IndexData>,
+    ) -> Vec<u8> {
+        let s = snapshot_with(vec![]);
+        let mut fbb = FlatBufferBuilder::new();
+        let nodes = write_tree_root(&mut fbb, &s.nodes, ObjectKind::NodeLeaf).unwrap();
+        let chunk_refs =
+            write_tree_root(&mut fbb, &s.chunk_refs, ObjectKind::ChunkRefsLeaf).unwrap();
+        let def_args = fb::IndexDefArgs {
+            id: Some(&fb::IndexId16([1; 16])),
+            name: Some(fbb.create_string("x")),
+            kind: Some(fbb.create_string(kind)),
+            kind_version,
+            definition: Some(fbb.create_vector(b"{}")),
+        };
+        let def = fb::IndexDef::create(&mut fbb, &def_args);
+        let (data_type, data) = match data {
+            Some(t) => {
+                let b = BTreeIndexData { tree: index_tree(&["a"]), deltas: vec![] };
+                (t, Some(write_btree_index(&mut fbb, &b).unwrap().as_union_value()))
+            }
+            None => (fb::IndexData::NONE, None),
+        };
+        let index = fb::Index::create(
+            &mut fbb,
+            &fb::IndexArgs { def: Some(def), data_type, data },
+        );
+        let indexes = fbb.create_vector(&[index]);
+        let message = fbb.create_string("");
+        let snapshot = fb::Snapshot::create(
+            &mut fbb,
+            &fb::SnapshotArgs {
+                id: Some(&fb::ObjectId12([4; 12])),
+                message: Some(message),
+                nodes: Some(nodes),
+                chunk_refs: Some(chunk_refs),
+                indexes: Some(indexes),
+                ..Default::default()
+            },
+        );
+        fbb.finish(snapshot, None);
+        finished(&fbb)
+    }
+
+    #[icechunk_macros::test]
+    fn unknown_kinds_decode_without_their_data() -> V3Result<()> {
+        // a btree index tagged with a future kind: the data is written but not read back
+        let mut s = snapshot_with(vec![btree_entry(1), btree_entry(2)]);
+        s.indexes[1].def.kind = "ivf_rq".into();
+        let back = decode_snapshot(&encode_snapshot(&s)?)?;
+        assert_eq!(back.indexes[0], s.indexes[0]);
+        assert_eq!(back.indexes[1].def, s.indexes[1].def);
+        assert_eq!(back.indexes[1].data, IndexData::Unsupported);
+
+        let mut v2 = snapshot_with(vec![btree_entry(1)]);
+        v2.indexes[0].def.kind_version = 2;
+        assert_eq!(
+            decode_snapshot(&encode_snapshot(&v2)?)?.indexes[0].data,
+            IndexData::Unsupported
+        );
+
+        assert!(matches!(encode_snapshot(&back), Err(V3Error::Invalid(_))));
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
+    fn index_data_must_match_a_known_kind() -> V3Result<()> {
+        let unknown_member = fb::IndexData(200);
+        assert!(matches!(
+            decode_snapshot(&raw_snapshot("btree", 1, Some(unknown_member))),
+            Err(V3Error::Malformed(_))
+        ));
+        assert!(matches!(
+            decode_snapshot(&raw_snapshot("btree", 1, None)),
+            Err(V3Error::Malformed(_))
+        ));
+        let s = decode_snapshot(&raw_snapshot("ivf_rq", 1, Some(unknown_member)))?;
+        assert_eq!(s.indexes[0].data, IndexData::Unsupported);
+        let s = decode_snapshot(&raw_snapshot("ivf_rq", 1, None))?;
+        assert_eq!(s.indexes[0].data, IndexData::Unsupported);
+        let s =
+            decode_snapshot(&raw_snapshot("btree", 1, Some(fb::IndexData::BTreeIndex)))?;
+        assert!(matches!(s.indexes[0].data, IndexData::BTree(_)));
+        Ok(())
     }
 
     #[test]
@@ -2082,6 +2274,73 @@ mod tests {
         let object = encode_object(ObjectKind::Snapshot, &payload, 3).unwrap();
         let decoded = decode_object(ObjectKind::Snapshot, &object, CAP).unwrap();
         assert_eq!(decode_snapshot(&decoded).unwrap(), s);
+    }
+
+    fn index_id(counter: u32) -> IndexId {
+        IndexId::new(&CommitStamp::new(9, 1).unwrap(), counter)
+    }
+
+    fn btree_def(counter: u32) -> IndexDefData {
+        IndexDefData {
+            id: index_id(counter),
+            name: format!("i{counter}"),
+            kind: BTREE_KIND.into(),
+            kind_version: BTREE_KIND_VERSION,
+            definition:
+                br#"{"value_type":"int64","pipeline":{"selector":{"attr":"/x"}}}"#
+                    .to_vec(),
+        }
+    }
+
+    fn snapshot_with_defs(defs: Vec<IndexDefData>) -> SnapshotData {
+        snapshot_with(
+            defs.into_iter()
+                .map(|def| IndexEntryData {
+                    def,
+                    data: IndexData::BTree(BTreeIndexData {
+                        tree: index_tree(&[]),
+                        deltas: vec![],
+                    }),
+                })
+                .collect(),
+        )
+    }
+
+    #[icechunk_macros::test]
+    fn index_definitions_are_stored_verbatim() -> V3Result<()> {
+        let future = IndexDefData {
+            id: index_id(2),
+            name: "emb".into(),
+            kind: "ivf_rq".into(),
+            kind_version: 7,
+            definition: b"not even json".to_vec(),
+        };
+        let s = snapshot_with_defs(vec![btree_def(1), future.clone()]);
+        let back = decode_snapshot(&encode_snapshot(&s)?)?;
+        let defs = |s: &SnapshotData| -> Vec<IndexDefData> {
+            s.indexes.iter().map(|i| i.def.clone()).collect()
+        };
+        assert_eq!(defs(&back), defs(&s));
+
+        let zero = snapshot_with_defs(vec![IndexDefData { kind_version: 0, ..future }]);
+        assert!(matches!(encode_snapshot(&zero), Err(V3Error::Invalid(_))));
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
+    fn stored_kind_version_0_is_malformed() {
+        let mut fbb = FlatBufferBuilder::new();
+        let args = fb::IndexDefArgs {
+            id: Some(&fb::IndexId16(index_id(1).0)),
+            name: Some(fbb.create_string("i")),
+            kind: Some(fbb.create_string(BTREE_KIND)),
+            kind_version: 0,
+            definition: Some(fbb.create_vector(b"{}")),
+        };
+        let d = fb::IndexDef::create(&mut fbb, &args);
+        fbb.finish(d, None);
+        let d = flatbuffers::root::<fb::IndexDef<'_>>(fbb.finished_data()).unwrap();
+        assert!(matches!(read_index_def(d), Err(V3Error::Malformed(_))));
     }
 
     #[test]
@@ -2111,14 +2370,15 @@ mod tests {
         s.nodes.height = 1;
         assert!(encode_snapshot(&s).is_err());
         let mut s = snapshot();
-        s.chunk_refs.root = LeafOrInternal::Leaf(LeafEntries::Index(vec![]));
+        s.chunk_refs.root = LeafOrInternal::Leaf(LeafEntries::BTree(vec![]));
         s.chunk_refs.height = 0;
         assert!(encode_snapshot(&s).is_err());
         let mut s = snapshot();
         s.indexes.swap(0, 1);
         assert!(encode_snapshot(&s).is_err());
         let mut s = snapshot();
-        s.deltas[0].parts.swap(0, 1);
+        let IndexData::BTree(b) = &mut s.indexes[0].data else { panic!("a btree") };
+        b.deltas[0].tree.root = LeafOrInternal::Leaf(LeafEntries::BTree(vec![]));
         assert!(encode_snapshot(&s).is_err());
     }
 

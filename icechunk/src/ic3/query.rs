@@ -14,8 +14,8 @@ use tracing::debug;
 use super::{
     V3ResultExt as _,
     index::{
-        IndexDefinition,
-        delta::{overlapping_parts, visible_entries},
+        IndexDefinition, IndexKind, btree_data,
+        delta::{overlapping_deltas, visible_entries},
     },
     invalid, malformed,
     snapshot::{SnapshotV3, TreeSel},
@@ -26,7 +26,6 @@ use crate::{
         Path,
         v3::{
             fields::reassemble,
-            ids::IndexId,
             keys::{path_from_node_key, prefix_successor},
             values::{IndexValue, ValueType, split_index_key},
         },
@@ -106,7 +105,6 @@ const MAX_PROBE_KEYS: usize = 1 << 20;
 struct Leaf {
     /// Position in the snapshot's index list.
     pos: usize,
-    id: IndexId,
     vt: ValueType,
     lo: Vec<u8>,
     hi: Option<Vec<u8>>,
@@ -157,7 +155,7 @@ pub async fn run_query_with(
     // single-valued flag would allow `Range` too.
     if let (QueryOutput::Count, Pred::Leaf(l)) = (output, &pred)
         && l.eq
-        && parts(reader, l).is_empty()
+        && deltas(reader, l)?.is_empty()
     {
         debug!(index = l.pos, "query plan: count from entry counts");
         let n =
@@ -188,29 +186,35 @@ pub async fn run_query_with(
 }
 
 fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
-    let index = |name: &str| -> SessionResult<(usize, IndexId, IndexDefinition)> {
+    let index = |name: &str| -> SessionResult<(usize, IndexDefinition)> {
         match snap.index_by_name(name) {
-            Some((pos, d)) => Ok((pos, d.id, IndexDefinition::from_data(d)?)),
+            Some((pos, _)) => {
+                Ok((pos, IndexDefinition::from_entry(&snap.data.indexes[pos])?))
+            }
             None => invalid_query(format!("unknown index {name:?}")),
         }
     };
     let convert = |def: &IndexDefinition, v: &Value| -> SessionResult<IndexValue> {
-        match def.pipeline.convert(def.value_type, v)? {
+        let IndexKind::BTree(b) = &def.kind;
+        match b.pipeline.convert(b.value_type, v)? {
             Some(converted) => Ok(converted),
             None => invalid_query(format!(
                 "value {v} doesn't convert to {:?} for index {:?}",
-                def.value_type, def.name
+                b.value_type, def.name
             )),
         }
     };
+    let value_type = |def: &IndexDefinition| {
+        let IndexKind::BTree(b) = &def.kind;
+        b.value_type
+    };
     match e {
         QueryExpr::Eq { index: name, value } => {
-            let (pos, id, def) = index(name)?;
+            let (pos, def) = index(name)?;
             let enc = encode(&convert(&def, value)?);
             Ok(Pred::Leaf(Leaf {
                 pos,
-                id,
-                vt: def.value_type,
+                vt: value_type(&def),
                 hi: prefix_successor(&enc),
                 lo: enc.clone(),
                 values: Some(vec![enc]),
@@ -218,10 +222,10 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
             }))
         }
         QueryExpr::Range { index: name, lo, hi } => {
-            let (pos, id, def) = index(name)?;
+            let (pos, def) = index(name)?;
             let lo = lo.as_ref().map(|v| convert(&def, v)).transpose()?;
             let hi = hi.as_ref().map(|v| convert(&def, v)).transpose()?;
-            Ok(Pred::Leaf(range_leaf(pos, id, def.value_type, lo.as_ref(), hi.as_ref())))
+            Ok(Pred::Leaf(range_leaf(pos, value_type(&def), lo.as_ref(), hi.as_ref())))
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -241,14 +245,12 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
 
 fn range_leaf(
     pos: usize,
-    id: IndexId,
     vt: ValueType,
     lo: Option<&IndexValue>,
     hi: Option<&IndexValue>,
 ) -> Leaf {
     let empty = Leaf {
         pos,
-        id,
         vt,
         lo: Vec::new(),
         hi: Some(Vec::new()),
@@ -286,15 +288,16 @@ fn range_leaf(
         ),
         _ => None,
     };
-    Leaf { pos, id, vt, lo: lo_enc, hi: hi_enc, values, eq: false }
+    Leaf { pos, vt, lo: lo_enc, hi: hi_enc, values, eq: false }
 }
 
-/// The delta parts overlapping the predicate's range, oldest first.
-fn parts(reader: &TreeReader<'_>, l: &Leaf) -> Vec<TreeSel> {
-    overlapping_parts(&reader.snap.data.deltas, &l.id, &l.lo, l.hi.as_deref())
+/// The deltas of the predicate's index overlapping its range, oldest first.
+fn deltas(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Vec<TreeSel>> {
+    let btree = btree_data(reader.snap, l.pos)?;
+    Ok(overlapping_deltas(l.pos, &btree.deltas, &l.lo, l.hi.as_deref()))
 }
 
-/// Without reads: a leaf's from its embedded root and its overlapping parts' put
+/// Without reads: a leaf's from its embedded root and its overlapping deltas' put
 /// counts, an `Or`'s the sum of its children's, an `And`'s their least.
 fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
     match p {
@@ -311,29 +314,28 @@ fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
 fn estimate(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<u64> {
     let base =
         reader.root_estimate(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).inject()?;
-    parts(reader, l).into_iter().try_fold(base, |acc, sel| {
-        let puts = part_data(reader, sel)?.puts;
+    deltas(reader, l)?.into_iter().try_fold(base, |acc, sel| {
+        let puts = delta_data(reader, sel)?.puts;
         match acc.checked_add(puts) {
             Some(n) => Ok(n),
-            None => Err(malformed("delta part puts overflow")).inject(),
+            None => Err(malformed("delta puts overflow")).inject(),
         }
     })
 }
 
-fn part_data<'a>(
+fn delta_data<'a>(
     reader: &TreeReader<'a>,
     sel: TreeSel,
-) -> SessionResult<&'a crate::format::v3::page::DeltaPartData> {
-    let deltas = &reader.snap.data.deltas;
+) -> SessionResult<&'a crate::format::v3::page::BTreeDeltaData> {
     let found = match sel {
-        TreeSel::DeltaPart { delta, part } => {
-            deltas.get(delta).and_then(|d| d.parts.get(part))
+        TreeSel::Delta { index, delta } => {
+            reader.snap.btree(index).and_then(|b| b.deltas.get(delta))
         }
         _ => None,
     };
     match found {
-        Some(p) => Ok(p),
-        None => Err(invalid(format!("{sel:?} is not a delta part"))).inject(),
+        Some(d) => Ok(d),
+        None => Err(invalid(format!("{sel:?} is not a delta"))).inject(),
     }
 }
 
@@ -475,8 +477,8 @@ async fn evaluate_and(
 }
 
 /// The candidates with a visible entry `v ‖ k` for some value `v`: the keys are looked
-/// up in the index tree and the overlapping delta parts together, one round per
-/// level, and the newest part holding a key decides.
+/// up in the index tree and its overlapping deltas together, one round per level,
+/// and the newest delta holding a key decides.
 async fn probe_leaf(
     reader: &TreeReader<'_>,
     l: &Leaf,
@@ -488,18 +490,18 @@ async fn probe_leaf(
         .iter()
         .flat_map(|v| candidates.iter().map(move |c| [v.as_slice(), c].concat()))
         .collect();
-    let in_part = |sel: TreeSel| -> SessionResult<Range<usize>> {
-        let p = part_data(reader, sel)?;
-        let first = keys.partition_point(|k| *k < p.min_key);
-        let end = keys.partition_point(|k| *k <= p.max_key);
+    let in_delta = |sel: TreeSel| -> SessionResult<Range<usize>> {
+        let d = delta_data(reader, sel)?;
+        let first = keys.partition_point(|k| *k < d.min_key);
+        let end = keys.partition_point(|k| *k <= d.max_key);
         Ok(first..end.max(first))
     };
-    let parts = parts(reader, l)
+    let overlapping = deltas(reader, l)?
         .into_iter()
-        .map(|sel| Ok((sel, in_part(sel)?)))
+        .map(|sel| Ok((sel, in_delta(sel)?)))
         .collect::<SessionResult<Vec<_>>>()?;
     let tree = async { reader.find_many(TreeSel::Index(l.pos), &keys).await.inject() };
-    let deltas = try_join_all(parts.into_iter().map(|(sel, range)| {
+    let deltas = try_join_all(overlapping.into_iter().map(|(sel, range)| {
         let keys = &keys[range.clone()];
         async move {
             let found = reader.find_many(sel, keys).await.inject()?;
@@ -514,7 +516,7 @@ async fn probe_leaf(
     }));
     let (tree, deltas) = futures::try_join!(tree, deltas)?;
     let mut visible: Vec<bool> = tree.iter().map(Option::is_some).collect();
-    // oldest first: newer parts overwrite
+    // oldest first: newer deltas overwrite
     for (j, put) in deltas.into_iter().flatten() {
         visible[j] = put;
     }
@@ -567,9 +569,8 @@ mod tests {
 
     #[icechunk_macros::test]
     fn ranges_and_enumerable_values() {
-        let id = IndexId([1; 16]);
         let leaf = |vt, lo: Option<IndexValue>, hi: Option<IndexValue>| {
-            range_leaf(0, id, vt, lo.as_ref(), hi.as_ref())
+            range_leaf(0, vt, lo.as_ref(), hi.as_ref())
         };
 
         let l = leaf(ValueType::Int64, int(-2), int(3));

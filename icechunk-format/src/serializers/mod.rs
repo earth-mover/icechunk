@@ -209,8 +209,8 @@ pub fn verify_buffer(
         // Icechunk 3 pages are verified by `v3::page::Page::decode`.
         FileTypeBin::V3NodeLeaf
         | FileTypeBin::V3ChunkRefsLeaf
-        | FileTypeBin::V3IndexLeaf
-        | FileTypeBin::V3DeltaLeaf
+        | FileTypeBin::V3BTreeLeaf
+        | FileTypeBin::V3BTreeDeltaLeaf
         | FileTypeBin::V3Internal => {
             Err(IcechunkFormatErrorKind::V3(crate::v3::V3Error::Invalid(format!(
                 "{file_type:?} is not an Icechunk 2 file type"

@@ -14,12 +14,12 @@ use icechunk::{
         snapshot::SnapshotProperties,
         v3::{
             V3Error,
-            ids::{IndexId, chunk_name},
-            page::TreeRootData,
+            ids::chunk_name,
+            page::{IndexData, IndexEntryData, TreeRootData},
         },
     },
     ic3::{
-        index::IndexDefinition,
+        index::{IndexDefinition, IndexKind, IndexListing},
         merge::resolver::MergeConflictResolver,
         query::{QueryExpr, QueryOutput, QueryResult},
         snapshot::SnapshotV3,
@@ -992,40 +992,46 @@ fn tree_stats<'py>(py: Python<'py>, t: &TreeRootData) -> PyResult<Bound<'py, PyD
 }
 
 fn index_stats_to_py(py: Python<'_>, snap: &SnapshotV3) -> PyResult<Py<PyAny>> {
-    let data = &snap.data;
-    let name_of = |id: &IndexId| {
-        data.indexes.iter().find(|(d, _)| d.id == *id).map(|(d, _)| d.name.clone())
-    };
     let indexes = PyList::empty(py);
-    for (def, tree) in &data.indexes {
-        let d = tree_stats(py, tree)?;
+    for entry in &snap.data.indexes {
+        let IndexEntryData { def, data } = entry;
+        let d = match data {
+            IndexData::BTree(btree) => {
+                let d = tree_stats(py, &btree.tree)?;
+                let deltas = PyList::empty(py);
+                for delta in &btree.deltas {
+                    let s = tree_stats(py, &delta.tree)?;
+                    s.set_item("id", delta.id.to_string())?;
+                    s.set_item("tier", delta.tier)?;
+                    s.set_item("puts", delta.puts)?;
+                    s.set_item("tombstones", delta.tombstones)?;
+                    deltas.append(s)?;
+                }
+                d.set_item("deltas", deltas)?;
+                d
+            }
+            IndexData::Unsupported => PyDict::new(py),
+        };
         d.set_item("name", &def.name)?;
         d.set_item("id", hex(&def.id.0))?;
-        let vt = serde_json::to_value(def.value_type)
-            .map_err(|e| invalid_json("value type", e))?;
-        d.set_item("value_type", vt.as_str().unwrap_or_default())?;
-        indexes.append(d)?;
-    }
-    let deltas = PyList::empty(py);
-    for delta in &data.deltas {
-        let parts = PyList::empty(py);
-        for part in &delta.parts {
-            let p = tree_stats(py, &part.tree)?;
-            p.set_item("index", name_of(&part.index))?;
-            p.set_item("index_id", hex(&part.index.0))?;
-            p.set_item("puts", part.puts)?;
-            p.set_item("tombstones", part.tombstones)?;
-            parts.append(p)?;
+        d.set_item("kind", &def.kind)?;
+        d.set_item("kind_version", def.kind_version)?;
+        match IndexListing::from_entry(entry).map_err(PyIcechunkStoreError::from)? {
+            IndexListing::Supported(def) => {
+                d.set_item("unsupported", false)?;
+                let IndexKind::BTree(b) = def.kind;
+                let vt = serde_json::to_value(b.value_type)
+                    .map_err(|e| invalid_json("value type", e))?;
+                if let Some(vt) = vt.as_str() {
+                    d.set_item("value_type", vt)?;
+                }
+            }
+            IndexListing::Unsupported { .. } => d.set_item("unsupported", true)?,
         }
-        let d = PyDict::new(py);
-        d.set_item("id", delta.id.to_string())?;
-        d.set_item("tier", delta.tier)?;
-        d.set_item("parts", parts)?;
-        deltas.append(d)?;
+        indexes.append(d)?;
     }
     let out = PyDict::new(py);
     out.set_item("indexes", indexes)?;
-    out.set_item("deltas", deltas)?;
     Ok(out.into_any().unbind())
 }
 
@@ -1163,20 +1169,39 @@ impl PySession {
         Ok(())
     }
 
-    /// `(id as hex, definition JSON)` per index, in id order.
+    /// `(id as hex, JSON)` per index, in id order: the definition of one this client
+    /// understands; for another its name, kind, kind version, `"unsupported": true`,
+    /// the `reason` and the stored definition as `definition`.
     async fn list_indexes_inner(
         session: Arc<RwLock<Session>>,
     ) -> PyResult<Vec<(String, String)>> {
-        let defs = session
+        let listed = session
             .read()
             .await
             .list_indexes()
             .await
             .map_err(PyIcechunkStoreError::SessionError)?;
-        defs.into_iter()
-            .map(|(id, def)| {
-                let json = serde_json::to_string(&def)
-                    .map_err(|e| invalid_json("index definition", e))?;
+        listed
+            .into_iter()
+            .map(|(id, listing)| {
+                let json = match listing {
+                    IndexListing::Supported(def) => serde_json::to_string(&def),
+                    IndexListing::Unsupported {
+                        name,
+                        kind,
+                        kind_version,
+                        definition,
+                        reason,
+                    } => serde_json::to_string(&serde_json::json!({
+                        "name": name,
+                        "kind": kind,
+                        "kind_version": kind_version,
+                        "unsupported": true,
+                        "reason": reason,
+                        "definition": String::from_utf8_lossy(&definition),
+                    })),
+                }
+                .map_err(|e| invalid_json("index definition", e))?;
                 Ok((hex(&id.0), json))
             })
             .collect()
