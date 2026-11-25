@@ -156,6 +156,10 @@ pub struct ChildRef {
     pub first_key: Vec<u8>,
     pub id: PageId,
     pub entries: u64,
+    /// Stored bytes of the child's subtree, the child page included.
+    pub stored_bytes: u64,
+    /// Stored pages of the child's subtree, the child page included.
+    pub objects: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,6 +416,10 @@ fn write_internal<'a>(
     let ids = fbb.create_vector(&ids);
     let entries: Vec<u64> = children.iter().map(|c| c.entries).collect();
     let entries = fbb.create_vector(&entries);
+    let stored_bytes: Vec<u64> = children.iter().map(|c| c.stored_bytes).collect();
+    let stored_bytes = fbb.create_vector(&stored_bytes);
+    let objects: Vec<u64> = children.iter().map(|c| c.objects).collect();
+    let objects = fbb.create_vector(&objects);
     Ok(fb::InternalPage::create(
         fbb,
         &fb::InternalPageArgs {
@@ -419,6 +427,8 @@ fn write_internal<'a>(
             keys: Some(keys),
             children: Some(ids),
             child_entries: Some(entries),
+            child_stored_bytes: Some(stored_bytes),
+            child_objects: Some(objects),
         },
     ))
 }
@@ -565,11 +575,19 @@ struct NodeCols {
 
 #[derive(Debug)]
 enum Body {
-    Internal { level: u8, children: Range<usize>, child_entries: Vec<u64> },
+    Internal {
+        level: u8,
+        children: Range<usize>,
+        child_entries: Vec<u64>,
+        child_stored_bytes: Vec<u64>,
+        child_objects: Vec<u64>,
+    },
     Node(Box<NodeCols>),
     ChunkRefs(RefsCols),
     Index,
-    Delta { puts: Range<usize> },
+    Delta {
+        puts: Range<usize>,
+    },
 }
 
 /// A checked page: its sections as ranges of the buffer it was parsed from.
@@ -793,14 +811,27 @@ fn parse_internal(base: &[u8], p: fb::InternalPage<'_>) -> V3Result<PageCols> {
     let keys = parse_keys(base, p.keys())?;
     let n = keys.count as usize;
     let children = p.children().map_or(&[][..], |v| v.bytes());
-    let child_entries: Vec<u64> =
-        p.child_entries().map(|v| v.iter().collect()).unwrap_or_default();
-    if p.level() == 0 || n == 0 || children.len() != 12 * n || child_entries.len() != n {
+    let column = |v: Option<Vector<'_, u64>>| -> Vec<u64> {
+        v.map(|v| v.iter().collect()).unwrap_or_default()
+    };
+    let child_entries = column(p.child_entries());
+    let child_stored_bytes = column(p.child_stored_bytes());
+    let child_objects = column(p.child_objects());
+    if p.level() == 0
+        || n == 0
+        || children.len() != 12 * n
+        || child_entries.len() != n
+        || child_stored_bytes.len() != n
+        || child_objects.len() != n
+    {
         return Err(malformed(format!(
-            "internal page of level {} with {n} keys, {} child id bytes, {} entry counts",
+            "internal page of level {} with {n} keys, {} child id bytes, {} entry counts, \
+             {} stored sizes, {} object counts",
             p.level(),
             children.len(),
-            child_entries.len()
+            child_entries.len(),
+            child_stored_bytes.len(),
+            child_objects.len()
         )));
     }
     Ok(PageCols {
@@ -810,6 +841,8 @@ fn parse_internal(base: &[u8], p: fb::InternalPage<'_>) -> V3Result<PageCols> {
             level: p.level(),
             children: span(base, children)?,
             child_entries,
+            child_stored_bytes,
+            child_objects,
         },
     })
 }
@@ -884,13 +917,26 @@ impl<'a> PageRef<'a> {
     }
 
     fn child_with_key(&self, i: usize, first_key: Vec<u8>) -> V3Result<ChildRef> {
-        let Body::Internal { children, child_entries, .. } = &self.cols.body else {
+        let Body::Internal {
+            children,
+            child_entries,
+            child_stored_bytes,
+            child_objects,
+            ..
+        } = &self.cols.body
+        else {
             return Err(wrong_kind(self.cols.kind, "child"));
         };
         self.check_index(i)?;
         let mut id = [0u8; 12];
         id.copy_from_slice(&self.bytes(children)[12 * i..12 * (i + 1)]);
-        Ok(ChildRef { first_key, id: PageId::new(id), entries: child_entries[i] })
+        Ok(ChildRef {
+            first_key,
+            id: PageId::new(id),
+            entries: child_entries[i],
+            stored_bytes: child_stored_bytes[i],
+            objects: child_objects[i],
+        })
     }
 
     fn child(&self, i: usize) -> V3Result<ChildRef> {
@@ -1170,6 +1216,22 @@ impl Page {
         match &self.cols.body {
             Body::Internal { child_entries, .. } => Ok(child_entries),
             _ => Err(wrong_kind(self.cols.kind, "child entries")),
+        }
+    }
+
+    /// Stored bytes of each child's subtree of an internal page.
+    pub fn child_stored_bytes(&self) -> V3Result<&[u64]> {
+        match &self.cols.body {
+            Body::Internal { child_stored_bytes, .. } => Ok(child_stored_bytes),
+            _ => Err(wrong_kind(self.cols.kind, "child stored bytes")),
+        }
+    }
+
+    /// Stored page count of each child's subtree of an internal page.
+    pub fn child_objects(&self) -> V3Result<&[u64]> {
+        match &self.cols.body {
+            Body::Internal { child_objects, .. } => Ok(child_objects),
+            _ => Err(wrong_kind(self.cols.kind, "child objects")),
         }
     }
 
@@ -1811,8 +1873,58 @@ mod tests {
                 first_key: vec![i, 0, i],
                 id: PageId::new([i; 12]),
                 entries: 1000 + u64::from(i),
+                stored_bytes: 4000 + u64::from(i),
+                objects: 1 + u64::from(i),
             })
             .collect()
+    }
+
+    #[test]
+    fn internal_pages_keep_child_sizes() {
+        let children = vec![
+            ChildRef {
+                first_key: b"a".to_vec(),
+                id: PageId::random(),
+                entries: 3,
+                stored_bytes: 700,
+                objects: 1,
+            },
+            ChildRef {
+                first_key: b"m".to_vec(),
+                id: PageId::random(),
+                entries: 9,
+                stored_bytes: 2_100,
+                objects: 4,
+            },
+        ];
+        let page =
+            Page::decode(ObjectKind::Internal, build_internal(2, &children).unwrap())
+                .unwrap();
+        assert_eq!(page.child(1).unwrap(), children[1]);
+        assert_eq!(page.child_stored_bytes().unwrap(), &[700, 2_100]);
+        assert_eq!(page.child_objects().unwrap(), &[1, 4]);
+    }
+
+    #[test]
+    fn internal_pages_without_child_sizes_are_malformed() {
+        let mut fbb = FlatBufferBuilder::new();
+        let keys = write_keys(&mut fbb, [b"a".as_slice()]).unwrap();
+        let ids = fbb.create_vector(&[fb::ObjectId12(PageId::random().0)]);
+        let entries = fbb.create_vector(&[1u64]);
+        let page = fb::InternalPage::create(
+            &mut fbb,
+            &fb::InternalPageArgs {
+                level: 1,
+                keys: Some(keys),
+                children: Some(ids),
+                child_entries: Some(entries),
+                child_stored_bytes: None,
+                child_objects: None,
+            },
+        );
+        fbb.finish(page, None);
+        let err = Page::decode(ObjectKind::Internal, finished(&fbb)).unwrap_err();
+        assert!(matches!(err, V3Error::Malformed(_)), "{err:?}");
     }
 
     #[test]

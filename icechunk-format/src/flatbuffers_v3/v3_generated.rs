@@ -834,6 +834,8 @@ pub mod ic_3 {
         pub const VT_KEYS: ::flatbuffers::VOffsetT = 6;
         pub const VT_CHILDREN: ::flatbuffers::VOffsetT = 8;
         pub const VT_CHILD_ENTRIES: ::flatbuffers::VOffsetT = 10;
+        pub const VT_CHILD_STORED_BYTES: ::flatbuffers::VOffsetT = 12;
+        pub const VT_CHILD_OBJECTS: ::flatbuffers::VOffsetT = 14;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -850,6 +852,12 @@ pub mod ic_3 {
             args: &'args InternalPageArgs<'args>,
         ) -> ::flatbuffers::WIPOffset<InternalPage<'bldr>> {
             let mut builder = InternalPageBuilder::new(_fbb);
+            if let Some(x) = args.child_objects {
+                builder.add_child_objects(x);
+            }
+            if let Some(x) = args.child_stored_bytes {
+                builder.add_child_stored_bytes(x);
+            }
             if let Some(x) = args.child_entries {
                 builder.add_child_entries(x);
             }
@@ -904,6 +912,24 @@ pub mod ic_3 {
                 self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u64>>>(InternalPage::VT_CHILD_ENTRIES, None)
             }
         }
+        #[inline]
+        pub fn child_stored_bytes(&self) -> Option<::flatbuffers::Vector<'a, u64>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u64>>>(InternalPage::VT_CHILD_STORED_BYTES, None)
+            }
+        }
+        #[inline]
+        pub fn child_objects(&self) -> Option<::flatbuffers::Vector<'a, u64>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u64>>>(InternalPage::VT_CHILD_OBJECTS, None)
+            }
+        }
     }
 
     impl ::flatbuffers::Verifiable for InternalPage<'_> {
@@ -917,6 +943,8 @@ pub mod ic_3 {
      .visit_field::<::flatbuffers::ForwardsUOffset<Keys>>("keys", Self::VT_KEYS, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ObjectId12>>>("children", Self::VT_CHILDREN, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u64>>>("child_entries", Self::VT_CHILD_ENTRIES, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u64>>>("child_stored_bytes", Self::VT_CHILD_STORED_BYTES, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u64>>>("child_objects", Self::VT_CHILD_OBJECTS, false)?
      .finish();
             Ok(())
         }
@@ -928,6 +956,10 @@ pub mod ic_3 {
             Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ObjectId12>>>,
         pub child_entries:
             Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u64>>>,
+        pub child_stored_bytes:
+            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u64>>>,
+        pub child_objects:
+            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u64>>>,
     }
     impl<'a> Default for InternalPageArgs<'a> {
         #[inline]
@@ -937,6 +969,8 @@ pub mod ic_3 {
                 keys: None, // required field
                 children: None,
                 child_entries: None,
+                child_stored_bytes: None,
+                child_objects: None,
             }
         }
     }
@@ -978,6 +1012,26 @@ pub mod ic_3 {
             );
         }
         #[inline]
+        pub fn add_child_stored_bytes(
+            &mut self,
+            child_stored_bytes: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u64>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                InternalPage::VT_CHILD_STORED_BYTES,
+                child_stored_bytes,
+            );
+        }
+        #[inline]
+        pub fn add_child_objects(
+            &mut self,
+            child_objects: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u64>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                InternalPage::VT_CHILD_OBJECTS,
+                child_objects,
+            );
+        }
+        #[inline]
         pub fn new(
             _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
         ) -> InternalPageBuilder<'a, 'b, A> {
@@ -999,6 +1053,8 @@ pub mod ic_3 {
             ds.field("keys", &self.keys());
             ds.field("children", &self.children());
             ds.field("child_entries", &self.child_entries());
+            ds.field("child_stored_bytes", &self.child_stored_bytes());
+            ds.field("child_objects", &self.child_objects());
             ds.finish()
         }
     }

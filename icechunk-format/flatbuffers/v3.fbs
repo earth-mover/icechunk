@@ -30,6 +30,8 @@ table InternalPage {
   keys: Keys (required);     // first key of each child
   children: [ObjectId12];
   child_entries: [ulong];    // entries under each child
+  child_stored_bytes: [ulong]; // stored bytes of each child's subtree, the child included
+  child_objects: [ulong];    // stored pages of each child's subtree, the child included
 }
 
 // Field `i` is (scopes[i], name item i, value item i); `*_ends` split the blobs.

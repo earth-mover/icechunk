@@ -89,6 +89,23 @@ impl<I: fmt::Debug> fmt::Debug for Mutation<I> {
     }
 }
 
+/// One part of a [`LeafRun`], in key order.
+#[derive(Debug)]
+pub enum RunPiece<I> {
+    /// A stored leaf of a tree of the same kind, referenced by page id.
+    Leaf(ChildRef),
+    /// Entries put one by one.
+    Entries(Vec<(Vec<u8>, I)>),
+}
+
+/// Entries of another tree of the same kind in the key range `[lo, hi)`.
+#[derive(Debug)]
+pub struct LeafRun<I> {
+    pub lo: Vec<u8>,
+    pub hi: Vec<u8>,
+    pub pieces: Vec<RunPiece<I>>,
+}
+
 /// Keyed entries, in key order.
 type Entries<I> = Vec<(Vec<u8>, I)>;
 
@@ -768,6 +785,10 @@ impl<S: PageSource> PageSource for Slice<'_, S> {
         self.src.entries(self.shift(range))
     }
 
+    fn below(&self, range: Range<usize>) -> V3Result<(u64, u64)> {
+        self.src.below(self.shift(range))
+    }
+
     fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>> {
         self.src.build(self.shift(range))
     }
@@ -834,7 +855,8 @@ fn rebalance<S: PageSource>(
     let second = PackedPage {
         range: sub.shift(rest.clone()),
         first_key: sub.key(rest.start).to_vec(),
-        entries: sub.entries(rest)?,
+        entries: sub.entries(rest.clone())?,
+        below: sub.below(rest)?,
         decoded_len: payload.len() as u64,
         stored,
     };
@@ -1337,7 +1359,8 @@ mod tests {
         stored_bytes: u64,
     }
 
-    /// Walks the stored tree, checking levels, first keys, entry counts and key order.
+    /// Walks the stored tree, checking levels, first keys, entry counts, subtree sizes
+    /// and key order.
     async fn walk(
         am: &AssetManager,
         tree: TreeSel,
@@ -1370,11 +1393,21 @@ mod tests {
             assert_eq!(page.keys()?.get(0)?, child.first_key);
             if level == 0 {
                 assert_eq!(page.len() as u64, child.entries);
+                assert_eq!((child.objects, child.stored_bytes), (1, stored_len));
                 w.keys.extend(page.keys()?.iter_from(0).collect::<Result<Vec<_>, _>>()?);
                 w.leaves.push(child.id);
             } else {
                 assert_eq!(page.child_entries()?.iter().sum::<u64>(), child.entries);
                 let grandchildren = internal_children(&page)?;
+                assert_eq!(
+                    child.objects,
+                    1 + grandchildren.iter().map(|c| c.objects).sum::<u64>()
+                );
+                assert_eq!(
+                    child.stored_bytes,
+                    stored_len
+                        + grandchildren.iter().map(|c| c.stored_bytes).sum::<u64>()
+                );
                 stack.extend(grandchildren.into_iter().rev().map(|c| (c, level - 1)));
             }
         }
@@ -1396,6 +1429,15 @@ mod tests {
         assert_eq!(w.keys, keys);
         assert_eq!(root.entry_count, model.len() as u64);
         assert_eq!((root.object_count, root.stored_bytes), (w.objects, w.stored_bytes));
+        if let LeafOrInternal::Internal { children, .. } = &root.root {
+            assert_eq!(
+                (root.object_count, root.stored_bytes),
+                (
+                    children.iter().map(|c| c.objects).sum(),
+                    children.iter().map(|c| c.stored_bytes).sum()
+                )
+            );
+        }
 
         let snap = I::snapshot(root.clone());
         let reader = TreeReader::new(Arc::clone(am), &snap);

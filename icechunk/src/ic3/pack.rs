@@ -156,6 +156,10 @@ pub(crate) trait PageSource {
     fn estimate(&self, i: usize) -> u64;
     /// Entries under entries `range`.
     fn entries(&self, range: Range<usize>) -> V3Result<u64>;
+    /// Stored pages and bytes under entries `range`; zero for leaf entries.
+    fn below(&self, _range: Range<usize>) -> V3Result<(u64, u64)> {
+        Ok((0, 0))
+    }
     fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>>;
 }
 
@@ -257,6 +261,20 @@ impl PageSource for InternalSource<'_> {
             .ok_or_else(|| V3Error::Invalid("entry count overflow".into()))
     }
 
+    fn below(&self, range: Range<usize>) -> V3Result<(u64, u64)> {
+        self.children
+            .get(range)
+            .unwrap_or_default()
+            .iter()
+            .try_fold((0u64, 0u64), |(objects, bytes), c| {
+                Some((
+                    objects.checked_add(c.objects)?,
+                    bytes.checked_add(c.stored_bytes)?,
+                ))
+            })
+            .ok_or_else(|| V3Error::Invalid("stored size overflow".into()))
+    }
+
     fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>> {
         let children = self.children.get(range.clone()).ok_or_else(|| {
             V3Error::Invalid(format!("children {range:?} of {}", self.children.len()))
@@ -274,6 +292,8 @@ pub(crate) struct PackedPage {
     pub(crate) entries: u64,
     pub(crate) decoded_len: u64,
     pub(crate) stored: Vec<u8>,
+    /// Stored pages and bytes under it.
+    pub(crate) below: (u64, u64),
 }
 
 fn packed<S: PageSource>(
@@ -285,6 +305,7 @@ fn packed<S: PageSource>(
     Ok(PackedPage {
         first_key: src.key(range.start).to_vec(),
         entries: src.entries(range.clone())?,
+        below: src.below(range.clone())?,
         range,
         decoded_len: decoded_len as u64,
         stored,
@@ -407,9 +428,19 @@ async fn upload(
     dir: PageDir,
     page: PackedPage,
 ) -> RepositoryResult<(ChildRef, u64)> {
+    let (objects_below, bytes_below) = page.below;
     let stored = am.write_ic3_encoded_page(dir, page.stored).await?;
+    let overflow = || invalid("stored size overflow");
     Ok((
-        ChildRef { first_key: page.first_key, id: stored.id, entries: page.entries },
+        ChildRef {
+            first_key: page.first_key,
+            id: stored.id,
+            entries: page.entries,
+            stored_bytes: bytes_below
+                .checked_add(stored.stored_len)
+                .ok_or_else(overflow)?,
+            objects: objects_below.checked_add(1).ok_or_else(overflow)?,
+        },
         stored.stored_len,
     ))
 }
@@ -628,8 +659,9 @@ mod tests {
             .collect()
     }
 
-    /// Walks the tree from its root, checking levels, first keys, entry counts and
-    /// that no page exceeds the cap; returns the keys in order and the stored pages.
+    /// Walks the tree from its root, checking levels, first keys, entry counts, subtree
+    /// sizes and that no page exceeds the cap; returns the keys in order and the stored
+    /// pages.
     async fn walk(
         am: &AssetManager,
         tree: TreeSel,
@@ -646,6 +678,13 @@ mod tests {
             }
             LeafOrInternal::Internal { level, children } => {
                 assert_eq!(*level, root.height);
+                assert_eq!(
+                    (root.object_count, root.stored_bytes),
+                    (
+                        children.iter().map(|c| c.objects).sum(),
+                        children.iter().map(|c| c.stored_bytes).sum()
+                    )
+                );
                 children.clone()
             }
         };
@@ -654,19 +693,30 @@ mod tests {
             children.into_iter().rev().map(|c| (c, root.height - 1)).collect();
         while let Some((child, level)) = stack.pop() {
             let kind = if level == 0 { tree.leaf_kind() } else { ObjectKind::Internal };
-            let page = am.fetch_ic3_page(tree.dir(), kind, &child.id).await?;
+            let (page, stored_len) =
+                am.fetch_ic3_page_sized(tree.dir(), kind, &child.id).await?;
             assert!(page.decoded_len() as u64 <= policy.leaf.decoded_cap);
             assert_eq!(page.level(), level);
             let first: Vec<u8> = page.keys()?.get(0)?;
             assert_eq!(first, child.first_key);
             if level == 0 {
                 assert_eq!(page.len() as u64, child.entries);
+                assert_eq!((child.objects, child.stored_bytes), (1, stored_len));
                 keys.extend(page.keys()?.iter_from(0).collect::<Result<Vec<_>, _>>()?);
             } else {
                 let counts = page.child_entries()?;
                 assert_eq!(counts.iter().sum::<u64>(), child.entries);
                 let grandchildren: Vec<ChildRef> =
                     (0..page.len()).map(|i| page.child(i)).collect::<Result<_, _>>()?;
+                assert_eq!(
+                    child.objects,
+                    1 + grandchildren.iter().map(|c| c.objects).sum::<u64>()
+                );
+                assert_eq!(
+                    child.stored_bytes,
+                    stored_len
+                        + grandchildren.iter().map(|c| c.stored_bytes).sum::<u64>()
+                );
                 stack.extend(grandchildren.into_iter().rev().map(|c| (c, level - 1)));
             }
             pages.push(page);
@@ -816,6 +866,9 @@ mod tests {
         }
         fn entries(&self, range: Range<usize>) -> V3Result<u64> {
             self.src.entries(range)
+        }
+        fn below(&self, range: Range<usize>) -> V3Result<(u64, u64)> {
+            self.src.below(range)
         }
         fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>> {
             self.builds.set(self.builds.get() + 1);
