@@ -25,11 +25,13 @@ class AsyncCloseableIterator(AsyncIterator[_T_co]):
     Supports ``async for`` iteration and ``aclose()`` for deterministic
     cleanup (e.g. via :func:`contextlib.aclosing`) when iteration exits early.
     It is an async *iterator*, not an async generator: it does not implement
-    ``asend``/``athrow``.
+    ``asend``/``athrow``. Plain ``for`` iteration works too, blocking on each item.
     """
 
     def __aiter__(self) -> AsyncCloseableIterator[_T_co]: ...
     async def __anext__(self) -> _T_co: ...
+    def __iter__(self) -> AsyncCloseableIterator[_T_co]: ...
+    def __next__(self) -> _T_co: ...
     async def aclose(self) -> None: ...
     def __class_getitem__(cls, item: Any) -> Any: ...
 
@@ -2020,7 +2022,13 @@ class RepositoryConfig:
         """
 
 class Diff:
-    """The result of comparing two snapshots"""
+    """
+    The result of comparing two snapshots.
+
+    For spec version 3 repositories, chunk coordinates are read only when asked
+    for: `arrays_with_updated_chunks` needs no chunk reads, `updated_chunks_of`
+    reads one array's coordinates.
+    """
     def is_empty(self) -> bool:
         """
         Returns True if the diff contains no changes.
@@ -2051,14 +2059,37 @@ class Diff:
         The groups that were updated via zarr metadata in the target ref.
         """
     @property
+    def arrays_with_updated_metadata(self) -> set[str]:
+        """
+        The arrays whose zarr metadata was updated in the target ref.
+        """
+    @property
+    def arrays_with_updated_chunks(self) -> set[str]:
+        """
+        The arrays whose chunks may have been updated in the target ref, independent of
+        `arrays_with_updated_metadata`. In spec version 3 repositories, an array can
+        be listed with no updated chunks after writes that changed nothing, such as a
+        delete of a chunk that doesn't exist.
+        """
+    def updated_chunks_of(self, path: str) -> AsyncCloseableIterator[list[int]]:
+        """
+        The indices of the chunks of the array at `path` that had data updated in the
+        target ref, read as the iterator is consumed, with `for` or `async for`.
+        Empty for an array not in `arrays_with_updated_chunks`.
+        """
+    @property
     def updated_arrays(self) -> set[str]:
         """
-        The arrays that were updated via zarr metadata in the target ref.
+        Deprecated: use `arrays_with_updated_metadata`.
         """
     @property
     def updated_chunks(self) -> dict[str, list[list[int]]]:
         """
-        The chunks indices that had data updated in the target ref, keyed by the path to the array.
+        Deprecated: use `arrays_with_updated_chunks` and `updated_chunks_of`, which
+        don't read every array's chunks.
+
+        The chunks indices that had data updated in the target ref, keyed by the path
+        to the array.
         """
     @property
     def moved_nodes(self) -> list[tuple[str, str]]:

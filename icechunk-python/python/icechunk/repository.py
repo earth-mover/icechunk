@@ -1690,8 +1690,10 @@ class Repository:
         For spec version 3 repositories, `from` and `to` can be any two versions, and
         the result is the net change between them: `moved_nodes` lists each moved
         root once (not the nodes that moved with it), and a moved node's changes are
-        listed under its new path. For earlier spec versions, the `from` version must
-        be a member of the `ancestry` of `to`.
+        listed under its new path. Chunk coordinates are not read here: use
+        `Diff.updated_chunks_of` for the arrays in `Diff.arrays_with_updated_chunks`.
+        For earlier spec versions, the `from` version must be a member of the
+        `ancestry` of `to`.
 
         Returns
         -------
@@ -1726,8 +1728,10 @@ class Repository:
         For spec version 3 repositories, `from` and `to` can be any two versions, and
         the result is the net change between them: `moved_nodes` lists each moved
         root once (not the nodes that moved with it), and a moved node's changes are
-        listed under its new path. For earlier spec versions, the `from` version must
-        be a member of the `ancestry` of `to`.
+        listed under its new path. Chunk coordinates are not read here: use
+        `Diff.updated_chunks_of` for the arrays in `Diff.arrays_with_updated_chunks`.
+        For earlier spec versions, the `from` version must be a member of the
+        `ancestry` of `to`.
 
         Returns
         -------

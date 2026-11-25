@@ -46,13 +46,13 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
     status = session.status()
     assert status.new_groups == {"/"}
     assert status.new_arrays == {"/air_temp"}
-    assert list(status.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(status.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(status.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(status.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert status.deleted_groups == set()
     assert status.deleted_arrays == set()
-    assert status.updated_arrays == set()
+    assert status.arrays_with_updated_metadata == set()
     assert status.updated_groups == set()
 
     if using_flush:
@@ -164,14 +164,22 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
     diff = repo.diff(to_tag="v1.0", from_snapshot_id=parents[-1].id)
     assert diff.new_groups == {"/"}
     assert diff.new_arrays == {"/air_temp"}
-    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(diff.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(diff.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
     assert diff.updated_groups == set()
+    # spec version 3 diffs list the arrays, not their chunks
+    chunks = (
+        "    /air_temp\n\n"
+        if repo.spec_version >= 3
+        else "    /air_temp:\n"
+        + "".join(f"        [0, {j}]\n" for j in range(10))
+        + "        ... 90 more\n"
+    )
     assert (
         repr(diff)
         == """\
@@ -182,19 +190,8 @@ Arrays created:
     /air_temp
 
 Chunks updated:
-    /air_temp:
-        [0, 0]
-        [0, 1]
-        [0, 2]
-        [0, 3]
-        [0, 4]
-        [0, 5]
-        [0, 6]
-        [0, 7]
-        [0, 8]
-        [0, 9]
-        ... 90 more
 """
+        + chunks
     )
 
     session = repo.writable_session("main")
@@ -227,7 +224,7 @@ Arrays deleted:
         assert diff.deleted_arrays == {"/air_temp"}
         assert diff.new_groups == set()
         assert diff.new_arrays == set()
-        assert diff.updated_chunks == {}
+        assert diff.arrays_with_updated_chunks == set()
 
     # check async ancestry works
     assert list(repo.ancestry(snapshot_id=feature_snapshot_id)) == asyncio.run(
@@ -472,13 +469,13 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
     status = session.status()
     assert status.new_groups == {"/"}
     assert status.new_arrays == {"/air_temp"}
-    assert list(status.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(status.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(status.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(status.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert status.deleted_groups == set()
     assert status.deleted_arrays == set()
-    assert status.updated_arrays == set()
+    assert status.arrays_with_updated_metadata == set()
     assert status.updated_groups == set()
 
     if using_flush:
@@ -589,14 +586,22 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
     diff = await repo.diff_async(to_tag="v1.0", from_snapshot_id=parents[-1].id)
     assert diff.new_groups == {"/"}
     assert diff.new_arrays == {"/air_temp"}
-    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(diff.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(diff.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
     assert diff.updated_groups == set()
+    # spec version 3 diffs list the arrays, not their chunks
+    chunks = (
+        "    /air_temp\n\n"
+        if repo.spec_version >= 3
+        else "    /air_temp:\n"
+        + "".join(f"        [0, {j}]\n" for j in range(10))
+        + "        ... 90 more\n"
+    )
     assert (
         repr(diff)
         == """\
@@ -607,19 +612,8 @@ Arrays created:
     /air_temp
 
 Chunks updated:
-    /air_temp:
-        [0, 0]
-        [0, 1]
-        [0, 2]
-        [0, 3]
-        [0, 4]
-        [0, 5]
-        [0, 6]
-        [0, 7]
-        [0, 8]
-        [0, 9]
-        ... 90 more
 """
+        + chunks
     )
 
     session = await repo.writable_session_async("main")
@@ -650,7 +644,7 @@ Arrays deleted:
         assert diff.deleted_arrays == {"/air_temp"}
         assert diff.new_groups == set()
         assert diff.new_arrays == set()
-        assert diff.updated_chunks == {}
+        assert diff.arrays_with_updated_chunks == set()
 
     tags = await repo.list_tags_async()
     assert tags == set(["v1.0"])
@@ -1115,12 +1109,18 @@ def test_amend(spec_version: int | None) -> None:
     diff = repo.diff(to_branch="main", from_snapshot_id=parents[-1].id)
     assert diff.new_groups == {"/", "/group"}
     assert diff.new_arrays == {"/air_temp", "/group/foo"}
-    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(diff.updated_chunks["/air_temp"]) == sorted([[0, 0], [5, 5]])
+    assert sorted(diff.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(diff.updated_chunks_of("/air_temp")) == sorted([[0, 0], [5, 5]])
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
     assert diff.updated_groups == set()
+    # spec version 3 diffs list the arrays, not their chunks
+    chunks = (
+        "    /air_temp\n\n"
+        if repo.spec_version >= 3
+        else "    /air_temp:\n        [0, 0]\n        [5, 5]\n"
+    )
     assert (
         repr(diff)
         == """\
@@ -1133,10 +1133,8 @@ Arrays created:
     /group/foo
 
 Chunks updated:
-    /air_temp:
-        [0, 0]
-        [5, 5]
 """
+        + chunks
     )
 
 

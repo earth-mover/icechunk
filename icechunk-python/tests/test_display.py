@@ -566,7 +566,11 @@ class TestReprStructural:
         # only the sections that hold changes
         assert "Groups deleted" not in html
         assert "new_groups" not in html
-        # chunks per array, collapsed
+        assert "Chunks updated" in html and "1 array" in html
+        # chunks per array once read, collapsed
+        with pytest.warns(DeprecationWarning):
+            assert diff.updated_chunks == {"/arr2": [[i] for i in range(5)]}
+        html = diff._repr_html_()
         assert "<summary" in html and "Chunks updated" in html
         assert "5 chunks in 1 array" in html
 

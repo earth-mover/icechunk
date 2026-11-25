@@ -1,17 +1,24 @@
 //! `Repository::diff` on spec version 3: the net change between any two snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
+use futures::TryStreamExt as _;
 use icechunk::{
-    Repository,
+    Repository, Storage,
     config::Ic3Config,
     diff::Diff,
     format::{
-        ChunkIndices, Move, Path, SnapshotId, snapshot::NodeType, v3::record::RecordRefs,
+        ChunkIndices, Move, Path, SnapshotId, format_constants::SpecVersionBin,
+        snapshot::NodeType, v3::record::RecordRefs,
     },
+    ic3::diff::LazyDiff,
     new_in_memory_storage,
-    repository::VersionInfo,
-    session::Session,
+    repository::{RepositoryErrorKind, VersionInfo},
+    session::{Session, SessionErrorKind},
+    storage::metering::MeteringStorage,
 };
 use icechunk_macros::tokio_test;
 use itertools::Itertools as _;
@@ -26,9 +33,46 @@ use crate::{
     test_ic3_merge::{TestResult, commit},
 };
 
+fn version(id: &SnapshotId) -> VersionInfo {
+    VersionInfo::SnapshotId(id.clone())
+}
+
+/// The diff from `from` to `to`, checking that the lazy diff agrees with it.
 async fn diff(repo: &Repository, from: &SnapshotId, to: &SnapshotId) -> TestResult<Diff> {
-    let v = |id: &SnapshotId| VersionInfo::SnapshotId(id.clone());
-    Ok(repo.diff(&v(from), &v(to)).await?)
+    let eager = repo.diff(&version(from), &version(to)).await?;
+    let lazy = repo.diff_lazy(&version(from), &version(to)).await?;
+    check_lazy(&lazy, &eager).await?;
+    Ok(eager)
+}
+
+/// `lazy` lists the nodes of `eager`, and its chunks per array are those of `eager`,
+/// in key order. Its arrays with updated chunks may include some without any.
+async fn check_lazy(lazy: &LazyDiff, eager: &Diff) -> TestResult {
+    assert_eq!(lazy.new_groups, eager.new_groups);
+    assert_eq!(lazy.new_arrays, eager.new_arrays);
+    assert_eq!(lazy.deleted_groups, eager.deleted_groups);
+    assert_eq!(lazy.deleted_arrays, eager.deleted_arrays);
+    assert_eq!(lazy.updated_groups, eager.updated_groups);
+    assert_eq!(lazy.updated_arrays, eager.updated_arrays);
+    assert_eq!(lazy.moved_nodes, eager.moved_nodes);
+    let arrays: BTreeSet<&Path> = lazy.arrays_with_updated_chunks().collect();
+    assert!(eager.updated_chunks.keys().all(|p| arrays.contains(p)));
+    for p in arrays {
+        let found: Vec<ChunkIndices> = lazy.updated_chunks_of(p).try_collect().await?;
+        assert!(found.windows(2).all(|w| w[0] < w[1]), "{p}: {found:?}");
+        let expected = eager.updated_chunks.get(p).cloned().unwrap_or_default();
+        assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), expected, "{p}");
+    }
+    Ok(())
+}
+
+async fn lazy_arrays(
+    repo: &Repository,
+    from: &SnapshotId,
+    to: &SnapshotId,
+) -> TestResult<BTreeSet<Path>> {
+    let lazy = repo.diff_lazy(&version(from), &version(to)).await?;
+    Ok(lazy.arrays_with_updated_chunks().cloned().collect())
 }
 
 fn paths<const N: usize>(ps: [&str; N]) -> BTreeSet<Path> {
@@ -587,5 +631,101 @@ async fn diff_delete_then_move_onto_path() -> TestResult {
         ..Diff::default()
     };
     assert_eq!(diff(&repo, &s1, &s3).await?, expected);
+    Ok(())
+}
+
+/// Refs held in node records are compared when the diff is made: an array whose
+/// metadata alone changed has no updated chunks.
+#[tokio_test]
+async fn lazy_in_record_metadata_change() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let a = populated(&repo).await?;
+    assert!(!matches!(record_at(&repo, &a, "/a/x").await?.refs, RecordRefs::InTree));
+    let b = commit(&repo, "main", async |s| {
+        let meta = array_meta(&[4, 4], &serde_json::json!({"new": true}));
+        Ok(s.update_array(&path("/a/x"), shape(&[4, 4]), dims(), meta).await?)
+    })
+    .await?;
+    assert_eq!(
+        diff(&repo, &a, &b).await?,
+        Diff { updated_arrays: paths(["/a/x"]), ..Diff::default() }
+    );
+    assert_eq!(lazy_arrays(&repo, &a, &b).await?, BTreeSet::new());
+    Ok(())
+}
+
+/// Refs in the chunk-refs tree are not read to make the diff: deleting a chunk that
+/// doesn't exist lists the array, with no changed chunks.
+#[tokio_test]
+async fn lazy_in_tree_delete_of_absent_chunk() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let config = Ic3Config { in_record_refs_max_bytes: Some(0), ..Ic3Config::default() };
+    let repo = create_v3_with(&storage, config).await?;
+    let a = populated(&repo).await?;
+    assert!(matches!(record_at(&repo, &a, "/a/x").await?.refs, RecordRefs::InTree));
+    let b = commit(&repo, "main", async |s| {
+        Ok(s.set_chunk_ref(path("/a/x"), coords(&[3, 3]), None).await?)
+    })
+    .await?;
+    assert_eq!(diff(&repo, &a, &b).await?, Diff::default());
+    assert_eq!(lazy_arrays(&repo, &a, &b).await?, paths(["/a/x"]));
+    Ok(())
+}
+
+/// Making a lazy diff reads no chunk refs, reading an array's chunks does.
+#[tokio_test]
+async fn lazy_diff_reads_no_chunk_refs() -> TestResult {
+    let inner = new_in_memory_storage().await?;
+    let metered = Arc::new(MeteringStorage::new(Arc::clone(&inner)));
+    let storage: Arc<dyn Storage + Send + Sync> = Arc::clone(&metered) as _;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let written = random_coords(300, 100, 100).into_iter().collect_vec();
+    let a = commit(&repo, "main", async |s| {
+        group(s, "/", serde_json::json!({})).await?;
+        add_array(s, "/t", &[100, 100]).await?;
+        for (i, c) in written.iter().enumerate() {
+            write_chunk(s, "/t", c, chunk_bytes(i)).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    let b = commit(&repo, "main", async |s| {
+        write_chunk(s, "/t", &written[0], chunk_bytes(1_000)).await?;
+        Ok(())
+    })
+    .await?;
+    assert!(chunk_refs_height(&repo, &b).await? > 0);
+
+    let gets =
+        || metered.snapshot().per_op.get("get_object_range").map_or(0, |s| s.requests);
+    let cold = Repository::open(Arc::clone(&storage)).execute().await?;
+    let start = gets();
+    let lazy = cold.diff_lazy(&version(&a), &version(&b)).await?;
+    // the two snapshots; the node trees are embedded
+    assert_eq!(gets() - start, 2);
+    assert_eq!(lazy.arrays_with_updated_chunks().collect_vec(), vec![&path("/t")]);
+    let found: Vec<ChunkIndices> =
+        lazy.updated_chunks_of(&path("/t")).try_collect().await?;
+    assert_eq!(found, vec![coords(&written[0])]);
+    assert!(gets() - start > 2);
+    Ok(())
+}
+
+#[tokio_test]
+async fn lazy_diff_needs_v3() -> TestResult {
+    let repo = Repository::create(new_in_memory_storage().await?)
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
+    let main = repo.lookup_branch("main").await?;
+    let err = repo.diff_lazy(&version(&main), &version(&main)).await.unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            SessionErrorKind::RepositoryError(RepositoryErrorKind::Unsupported(_))
+        ),
+        "{err}"
+    );
     Ok(())
 }

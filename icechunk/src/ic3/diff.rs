@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     pin::pin,
     sync::Arc,
 };
@@ -312,84 +312,218 @@ fn updated(diff: &mut Diff, path: &Path, o: &NodeRecord, n: &NodeRecord) -> bool
     is_array(n) && !(in_tree(o) && in_tree(n) && same_stamp(o, n))
 }
 
-/// The net change from `old` to `new`, any two snapshots. A group is its path and an
-/// array its id: another node at a path is deleted and new, unless it moved. A node
-/// removed at one path and added at another under its id moved: `moved_nodes` lists
-/// each moved root, sorted by `from`, and its changes are listed under its new path. A
-/// new array lists all its chunks, a deleted one none.
-pub async fn snapshot_diff(
-    am: &Arc<AssetManager>,
-    old: &SnapshotV3,
-    new: &SnapshotV3,
-) -> RepositoryResult<Diff> {
-    // FIXME(ic3): node changes are collected in memory, as merge does (M5)
-    let changes: Vec<Changed<NodeRecord>> =
-        diff_trees(am, old, new, TreeSel::Nodes, Vec::new(), None).try_collect().await?;
-    let moves = Moves::pair(
-        changes.iter().map(|c| (c.old.as_ref(), c.new.as_ref())),
-        GroupIds::ByPath,
-    )?;
-    let mut diff = Diff::default();
-    // owned records: a closure over borrowed ones makes the future not `Send`
-    let mut refs: Vec<(Path, Option<NodeRecord>, NodeRecord)> = Vec::new();
-    for Changed { key, old: o, new: n } in changes {
-        let path = path_from_node_key(&key).or_repo()?;
-        match (o, n) {
-            (None, None) => {
-                return Err(invalid("a node diff entry absent on both sides"));
-            }
-            (Some(o), Some(n)) if same_node(&o, &n) => {
-                if updated(&mut diff, &path, &o, &n) {
-                    refs.push((path, Some(o), n));
+/// The net change from `old` to `new`, any two snapshots, without chunk coordinates.
+/// A group is its path and an array its id: another node at a path is deleted and
+/// new, unless it moved. A node removed at one path and added at another under its id
+/// moved: `moved_nodes` lists each moved root, sorted by `from`, and its changes are
+/// listed under its new path. `updated_arrays` are the arrays whose metadata changed.
+/// [`LazyDiff::updated_chunks_of`] reads one array's changed chunk coordinates: all
+/// chunks of a new array, none of a deleted one.
+#[derive(Debug)]
+pub struct LazyDiff {
+    pub new_groups: BTreeSet<Path>,
+    pub new_arrays: BTreeSet<Path>,
+    pub deleted_groups: BTreeSet<Path>,
+    pub deleted_arrays: BTreeSet<Path>,
+    pub updated_groups: BTreeSet<Path>,
+    pub updated_arrays: BTreeSet<Path>,
+    pub moved_nodes: Vec<Move>,
+    am: Arc<AssetManager>,
+    old: Arc<SnapshotV3>,
+    new: Arc<SnapshotV3>,
+    /// The arrays whose chunk refs may differ: their old record (`None` when new to
+    /// `new`) and their new one.
+    refs: BTreeMap<Path, (Option<NodeRecord>, NodeRecord)>,
+}
+
+impl LazyDiff {
+    /// Reads the node trees of both snapshots where they differ, and no chunk refs.
+    pub async fn new(
+        am: Arc<AssetManager>,
+        old: Arc<SnapshotV3>,
+        new: Arc<SnapshotV3>,
+    ) -> RepositoryResult<Self> {
+        // FIXME(ic3): node changes are collected in memory, as merge does (M5)
+        let changes: Vec<Changed<NodeRecord>> =
+            diff_trees(&am, &old, &new, TreeSel::Nodes, Vec::new(), None)
+                .try_collect()
+                .await?;
+        let moves = Moves::pair(
+            changes.iter().map(|c| (c.old.as_ref(), c.new.as_ref())),
+            GroupIds::ByPath,
+        )?;
+        let mut diff = Diff::default();
+        let mut candidates: Vec<(Path, Option<NodeRecord>, NodeRecord)> = Vec::new();
+        for Changed { key, old: o, new: n } in changes {
+            let path = path_from_node_key(&key).or_repo()?;
+            match (o, n) {
+                (None, None) => {
+                    return Err(invalid("a node diff entry absent on both sides"));
                 }
-            }
-            (o, n) => {
-                if let Some(o) = o.filter(|_| moves.from_key(&key).is_none()) {
-                    insert(
-                        &mut diff.deleted_groups,
-                        &mut diff.deleted_arrays,
-                        &o,
-                        path.clone(),
-                    );
+                (Some(o), Some(n)) if same_node(&o, &n) => {
+                    if updated(&mut diff, &path, &o, &n) {
+                        candidates.push((path, Some(o), n));
+                    }
                 }
-                if let Some(n) = n.filter(|_| moves.to_key(&key).is_none()) {
-                    insert(&mut diff.new_groups, &mut diff.new_arrays, &n, path.clone());
-                    if is_array(&n) {
-                        refs.push((path, None, n));
+                (o, n) => {
+                    if let Some(o) = o.filter(|_| moves.from_key(&key).is_none()) {
+                        insert(
+                            &mut diff.deleted_groups,
+                            &mut diff.deleted_arrays,
+                            &o,
+                            path.clone(),
+                        );
+                    }
+                    if let Some(n) = n.filter(|_| moves.to_key(&key).is_none()) {
+                        insert(
+                            &mut diff.new_groups,
+                            &mut diff.new_arrays,
+                            &n,
+                            path.clone(),
+                        );
+                        if is_array(&n) {
+                            candidates.push((path, None, n));
+                        }
                     }
                 }
             }
         }
+        for m in moves.iter() {
+            if updated(&mut diff, &m.to, &m.old, &m.new) {
+                candidates.push((m.to.clone(), Some(m.old.clone()), m.new.clone()));
+            }
+        }
+        let mut refs = BTreeMap::new();
+        for (path, o, n) in candidates {
+            if may_differ(&am, (&old, o.as_ref()), (&new, &n)).await? {
+                refs.insert(path, (o, n));
+            }
+        }
+        let Diff {
+            new_groups,
+            new_arrays,
+            deleted_groups,
+            deleted_arrays,
+            updated_groups,
+            updated_arrays,
+            ..
+        } = diff;
+        Ok(Self {
+            new_groups,
+            new_arrays,
+            deleted_groups,
+            deleted_arrays,
+            updated_groups,
+            updated_arrays,
+            moved_nodes: moves
+                .roots()
+                .map(|m| Move {
+                    from: m.from.clone(),
+                    to: m.to.clone(),
+                    node_id: m.new.id.clone(),
+                    node_type: m.new.node_type(),
+                })
+                .sorted_by(|x, y| x.from.cmp(&y.from))
+                .collect(),
+            am,
+            old,
+            new,
+            refs,
+        })
     }
-    for m in moves.iter() {
-        if updated(&mut diff, &m.to, &m.old, &m.new) {
-            refs.push((m.to.clone(), Some(m.old.clone()), m.new.clone()));
+
+    /// The arrays whose chunk refs may have changed, in path order. Exact for refs
+    /// held in node records; for refs in the chunk-refs tree, the arrays with chunk
+    /// writes or deletes, which may have changed nothing.
+    pub fn arrays_with_updated_chunks(&self) -> impl Iterator<Item = &Path> {
+        self.refs.keys()
+    }
+
+    /// The changed chunk coordinates of the array at `path`, in key order; empty for
+    /// a path not in [`LazyDiff::arrays_with_updated_chunks`].
+    pub fn updated_chunks_of(
+        &self,
+        path: &Path,
+    ) -> impl Stream<Item = RepositoryResult<ChunkIndices>> + Send + use<> {
+        self.chunks_stream(self.refs.get(path).cloned())
+    }
+
+    fn chunks_stream(
+        &self,
+        records: Option<(Option<NodeRecord>, NodeRecord)>,
+    ) -> impl Stream<Item = RepositoryResult<ChunkIndices>> + Send + use<> {
+        let (am, old, new) =
+            (Arc::clone(&self.am), Arc::clone(&self.old), Arc::clone(&self.new));
+        try_stream! {
+            if let Some((o, n)) = records {
+                let mut changes = pin!(ref_changes(&am, (&old, o.as_ref()), (&new, Some(&n))));
+                while let Some((coords, _, _)) = changes.try_next().await? {
+                    yield ChunkIndices(coords);
+                }
+            }
         }
     }
-    diff.moved_nodes = moves
-        .roots()
-        .map(|m| Move {
-            from: m.from.clone(),
-            to: m.to.clone(),
-            node_id: m.new.id.clone(),
-            node_type: m.new.node_type(),
+
+    /// The changed chunk coordinates of every array with some, read
+    /// [`REF_DIFFS`] arrays at a time.
+    pub async fn updated_chunks(
+        &self,
+    ) -> RepositoryResult<BTreeMap<Path, BTreeSet<ChunkIndices>>> {
+        let arrays: Vec<_> = self
+            .refs
+            .iter()
+            .map(|(path, records)| {
+                (path.clone(), self.chunks_stream(Some(records.clone())))
+            })
+            .collect();
+        stream::iter(arrays)
+            .map(|(path, chunks)| async move {
+                let coords: BTreeSet<ChunkIndices> = chunks.try_collect().await?;
+                Ok::<_, RepositoryError>((path, coords))
+            })
+            .buffer_unordered(REF_DIFFS)
+            .try_filter(|(_, coords)| ready(!coords.is_empty()))
+            .try_collect()
+            .await
+    }
+
+    /// The whole diff, every changed chunk coordinate included.
+    pub async fn into_diff(self) -> RepositoryResult<Diff> {
+        let updated_chunks = self.updated_chunks().await?;
+        Ok(Diff {
+            new_groups: self.new_groups,
+            new_arrays: self.new_arrays,
+            deleted_groups: self.deleted_groups,
+            deleted_arrays: self.deleted_arrays,
+            updated_groups: self.updated_groups,
+            updated_arrays: self.updated_arrays,
+            updated_chunks,
+            moved_nodes: self.moved_nodes,
         })
-        .sorted_by(|x, y| x.from.cmp(&y.from))
-        .collect();
-    let chunks: Vec<(Path, BTreeSet<ChunkIndices>)> = stream::iter(refs)
-        .map(|(path, o, n)| async move {
-            let coords = ref_changes(am, (old, o.as_ref()), (new, Some(&n)))
-                .map_ok(|(c, _, _)| ChunkIndices(c))
-                .try_collect::<BTreeSet<_>>()
-                .await?;
-            Ok::<_, RepositoryError>((path, coords))
-        })
-        .buffer_unordered(REF_DIFFS)
-        .try_filter(|(_, coords)| ready(!coords.is_empty()))
-        .try_collect()
-        .await?;
-    diff.updated_chunks.extend(chunks);
-    Ok(diff)
+    }
+}
+
+/// Whether the refs of `n` in `new` may differ from those of `o` in `old`: refs held in
+/// both records are compared, without reading storage; otherwise yes.
+async fn may_differ(
+    am: &Arc<AssetManager>,
+    old: (&SnapshotV3, Option<&NodeRecord>),
+    new: (&SnapshotV3, &NodeRecord),
+) -> RepositoryResult<bool> {
+    if old.1.is_some_and(in_tree) || in_tree(new.1) {
+        return Ok(true);
+    }
+    Ok(ref_changes(am, old, (new.0, Some(new.1))).try_next().await?.is_some())
+}
+
+/// The net change from `old` to `new` with every changed chunk coordinate: see
+/// [`LazyDiff`].
+pub async fn snapshot_diff(
+    am: Arc<AssetManager>,
+    old: Arc<SnapshotV3>,
+    new: Arc<SnapshotV3>,
+) -> RepositoryResult<Diff> {
+    LazyDiff::new(am, old, new).await?.into_diff().await
 }
 
 #[cfg(test)]
@@ -896,7 +1030,7 @@ mod tests {
 
         let am = fresh_manager(&storage);
         storage.reset();
-        let found = snapshot_diff(&am, &base, &new).await?;
+        let found = snapshot_diff(am, Arc::new(base), Arc::new(new)).await?;
         assert_eq!(
             found,
             Diff { updated_groups: [changed.path()?].into(), ..Diff::default() }

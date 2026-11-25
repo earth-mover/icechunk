@@ -510,20 +510,20 @@ async def do_icechunk_can_read_old_repo(
     diff = repo.diff(to_branch="main", from_snapshot_id=parents[-2].id)
     assert diff.new_groups == set()
     assert diff.new_arrays == set()
-    assert set(diff.updated_chunks.keys()) == {
+    assert diff.arrays_with_updated_chunks == {
         "/group1/big_chunks",
         "/group1/small_chunks",
     }
-    assert sorted(diff.updated_chunks["/group1/big_chunks"]) == sorted(
+    assert sorted(diff.updated_chunks_of("/group1/big_chunks")) == sorted(
         [[i, j] for i in range(2) for j in range(2)]
     )
-    assert sorted(diff.updated_chunks["/group1/small_chunks"]) == sorted(
+    assert sorted(diff.updated_chunks_of("/group1/small_chunks")) == sorted(
         [[i] for i in range(5)]
     )
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
     assert diff.updated_groups == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
 
 
 def migrate_repo_v1_to_v2(from_dir: str, to_dir: str) -> None:
@@ -790,9 +790,9 @@ async def do_read_expired_repo(path: str, *, tracks_tx_logs: bool, backend: str)
         # chunk folded in from the pruned-ancestor logs.
         assert "/group1/data" in diff.new_arrays
         assert "/group1/small" in diff.new_arrays
-        assert set(diff.updated_chunks.keys()) == {"/group1/data", "/group1/small"}
-        assert len(diff.updated_chunks["/group1/data"]) == 12
-        assert len(diff.updated_chunks["/group1/small"]) == 4
+        assert diff.arrays_with_updated_chunks == {"/group1/data", "/group1/small"}
+        assert len(list(diff.updated_chunks_of("/group1/data"))) == 12
+        assert len(list(diff.updated_chunks_of("/group1/small"))) == 4
 
         # The referenced pruned-ancestor logs physically survived GC...
         on_disk = {p.name for p in tx_dir.iterdir()}

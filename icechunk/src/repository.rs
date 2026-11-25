@@ -61,6 +61,7 @@ use crate::{
     ic3::{
         self,
         compact::CompactionScope,
+        diff::LazyDiff,
         merge::{
             MergeRequest, MergeResult,
             batch::{BatchAction, BatchConflictPolicy, BatchOutcome, MergeBatchOptions},
@@ -2178,6 +2179,25 @@ impl Repository {
     }
 
     async fn diff_v3(&self, from: &VersionInfo, to: &VersionInfo) -> SessionResult<Diff> {
+        self.diff_lazy(from, to).await?.into_diff().await.inject()
+    }
+
+    /// The diff from `from` to `to` (spec version 3 only, any two snapshots) without
+    /// chunk coordinates: reads where the node trees differ and no chunk refs.
+    /// [`LazyDiff::updated_chunks_of`] reads one array's coordinates.
+    #[instrument(skip(self))]
+    pub async fn diff_lazy(
+        &self,
+        from: &VersionInfo,
+        to: &VersionInfo,
+    ) -> SessionResult<LazyDiff> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return unsupported_in_ic3(&format!(
+                "diff_lazy on a spec version {} repository",
+                self.spec_version as u8
+            ))
+            .inject();
+        }
         let (repo_info, _) = self.get_repo_info().await.inject()?;
         let (from, to) = futures::try_join!(
             self.resolve_version_using(from, Some(repo_info.as_ref())),
@@ -2188,7 +2208,7 @@ impl Repository {
         let (old, new) =
             futures::try_join!(am.fetch_snapshot_v3(&from), am.fetch_snapshot_v3(&to))
                 .inject()?;
-        ic3::diff::snapshot_diff(am, &old, &new).await.inject()
+        LazyDiff::new(Arc::clone(am), old, new).await.inject()
     }
 
     #[instrument(skip(self))]
