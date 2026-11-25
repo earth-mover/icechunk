@@ -1,5 +1,5 @@
-//! Index compaction (N§8.5): the top-tier deltas of a snapshot folded into its index
-//! trees, recorded as a maintenance snapshot.
+//! Index compaction (N§8.5): the deltas of a snapshot folded into its index trees,
+//! recorded as a maintenance snapshot.
 
 use std::sync::Arc;
 
@@ -27,21 +27,36 @@ use crate::{
 
 pub const COMPACTION_MESSAGE: &str = "compaction";
 
-/// Folds every top-tier delta of `tip` into its index trees: per index, the parts of
-/// those deltas merge newest wins, keeping tombstones; a put is inserted if absent and
-/// a tombstone deletes its key. Returns the maintenance snapshot on `tip`, with the
-/// node and chunk-refs roots of `tip` and its delta list without the consumed deltas;
-/// `None` when `tip` lists no top-tier delta. Writes the index pages, not the snapshot.
+/// Which deltas a compaction folds into the index trees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompactionScope {
+    /// Every delta: queries read only the index trees afterwards.
+    #[default]
+    All,
+    /// Only the top tier, the one tier merges never bound; lower tiers stay deltas.
+    TopTier,
+}
+
+/// Folds the deltas of `tip` that `scope` selects into its index trees: per index, the
+/// parts of those deltas merge newest wins, keeping tombstones; a put is inserted if
+/// absent and a tombstone deletes its key. Returns the maintenance snapshot on `tip`,
+/// with the node and chunk-refs roots of `tip` and its delta list without the consumed
+/// deltas; `None` when `scope` selects no delta. Writes the index pages, not the
+/// snapshot.
 pub async fn compact(
     am: &Arc<AssetManager>,
     config: &RepositoryConfig,
     tip: &SnapshotV3,
+    scope: CompactionScope,
 ) -> SessionResult<Option<SnapshotData>> {
     let cfg = config.ic3();
     // `>=`: deltas above the top tier remain after the tier count is lowered
     let top = cfg.delta_tiers().saturating_sub(1);
     let deltas = &tip.data.deltas;
-    let consumed = deltas.iter().take_while(|d| d.tier >= top).count();
+    let consumed = match scope {
+        CompactionScope::All => deltas.len(),
+        CompactionScope::TopTier => deltas.iter().take_while(|d| d.tier >= top).count(),
+    };
     if consumed == 0 {
         return Ok(None);
     }

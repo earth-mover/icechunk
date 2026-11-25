@@ -22,6 +22,7 @@ use icechunk::{
         repo_info::{RepoAvailability, RepoStatus, UpdateType},
         snapshot::{ManifestFileInfo, SnapshotInfo, SnapshotProperties},
     },
+    ic3::compact::CompactionScope,
     inspect::{manifest_json, repo_info_json, snapshot_json, transaction_log_json},
     migrations,
     ops::{
@@ -2517,18 +2518,21 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (branch, *, scope = "all"))]
     pub(crate) fn compact_indexes(
         &self,
         py: Python<'_>,
         branch: &str,
+        scope: &str,
     ) -> PyResult<Option<String>> {
+        let scope = parse_compaction_scope(scope)?;
         py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
                 let id = self
                     .0
                     .read()
                     .await
-                    .compact_indexes(branch)
+                    .compact_indexes(branch, scope)
                     .await
                     .map_err(PyIcechunkStoreError::RepositoryError)?;
                 Ok(id.map(|id| id.to_string()))
@@ -2536,18 +2540,21 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (branch, *, scope = "all"))]
     fn compact_indexes_async<'py>(
         &'py self,
         py: Python<'py>,
         branch: &str,
+        scope: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let scope = parse_compaction_scope(scope)?;
         let repository = Arc::clone(&self.0);
         let branch = branch.to_owned();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let id = repository
                 .read()
                 .await
-                .compact_indexes(&branch)
+                .compact_indexes(&branch, scope)
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(id.map(|id| id.to_string()))
@@ -3479,5 +3486,16 @@ fn args_to_version_info(
         Ok(VersionInfo::SnapshotId(snapshot_id))
     } else {
         Err(PyValueError::new_err("Must provide one of branch, tag, or snapshot_id"))
+    }
+}
+
+fn parse_compaction_scope(scope: &str) -> PyResult<CompactionScope> {
+    match scope {
+        "all" => Ok(CompactionScope::All),
+        "top_tier" => Ok(CompactionScope::TopTier),
+        other => Err(PyIcechunkStoreError::PyValueError(format!(
+            "scope must be \"all\" or \"top_tier\", not {other:?}"
+        ))
+        .into()),
     }
 }

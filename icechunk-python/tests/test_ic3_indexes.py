@@ -303,7 +303,9 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     def top_tier(stats: dict[str, Any]) -> int:
         return max((d["tier"] for d in stats["deltas"]), default=-1)
 
-    assert repo.compact_indexes("main") is None
+    assert repo.compact_indexes("main", scope="top_tier") is None
+    with pytest.raises(ValueError):
+        repo.compact_indexes("main", scope="lower")  # type: ignore[arg-type]
     commits = 0
     # default Ic3Config: 10 deltas per tier, 3 tiers, so the top tier needs ~100 commits
     while top_tier(repo.readonly_session("main").index_stats()) < 2:
@@ -312,6 +314,11 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
         granules.update_cloud(session, paths[commits % len(paths)])
         session.commit(f"update {commits}")
         commits += 1
+    # reaching the top tier consumed the lower tiers; refill them
+    for extra in range(2):
+        session = repo.writable_session("main")
+        granules.update_cloud(session, paths[extra])
+        session.commit(f"extra {extra}")
 
     session = repo.readonly_session("main")
     check_queries(granules, session)
@@ -323,7 +330,7 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     )
     tip = session.snapshot_id
 
-    snapshot = repo.compact_indexes("main")
+    snapshot = repo.compact_indexes("main", scope="top_tier")
     assert snapshot is not None
     ancestry = list(repo.ancestry(branch="main"))
     assert (ancestry[0].id, ancestry[1].id) == (snapshot, tip)
@@ -331,9 +338,18 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     session = repo.readonly_session("main")
     after = session.index_stats()
     assert top_tier(after) < 2
-    assert len(after["deltas"]) < len(before["deltas"])
+    assert 0 < len(after["deltas"]) < len(before["deltas"])
     entries = {i["name"]: i["entries"] for i in after["indexes"]}
     assert entries["tile"] == len(granules.attrs)
+    check_queries(granules, session)
+    assert repo.compact_indexes("main", scope="top_tier") is None
+
+    snapshot_all = repo.compact_indexes("main")
+    assert snapshot_all is not None
+    ancestry = list(repo.ancestry(branch="main"))
+    assert (ancestry[0].id, ancestry[1].id) == (snapshot_all, snapshot)
+    session = repo.readonly_session("main")
+    assert session.index_stats()["deltas"] == []
     check_queries(granules, session)
     assert repo.compact_indexes("main") is None
 
@@ -350,7 +366,12 @@ async def test_async_variants(granules: Granules) -> None:
         d.name for d in session.list_indexes()
     ]
     assert await session.index_stats_async() == session.index_stats()
+    assert await repo.compact_indexes_async("main", scope="top_tier") is None
+    assert await repo.compact_indexes_async("main") is not None
     assert await repo.compact_indexes_async("main") is None
+    session = repo.readonly_session("main")
+    assert session.index_stats()["deltas"] == []
+    assert session.query(q) == oracle(granules, q)
 
     w = repo.writable_session("main")
     await w.create_index_async("tile2", "string", "/tile", where=INDEX_WHERE)

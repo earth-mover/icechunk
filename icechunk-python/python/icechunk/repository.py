@@ -3,7 +3,7 @@ import json
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Self, cast
+from typing import Any, Literal, Self, cast
 
 from icechunk._icechunk_python import (
     AncestryGraph,
@@ -1407,9 +1407,11 @@ class Repository:
         """
         await self._repository.delete_branch_async(branch)
 
-    def compact_indexes(self, branch: str) -> str | None:
+    def compact_indexes(
+        self, branch: str, *, scope: Literal["all", "top_tier"] = "all"
+    ) -> str | None:
         """
-        Fold the top-tier index delta of a branch's tip into the index trees
+        Fold the index deltas of a branch's tip into the index trees
         (spec version 3 repositories only).
 
         The result is a maintenance snapshot on the branch with the same nodes and
@@ -1419,17 +1421,23 @@ class Repository:
         ----------
         branch : str
             The branch to compact.
+        scope : "all" | "top_tier"
+            Which deltas to fold. "all" leaves no deltas, so queries read only the
+            index trees. "top_tier" folds only the top tier, which commits never
+            merge; the smaller, lower-tier deltas stay.
 
         Returns
         -------
         str | None
-            The new snapshot id, or None when the tip has no top-tier delta.
+            The new snapshot id, or None when `scope` selects no delta.
         """
-        return self._repository.compact_indexes(branch)
+        return self._repository.compact_indexes(branch, scope=scope)
 
-    async def compact_indexes_async(self, branch: str) -> str | None:
+    async def compact_indexes_async(
+        self, branch: str, *, scope: Literal["all", "top_tier"] = "all"
+    ) -> str | None:
         """Compact a branch's indexes (async version of `compact_indexes`)."""
-        return await self._repository.compact_indexes_async(branch)
+        return await self._repository.compact_indexes_async(branch, scope=scope)
 
     def merge(
         self,

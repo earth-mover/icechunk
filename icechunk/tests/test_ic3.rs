@@ -28,6 +28,7 @@ use icechunk::{
         },
     },
     ic3::{
+        compact::CompactionScope,
         index::{IndexDefinition, delta::visible_entries, maintain::record_entries},
         merge::resolver::Strict,
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
@@ -1511,7 +1512,8 @@ async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> 
     s.add_group(granule_path(0), group_meta(&granule_attrs(0, 5))).await?;
     let tip = s.commit("granule").execute().await?;
 
-    let compacted = repo.compact_indexes("main").await?.expect("a top-tier delta");
+    let compacted =
+        repo.compact_indexes("main", CompactionScope::All).await?.expect("a delta");
     assert_eq!(parent_of(&repo, &compacted).await?, Some(tip));
     Ok(())
 }
@@ -2448,10 +2450,13 @@ async fn check_granule_queries(
 }
 
 /// Compacting the granule history folds its top-tier delta into the index trees as a
-/// maintenance snapshot on `main`: every index's entries and every query answer stay
-/// the same, also after a later commit; tips without a top-tier delta are left alone.
+/// maintenance snapshot on `main`, then compacting all folds the lower tiers too:
+/// every index's entries and every query answer stay the same, also after a later
+/// commit; tips without a delta in scope are left alone.
 #[tokio_test]
 async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
+    const TOP: CompactionScope = CompactionScope::TopTier;
+    const ALL: CompactionScope = CompactionScope::All;
     let storage = new_in_memory_storage().await?;
     let mut history = GranuleHistory::new(&storage).await?;
     let top = GRANULE_TIERS - 1;
@@ -2461,7 +2466,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
         let id = history.commit(commit).await?;
         let snap = history.repo.asset_manager().fetch_snapshot_v3(&id).await?;
         if snap.data.deltas.iter().all(|d| d.tier < top) {
-            assert_eq!(history.repo.compact_indexes("main").await?, None);
+            assert_eq!(history.repo.compact_indexes("main", TOP).await?, None);
             assert_eq!(history.repo.lookup_branch("main").await?, id);
             untouched_with_deltas += usize::from(!snap.data.deltas.is_empty());
         }
@@ -2477,7 +2482,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     let before = visible(repo, &tip).await?;
     check_granule_queries(repo, &tip_id, &history.live).await?;
 
-    let id = repo.compact_indexes("main").await?.expect("a top-tier delta");
+    let id = repo.compact_indexes("main", TOP).await?.expect("a top-tier delta");
     assert_eq!(repo.lookup_branch("main").await?, id);
     assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(tip_id.clone()));
     let (ops, _, _) = repo.ops_log().await?;
@@ -2511,7 +2516,23 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(after, before);
     assert_eq!(after, brute_force(repo, &snap).await?);
     check_granule_queries(repo, &id, &history.live).await?;
-    assert_eq!(repo.compact_indexes("main").await?, None);
+    assert_eq!(repo.compact_indexes("main", TOP).await?, None);
+
+    let top_id = id;
+    let id = repo.compact_indexes("main", ALL).await?.expect("lower-tier deltas");
+    assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(top_id));
+    let all = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert_eq!(all.data.kind, SnapshotKind::Maintenance);
+    assert!(all.data.deltas.is_empty());
+    assert_eq!(
+        (&all.data.nodes, &all.data.chunk_refs),
+        (&tip.data.nodes, &tip.data.chunk_refs)
+    );
+    let all_visible = visible(repo, &all).await?;
+    assert_eq!(all_visible, before);
+    assert_eq!(all_visible, brute_force(repo, &all).await?);
+    check_granule_queries(repo, &id, &history.live).await?;
+    assert_eq!(repo.compact_indexes("main", ALL).await?, None);
 
     let id = history.commit(30).await?;
     let repo = &history.repo;
@@ -2523,7 +2544,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
         .spec_version(SpecVersionBin::V2)
         .execute()
         .await?;
-    let err = v2.compact_indexes("main").await.expect_err("unsupported");
+    let err = v2.compact_indexes("main", ALL).await.expect_err("unsupported");
     assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
     Ok(())
 }
@@ -2555,8 +2576,10 @@ async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> 
             update(&repo).await?.commit("more").execute().await?;
         }
         let mut session = update(&repo).await?;
-        let (compacted, committed) =
-            tokio::join!(repo.compact_indexes("main"), session.commit("race").execute());
+        let (compacted, committed) = tokio::join!(
+            repo.compact_indexes("main", CompactionScope::TopTier),
+            session.commit("race").execute()
+        );
         let tip = repo.lookup_branch("main").await?;
         match (compacted, committed) {
             (Ok(Some(id)), Err(err)) => {
