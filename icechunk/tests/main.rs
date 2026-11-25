@@ -20,6 +20,7 @@ mod test_ic3_detached;
 mod test_ic3_diff;
 mod test_ic3_merge;
 mod test_ic3_merge_batch;
+mod test_ic3_merge_batch_random;
 mod test_ic3_merge_histories;
 mod test_ic3_merge_indexes;
 mod test_ic3_merge_model;

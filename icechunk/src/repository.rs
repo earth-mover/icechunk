@@ -70,6 +70,7 @@ use crate::{
             },
         },
         repo_d::RepoDVersion,
+        snapshot::SnapshotV3,
     },
     refs::{self, Ref, RefError, RefErrorKind},
     session::{
@@ -463,6 +464,23 @@ pub(crate) async fn refuses_ic3(storage: &dyn Storage) -> RepositoryResult<bool>
         .await
         .inject()?
         .contains(&WriterFeature::FilesystemLayoutV1))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchStrategy {
+    OneAtATime,
+    Grouped,
+}
+
+/// What every source merge of one attempt shares.
+struct BatchStep<'a> {
+    base: &'a Arc<SnapshotV3>,
+    base_session: &'a Session,
+    tip: &'a SnapshotId,
+    resolver: &'a dyn MergeConflictResolver,
+    policy: &'a dyn BatchConflictPolicy,
+    message: &'a str,
+    properties: &'a SnapshotProperties,
 }
 
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
@@ -2510,6 +2528,49 @@ impl Repository {
         policy: &dyn BatchConflictPolicy,
         options: MergeBatchOptions,
     ) -> RepositoryResult<BatchOutcome> {
+        self.merge_batch_with(
+            into,
+            base,
+            sources,
+            policy,
+            options,
+            BatchStrategy::Grouped,
+        )
+        .await
+    }
+
+    /// [`Repository::merge_batch`] merging the sources one at a time; for tests.
+    #[doc(hidden)]
+    #[instrument(skip(self, sources, policy, options))]
+    pub async fn merge_batch_one_at_a_time(
+        &self,
+        into: &str,
+        base: &SnapshotId,
+        sources: &[SnapshotId],
+        policy: &dyn BatchConflictPolicy,
+        options: MergeBatchOptions,
+    ) -> RepositoryResult<BatchOutcome> {
+        self.merge_batch_with(
+            into,
+            base,
+            sources,
+            policy,
+            options,
+            BatchStrategy::OneAtATime,
+        )
+        .await
+    }
+
+    #[expect(unused_variables, reason = "both strategies merge one source at a time")]
+    async fn merge_batch_with(
+        &self,
+        into: &str,
+        base: &SnapshotId,
+        sources: &[SnapshotId],
+        policy: &dyn BatchConflictPolicy,
+        options: MergeBatchOptions,
+        strategy: BatchStrategy,
+    ) -> RepositoryResult<BatchOutcome> {
         if self.spec_version < SpecVersionBin::V3 {
             return unsupported_in_ic3(&format!(
                 "merge_batch on a spec version {} repository",
@@ -2569,8 +2630,6 @@ impl Repository {
         let resolver: &dyn MergeConflictResolver =
             options.resolver.as_deref().unwrap_or(&Strict);
         let base_session = self.snapshot_session(base);
-        let source_sessions: Vec<_> =
-            sources.iter().map(|id| self.snapshot_session(id)).collect();
 
         for attempt in 0..options.tries.get() {
             if attempt > 0 {
@@ -2588,50 +2647,24 @@ impl Repository {
             let mut target = self.asset_manager.fetch_snapshot_v3(&tip).await?;
             let mut merged = Vec::new();
             let mut skipped = Vec::new();
-            for (source_snap, source_session) in source_snaps.iter().zip(&source_sessions)
-            {
-                let source = source_snap.id();
-                let target_session = self.snapshot_session(target.id());
-                let ctx = SolverContext {
-                    base: &base_session,
-                    target: &target_session,
-                    source: source_session,
-                };
-                let result = merge_snapshots(MergeRequest {
-                    am: &self.asset_manager,
-                    config: &self.config,
-                    base: &base_snap,
-                    target: &target,
-                    source: source_snap,
-                    parent: &tip,
-                    resolver,
-                    ctx: &ctx,
-                    message: &message,
-                    properties: properties.clone(),
-                })
-                .await
-                .map_err(|e| batch_source_failed(e, source))?;
-                match result {
-                    MergeResult::Snapshot(snapshot) => {
-                        target = snapshot;
-                        merged.push(source.clone());
-                    }
-                    MergeResult::Unresolved(conflicts) => {
-                        match policy.on_unresolved(source, &conflicts) {
-                            BatchAction::Skip => {
-                                skipped.push((source.clone(), conflicts));
-                            }
-                            BatchAction::Abort => {
-                                return Err(RepositoryError::capture(
-                                    RepositoryErrorKind::MergeBatchAborted {
-                                        source_snapshot: source.clone(),
-                                        conflicts,
-                                    },
-                                ));
-                            }
-                        }
-                    }
-                }
+            let step = BatchStep {
+                base: &base_snap,
+                base_session: &base_session,
+                tip: &tip,
+                resolver,
+                policy,
+                message: &message,
+                properties: &properties,
+            };
+            for source in &source_snaps {
+                self.merge_batch_source(
+                    &step,
+                    &mut target,
+                    source,
+                    &mut merged,
+                    &mut skipped,
+                )
+                .await?;
             }
             if merged.is_empty() {
                 return Ok(BatchOutcome { tip: None, merged, skipped });
@@ -2665,6 +2698,61 @@ impl Repository {
         Err(RepositoryError::capture(RepositoryErrorKind::MergeAttemptsExhausted {
             attempts: options.tries,
         }))
+    }
+
+    /// Merges one source into `target`.
+    async fn merge_batch_source(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        source_snap: &Arc<SnapshotV3>,
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        let source = source_snap.id();
+        let source_session = self.snapshot_session(source);
+        let target_session = self.snapshot_session(target.id());
+        let ctx = SolverContext {
+            base: step.base_session,
+            target: &target_session,
+            source: &source_session,
+        };
+        let result = merge_snapshots(MergeRequest {
+            am: &self.asset_manager,
+            config: &self.config,
+            base: step.base,
+            target,
+            source: source_snap,
+            parent: step.tip,
+            resolver: step.resolver,
+            ctx: &ctx,
+            message: step.message,
+            properties: step.properties.clone(),
+        })
+        .await
+        .map_err(|e| batch_source_failed(e, source))?;
+        match result {
+            MergeResult::Snapshot(snapshot) => {
+                *target = snapshot;
+                merged.push(source.clone());
+            }
+            MergeResult::Unresolved(conflicts) => {
+                match step.policy.on_unresolved(source, &conflicts) {
+                    BatchAction::Skip => {
+                        skipped.push((source.clone(), conflicts));
+                    }
+                    BatchAction::Abort => {
+                        return Err(RepositoryError::capture(
+                            RepositoryErrorKind::MergeBatchAborted {
+                                source_snapshot: source.clone(),
+                                conflicts,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A read-only session on `snapshot_id`, without checking that it exists.

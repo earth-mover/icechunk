@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -55,7 +55,7 @@ impl Rng {
         self.0 >> 33
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
@@ -66,7 +66,7 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 /// `default` seeds, or the ones the environment asks for (see the module doc).
-fn seeds(default: u64) -> std::ops::Range<u64> {
+pub(crate) fn seeds(default: u64) -> std::ops::Range<u64> {
     match env_u64("ICECHUNK_MERGE_HISTORY_SEED") {
         Some(seed) => seed..seed + 1,
         None => 0..env_u64("ICECHUNK_MERGE_HISTORIES").unwrap_or(default),
@@ -74,7 +74,7 @@ fn seeds(default: u64) -> std::ops::Range<u64> {
 }
 
 /// The steps of one history, printed with its seed unless the history finishes.
-struct Steps {
+pub(crate) struct Steps {
     test: &'static str,
     seed: u64,
     steps: Vec<(usize, String)>,
@@ -82,15 +82,15 @@ struct Steps {
 }
 
 impl Steps {
-    fn new(test: &'static str, seed: u64) -> Self {
+    pub(crate) fn new(test: &'static str, seed: u64) -> Self {
         Self { test, seed, steps: Vec::new(), finished: false }
     }
 
-    fn push(&mut self, step: usize, what: String) {
+    pub(crate) fn push(&mut self, step: usize, what: String) {
         self.steps.push((step, what));
     }
 
-    fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         self.finished = true;
     }
 }
@@ -114,7 +114,7 @@ const HISTORIES: u64 = 80;
 
 const BRANCHES: [&str; 3] = ["main", "dev", "feat"];
 
-fn history_config() -> Ic3Config {
+pub(crate) fn history_config() -> Ic3Config {
     Ic3Config { in_record_refs_max_bytes: Some(96), ..small_tree_config() }
 }
 
@@ -674,7 +674,7 @@ fn tree_oracle(base: &State, target: &State, source: &State) -> Result<State, St
     Ok(out)
 }
 
-async fn random_tree_commit(
+pub(crate) async fn random_tree_commit(
     repo: &Repository,
     on: &str,
     lane: u64,
@@ -821,7 +821,7 @@ async fn random_tree_commit(
     Ok(ops)
 }
 
-async fn tree_start(
+pub(crate) async fn tree_start(
     config: Ic3Config,
     counter: &mut usize,
     x_chunk: bool,
