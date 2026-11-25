@@ -19,7 +19,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures::{
-    Stream, StreamExt as _, TryStreamExt as _,
+    Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _,
     future::try_join_all,
     stream::{self, FuturesOrdered, FuturesUnordered},
 };
@@ -63,6 +63,7 @@ use crate::{
         merge::{
             MergeRequest, MergeResult,
             batch::{BatchAction, BatchConflictPolicy, BatchOutcome, MergeBatchOptions},
+            group::{self, ApplyError, ApplyRequest, BATCH_TASKS, Group, Member, Plans},
             merge_snapshots,
             resolver::{
                 MergeConflictResolver, SolverContext, Strict, UnresolvedConflict,
@@ -2509,6 +2510,12 @@ impl Repository {
     /// resolver goes to `policy`. Every source's `parent_id` must be `base`, and
     /// `base` must be on `into`. Spec version 3 only.
     ///
+    /// Sources whose changed paths don't overlap (none equals, is above or is below
+    /// another's) are merged together, in one pass. The result is that of merging the
+    /// sources one at a time, in order, except that a resolver asked about a source
+    /// sees a target that may already hold later sources of the batch whose changed
+    /// paths don't overlap its own.
+    ///
     /// When `into` moves during the batch, the batch is redone from the new tip:
     /// the resolver and `policy` run again for the same sources, so both should be
     /// deterministic and free of side effects.
@@ -2561,7 +2568,6 @@ impl Repository {
         .await
     }
 
-    #[expect(unused_variables, reason = "both strategies merge one source at a time")]
     async fn merge_batch_with(
         &self,
         into: &str,
@@ -2656,15 +2662,29 @@ impl Repository {
                 message: &message,
                 properties: &properties,
             };
-            for source in &source_snaps {
-                self.merge_batch_source(
-                    &step,
-                    &mut target,
-                    source,
-                    &mut merged,
-                    &mut skipped,
-                )
-                .await?;
+            match strategy {
+                BatchStrategy::OneAtATime => {
+                    for source in &source_snaps {
+                        self.merge_batch_source(
+                            &step,
+                            &mut target,
+                            source,
+                            &mut merged,
+                            &mut skipped,
+                        )
+                        .await?;
+                    }
+                }
+                BatchStrategy::Grouped => {
+                    self.merge_batch_grouped(
+                        &step,
+                        &mut target,
+                        &source_snaps,
+                        &mut merged,
+                        &mut skipped,
+                    )
+                    .await?;
+                }
             }
             if merged.is_empty() {
                 return Ok(BatchOutcome { tip: None, merged, skipped });
@@ -2698,6 +2718,122 @@ impl Repository {
         Err(RepositoryError::capture(RepositoryErrorKind::MergeAttemptsExhausted {
             attempts: options.tries,
         }))
+    }
+
+    /// Merges `sources` into `target` a group at a time; `merged` ends in batch order.
+    async fn merge_batch_grouped(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        sources: &[Arc<SnapshotV3>],
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        let mut members = stream::iter(sources.iter().enumerate())
+            .map(|(index, source)| {
+                let task = group::member(
+                    Arc::clone(&self.asset_manager),
+                    Arc::clone(step.base),
+                    index,
+                    Arc::clone(source),
+                );
+                group::spawned(task).map_err(|e| batch_source_failed(e, source.id()))
+            })
+            .buffered(BATCH_TASKS);
+        let mut group = Group::default();
+        while let Some(member) = members.try_next().await? {
+            if group::closes(&group, &member) {
+                let members = group.take();
+                self.merge_batch_group(step, target, sources, members, merged, skipped)
+                    .await?;
+            }
+            group.push(member);
+        }
+        let members = group.take();
+        self.merge_batch_group(step, target, sources, members, merged, skipped).await?;
+        let position: HashMap<&SnapshotId, usize> =
+            sources.iter().enumerate().map(|(i, s)| (s.id(), i)).collect();
+        merged.sort_by_key(|id| position.get(id).copied());
+        Ok(())
+    }
+
+    /// Merges a group's plain members into `target` in one pass when there are two or
+    /// more, then the others one at a time, in batch order.
+    async fn merge_batch_group(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        sources: &[Arc<SnapshotV3>],
+        members: Vec<Member>,
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        if members.len() < 2 {
+            for m in members {
+                self.merge_batch_source(step, target, &m.source, merged, skipped).await?;
+            }
+            return Ok(());
+        }
+        let start = Arc::clone(target);
+        let classified: Vec<(Member, Option<Plans>)> = stream::iter(members)
+            .map(|m| {
+                let id = m.source.id().clone();
+                let task = group::plain_plans(
+                    Arc::clone(&self.asset_manager),
+                    Arc::clone(step.base),
+                    Arc::clone(&start),
+                    m,
+                );
+                group::spawned(task).map_err(move |e| batch_source_failed(e, &id))
+            })
+            .buffered(BATCH_TASKS)
+            .try_collect()
+            .await?;
+        if classified.iter().filter(|(_, plans)| plans.is_some()).count() < 2 {
+            for (m, _) in classified {
+                self.merge_batch_source(step, target, &m.source, merged, skipped).await?;
+            }
+            return Ok(());
+        }
+        let (mut plain, mut rest) = (Vec::new(), Vec::new());
+        for (m, plans) in classified {
+            match plans {
+                Some(plans) => plain.push((m, plans)),
+                None => rest.push(m),
+            }
+        }
+        let req = ApplyRequest {
+            am: &self.asset_manager,
+            config: &self.config,
+            base: step.base,
+            target: &start,
+            parent: step.tip,
+            message: step.message,
+            properties: step.properties.clone(),
+        };
+        let applied =
+            group::apply(req, plain).await.map_err(|ApplyError { member, error }| {
+                match member.and_then(|i| sources.get(i)) {
+                    Some(source) => batch_source_failed(*error, source.id()),
+                    None => *error,
+                }
+            })?;
+        if let Some(snapshot) = applied.snapshot {
+            *target = snapshot;
+        }
+        merged.extend(
+            applied
+                .applied
+                .iter()
+                .filter_map(|i| sources.get(*i))
+                .map(|s| s.id().clone()),
+        );
+        rest.extend(applied.left);
+        rest.sort_by_key(|m| m.index);
+        for m in rest {
+            self.merge_batch_source(step, target, &m.source, merged, skipped).await?;
+        }
+        Ok(())
     }
 
     /// Merges one source into `target`.

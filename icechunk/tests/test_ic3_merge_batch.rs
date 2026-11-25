@@ -18,7 +18,7 @@ use icechunk::{
         merge::{
             batch::{AbortOnConflict, MergeBatchOptions, SkipConflicting},
             resolver::{
-                BasicMergeConflictResolver, ChunksConflict, ChunksResolution,
+                BasicMergeConflictResolver, Cause, ChunksConflict, ChunksResolution,
                 MergeConflictResolver, Side, SolverContext, SolverError, SolverResult,
             },
         },
@@ -34,10 +34,11 @@ use pretty_assertions::assert_eq;
 
 use crate::{
     test_ic3::{
-        add_array, coords, create_v3, group_meta, last_change, main_session, path,
+        add_array, chunk_bytes, chunk_refs_entries, coords, create_v3, create_v3_with,
+        group_meta, last_change, listed, main_session, path, small_tree_config,
         write_chunk,
     },
-    test_ic3_merge::{TestResult, ancestry, commit, state},
+    test_ic3_merge::{TestResult, ancestry, branch, commit, state},
 };
 
 /// main = initial → B0, where B0 has `/a` with 16 chunks along one dimension.
@@ -691,5 +692,174 @@ async fn merging_a_source_again() -> TestResult {
     assert_eq!(repo.lookup_snapshot(&t2).await?.parent_id, Some(t));
     assert_eq!(state(&repo, "main").await?, before);
     assert_eq!(chunks(&repo).await?, expected(&[(0, 1)]));
+    Ok(())
+}
+
+/// Sources that create their own arrays merge into one snapshot per batch: the
+/// batch writes one snapshot, and main reads every chunk.
+#[tokio_test]
+async fn disjoint_sources_merge_in_one_pass() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let b0 = setup(&repo).await?;
+    let mut sources = Vec::new();
+    let mut want = BTreeMap::new();
+    for i in 0..8 {
+        let mut s = repo.detached_session(&b0).await?;
+        let g = format!("/own{i}");
+        s.add_group(path(&g), group_meta(&serde_json::json!({}))).await?;
+        for a in 0..3 {
+            let p = format!("{g}/a{a}");
+            add_array(&mut s, &p, &[40]).await?;
+            let mut chunks = BTreeMap::new();
+            for c in 0..40 {
+                let bytes = chunk_bytes(i * 1000 + a * 100 + c as usize);
+                write_chunk(&mut s, &p, &[c], bytes.clone()).await?;
+                chunks.insert(vec![c], bytes);
+            }
+            want.insert(p, chunks);
+        }
+        sources.push(s.write_detached("task", None).await?);
+    }
+    let before = listed(&storage, "snapshots").await?.len();
+
+    let outcome =
+        repo.merge_batch("main", &b0, &sources, &AbortOnConflict, opts()).await?;
+    assert_eq!(outcome.merged, sources);
+    assert_eq!(listed(&storage, "snapshots").await?.len(), before + 1);
+    let tip = outcome.tip.expect("a batch commit");
+    // the refs are in the tree
+    assert_eq!(chunk_refs_entries(&repo, &tip).await?, 8 * 3 * 40);
+    let arrays: BTreeMap<String, BTreeMap<Vec<u32>, Bytes>> = state(&repo, "main")
+        .await?
+        .into_iter()
+        .filter(|(p, _)| p.starts_with("/own") && p[1..].contains('/'))
+        .map(|(p, (_, chunks))| (p, chunks))
+        .collect();
+    assert_eq!(arrays, want);
+    Ok(())
+}
+
+/// A source overlapping an earlier one is merged after it, with today's result.
+#[tokio_test]
+async fn overlapping_sources_split_the_batch() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    let s1 = task(&repo, &b0, &[0, 1], 1).await?;
+    let mut s = repo.detached_session(&b0).await?;
+    add_array(&mut s, "/own2", &[4]).await?;
+    write_chunk(&mut s, "/own2", &[0], Bytes::from_static(&[7])).await?;
+    let s2 = s.write_detached("task", None).await?;
+    // chunk 1 collides with s1's
+    let s3 = task(&repo, &b0, &[1, 2], 3).await?;
+
+    let outcome = repo
+        .merge_batch(
+            "main",
+            &b0,
+            &[s1.clone(), s2.clone(), s3.clone()],
+            &SkipConflicting,
+            opts(),
+        )
+        .await?;
+    assert_eq!(outcome.merged, [s1, s2]);
+    let skipped: Vec<(SnapshotId, Vec<(Path, Cause)>)> = outcome
+        .skipped
+        .iter()
+        .map(|(id, conflicts)| {
+            (id.clone(), conflicts.iter().map(|c| (c.path.clone(), c.cause)).collect())
+        })
+        .collect();
+    assert_eq!(skipped, [(s3, vec![(path("/a"), Cause::SameChunks)])]);
+    assert_eq!(chunks(&repo).await?, expected(&[(0, 1), (1, 1)]));
+    let own2 = state(&repo, "main").await?.remove("/own2").expect("/own2 on main").1;
+    assert_eq!(own2, BTreeMap::from([(vec![0], Bytes::from_static(&[7]))]));
+    Ok(())
+}
+
+/// A string index on the attribute `/site` of every group.
+fn site_index() -> IndexDefinition {
+    serde_json::from_value(serde_json::json!({
+        "name": "site", "value_type": "string", "strict": false,
+        "where": {"node_type": "group"},
+        "pipeline": {"selector": {"attr": "/site"}},
+    }))
+    .expect("index definition")
+}
+
+/// A detached snapshot on `base` adding the group `p` with the attribute `site`;
+/// `index` is created first.
+async fn site_task(
+    repo: &Repository,
+    base: &SnapshotId,
+    p: &str,
+    site: &str,
+    index: Option<IndexDefinition>,
+) -> TestResult<SnapshotId> {
+    let mut s = repo.detached_session(base).await?;
+    if let Some(index) = index {
+        s.create_index(index).await?;
+    }
+    s.add_group(path(p), group_meta(&serde_json::json!({ "site": site }))).await?;
+    Ok(s.write_detached("task", None).await?)
+}
+
+/// The nodes of `branch` whose site is `site`.
+async fn site_count(
+    repo: &Repository,
+    name: &str,
+    site: &str,
+) -> TestResult<QueryResult> {
+    let expr =
+        QueryExpr::Eq { index: "site".to_string(), value: serde_json::json!(site) };
+    let session = repo.readonly_session(&branch(name)).await?;
+    Ok(session.query(&expr, QueryOutput::Count, None).await?)
+}
+
+/// Indexed attributes of nodes merged in one pass are found by a query.
+#[tokio_test]
+async fn grouped_sources_update_indexes() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = commit(&repo, "main", async |s| {
+        s.create_index(site_index()).await?;
+        Ok(())
+    })
+    .await?;
+    let mut sources = Vec::new();
+    for n in 0..6 {
+        sources.push(site_task(&repo, &b0, &format!("/s{n}"), "x", None).await?);
+    }
+
+    let outcome =
+        repo.merge_batch("main", &b0, &sources, &AbortOnConflict, opts()).await?;
+    assert_eq!(outcome.merged, sources);
+    assert_eq!(site_count(&repo, "main", "x").await?, QueryResult::Count(6));
+    Ok(())
+}
+
+/// A source that creates an index is merged alone, with the one-at-a-time result.
+#[tokio_test]
+async fn a_source_that_creates_an_index_is_merged_alone() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let b0 = setup(&repo).await?;
+    repo.create_branch("seq", &b0).await?;
+    let s1 = site_task(&repo, &b0, "/own1", "x", None).await?;
+    let s2 = site_task(&repo, &b0, "/own2", "y", Some(site_index())).await?;
+    let s3 = site_task(&repo, &b0, "/own3", "x", None).await?;
+    let sources = [s1, s2, s3];
+
+    let grouped =
+        repo.merge_batch("main", &b0, &sources, &AbortOnConflict, opts()).await?;
+    let one = repo
+        .merge_batch_one_at_a_time("seq", &b0, &sources, &AbortOnConflict, opts())
+        .await?;
+    assert_eq!(grouped.merged, sources);
+    assert_eq!(grouped.merged, one.merged);
+    assert_eq!(state(&repo, "main").await?, state(&repo, "seq").await?);
+    assert_eq!(site_count(&repo, "main", "x").await?, QueryResult::Count(2));
+    assert_eq!(site_count(&repo, "seq", "x").await?, QueryResult::Count(2));
     Ok(())
 }

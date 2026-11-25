@@ -59,7 +59,7 @@ pub(crate) async fn create_v3(
         .await?)
 }
 
-async fn listed(
+pub(crate) async fn listed(
     storage: &Arc<dyn Storage + Send + Sync>,
     prefix: &str,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {

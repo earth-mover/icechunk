@@ -21,6 +21,7 @@ impl PathSet {
         self.0.extend(paths.iter().map(|p| p.as_str().to_string()));
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }

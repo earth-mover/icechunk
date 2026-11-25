@@ -731,10 +731,6 @@ pub(super) async fn run_job(
 
 /// Runs the refs jobs of plans without a `ThreeWay` job into `batcher`, in order,
 /// reading ahead as [`run_job`]'s caller does; a `ThreeWay` job is `invalid`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "batch merges do not apply groups of sources yet")
-)]
 pub(super) async fn run_plain_jobs(
     snaps: &Snapshots<'_>,
     batcher: &mut RefsBatcher,
