@@ -3,7 +3,7 @@
 //! chunk-refs tree.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     pin::pin,
     sync::{
         Arc,
@@ -30,11 +30,11 @@ use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
     format::{
-        ChunkIndices, Path,
+        ChunkIndices, NodeId, Path,
         manifest::ChunkPayload,
         snapshot::ArrayShape,
         v3::{
-            ids::CommitStamp,
+            ids::{CommitStamp, node_generation},
             keys::{chunk_refs_key, chunk_refs_range, path_from_node_key},
             page::TreeRootData,
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
@@ -556,6 +556,74 @@ async fn take_source(
     Ok(NodeRecord { key, id, doc, body: RecordBody::Array(meta) })
 }
 
+/// The source's in-tree arrays created since the base, by id.
+pub(super) fn created_in_tree(base: &SnapshotV3, triples: &[Triple]) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = triples
+        .iter()
+        .filter_map(|t| t.source.as_ref())
+        .filter(|s| in_tree(s) && node_generation(&s.id) >= base.data.generation)
+        .map(|s| s.id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The id in `created` of the array `plan` copies whole: the source's in-tree refs,
+/// for a record of the source's node and shape.
+fn copied_whole<'c>(created: &'c [NodeId], plan: &Planned) -> Option<&'c NodeId> {
+    let (RefsJob::CopyAll, NodeAction::Put(rec), Some(s)) =
+        (plan.job, &plan.action, &plan.triple.source)
+    else {
+        return None;
+    };
+    let same_shape = match (&rec.body, &s.body) {
+        (RecordBody::Array(r), RecordBody::Array(m)) => r.shape == m.shape,
+        _ => false,
+    };
+    if !(in_tree(s) && rec.id == s.id && same_shape) {
+        return None;
+    }
+    created.binary_search(&s.id).ok().and_then(|i| created.get(i))
+}
+
+/// The commit stamp an id starts with.
+fn stamp_of(id: &NodeId) -> &[u8] {
+    &id.0[..12]
+}
+
+/// Marks the plans that copy a created array whole as `InRun` and returns the key
+/// range of each run of consecutive such arrays in `created`. A run has one commit
+/// stamp: target ids of another stamp may sort between two stamps' ids.
+pub(super) fn plan_runs(
+    created: &[NodeId],
+    planned: &mut [Planned],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let copied: HashMap<&NodeId, usize> = planned
+        .iter()
+        .enumerate()
+        .filter_map(|(i, plan)| copied_whole(created, plan).map(|id| (id, i)))
+        .collect();
+    let runs = created
+        .split(|id| !copied.contains_key(id))
+        .flat_map(|ids| ids.chunk_by(|a, b| stamp_of(a) == stamp_of(b)))
+        .filter_map(|run| {
+            Some((chunk_refs_range(run.first()?).0, chunk_refs_range(run.last()?).1))
+        })
+        .collect();
+    for i in copied.into_values() {
+        if let Some(plan) = planned.get_mut(i) {
+            plan.job = RefsJob::InRun;
+        }
+    }
+    runs
+}
+
+/// 2/5 of the chunk-refs leaf target.
+pub(super) fn reuse_threshold(config: &RepositoryConfig) -> u64 {
+    config.ic3().chunk_refs_leaf_target_bytes().saturating_mul(2) / 5
+}
+
 /// What a job read ahead of its turn.
 pub(super) struct Ahead {
     /// A `ThreeWay` job's detection walk.
@@ -801,6 +869,8 @@ async fn run_refs_job(
         RefsJob::ThreeWay => {
             return Err(invalid("a three-way refs job without its detection").into());
         }
+        // the merge puts the run before the jobs
+        RefsJob::InRun => {}
     }
     Ok(())
 }
@@ -1045,4 +1115,188 @@ async fn three_way_apply(
         .await?
     };
     Ok(failed.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        Repository,
+        format::{
+            format_constants::SpecVersionBin,
+            v3::{ids::node_id, keys::node_key},
+        },
+        new_in_memory_storage,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A committed snapshot and the record of its array `/a`.
+    async fn base_and_array()
+    -> Result<(Arc<SnapshotV3>, NodeRecord), Box<dyn std::error::Error>> {
+        let repo = Repository::create(new_in_memory_storage().await?)
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let array =
+            br#"{"zarr_format":3,"node_type":"array","shape":[2],"data_type":"int32",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0,"codecs":[{"name":"bytes"}],"attributes":{}}"#;
+        let mut s = repo.writable_session("main").await?;
+        let shape = ArrayShape::new([(2, 1)]).ok_or("shape")?;
+        s.add_array(Path::new("/a")?, shape, None, Bytes::from_static(array)).await?;
+        let m = s.commit("m").execute().await?;
+        let am = repo.asset_manager();
+        let base = am.fetch_snapshot_v3(&m).await?;
+        let a =
+            read::existing_record(am, &base, &Path::new("/a")?).await?.ok_or("no /a")?;
+        Ok((base, a))
+    }
+
+    /// The array `template` at `/n{i}` with id `id` and refs `refs`.
+    fn array(template: &NodeRecord, i: u32, id: NodeId, refs: RecordRefs) -> NodeRecord {
+        let RecordBody::Array(meta) = &template.body else { panic!("not an array") };
+        NodeRecord {
+            key: node_key(&Path::new(&format!("/n{i}")).expect("path")),
+            id,
+            doc: Arc::clone(&template.doc),
+            body: RecordBody::Array(ArrayMeta { refs, ..meta.clone() }),
+        }
+    }
+
+    /// The source's creation of `s`, planned as the table plans it.
+    fn created(s: &NodeRecord) -> Planned {
+        Planned {
+            triple: Triple {
+                key: s.key.clone(),
+                base: None,
+                target: None,
+                source: Some(s.clone()),
+            },
+            action: NodeAction::Put(s.clone()),
+            job: if in_tree(s) { RefsJob::CopyAll } else { RefsJob::None },
+            drop_refs: None,
+        }
+    }
+
+    fn range(first: &NodeId, last: &NodeId) -> (Vec<u8>, Vec<u8>) {
+        (chunk_refs_range(first).0, chunk_refs_range(last).1)
+    }
+
+    fn jobs(planned: &[Planned]) -> Vec<RefsJob> {
+        planned.iter().map(|p| p.job).collect()
+    }
+
+    #[tokio::test]
+    async fn plan_runs_of_consecutive_created_arrays() -> TestResult {
+        let (base, a) = base_and_array().await?;
+        let generation = base.data.generation;
+        let stamp = CommitStamp::new(generation, 7)?;
+        let ids: Vec<NodeId> = (0..3).map(|i| node_id(&stamp, i)).collect();
+        let records: Vec<NodeRecord> = ids
+            .iter()
+            .zip(0..)
+            .map(|(id, i)| array(&a, i, id.clone(), RecordRefs::InTree))
+            .collect();
+        let triples: Vec<Triple> = records.iter().map(|r| created(r).triple).collect();
+
+        // all copied whole: one run
+        let created_ids = created_in_tree(&base, &triples);
+        assert_eq!(created_ids, ids);
+        let mut planned: Vec<Planned> = records.iter().map(created).collect();
+        assert_eq!(plan_runs(&created_ids, &mut planned), [range(&ids[0], &ids[2])]);
+        assert_eq!(jobs(&planned), [RefsJob::InRun; 3]);
+
+        // the middle one in-record: not created in the tree, the run spans it
+        let mut middle_in_record = records.clone();
+        middle_in_record[1] =
+            array(&a, 1, ids[1].clone(), RecordRefs::Sparse(Vec::new()));
+        let triples: Vec<Triple> =
+            middle_in_record.iter().map(|r| created(r).triple).collect();
+        let created_ids = created_in_tree(&base, &triples);
+        assert_eq!(created_ids, [ids[0].clone(), ids[2].clone()]);
+        let mut planned: Vec<Planned> = middle_in_record.iter().map(created).collect();
+        assert_eq!(plan_runs(&created_ids, &mut planned), [range(&ids[0], &ids[2])]);
+        assert_eq!(jobs(&planned), [RefsJob::InRun, RefsJob::None, RefsJob::InRun]);
+
+        // the middle one merged three ways: two runs
+        let created_ids = created_in_tree(
+            &base,
+            &records.iter().map(|r| created(r).triple).collect::<Vec<_>>(),
+        );
+        let mut planned: Vec<Planned> = records.iter().map(created).collect();
+        planned[1].job = RefsJob::ThreeWay;
+        assert_eq!(
+            plan_runs(&created_ids, &mut planned),
+            [range(&ids[0], &ids[0]), range(&ids[2], &ids[2])]
+        );
+        assert_eq!(jobs(&planned), [RefsJob::InRun, RefsJob::ThreeWay, RefsJob::InRun]);
+
+        // the middle one taken with another shape: two runs
+        let mut planned: Vec<Planned> = records.iter().map(created).collect();
+        if let NodeAction::Put(NodeRecord { body: RecordBody::Array(meta), .. }) =
+            &mut planned[1].action
+        {
+            meta.shape = ArrayShape::new([(4, 1)]).ok_or("shape")?;
+        }
+        assert_eq!(
+            plan_runs(&created_ids, &mut planned),
+            [range(&ids[0], &ids[0]), range(&ids[2], &ids[2])]
+        );
+        assert_eq!(jobs(&planned), [RefsJob::InRun, RefsJob::CopyAll, RefsJob::InRun]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_runs_skip_arrays_older_than_the_base() -> TestResult {
+        let (base, a) = base_and_array().await?;
+        let generation = base.data.generation;
+        let older =
+            CommitStamp::new(generation.checked_sub(1).ok_or("generation 0")?, 7)?;
+        let newer = CommitStamp::new(generation, 7)?;
+        let old = array(&a, 0, node_id(&older, 0), RecordRefs::InTree);
+        let new = array(&a, 1, node_id(&newer, 0), RecordRefs::InTree);
+        let triples = [created(&old).triple, created(&new).triple];
+        let created_ids = created_in_tree(&base, &triples);
+        assert_eq!(created_ids, std::slice::from_ref(&new.id));
+        let mut planned = vec![created(&old), created(&new)];
+        assert_eq!(plan_runs(&created_ids, &mut planned), [range(&new.id, &new.id)]);
+        assert_eq!(jobs(&planned), [RefsJob::CopyAll, RefsJob::InRun]);
+        Ok(())
+    }
+
+    /// Ids the target created can sort between two source commits' ids: a run has
+    /// one commit stamp, so their refs and their `drop_refs` ranges stay outside.
+    #[tokio::test]
+    async fn plan_runs_end_at_a_new_commit_stamp() -> TestResult {
+        let (base, a) = base_and_array().await?;
+        let generation = base.data.generation;
+        let first = CommitStamp::new(generation, 5)?;
+        let target = CommitStamp::new(generation, 9)?;
+        let second = CommitStamp::new(generation + 1, 5)?;
+        let x = array(&a, 0, node_id(&first, 0), RecordRefs::InTree);
+        let y = array(&a, 1, node_id(&second, 0), RecordRefs::InTree);
+        let t = array(&a, 2, node_id(&target, 0), RecordRefs::InTree);
+        assert!(x.id < t.id && t.id < y.id);
+
+        // the source puts its array over the target's at the key of `t`, dropping its refs
+        let over_t = array(&a, 2, node_id(&first, 1), RecordRefs::InTree);
+        let mut replace = created(&over_t);
+        replace.triple.target = Some(t.clone());
+        replace.drop_refs = Some(t.id.clone());
+
+        let mut planned = vec![created(&x), created(&y), replace];
+        let triples: Vec<Triple> = planned.iter().map(|p| p.triple.clone()).collect();
+        let created_ids = created_in_tree(&base, &triples);
+        assert_eq!(created_ids, [x.id.clone(), over_t.id.clone(), y.id.clone()]);
+        let runs = plan_runs(&created_ids, &mut planned);
+        assert_eq!(runs, [range(&x.id, &over_t.id), range(&y.id, &y.id)]);
+        assert_eq!(jobs(&planned), [RefsJob::InRun; 3]);
+        let (t_lo, t_hi) = chunk_refs_range(&t.id);
+        assert!(runs.iter().all(|(lo, hi)| t_hi <= *lo || *hi <= t_lo), "{runs:?}");
+        Ok(())
+    }
 }

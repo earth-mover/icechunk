@@ -25,11 +25,11 @@ use crate::{
         format_constants::SpecVersionBin,
         manifest::ChunkPayload,
         snapshot::{ArrayShape, DimensionName},
-        v3::ids::REPO_D_DIR,
+        v3::ids::{CHUNK_REFS_DIR, REPO_D_DIR},
     },
     ic3::{snapshot::TreeSel, tree::TreeReader},
     new_in_memory_storage,
-    repository::VersionInfo,
+    repository::{MergeOptions, VersionInfo},
     storage::{
         self, DeleteObjectsResult, GetModifiedResult, ListInfo, PutCondition,
         StorageContext, StorageResult, VersionedUpdateResult, WriteHint,
@@ -50,6 +50,7 @@ struct Recorder {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     reads: AtomicUsize,
+    chunk_refs_puts: AtomicUsize,
 }
 
 impl Recorder {
@@ -108,6 +109,9 @@ impl Intercept for Recorder {
     ) -> StorageResult<()> {
         if path.starts_with(OVERWRITTEN_FILES_PATH) {
             self.record("PUT backup");
+        }
+        if path.starts_with(&format!("{CHUNK_REFS_DIR}/")) {
+            self.chunk_refs_puts.fetch_add(1, Ordering::SeqCst);
         }
         backend.put_object(ctx, path, bytes, content_type, metadata, hint).await
     }
@@ -314,4 +318,128 @@ async fn scans_keep_their_window_of_leaf_reads_in_flight()
         assert_eq!(recorder.reads.load(Ordering::SeqCst), window + 1);
     }
     Ok(())
+}
+
+/// A merge of arrays the source created puts its well-filled chunk-refs leaves in the
+/// target by id: it writes far fewer chunk-refs pages than the source's tree has.
+#[tokio_test]
+async fn merges_reuse_the_leaves_of_new_arrays() -> Result<(), Box<dyn std::error::Error>>
+{
+    const ROWS: u32 = 4_000;
+    let (storage, recorder) = recorded_storage().await;
+    let ic3 = Ic3Config {
+        chunk_refs_leaf_target_bytes: Some(1 << 10),
+        root_budget_bytes: Some(1 << 10),
+        ..Ic3Config::default()
+    };
+    let repo = create_v3(&storage, ic3).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(Path::root(), group_meta()).await?;
+    let base = session.commit("base").execute().await?;
+    repo.create_branch("dev", &base).await?;
+
+    let shape = || ArrayShape::new([(u64::from(ROWS), ROWS), (1, 1)]).expect("shape");
+    let dims =
+        || Some(vec![DimensionName::Name("t".to_string()), DimensionName::NotSpecified]);
+    let payload = |a: u32, i: u32| {
+        ChunkPayload::Inline(Bytes::from([a, i].map(u32::to_be_bytes).concat()))
+    };
+    let arrays = ["/x", "/y", "/z"];
+    let mut session = repo.writable_session("dev").await?;
+    for (a, p) in (0..).zip(arrays) {
+        session.add_array(path(p), shape(), dims(), array_meta(ROWS)).await?;
+        for i in 0..ROWS {
+            session
+                .set_chunk_ref(path(p), ChunkIndices(vec![i, 0]), Some(payload(a, i)))
+                .await?;
+        }
+    }
+    let dev = session.commit("dev").execute().await?;
+    let leaves =
+        repo.asset_manager().fetch_snapshot_v3(&dev).await?.data.chunk_refs.object_count;
+
+    let mut session = repo.writable_session("main").await?;
+    session.add_array(path("/w"), shape(), dims(), array_meta(ROWS)).await?;
+    session
+        .set_chunk_ref(path("/w"), ChunkIndices(vec![0, 0]), Some(payload(9, 0)))
+        .await?;
+    session.commit("main").execute().await?;
+
+    recorder.chunk_refs_puts.store(0, Ordering::SeqCst);
+    let dev_tip = VersionInfo::BranchTipRef("dev".to_string());
+    repo.merge(&dev_tip, "main", MergeOptions::default()).await?;
+    let puts = recorder.chunk_refs_puts.load(Ordering::SeqCst) as u64;
+    assert!(puts * 4 < leaves, "{puts} chunk-refs puts for {leaves} source pages");
+
+    let session = repo.readonly_session(&main_tip()).await?;
+    for (a, p) in (0..).zip(arrays) {
+        for i in 0..ROWS {
+            let found =
+                session.get_chunk_ref(&path(p), &ChunkIndices(vec![i, 0])).await?;
+            assert_eq!(found, Some(payload(a, i)), "{p} {i}");
+        }
+    }
+    Ok(())
+}
+
+/// A source whose arrays come from two commits, merged into a target that created an
+/// array between them in id order: the runs of the source's arrays leave the
+/// target's refs alone, and the merge has every array's chunks.
+#[tokio_test]
+async fn merges_of_arrays_from_two_source_commits_around_a_target_array()
+-> Result<(), Box<dyn std::error::Error>> {
+    const ROWS: u32 = 300;
+    let shape = || ArrayShape::new([(u64::from(ROWS), ROWS), (1, 1)]).expect("shape");
+    let dims =
+        || Some(vec![DimensionName::Name("t".to_string()), DimensionName::NotSpecified]);
+    let write = async |repo: &Repository, branch: &str, p: &str| {
+        let mut session = repo.writable_session(branch).await?;
+        session.add_array(path(p), shape(), dims(), array_meta(ROWS)).await?;
+        for i in 0..ROWS {
+            let payload = ChunkPayload::Inline(Bytes::from(i.to_be_bytes().to_vec()));
+            session
+                .set_chunk_ref(path(p), ChunkIndices(vec![i, 0]), Some(payload))
+                .await?;
+        }
+        session.commit(p).execute().await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    // which of two stamps of one generation sorts first is random: retried until the
+    // target's id falls between the source's, which each attempt does with odds 1/2
+    const ATTEMPTS: usize = 64;
+    for _ in 0..ATTEMPTS {
+        let (storage, _) = recorded_storage().await;
+        let repo = create_v3(&storage, Ic3Config::default()).await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), group_meta()).await?;
+        let base = session.commit("base").execute().await?;
+        repo.create_branch("dev", &base).await?;
+        write(&repo, "main", "/t").await?;
+        write(&repo, "dev", "/a").await?;
+        write(&repo, "dev", "/b").await?;
+        let id = async |branch: &str, p: &str| {
+            let session = repo
+                .readonly_session(&VersionInfo::BranchTipRef(branch.to_string()))
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>(session.get_node(&path(p)).await?.id)
+        };
+        let (a, b, t) =
+            (id("dev", "/a").await?, id("dev", "/b").await?, id("main", "/t").await?);
+        if !(a < t && t < b) {
+            continue;
+        }
+        let dev_tip = VersionInfo::BranchTipRef("dev".to_string());
+        repo.merge(&dev_tip, "main", MergeOptions::default()).await?;
+        let session = repo.readonly_session(&main_tip()).await?;
+        for p in ["/t", "/a", "/b"] {
+            for i in 0..ROWS {
+                let payload = ChunkPayload::Inline(Bytes::from(i.to_be_bytes().to_vec()));
+                let found =
+                    session.get_chunk_ref(&path(p), &ChunkIndices(vec![i, 0])).await?;
+                assert_eq!(found, Some(payload), "{p} {i}");
+            }
+        }
+        return Ok(());
+    }
+    panic!("no attempt of {ATTEMPTS} put the target's array between the source's");
 }

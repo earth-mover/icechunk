@@ -33,6 +33,7 @@ use super::{
     commit::{IndexPlan, flushed_after, stored_metadata},
     cow::{self, Mutation},
     invalid,
+    leaf_run::leaf_run,
     pack::TreePolicy,
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
@@ -42,6 +43,7 @@ use crate::{
     asset_manager::AssetManager,
     format::{
         SnapshotId,
+        manifest::ChunkPayload,
         snapshot::SnapshotProperties,
         v3::{
             ids::CommitStamp,
@@ -165,6 +167,8 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
 
     let index_merge = indexes::merge_index_defs(base, target, source)?;
     let triples = nodes::source_changes(&snaps).await?;
+    // before `classify`, which rewrites triples
+    let created = chunks::created_in_tree(base, &triples);
     let Classified { mut planned, conflicts, moves, moved_bases } =
         nodes::classify(&snaps, triples).await?;
 
@@ -188,9 +192,19 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
     if unresolved.is_empty() {
         nodes::check_refs_kept(&planned)?;
     }
+    let runs = chunks::plan_runs(&created, &mut planned);
     let mut batcher = RefsBatcher::new(Arc::clone(am), config, target)?;
     let discarded = AtomicBool::new(!unresolved.is_empty());
-    if !unresolved.is_empty() {
+    if unresolved.is_empty() {
+        let reader = TreeReader::new(Arc::clone(am), source);
+        let min_stored = chunks::reuse_threshold(config);
+        for (lo, hi) in runs {
+            let run =
+                leaf_run::<ChunkPayload>(&reader, TreeSel::ChunkRefs, lo, hi, min_stored)
+                    .await?;
+            batcher.push(Mutation::Run(run)).await?;
+        }
+    } else {
         batcher.discard();
     }
     let max_bytes = config.ic3().in_record_refs_max_bytes();

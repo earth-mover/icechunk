@@ -98,6 +98,8 @@ pub(super) enum RefsJob {
     ThreeWay,
     /// The target's refs inside the grid of the record's shape.
     Regrid,
+    /// The source's refs, copied in a leaf run with its neighbours'.
+    InRun,
 }
 
 /// The merge's plan for one triple without a conflict.
