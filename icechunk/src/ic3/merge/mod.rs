@@ -2,6 +2,11 @@
 
 pub mod batch;
 mod chunks;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "batch merges do not group sources yet")
+)]
+mod groups;
 mod indexes;
 mod nodes;
 mod resolve;
