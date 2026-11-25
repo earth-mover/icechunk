@@ -9,6 +9,7 @@
  *   const repo = await Repository.open(storage)
  *
  * With `@earthmover/icechunk/web`, use the `createFetchStorage` it exports.
+ * Under the `browser` condition this path resolves to that export.
  */
 
 import { Storage } from '@earthmover/icechunk'

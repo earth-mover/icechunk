@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
 };
 
 use async_stream::try_stream;
@@ -29,6 +28,7 @@ use crate::{
     },
     refs::{Ref, RefData, RefErrorKind, RefResult, list_deleted_tags, list_refs},
     repository::RepositoryErrorKind,
+    rt::Instant,
     storage::StorageErrorKind,
 };
 

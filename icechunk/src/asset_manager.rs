@@ -1090,6 +1090,7 @@ impl AssetManager {
                         )),
                 );
                 let chunk = retry
+                    .sleep(crate::rt::sleep)
                     .when(|e| RETRYABLE_ERROR.is_match(&format!("{e:?}")))
                     .notify(|err, duration| {
                         debug!(

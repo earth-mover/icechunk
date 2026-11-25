@@ -4,6 +4,7 @@
 // this keeps those types honest for `@earthmover/icechunk/web`.
 import type * as Napi from '../index'
 import type * as Web from '../wasm-bindgen/web/icechunk_js'
+import type * as WebEntry from '../web'
 
 type NativeOnly = {
   Repository: never
@@ -51,3 +52,10 @@ export type Checks = [
 // and the native-only list stays accurate: each name exists in index.d.ts
 type Stale<C extends Class> = Exclude<NativeOnly[C], keyof (typeof Napi)[C] | keyof (typeof Napi)[C]['prototype']>
 export type NoStaleExceptions = [None<Stale<'Session'>>, None<Stale<'Store'>>, None<Stale<'Storage'>>]
+
+// web.d.ts hides exactly the native-only Storage factories
+type HiddenStatics = Exclude<keyof typeof Napi.Storage, keyof typeof WebEntry.Storage>
+export type WebEntryChecks = [
+  None<Exclude<HiddenStatics, NativeOnly['Storage']>>,
+  None<Exclude<NativeOnly['Storage'], HiddenStatics>>,
+]

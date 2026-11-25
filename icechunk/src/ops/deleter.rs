@@ -20,13 +20,13 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::{Stream, StreamExt as _};
 use tokio::sync::mpsc;
 
-use crate::rt::{JoinError, JoinSet};
+use crate::rt::{Instant, JoinError, JoinSet};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -431,12 +431,9 @@ impl DeleteProgress {
 /// where nothing moved. Runs until aborted by [`delete_listed`].
 async fn report_delete_progress(progress: Arc<DeleteProgress>, prefix: &'static str) {
     let started = Instant::now();
-    let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
-    // the first tick completes immediately
-    ticker.tick().await;
     let mut last = [0u64; 9];
     loop {
-        ticker.tick().await;
+        crate::rt::sleep(PROGRESS_INTERVAL).await;
         let now = progress.read();
         if now == last {
             continue;

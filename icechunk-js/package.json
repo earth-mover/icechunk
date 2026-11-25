@@ -38,6 +38,10 @@
     },
     "./web/icechunk_js_bg.wasm": "./wasm-bindgen/web/icechunk_js_bg.wasm",
     "./fetch-storage": {
+      "browser": {
+        "types": "./fetch-storage.d.ts",
+        "default": "./web-init.mjs"
+      },
       "types": "./fetch-storage.d.ts",
       "default": "./fetch-storage.mjs"
     },

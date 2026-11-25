@@ -51,3 +51,23 @@ webOnly('web/init loads nothing on import, and works after initSync', async (t) 
   const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script])
   t.regex(stdout.trim(), /^\w+$/)
 })
+
+webOnly('fetch-storage in a browser bundle leaves loading to web/init', async (t) => {
+  // the `browser` condition, as bundlers resolve it
+  const wasm = new URL('../wasm-bindgen/web/icechunk_js_bg.wasm', import.meta.url).href
+  const script = `
+    globalThis.fetch = () => { throw new Error('fetched on import') }
+    const icechunk = await import('@earthmover/icechunk/web/init')
+    const { createFetchStorage } = await import('@earthmover/icechunk/fetch-storage')
+    const { readFileSync } = await import('node:fs')
+    icechunk.initSync({ module: readFileSync(new URL(${JSON.stringify(wasm)})) })
+    console.log(createFetchStorage('https://example.com/repo.icechunk') instanceof icechunk.Storage)
+  `
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    '--conditions=browser',
+    '--input-type=module',
+    '-e',
+    script,
+  ])
+  t.is(stdout.trim(), 'true')
+})

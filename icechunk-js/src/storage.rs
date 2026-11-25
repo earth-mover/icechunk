@@ -163,8 +163,72 @@ pub(crate) struct JsStorageDeleteObjectsResult {
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageListInfo {
     pub id: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[napi(ts_type = "Date")]
+    pub created_at: ValidDate,
     pub size_bytes: f64,
+}
+
+/// A JS `Date` that holds a time. napi reads an Invalid Date as the epoch.
+#[cfg(not(browser))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValidDate(pub chrono::DateTime<chrono::Utc>);
+
+#[cfg(not(browser))]
+mod valid_date {
+    use chrono::{DateTime, Utc};
+    use napi::bindgen_prelude::{
+        FromNapiValue, ToNapiValue, TypeName, ValidateNapiValue,
+    };
+    use napi::{Error, Result, Status, ValueType, check_status, sys};
+
+    use super::ValidDate;
+
+    impl TypeName for ValidDate {
+        fn type_name() -> &'static str {
+            "Date"
+        }
+
+        fn value_type() -> ValueType {
+            ValueType::Object
+        }
+    }
+
+    impl ValidateNapiValue for ValidDate {
+        unsafe fn validate(
+            env: sys::napi_env,
+            napi_val: sys::napi_value,
+        ) -> Result<sys::napi_value> {
+            unsafe { <DateTime<Utc> as ValidateNapiValue>::validate(env, napi_val) }
+        }
+    }
+
+    impl FromNapiValue for ValidDate {
+        unsafe fn from_napi_value(
+            env: sys::napi_env,
+            napi_val: sys::napi_value,
+        ) -> Result<Self> {
+            let mut millis = 0.0;
+            check_status!(
+                unsafe { sys::napi_get_date_value(env, napi_val, &mut millis) },
+                "Expected a Date object",
+            )?;
+            millis
+                .is_finite()
+                .then(|| DateTime::from_timestamp_millis(millis as i64))
+                .flatten()
+                .map(ValidDate)
+                .ok_or_else(|| Error::new(Status::DateExpected, "Invalid Date"))
+        }
+    }
+
+    impl ToNapiValue for ValidDate {
+        unsafe fn to_napi_value(
+            env: sys::napi_env,
+            val: ValidDate,
+        ) -> Result<sys::napi_value> {
+            unsafe { DateTime::to_napi_value(env, val.0) }
+        }
+    }
 }
 
 /// Arguments for get_object_range callback
@@ -399,8 +463,7 @@ pub(crate) struct JsCallbackStorage {
         JsStorageDeleteBatchArgs,
         Promise<JsStorageDeleteObjectsResult>,
     >,
-    get_object_last_modified_fn:
-        ThreadsafeFunction<String, Promise<chrono::DateTime<chrono::Utc>>>,
+    get_object_last_modified_fn: ThreadsafeFunction<String, Promise<ValidDate>>,
     get_object_conditional_fn: ThreadsafeFunction<
         JsStorageGetObjectConditionalArgs,
         Promise<JsStorageGetModifiedResult>,
@@ -539,7 +602,7 @@ impl Storage for JsCallbackStorage {
             .map(|item| {
                 Ok(ListInfo {
                     id: item.id,
-                    created_at: item.created_at,
+                    created_at: item.created_at.0,
                     size_bytes: item.size_bytes as u64,
                 })
             })
@@ -579,6 +642,7 @@ impl Storage for JsCallbackStorage {
             .await
             .map_err(|e| js_storage_error("JS getObjectLastModified call failed", e))?
             .await
+            .map(|date| date.0)
             .map_err(|e| js_storage_error("JS getObjectLastModified failed", e))
     }
 

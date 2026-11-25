@@ -18,6 +18,12 @@ pub use tokio::{
     time::sleep,
 };
 
+/// A monotonic clock reading. `std::time::Instant::now` panics in the browser.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub use std::time::Instant;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+pub use web_time::Instant;
+
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub use self::browser::*;
 

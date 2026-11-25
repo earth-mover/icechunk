@@ -85,6 +85,7 @@ tokio = { workspace = true, features = [
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 gloo-timers = { version = "0.3.0", features = ["futures"] }
 wasm-bindgen-futures = "0.4.64"
+web-time = "1.1.0"
 # Randomness comes from `crypto.getRandomValues`. Libraries normally leave this
 # choice to the application, but icechunk already requires a JS host here (it
 # runs tasks on the JS event loop), so enabling it saves every app the step.

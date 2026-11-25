@@ -19,7 +19,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::{Stream, StreamExt as _};
@@ -35,7 +35,7 @@ use crate::{
     },
     ops::AbortOnDrop,
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
-    rt::{AbortHandle, JoinSet},
+    rt::{AbortHandle, Instant, JoinSet},
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
@@ -443,13 +443,10 @@ async fn report_progress<C: ManifestConsumer>(
     decoded_total_permits: u32,
     started: Instant,
 ) {
-    let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
-    // the first tick completes immediately
-    ticker.tick().await;
     let mut last = WalkStats::default();
     let mut last_at = started;
     loop {
-        ticker.tick().await;
+        crate::rt::sleep(PROGRESS_INTERVAL).await;
         let now = progress.read();
         if now == last {
             continue;

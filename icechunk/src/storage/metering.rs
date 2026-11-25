@@ -6,7 +6,6 @@ use std::{
     ops::Range,
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use bytes::Bytes;
@@ -19,6 +18,7 @@ use super::{
     Storage, StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
     VersionedUpdateResult,
 };
+use crate::rt::Instant;
 use icechunk_storage::sealed;
 
 /// Counters for one `Storage` method.

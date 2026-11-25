@@ -60,11 +60,11 @@ impl LatencyStorage {
     }
 
     async fn sleep_for_read(&self) {
-        tokio::time::sleep(Duration::from_millis(self.read_delay_ms())).await;
+        crate::rt::sleep(Duration::from_millis(self.read_delay_ms())).await;
     }
 
     async fn sleep_for_write(&self) {
-        tokio::time::sleep(Duration::from_millis(self.write_delay_ms())).await;
+        crate::rt::sleep(Duration::from_millis(self.write_delay_ms())).await;
     }
 }
 

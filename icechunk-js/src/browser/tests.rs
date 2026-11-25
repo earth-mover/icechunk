@@ -7,7 +7,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 // ---- a storage whose futures are not Send ----
-use std::{cell::Cell, fmt, ops::Range, pin::Pin, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    fmt,
+    num::{NonZeroU16, NonZeroUsize},
+    ops::Range,
+    pin::Pin,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -17,6 +26,7 @@ use icechunk::{
     Repository, Storage, Store,
     format::ByteRange,
     new_in_memory_storage,
+    ops::gc::{GCConfig, garbage_collect},
     repository::VersionInfo as RepoVersion,
     rt,
     storage::{
@@ -266,6 +276,7 @@ async fn create_write_commit_reopen_read() {
     let big = Bytes::from(vec![7u8; 4096]);
     store.set("temps/c/0", big.clone()).await.unwrap();
     store.set("temps/c/1", Bytes::from_static(&[1, 2])).await.unwrap();
+    next_millisecond().await;
     let snap = session.write().await.commit("from the browser").execute().await.unwrap();
 
     // reopen from scratch: open runs the spec-version fetch on rt::spawn and
@@ -342,4 +353,67 @@ async fn repository_as_bytes_roundtrips() {
         back.storage().storage_info().backend_type,
         repo.storage().storage_info().backend_type
     );
+}
+
+// ---- operations that time their progress (walker, deleter) ----
+
+/// Wait out the browser clock's millisecond tick. Commits and repo-info updates
+/// need a timestamp later than the last one, and fail on the same millisecond.
+async fn next_millisecond() {
+    rt::sleep(Duration::from_millis(2)).await;
+}
+
+/// A repository whose `main` holds one real (not inline) 4096 byte chunk, and
+/// the snapshot `main` pointed to before that commit.
+async fn repo_with_one_chunk() -> (Repository, icechunk::format::SnapshotId) {
+    let repo = Repository::create(browser_storage().await).execute().await.unwrap();
+    let initial = repo.lookup_branch("main").await.unwrap();
+    let session = Arc::new(RwLock::new(repo.writable_session("main").await.unwrap()));
+    let store = Store::from_session(Arc::clone(&session)).await;
+    store.set("zarr.json", Bytes::from_static(GROUP)).await.unwrap();
+    store.set("temps/zarr.json", Bytes::from_static(ARRAY)).await.unwrap();
+    store.set("temps/c/0", Bytes::from(vec![7u8; 4096])).await.unwrap();
+    next_millisecond().await;
+    session.write().await.commit("one chunk").execute().await.unwrap();
+    (repo, initial)
+}
+
+#[wasm_bindgen_test]
+async fn chunk_storage_stats_walks_manifests() {
+    let (repo, _) = repo_with_one_chunk().await;
+    let stats = icechunk::ops::stats::repo_chunks_storage(
+        Arc::clone(repo.asset_manager()),
+        NonZeroU16::new(50).unwrap(),
+        NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        NonZeroU16::new(10).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.native_bytes, 4096);
+}
+
+#[wasm_bindgen_test]
+async fn garbage_collect_deletes_dangling_chunk() {
+    let (repo, initial) = repo_with_one_chunk().await;
+    next_millisecond().await;
+    repo.reset_branch("main", &initial, None).await.unwrap();
+    let cutoff = Utc::now() + chrono::TimeDelta::hours(1);
+    let config = GCConfig::clean_all(
+        cutoff,
+        cutoff,
+        None,
+        NonZeroU16::new(50).unwrap(),
+        NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+        NonZeroU16::new(10).unwrap(),
+        NonZeroU16::new(10).unwrap(),
+        NonZeroU16::new(10).unwrap(),
+        None,
+        false,
+    );
+    let summary = garbage_collect(Arc::clone(repo.asset_manager()), &config, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(summary.chunks_deleted, 1);
 }
