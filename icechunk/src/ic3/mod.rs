@@ -6,6 +6,8 @@ pub mod compact;
 pub mod cow;
 pub mod diff;
 pub mod index;
+#[cfg_attr(not(test), expect(dead_code, reason = "merges use it in a later change"))]
+pub(crate) mod leaf_run;
 pub mod logical;
 pub mod merge;
 pub mod moves;
