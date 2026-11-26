@@ -162,7 +162,7 @@ pub fn plan_index_ops(
                 if position(&out, &def.name).is_some() {
                     return invalid_def(format!("an index named {:?} exists", def.name));
                 }
-                out.push((IndexOrigin::Created(creates), def.clone()));
+                out.push((IndexOrigin::Created(creates), def.as_ref().clone()));
                 creates = creates
                     .checked_add(1)
                     .ok_or_else(|| invalid("too many indexes created in one commit"))
@@ -274,7 +274,7 @@ mod tests {
     #[icechunk_macros::test]
     fn ops_need_free_and_existing_names() -> SessionResult<()> {
         let base = vec![(id(0), def("a", "/a", false)), (id(1), def("b", "/b", false))];
-        let create = |n: &str| IndexOp::Create(def(n, "/x", false));
+        let create = |n: &str| IndexOp::Create(Box::new(def(n, "/x", false)));
         let drop = |n: &str| IndexOp::Drop { name: n.into() };
         let rename = |f: &str, t: &str| IndexOp::Rename { from: f.into(), to: t.into() };
         let names = |ops: &[IndexOp]| -> SessionResult<Vec<(IndexOrigin, String)>> {
@@ -290,7 +290,7 @@ mod tests {
         assert!(names(&[rename("c", "d")]).is_err());
         assert!(names(&[rename("a", "b")]).is_err());
         assert!(names(&[rename("a", "")]).is_err());
-        assert!(names(&[IndexOp::Create(def("", "/x", false))]).is_err());
+        assert!(names(&[create("")]).is_err());
         assert!(names(&[create("c"), drop("c"), drop("c")]).is_err());
 
         assert_eq!(

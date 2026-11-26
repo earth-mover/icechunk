@@ -292,7 +292,11 @@ async fn list_indexes_reports_it() -> TestResult {
             }
             l @ IndexListing::Supported(_) => panic!("{how:?}: {l:?}"),
         }
-        assert_eq!(*by_name("b"), IndexListing::Supported(int_index("b")), "{how:?}");
+        assert_eq!(
+            *by_name("b"),
+            IndexListing::Supported(Box::new(int_index("b"))),
+            "{how:?}"
+        );
     }
     Ok(())
 }

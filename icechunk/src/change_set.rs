@@ -1667,7 +1667,7 @@ mod tests {
         }))
         .unwrap();
         let ops = vec![
-            IndexOp::Create(def),
+            IndexOp::Create(Box::new(def)),
             IndexOp::Rename { from: "cloud".into(), to: "cc".into() },
             IndexOp::Drop { name: "tile".into() },
         ];

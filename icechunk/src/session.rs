@@ -1999,7 +1999,7 @@ impl Session {
     /// base snapshot after the pending index operations.
     #[instrument(skip(self, def))]
     pub async fn create_index(&mut self, def: IndexDefinition) -> SessionResult<()> {
-        self.add_index_op("create_index", IndexOp::Create(def)).await
+        self.add_index_op("create_index", IndexOp::Create(Box::new(def))).await
     }
 
     /// Records the drop of an index (spec version 3).

@@ -44,7 +44,7 @@ pub(crate) fn undecoded(d: &IndexDefData) -> SessionError {
 /// reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexListing {
-    Supported(IndexDefinition),
+    Supported(Box<IndexDefinition>),
     /// An index this client doesn't understand, with its stored definition.
     Unsupported {
         name: String,
@@ -67,7 +67,7 @@ impl IndexListing {
     /// its other errors propagate.
     pub fn from_entry(entry: &IndexEntryData) -> SessionResult<Self> {
         match IndexDefinition::from_entry(entry) {
-            Ok(def) => Ok(Self::Supported(def)),
+            Ok(def) => Ok(Self::Supported(Box::new(def))),
             Err(e) => match e.kind() {
                 SessionErrorKind::UnsupportedIndex { reason, .. } => {
                     Ok(Self::Unsupported {
@@ -114,7 +114,7 @@ pub struct BTreeDefinition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexOp {
-    Create(IndexDefinition),
+    Create(Box<IndexDefinition>),
     Drop { name: String },
     Rename { from: String, to: String },
 }
@@ -348,7 +348,7 @@ mod tests {
             "pipeline": {"selector": {"meta": "dtype"}}, "strict": true,
         }));
         let ops = vec![
-            IndexOp::Create(d),
+            IndexOp::Create(Box::new(d)),
             IndexOp::Drop { name: "a".into() },
             IndexOp::Rename { from: "a".into(), to: "b".into() },
         ];

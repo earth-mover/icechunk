@@ -26,7 +26,7 @@ pub enum Predicate {
     /// The `data_type` of an array.
     Dtype(String),
     Ndim(u32),
-    Attr(AttrTest),
+    Attr(Box<AttrTest>),
 }
 
 /// Every given condition must hold. `exists` is JSON Pointer resolution, so an
@@ -327,13 +327,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             attr,
-            Predicate::Attr(AttrTest {
+            Predicate::Attr(Box::new(AttrTest {
                 pointer: "/proj/epsg".into(),
                 exists: Some(true),
                 eq: None,
                 lo: None,
                 hi: None
-            })
+            }))
         );
         let granule =
             parse(&json!({"and": [{"node_type": "group"}, {"path_glob": "/*/*/*/*"}]}));
