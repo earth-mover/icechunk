@@ -45,37 +45,51 @@ pub enum CompactionScope {
 
 /// Folds the deltas of `tip` that `scope` selects into their index trees, index by
 /// index: the selected deltas of an index merge newest wins, keeping tombstones; a
-/// put is inserted if absent and a tombstone deletes its key. Returns the maintenance
-/// snapshot on `tip`, with the node and chunk-refs roots of `tip` and each index's
-/// deltas without the folded ones; `None` when `scope` selects no delta of any index.
-/// Writes the index pages, not the snapshot.
+/// put is inserted if absent and a tombstone deletes its key. `indexes` names the
+/// indexes to compact, all of them when `None`; a name `tip` doesn't have is an
+/// error. Returns the maintenance snapshot on `tip`, with the node and chunk-refs
+/// roots of `tip` and each index's deltas without the folded ones; `None` when
+/// `scope` selects no delta of any of those indexes. Writes the index pages, not the
+/// snapshot.
 pub async fn compact(
     am: &Arc<AssetManager>,
     config: &RepositoryConfig,
     tip: &SnapshotV3,
     scope: CompactionScope,
+    indexes: Option<&[&str]>,
 ) -> SessionResult<Option<SnapshotData>> {
     let cfg = config.ic3();
     // `>=`: deltas above the top tier remain after the tier count is lowered
     let top = cfg.delta_tiers().saturating_sub(1);
     ensure_indexes_supported(tip)?;
+    if let Some(unknown) =
+        indexes.into_iter().flatten().find(|name| tip.index_by_name(name).is_none())
+    {
+        return Err(invalid(format!("compaction of an unknown index: {unknown:?}")))
+            .inject();
+    }
+    let selected = |name: &str| indexes.is_none_or(|names| names.contains(&name));
     // per index: its deltas, and how many of them, from the oldest, are folded
-    let folded = (0..tip.data.indexes.len())
-        .map(|pos| {
+    let folded = tip
+        .data
+        .indexes
+        .iter()
+        .enumerate()
+        .map(|(pos, entry)| {
             let btree = btree_data(tip, pos)?;
             let deltas = &btree.deltas;
-            let folded = match scope {
+            let in_scope = match scope {
                 CompactionScope::All => deltas.len(),
                 CompactionScope::TopTier => {
                     deltas.iter().take_while(|d| d.tier >= top).count()
                 }
             };
             // folding a delta while an older one stays would reorder them
-            if deltas[folded..].iter().any(|d| d.tier >= top) {
+            if deltas[in_scope..].iter().any(|d| d.tier >= top) {
                 return Err(malformed("a top-tier delta follows a lower-tier one"))
                     .inject();
             }
-            Ok((btree, folded))
+            Ok((btree, if selected(&entry.def.name) { in_scope } else { 0 }))
         })
         .collect::<SessionResult<Vec<_>>>()?;
     if folded.iter().all(|(_, n)| *n == 0) {

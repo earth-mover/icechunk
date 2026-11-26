@@ -2560,10 +2560,18 @@ class PyRepository:
         self, branch_name: str, to_snapshot_id: str, from_snapshot_id: str | None
     ) -> None: ...
     def compact_indexes(
-        self, branch: str, *, scope: Literal["all", "top_tier"] = "all"
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
     ) -> str | None: ...
     async def compact_indexes_async(
-        self, branch: str, *, scope: Literal["all", "top_tier"] = "all"
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
     ) -> str | None: ...
     def merge(
         self,

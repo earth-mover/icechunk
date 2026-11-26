@@ -455,6 +455,30 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     assert repo.compact_indexes("main") is None
 
 
+def test_compaction_of_selected_indexes(granules: Granules) -> None:
+    repo = granules.repo
+
+    def deltas(session: ic.Session) -> dict[str, int]:
+        return {i["name"]: len(i["deltas"]) for i in session.index_stats()["indexes"]}
+
+    def others(counts: dict[str, int]) -> dict[str, int]:
+        return {name: n for name, n in counts.items() if name != "tile"}
+
+    before = deltas(repo.readonly_session("main"))
+    assert before["tile"] > 0
+    with pytest.raises(ic.IcechunkError, match="nope"):
+        repo.compact_indexes("main", indexes=["tile", "nope"])
+    assert repo.compact_indexes("main", indexes=[]) is None
+
+    assert repo.compact_indexes("main", indexes=("tile",)) is not None
+    session = repo.readonly_session("main")
+    after = deltas(session)
+    assert after["tile"] == 0
+    assert others(after) == others(before)
+    check_queries(granules, session)
+    assert repo.compact_indexes("main", indexes=["tile"]) is None
+
+
 async def test_async_variants(granules: Granules) -> None:
     repo = granules.repo
     session = repo.readonly_session("main")

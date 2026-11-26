@@ -2337,13 +2337,16 @@ impl Repository {
 
     /// Folds the index deltas of the branch tip that `scope` selects into the index
     /// trees and records the result as a maintenance snapshot on the branch (N§8.5).
-    /// `Ok(None)` when `scope` selects no delta. A branch that moved during the
-    /// compaction fails with `Conflict`.
+    /// `indexes` names the indexes to compact, all of them when `None`; a name the
+    /// tip doesn't have is an error. `Ok(None)` when `scope` selects no delta of
+    /// those indexes. A branch that moved during the compaction fails with
+    /// `Conflict`.
     #[instrument(skip(self))]
     pub async fn compact_indexes(
         &self,
         branch: &str,
         scope: CompactionScope,
+        indexes: Option<&[&str]>,
     ) -> RepositoryResult<Option<SnapshotId>> {
         if self.spec_version < SpecVersionBin::V3 {
             return unsupported_in_ic3(&format!(
@@ -2360,10 +2363,15 @@ impl Repository {
             .inject()?;
         let tip_id = self.lookup_branch_v2(branch, Some(&ri)).await?;
         let tip = self.asset_manager.fetch_snapshot_v3(&tip_id).await?;
-        let Some(data) =
-            ic3::compact::compact(&self.asset_manager, &self.config, &tip, scope)
-                .await
-                .map_err(session_to_repository_error)?
+        let Some(data) = ic3::compact::compact(
+            &self.asset_manager,
+            &self.config,
+            &tip,
+            scope,
+            indexes,
+        )
+        .await
+        .map_err(session_to_repository_error)?
         else {
             return Ok(None);
         };

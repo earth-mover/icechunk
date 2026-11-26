@@ -1,7 +1,7 @@
 import datetime
 import json
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Literal, Self, cast
 
@@ -1408,7 +1408,11 @@ class Repository:
         await self._repository.delete_branch_async(branch)
 
     def compact_indexes(
-        self, branch: str, *, scope: Literal["all", "top_tier"] = "all"
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
     ) -> str | None:
         """
         Fold the index deltas of a branch's tip into the index trees
@@ -1425,19 +1429,31 @@ class Repository:
             Which deltas to fold. "all" leaves no deltas, so queries read only the
             index trees. "top_tier" folds only the top tier, which commits never
             merge; the smaller, lower-tier deltas stay.
+        indexes : Sequence[str], optional
+            The names of the indexes to compact; all of them by default. `scope`
+            applies to each of them. A name the branch doesn't have is an error.
 
         Returns
         -------
         str | None
-            The new snapshot id, or None when `scope` selects no delta.
+            The new snapshot id, or None when `scope` selects no delta of those
+            indexes.
         """
-        return self._repository.compact_indexes(branch, scope=scope)
+        return self._repository.compact_indexes(
+            branch, scope=scope, indexes=None if indexes is None else list(indexes)
+        )
 
     async def compact_indexes_async(
-        self, branch: str, *, scope: Literal["all", "top_tier"] = "all"
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
     ) -> str | None:
         """Compact a branch's indexes (async version of `compact_indexes`)."""
-        return await self._repository.compact_indexes_async(branch, scope=scope)
+        return await self._repository.compact_indexes_async(
+            branch, scope=scope, indexes=None if indexes is None else list(indexes)
+        )
 
     def merge(
         self,

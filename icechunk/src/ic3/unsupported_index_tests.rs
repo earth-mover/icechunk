@@ -384,7 +384,7 @@ async fn commits_are_refused() -> TestResult {
 async fn compaction_is_refused() -> TestResult {
     for how in DOCTORS {
         let repo = doctored(how).await?;
-        let res = repo.compact_indexes("main", CompactionScope::All).await;
+        let res = repo.compact_indexes("main", CompactionScope::All, None).await;
         assert!(res.as_ref().is_err_and(unsupported_repo), "{how:?}: {res:?}");
     }
     Ok(())

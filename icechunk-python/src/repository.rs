@@ -2690,21 +2690,24 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (branch, *, scope = "all"))]
+    #[pyo3(signature = (branch, *, scope = "all", indexes = None))]
     pub(crate) fn compact_indexes(
         &self,
         py: Python<'_>,
         branch: &str,
         scope: &str,
+        indexes: Option<Vec<String>>,
     ) -> PyResult<Option<String>> {
         let scope = parse_compaction_scope(scope)?;
         py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let names: Option<Vec<&str>> =
+                    indexes.as_ref().map(|v| v.iter().map(String::as_str).collect());
                 let id = self
                     .0
                     .read()
                     .await
-                    .compact_indexes(branch, scope)
+                    .compact_indexes(branch, scope, names.as_deref())
                     .await
                     .map_err(PyIcechunkStoreError::RepositoryError)?;
                 Ok(id.map(|id| id.to_string()))
@@ -2712,21 +2715,24 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (branch, *, scope = "all"))]
+    #[pyo3(signature = (branch, *, scope = "all", indexes = None))]
     fn compact_indexes_async<'py>(
         &'py self,
         py: Python<'py>,
         branch: &str,
         scope: &str,
+        indexes: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let scope = parse_compaction_scope(scope)?;
         let repository = Arc::clone(&self.0);
         let branch = branch.to_owned();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let names: Option<Vec<&str>> =
+                indexes.as_ref().map(|v| v.iter().map(String::as_str).collect());
             let id = repository
                 .read()
                 .await
-                .compact_indexes(&branch, scope)
+                .compact_indexes(&branch, scope, names.as_deref())
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(id.map(|id| id.to_string()))
