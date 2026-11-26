@@ -10,6 +10,13 @@ use super::{
 const SIGN: u64 = 1 << 63;
 const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 const STRING_END: u8 = 1;
+const MISSING_TAG: u8 = 0;
+const PRESENT_TAG: u8 = 1;
+
+/// The key prefix of the missing entries of an index.
+pub const MISSING_PREFIX: [u8; 1] = [MISSING_TAG];
+/// The key prefix of the entries with a value.
+pub const PRESENT_PREFIX: [u8; 1] = [PRESENT_TAG];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,18 +146,38 @@ pub fn decode_value(vt: ValueType, buf: &[u8]) -> V3Result<(IndexValue, usize)> 
     Ok((value, used))
 }
 
-/// `enc(value) ‖ node_key`.
-pub fn index_key(value: &IndexValue, node_key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + node_key.len());
+/// `01 ‖ enc(value)`: the key prefix of the entries with `value`.
+pub fn value_prefix(value: &IndexValue) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.push(PRESENT_TAG);
     value.encode(&mut out);
+    out
+}
+
+/// `01 ‖ enc(value) ‖ node_key`, or `00 ‖ node_key` for a node without values.
+pub fn index_key(value: Option<&IndexValue>, node_key: &[u8]) -> Vec<u8> {
+    let mut out = match value {
+        Some(v) => value_prefix(v),
+        None => MISSING_PREFIX.to_vec(),
+    };
     out.extend_from_slice(node_key);
     out
 }
 
-/// Splits an index key into its value and node key.
-pub fn split_index_key(vt: ValueType, key: &[u8]) -> V3Result<(IndexValue, &[u8])> {
-    let (value, used) = decode_value(vt, key)?;
-    Ok((value, &key[used..]))
+/// Splits an index key into its value (`None` for a missing entry) and node key.
+pub fn split_index_key(
+    vt: ValueType,
+    key: &[u8],
+) -> V3Result<(Option<IndexValue>, &[u8])> {
+    match key.split_first() {
+        Some((&MISSING_TAG, node_key)) => Ok((None, node_key)),
+        Some((&PRESENT_TAG, rest)) => {
+            let (value, used) = decode_value(vt, rest)?;
+            Ok((Some(value), &rest[used..]))
+        }
+        Some((tag, _)) => Err(V3Error::Malformed(format!("index key tag {tag}"))),
+        None => Err(V3Error::Malformed("empty index key".into())),
+    }
 }
 
 #[cfg(test)]
@@ -198,9 +225,9 @@ mod tests {
             }
             _ => assert_eq!(&back, v),
         }
-        let key = index_key(v, node_key);
+        let key = index_key(Some(v), node_key);
         let (value, rest) = split_index_key(vt, &key).unwrap();
-        assert_eq!(enc(&value), e);
+        assert_eq!(value.as_ref().map(enc), Some(e));
         assert_eq!(rest, node_key);
     }
 
@@ -281,7 +308,10 @@ mod tests {
         ) {
             let (va, vb) = (IndexValue::String(a.clone()), IndexValue::String(b.clone()));
             let logical = (a.as_bytes(), &ka).cmp(&(b.as_bytes(), &kb));
-            prop_assert_eq!(index_key(&va, &ka).cmp(&index_key(&vb, &kb)), logical);
+            prop_assert_eq!(
+                index_key(Some(&va), &ka).cmp(&index_key(Some(&vb), &kb)),
+                logical
+            );
         }
     }
 
@@ -304,7 +334,9 @@ mod tests {
         assert!(decode_value(ValueType::Int64, &[0; 7]).is_err());
         assert!(decode_value(ValueType::Timestamp, &[0; 11]).is_err());
         let ts = IndexValue::Timestamp { secs: 0, nanos: 1_000_000_000 };
-        assert!(decode_value(ValueType::Timestamp, &index_key(&ts, b"")).is_err());
+        assert!(
+            split_index_key(ValueType::Timestamp, &index_key(Some(&ts), b"")).is_err()
+        );
         assert!(decode_value(ValueType::Bool, &[2]).is_err());
         assert!(decode_value(ValueType::String, b"ab").is_err());
         assert!(decode_value(ValueType::String, b"ab\x00\x02").is_err());
@@ -313,5 +345,37 @@ mod tests {
             decode_value(ValueType::String, b"a\x00\xffb\x00\x01").unwrap(),
             (IndexValue::String("a\0b".into()), 6)
         );
+    }
+
+    /// Missing entries sort before every value and split back to `None`.
+    #[test]
+    fn missing_entries() {
+        let missing = index_key(None, b"\xffnode");
+        assert_eq!(missing, b"\x00\xffnode");
+        assert!(missing.starts_with(&MISSING_PREFIX));
+        assert!(MISSING_PREFIX < PRESENT_PREFIX);
+        for v in [
+            IndexValue::Int64(i64::MIN),
+            IndexValue::Float64(f64::NEG_INFINITY),
+            IndexValue::Timestamp { secs: i64::MIN, nanos: 0 },
+            IndexValue::Bool(false),
+            IndexValue::String(String::new()),
+        ] {
+            let key = index_key(Some(&v), b"");
+            assert!(missing < key, "{v:?}");
+            assert!(key.starts_with(&value_prefix(&v)));
+            assert!(value_prefix(&v).starts_with(&PRESENT_PREFIX));
+            assert_eq!(
+                split_index_key(v.value_type(), &missing).unwrap(),
+                (None, &b"\xffnode"[..])
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_tags() {
+        assert!(split_index_key(ValueType::Bool, b"").is_err());
+        assert!(split_index_key(ValueType::Bool, b"\x02\x01").is_err());
+        assert!(split_index_key(ValueType::Bool, b"\x01").is_err());
     }
 }

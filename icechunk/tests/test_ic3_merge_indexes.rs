@@ -120,6 +120,78 @@ async fn source_creates_an_index() -> TestResult {
     Ok(())
 }
 
+/// Missing entries through a merge: nodes without a value that each side adds, one
+/// the source gives a value, one the target deletes; then an index with
+/// `index_missing` that the source creates covers the nodes of the target.
+#[tokio_test]
+async fn missing_entries_through_a_merge() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let def = |name: &str| -> IndexDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "string", "index_missing": true,
+            "where": {"path_glob": "/*"},
+            "pipeline": {"selector": {"attr": "/kind"}},
+        }))
+        .expect("index definition")
+    };
+    let plain = async |s: &mut Session, p: &str| -> TestResult {
+        s.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+        Ok(())
+    };
+    let query = async |expr: QueryExpr| -> TestResult<Vec<String>> {
+        match main_session(&repo).await?.query(&expr, QueryOutput::Paths, None).await? {
+            QueryResult::Paths(found) => {
+                let mut out: Vec<String> = found.iter().map(Path::to_string).collect();
+                out.sort();
+                Ok(out)
+            }
+            other => panic!("paths expected, got {other:?}"),
+        }
+    };
+    let missing = |index: &str| query(QueryExpr::Missing { index: index.to_string() });
+    let kind = |index: &str, value: &str| {
+        query(QueryExpr::Eq { index: index.to_string(), value: serde_json::json!(value) })
+    };
+
+    forked(&repo, async |s| {
+        s.create_index(def("kind")).await?;
+        plain(s, "/gets_kind").await?;
+        plain(s, "/deleted").await?;
+        plain(s, "/stays").await
+    })
+    .await?;
+    commit(&repo, "dev", async |s| {
+        let attrs = serde_json::json!({"kind": "y"});
+        s.update_group(&path("/gets_kind"), group_meta(&attrs)).await?;
+        plain(s, "/d_none").await?;
+        add_kind(s, "/d_x", "x").await
+    })
+    .await?;
+    commit(&repo, "main", async |s| {
+        s.delete_group(path("/deleted")).await?;
+        plain(s, "/t_none").await
+    })
+    .await?;
+    merged(&repo, "dev", "main").await?;
+    assert_eq!(missing("kind").await?, ["/d_none", "/stays", "/t_none"]);
+    assert_eq!(kind("kind", "x").await?, ["/d_x", "/m"]);
+    assert_eq!(kind("kind", "y").await?, ["/gets_kind"]);
+
+    commit(&repo, "dev", async |s| {
+        s.create_index(def("late")).await?;
+        plain(s, "/d_late").await
+    })
+    .await?;
+    commit(&repo, "main", async |s| plain(s, "/t_late").await).await?;
+    merged(&repo, "dev", "main").await?;
+    let all_missing = ["/d_late", "/d_none", "/stays", "/t_late", "/t_none"];
+    assert_eq!(missing("late").await?, all_missing);
+    assert_eq!(missing("kind").await?, all_missing);
+    assert_eq!(kind("late", "x").await?, ["/d_x", "/m"]);
+    Ok(())
+}
+
 /// An index the source creates sees the merge's own changes: an update, a delete and
 /// a fix of a record its strict sibling would reject on the target.
 #[tokio_test]
@@ -267,6 +339,28 @@ async fn same_index_created_on_both_sides() -> TestResult {
     .await?;
     commit(&repo, "main", async |s| {
         s.create_index(index("kind", "string", "/other", false)).await.map_err(Into::into)
+    })
+    .await?;
+    assert_index_conflict(&repo, "kind").await
+}
+
+/// Definitions that differ only in `index_missing` are different definitions.
+#[tokio_test]
+async fn index_missing_is_part_of_the_definition() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let with_missing = || -> IndexDefinition {
+        let mut def = serde_json::to_value(kind_index("kind")).expect("JSON");
+        def["index_missing"] = serde_json::json!(true);
+        serde_json::from_value(def).expect("index definition")
+    };
+    forked(&repo, async |_| Ok(())).await?;
+    commit(&repo, "dev", async |s| {
+        s.create_index(with_missing()).await.map_err(Into::into)
+    })
+    .await?;
+    commit(&repo, "main", async |s| {
+        s.create_index(kind_index("kind")).await.map_err(Into::into)
     })
     .await?;
     assert_index_conflict(&repo, "kind").await

@@ -2335,6 +2335,8 @@ fn granule_matches(e: &QueryExpr, i: u32, cloud: u32) -> bool {
             lo.as_ref().is_none_or(|lo| query_value(index, lo) <= v)
                 && hi.as_ref().is_none_or(|hi| v < query_value(index, hi))
         }
+        // every granule has every indexed attribute
+        QueryExpr::Missing { .. } => false,
         QueryExpr::And(children) => children.iter().all(|c| granule_matches(c, i, cloud)),
         QueryExpr::Or(children) => children.iter().any(|c| granule_matches(c, i, cloud)),
     }
@@ -2678,6 +2680,124 @@ async fn count(
     }
 }
 
+/// Paths by scan and by every probe driver, and the count, equal `expected`.
+async fn check_paths(
+    session: &Session,
+    e: &QueryExpr,
+    expected: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths: Vec<Path> = expected.iter().map(|p| path(p)).collect();
+    let mut strategies = vec![QueryStrategy::Auto, QueryStrategy::Scan];
+    if let QueryExpr::And(children) = e {
+        strategies.push(QueryStrategy::Probe { driver: None });
+        strategies.extend(
+            (0..children.len()).map(|d| QueryStrategy::Probe { driver: Some(d) }),
+        );
+    }
+    for strategy in strategies {
+        let got = session.query_with(e, QueryOutput::Paths, None, strategy).await?;
+        assert_eq!(got, QueryResult::Paths(paths.clone()), "{e:?} {strategy:?}");
+    }
+    assert_eq!(count(session, e.clone()).await?, expected.len() as u64, "{e:?}");
+    Ok(())
+}
+
+/// An index with `index_missing` over the groups `/img/*`: the nodes without a
+/// version are found by `missing` and never by `eq` or `range`, after the build and
+/// after commits that add, update and delete nodes.
+#[tokio_test]
+async fn missing_values_are_indexed() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let def = |name: &str, index_missing: bool| -> IndexDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "int64", "index_missing": index_missing,
+            "where": {"path_glob": "/img/*"},
+            "pipeline": {"selector": {"attr": format!("/{name}")}},
+        }))
+        .expect("index definition")
+    };
+    let missing = || QueryExpr::Missing { index: "version".into() };
+    let below = |hi: i64| QueryExpr::Range {
+        index: "version".into(),
+        lo: None,
+        hi: Some(hi.into()),
+    };
+    let any_version = || QueryExpr::Range { index: "version".into(), lo: None, hi: None };
+    let campaign = |c: i64| QueryExpr::Eq { index: "campaign".into(), value: c.into() };
+    let meta = |attrs: serde_json::Value| group_meta(&attrs);
+    let main = || VersionInfo::BranchTipRef("main".to_string());
+
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), meta(serde_json::json!({}))).await?;
+    session.add_group(path("/img"), meta(serde_json::json!({}))).await?;
+    session
+        .add_group(path("/img/a"), meta(serde_json::json!({"version": 3, "campaign": 1})))
+        .await?;
+    session.add_group(path("/img/b"), meta(serde_json::json!({}))).await?;
+    session.commit("images").execute().await?;
+
+    // built from the existing nodes; `/other` is outside the population
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/other"), meta(serde_json::json!({}))).await?;
+    session.create_index(def("version", true)).await?;
+    session.create_index(def("campaign", false)).await?;
+    session.commit("indexes").execute().await?;
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/b"]).await?;
+    check_paths(&session, &below(4), &["/img/a"]).await?;
+    check_paths(&session, &any_version(), &["/img/a"]).await?;
+    check_paths(
+        &session,
+        &QueryExpr::Or(vec![missing(), below(4)]),
+        &["/img/a", "/img/b"],
+    )
+    .await?;
+    let err = session
+        .query(&QueryExpr::Missing { index: "campaign".into() }, QueryOutput::Count, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("campaign"), "{err}");
+
+    // deltas: new nodes, a node that gets a version, a node that loses it
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/img/c"), meta(serde_json::json!({"campaign": 1}))).await?;
+    session
+        .add_group(path("/img/d"), meta(serde_json::json!({"version": 4, "campaign": 2})))
+        .await?;
+    session
+        .update_group(&path("/img/b"), meta(serde_json::json!({"version": 4})))
+        .await?;
+    session
+        .update_group(&path("/img/a"), meta(serde_json::json!({"campaign": 1})))
+        .await?;
+    session.commit("process").execute().await?;
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/a", "/img/c"]).await?;
+    check_paths(&session, &below(5), &["/img/b", "/img/d"]).await?;
+    check_paths(&session, &any_version(), &["/img/b", "/img/d"]).await?;
+    check_paths(
+        &session,
+        &QueryExpr::And(vec![missing(), campaign(1)]),
+        &["/img/a", "/img/c"],
+    )
+    .await?;
+    check_paths(&session, &QueryExpr::And(vec![missing(), campaign(2)]), &[]).await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.delete_group(path("/img/c")).await?;
+    session.commit("delete").execute().await?;
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/a"]).await?;
+
+    // without deltas the count of `missing` comes from entry counts
+    repo.compact_indexes("main", CompactionScope::All, None).await?.expect("deltas");
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/a"]).await?;
+    check_paths(&session, &any_version(), &["/img/b", "/img/d"]).await?;
+    Ok(())
+}
+
 /// Tiers are per index: commits that only add entries to "a" merge a's deltas and
 /// leave b's delta untouched.
 #[tokio_test]
@@ -2903,6 +3023,8 @@ fn multi_valued_matches(e: &QueryExpr, bands: &[i64], kind: &str) -> bool {
             lo.as_ref().is_none_or(|lo| lo.as_i64().expect("an int") <= *b)
                 && hi.as_ref().is_none_or(|hi| *b < hi.as_i64().expect("an int"))
         }),
+        // every node has bands and a kind
+        QueryExpr::Missing { .. } => false,
         QueryExpr::And(children) => {
             children.iter().all(|c| multi_valued_matches(c, bands, kind))
         }

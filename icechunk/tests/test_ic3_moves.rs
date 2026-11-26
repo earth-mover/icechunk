@@ -528,6 +528,69 @@ async fn index_follows_move() -> TestResult {
     Ok(())
 }
 
+/// Missing entries follow a move; a move out of an index's population removes
+/// them and a move into it adds them.
+#[tokio_test]
+async fn missing_entries_follow_move() -> TestResult {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let def = |name: &str, glob: &str| -> TestResult<IndexDefinition> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "string", "index_missing": true,
+            "where": {"path_glob": glob},
+            "pipeline": {"selector": {"attr": "/kind"}},
+        }))?)
+    };
+    let query = async |expr: QueryExpr| -> TestResult<Vec<String>> {
+        match main_session(&repo).await?.query(&expr, QueryOutput::Paths, None).await? {
+            QueryResult::Paths(paths) => Ok(paths.iter().map(Path::to_string).collect()),
+            other => panic!("paths expected, got {other:?}"),
+        }
+    };
+    let missing = |index: &str| query(QueryExpr::Missing { index: index.to_string() });
+    let kind_x = |index: &str| {
+        query(QueryExpr::Eq { index: index.to_string(), value: serde_json::json!("x") })
+    };
+    let none: [&str; 0] = [];
+
+    let mut session = repo.writable_session("main").await?;
+    session.create_index(def("anywhere", "/*/*")?).await?;
+    session.create_index(def("under_a", "/a/*")?).await?;
+    for (p, kind) in [
+        ("/", None),
+        ("/a", None),
+        ("/a/p", Some("x")),
+        ("/a/q", None),
+        ("/other", None),
+        ("/other/s", None),
+    ] {
+        let attrs = match kind {
+            Some(k) => serde_json::json!({"kind": k}),
+            None => serde_json::json!({}),
+        };
+        session.add_group(path(p), group_meta(&attrs)).await?;
+    }
+    session.commit("tree").execute().await?;
+    assert_eq!(missing("anywhere").await?, ["/a/q", "/other/s"]);
+    assert_eq!(missing("under_a").await?, ["/a/q"]);
+    assert_eq!(kind_x("under_a").await?, ["/a/p"]);
+
+    let mut session = repo.rearrange_session("main").await?;
+    move_all(&mut session, &[("/a", "/b")]).await?;
+    session.commit("move out").execute().await?;
+    assert_eq!(missing("anywhere").await?, ["/b/q", "/other/s"]);
+    assert_eq!(kind_x("anywhere").await?, ["/b/p"]);
+    assert_eq!(missing("under_a").await?, none);
+    assert_eq!(kind_x("under_a").await?, none);
+
+    let mut session = repo.rearrange_session("main").await?;
+    move_all(&mut session, &[("/other", "/a")]).await?;
+    session.commit("move in").execute().await?;
+    assert_eq!(missing("anywhere").await?, ["/a/s", "/b/q"]);
+    assert_eq!(missing("under_a").await?, ["/a/s"]);
+    Ok(())
+}
+
 #[tokio_test]
 async fn amend_with_moves() -> TestResult {
     let f = fixture().await?;

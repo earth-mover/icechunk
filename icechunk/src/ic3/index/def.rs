@@ -106,6 +106,9 @@ pub struct BTreeDefinition {
     pub pipeline: Pipeline,
     #[serde(default)]
     pub strict: bool,
+    /// A node `where` accepts that has no values gets a missing entry.
+    #[serde(default)]
+    pub index_missing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +145,9 @@ impl IndexDefinition {
             return invalid_def("empty index name");
         }
         let IndexKind::BTree(b) = &self.kind;
+        if b.index_missing && b.r#where.is_none() {
+            return invalid_def("index_missing needs a where");
+        }
         if let Some(w) = &b.r#where {
             w.validate()?;
         }
@@ -265,11 +271,12 @@ mod tests {
         assert_eq!(implicit, explicit);
         let IndexKind::BTree(b) = &implicit.kind;
         assert_eq!(b.value_type, ValueType::Int64);
-        assert!(!b.strict && b.r#where.is_none());
+        assert!(!b.strict && !b.index_missing && b.r#where.is_none());
         let out = serde_json::to_value(&implicit).unwrap();
         assert_eq!(out["kind"], "btree");
         assert_eq!(out["name"], "cloud");
         assert_eq!(out["value_type"], "int64");
+        assert_eq!(out["index_missing"], false);
         assert_eq!(serde_json::from_value::<IndexDefinition>(out).unwrap(), implicit);
 
         let err = |v| serde_json::from_value::<IndexDefinition>(v).is_err();
@@ -379,5 +386,15 @@ mod tests {
             "name": "x", "value_type": "cell", "pipeline": {"selector": {"attr": "/x"}},
         }))
         .is_err());
+
+        assert!(with("index_missing", json!(true)).validate().is_err());
+        let mut missing = base.clone();
+        missing["index_missing"] = json!(true);
+        missing["where"] = json!({"node_type": "group"});
+        let missing = def(missing);
+        missing.validate().unwrap();
+        let IndexKind::BTree(b) = &missing.kind;
+        assert!(b.index_missing);
+        assert_eq!(IndexDefinition::from_data(&missing.to_data(id())).unwrap(), missing);
     }
 }

@@ -213,6 +213,10 @@ def test_query_classes() -> None:
             {"eq": {"index": "z", "value": "w"}},
         ]
     }
+    assert ic.Missing("x").to_json() == {"missing": {"index": "x"}}
+    assert (ic.Missing("x") | a).to_json() == {
+        "or": [{"missing": {"index": "x"}}, {"eq": {"index": "x", "value": 1}}]
+    }
 
 
 def test_list_rename_drop_indexes(granules: Granules) -> None:
@@ -267,6 +271,47 @@ def test_kind_defaults_to_btree(repo: ic.Repository) -> None:
     assert isinstance(defs["cloud"], ic.IndexDefinition)
     assert defs["cloud"].kind == "btree"
     assert defs["tile"].kind == "btree"
+
+
+def test_missing_values(repo: ic.Repository) -> None:
+    where = {"path_glob": "/img/*"}
+    session = repo.writable_session("main")
+    for name, attrs in [("a", {"version": 3}), ("b", {}), ("c", {"version": 4})]:
+        zarr.open_group(session.store, path=f"img/{name}", mode="a").attrs.update(attrs)
+    session.create_index(
+        "version", "int64", "/version", where=where, strict=True, index_missing=True
+    )
+    session.create_index("plain", "int64", "/version", where=where)
+    session.commit("images")
+
+    session = repo.readonly_session("main")
+    defs = {d.name: d for d in session.list_indexes()}
+    assert isinstance(defs["version"], ic.IndexDefinition)
+    assert isinstance(defs["plain"], ic.IndexDefinition)
+    assert defs["version"].index_missing
+    assert not defs["plain"].index_missing
+
+    todo = ic.Missing("version") | ic.Range("version", hi=4)
+    assert session.query(ic.Missing("version")) == ["/img/b"]
+    assert session.query(ic.Range("version")) == ["/img/a", "/img/c"]
+    assert session.query(todo) == ["/img/a", "/img/b"]
+    assert session.query(todo, output="count") == 2
+    with pytest.raises(ic.IcechunkError):
+        session.query(ic.Missing("plain"))
+
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, path="img/b", mode="r+").attrs["version"] = 4
+    session.commit("process b")
+    session = repo.readonly_session("main")
+    assert session.query(todo) == ["/img/a"]
+    assert session.query(ic.Missing("version"), output="count") == 0
+
+
+def test_index_missing_needs_where(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    with pytest.raises(ic.IcechunkError):
+        session.create_index("version", "int64", "/version", index_missing=True)
+        session.commit("no where", allow_empty=True)
 
 
 def test_unknown_kind_is_rejected(repo: ic.Repository) -> None:

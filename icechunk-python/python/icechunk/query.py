@@ -10,6 +10,7 @@ __all__ = [
     "Eq",
     "IndexDefinition",
     "IndexKind",
+    "Missing",
     "Or",
     "Query",
     "Range",
@@ -82,6 +83,17 @@ class Range(QueryOps):
 
 
 @dataclass(frozen=True)
+class Missing(QueryOps):
+    """Nodes the index's `where` accepts that have no value in it; the index must
+    have been created with `index_missing=True`."""
+
+    index: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {"missing": {"index": self.index}}
+
+
+@dataclass(frozen=True)
 class And(QueryOps):
     """Nodes matching every item."""
 
@@ -101,7 +113,7 @@ class Or(QueryOps):
         return {"or": [i.to_json() for i in self.items]}
 
 
-type Query = Eq | Range | And | Or
+type Query = Eq | Range | Missing | And | Or
 
 
 @dataclass(frozen=True)
@@ -121,6 +133,7 @@ class IndexDefinition:
     transforms: list[dict[str, Any]]
     strict: bool
     kind: IndexKind = "btree"
+    index_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +160,7 @@ def definition_json(
     where: dict[str, Any] | None,
     transforms: list[dict[str, Any]] | None,
     strict: bool,
+    index_missing: bool,
 ) -> dict[str, Any]:
     sel = {"attr": selector} if isinstance(selector, str) else selector
     d: dict[str, Any] = {
@@ -155,6 +169,7 @@ def definition_json(
         "value_type": value_type,
         "pipeline": {"selector": sel, "transforms": transforms or []},
         "strict": strict,
+        "index_missing": index_missing,
     }
     if where is not None:
         d["where"] = where
@@ -183,4 +198,5 @@ def definition_from_json(
         transforms=d["pipeline"].get("transforms", []),
         strict=d.get("strict", False),
         kind=d.get("kind", "btree"),
+        index_missing=d.get("index_missing", False),
     )

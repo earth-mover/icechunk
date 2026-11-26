@@ -27,7 +27,10 @@ use crate::{
         v3::{
             fields::reassemble,
             keys::{path_from_node_key, prefix_successor},
-            values::{IndexValue, ValueType, split_index_key},
+            values::{
+                IndexValue, MISSING_PREFIX, PRESENT_PREFIX, ValueType, split_index_key,
+                value_prefix,
+            },
         },
     },
     session::SessionResult,
@@ -35,13 +38,17 @@ use crate::{
 
 /// A query over named indexes. JSON form: `{"eq": {"index": "tile", "value": "T01"}}`,
 /// `{"range": {"index": "cloud", "lo": 0, "hi": 10}}` (`lo ≤ v < hi`, an absent
-/// bound is open), `{"and": [..]}`, `{"or": [..]}`.
+/// bound is open), `{"missing": {"index": "version"}}`, `{"and": [..]}`,
+/// `{"or": [..]}`.
 ///
 /// Query values go through the index's value pipeline, lossy transforms included, so
 /// they compare in the index's value space: on an index with `round(floor)`,
 /// `Range { hi: 10.5 }` becomes `hi = 10` and excludes 10. A value the pipeline can't
 /// convert is an error. `Eq(NaN)` matches NaN entries; `Range` never matches NaN, even
 /// with an open upper bound.
+///
+/// `Missing` is the nodes the index's `where` accepts that have no value in it; the
+/// index needs `index_missing`. `Eq` and `Range` never match those nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryExpr {
@@ -55,6 +62,9 @@ pub enum QueryExpr {
         lo: Option<Value>,
         #[serde(default)]
         hi: Option<Value>,
+    },
+    Missing {
+        index: String,
     },
     And(Vec<QueryExpr>),
     Or(Vec<QueryExpr>),
@@ -100,7 +110,8 @@ const MAX_PROBE_VALUES: i128 = 1024;
 /// The most keys one probe looks up; beyond, the predicate is scanned.
 const MAX_PROBE_KEYS: usize = 1 << 20;
 
-/// A leaf predicate: the index keys in `[lo, hi)` (`hi` `None`: unbounded).
+/// A leaf predicate: the index keys in `[lo, hi)` (`hi` `None`: unbounded); keys
+/// carry the presence tag.
 #[derive(Debug)]
 struct Leaf {
     /// Position in the snapshot's index list.
@@ -110,7 +121,7 @@ struct Leaf {
     hi: Option<Vec<u8>>,
     /// The encoded values a probe looks up, ascending; `None`: not enumerable.
     values: Option<Vec<Vec<u8>>>,
-    /// An `Eq`: each node has at most one entry in the range.
+    /// An `Eq` or a `Missing`: each node has at most one entry in the range.
     eq: bool,
 }
 
@@ -123,12 +134,6 @@ enum Pred {
 
 fn invalid_query<T>(m: impl std::fmt::Display) -> SessionResult<T> {
     Err(invalid(format!("query: {m}"))).inject()
-}
-
-fn encode(v: &IndexValue) -> Vec<u8> {
-    let mut out = Vec::new();
-    v.encode(&mut out);
-    out
 }
 
 pub async fn run_query(
@@ -211,7 +216,7 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
     match e {
         QueryExpr::Eq { index: name, value } => {
             let (pos, def) = index(name)?;
-            let enc = encode(&convert(&def, value)?);
+            let enc = value_prefix(&convert(&def, value)?);
             Ok(Pred::Leaf(Leaf {
                 pos,
                 vt: value_type(&def),
@@ -226,6 +231,23 @@ fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
             let lo = lo.as_ref().map(|v| convert(&def, v)).transpose()?;
             let hi = hi.as_ref().map(|v| convert(&def, v)).transpose()?;
             Ok(Pred::Leaf(range_leaf(pos, value_type(&def), lo.as_ref(), hi.as_ref())))
+        }
+        QueryExpr::Missing { index: name } => {
+            let (pos, def) = index(name)?;
+            let IndexKind::BTree(b) = &def.kind;
+            if !b.index_missing {
+                return invalid_query(format!(
+                    "index {name:?} doesn't index missing values"
+                ));
+            }
+            Ok(Pred::Leaf(Leaf {
+                pos,
+                vt: b.value_type,
+                lo: MISSING_PREFIX.to_vec(),
+                hi: Some(PRESENT_PREFIX.to_vec()),
+                values: Some(vec![MISSING_PREFIX.to_vec()]),
+                eq: true,
+            }))
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -263,11 +285,11 @@ fn range_leaf(
     if is_nan(lo) || is_nan(hi) {
         return empty;
     }
-    let lo_enc = lo.map(encode).unwrap_or_default();
+    let lo_enc = lo.map_or_else(|| PRESENT_PREFIX.to_vec(), value_prefix);
     let hi_enc = match (hi, vt) {
-        (Some(v), _) => Some(encode(v)),
+        (Some(v), _) => Some(value_prefix(v)),
         // canonical NaN sorts after every other float64
-        (None, ValueType::Float64) => Some(encode(&IndexValue::Float64(f64::NAN))),
+        (None, ValueType::Float64) => Some(value_prefix(&IndexValue::Float64(f64::NAN))),
         (None, _) => None,
     };
     if hi_enc.as_ref().is_some_and(|hi| *hi <= lo_enc) {
@@ -277,11 +299,11 @@ fn range_leaf(
         (Some(IndexValue::Int64(a)), Some(IndexValue::Int64(b)))
             if i128::from(*b) - i128::from(*a) <= MAX_PROBE_VALUES =>
         {
-            Some((*a..*b).map(|v| encode(&IndexValue::Int64(v))).collect())
+            Some((*a..*b).map(|v| value_prefix(&IndexValue::Int64(v))).collect())
         }
         _ if vt == ValueType::Bool => Some(
             [false, true]
-                .map(|b| encode(&IndexValue::Bool(b)))
+                .map(|b| value_prefix(&IndexValue::Bool(b)))
                 .into_iter()
                 .filter(|v| *v >= lo_enc && hi_enc.as_ref().is_none_or(|hi| v < hi))
                 .collect(),
@@ -476,7 +498,8 @@ async fn evaluate_and(
     Ok(candidates)
 }
 
-/// The candidates with a visible entry `v ‖ k` for some value `v`: the keys are looked
+/// The candidates with a visible entry `p ‖ k` for some key prefix `p` of `values`
+/// (a tagged value, or the missing prefix): the keys are looked
 /// up in the index tree and its overlapping deltas together, one round per level,
 /// and the newest delta holding a key decides.
 async fn probe_leaf(
@@ -563,7 +586,7 @@ mod tests {
     }
 
     fn in_range(l: &Leaf, v: &IndexValue) -> bool {
-        let k = encode(v);
+        let k = value_prefix(v);
         k >= l.lo && l.hi.as_ref().is_none_or(|hi| k < *hi)
     }
 
@@ -575,7 +598,7 @@ mod tests {
 
         let l = leaf(ValueType::Int64, int(-2), int(3));
         let values: Vec<Vec<u8>> =
-            (-2..3).map(|v| encode(&IndexValue::Int64(v))).collect();
+            (-2..3).map(|v| value_prefix(&IndexValue::Int64(v))).collect();
         assert_eq!(l.values, Some(values));
         assert!(
             in_range(&l, &IndexValue::Int64(-2)) && !in_range(&l, &IndexValue::Int64(3))
@@ -608,6 +631,12 @@ mod tests {
             assert!(!in_range(&l, &nan) && !in_range(&l, &IndexValue::Float64(1.0)));
         }
         assert_eq!(open.values, None);
+
+        // an open lower bound starts after the missing entries
+        let open_lo = leaf(ValueType::Int64, None, int(5));
+        assert_eq!(open_lo.lo, PRESENT_PREFIX.to_vec());
+        assert!(MISSING_PREFIX.to_vec() < open_lo.lo);
+        assert!(value_prefix(&IndexValue::Int64(i64::MIN)) >= open_lo.lo);
     }
 
     #[icechunk_macros::test]
@@ -638,5 +667,9 @@ mod tests {
                 QueryExpr::Range { index: "cloud".into(), lo: None, hi: Some(10.into()) },
             ])
         );
+        let m: QueryExpr =
+            serde_json::from_value(serde_json::json!({"missing": {"index": "version"}}))
+                .unwrap();
+        assert_eq!(m, QueryExpr::Missing { index: "version".into() });
     }
 }

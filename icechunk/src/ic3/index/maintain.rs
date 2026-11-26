@@ -43,6 +43,8 @@ pub fn record_entries(
 }
 
 /// The keys of `rec` in the index of `def`; `enforce_strict` = false skips silently.
+/// With `index_missing`, a record `where` accepts that yields no values has the
+/// missing key.
 pub(crate) fn def_entries(
     def: &IndexDefinition,
     rec: &NodeRecord,
@@ -64,7 +66,10 @@ pub(crate) fn def_entries(
         )))
         .inject();
     }
-    values.iter().for_each(|v| out(index_key(v, &rec.key)));
+    values.iter().for_each(|v| out(index_key(Some(v), &rec.key)));
+    if b.index_missing && values.is_empty() {
+        out(index_key(None, &rec.key));
+    }
     Ok(())
 }
 
@@ -191,7 +196,7 @@ mod tests {
     use serde_json::json;
 
     use super::{super::test_utils::group, *};
-    use crate::format::v3::ids::CommitStamp;
+    use crate::format::v3::{ids::CommitStamp, values::IndexValue};
 
     fn def(name: &str, pointer: &str, strict: bool) -> IndexDefinition {
         serde_json::from_value(json!({
@@ -211,15 +216,58 @@ mod tests {
         let defs = vec![(id(0), def("a", "/a", false)), (id(1), def("b", "/b", true))];
         let rec = group("/g", json!({"a": [3, 1, "x"], "b": 7}));
         let got = record_entries(&defs, &rec)?;
-        let key = |v: i64| {
-            index_key(&crate::format::v3::values::IndexValue::Int64(v), &rec.key)
-        };
+        let key = |v: i64| index_key(Some(&IndexValue::Int64(v)), &rec.key);
         assert_eq!(got, vec![(id(0), key(1)), (id(0), key(3)), (id(1), key(7))]);
 
         let bad = group("/a/bad", json!({"b": "nope"}));
         let err = record_entries(&defs, &bad).unwrap_err().to_string();
         assert!(err.contains("\"b\"") && err.contains("/a/bad"), "{err}");
         assert!(record_entries(&defs[..1], &bad)?.is_empty());
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
+    fn missing_entries_of_records() -> SessionResult<()> {
+        let with_missing = |strict: bool| -> IndexDefinition {
+            serde_json::from_value(json!({
+                "name": "m", "value_type": "int64", "strict": strict,
+                "index_missing": true,
+                "where": {"path_glob": "/in/*"},
+                "pipeline": {"selector": {"attr": "/v"}},
+            }))
+            .unwrap()
+        };
+        let defs = vec![(id(0), with_missing(false))];
+        let keys = |attrs: serde_json::Value| -> SessionResult<Vec<Vec<u8>>> {
+            let rec = group("/in/g", attrs);
+            Ok(record_entries(&defs, &rec)?.into_iter().map(|(_, k)| k).collect())
+        };
+        let node = group("/in/g", json!({})).key;
+        let missing = index_key(None, &node);
+        let value = |v: i64| index_key(Some(&IndexValue::Int64(v)), &node);
+
+        for attrs in [
+            json!({}),
+            json!({"v": null}),
+            json!({"v": []}),
+            json!({"v": [null]}),
+            json!({"v": "x"}),
+            json!({"v": ["x", null]}),
+        ] {
+            assert_eq!(keys(attrs.clone())?, vec![missing.clone()], "{attrs}");
+        }
+        assert_eq!(keys(json!({"v": 3}))?, vec![value(3)]);
+        assert_eq!(keys(json!({"v": [3, "x"]}))?, vec![value(3)]);
+        // outside the population
+        assert!(record_entries(&defs, &group("/out/g", json!({})))?.is_empty());
+
+        // strict: an unconvertible value fails instead of counting as missing
+        let strict = vec![(id(0), with_missing(true))];
+        assert!(record_entries(&strict, &group("/in/g", json!({"v": "x"}))).is_err());
+        assert_eq!(
+            record_entries(&strict, &group("/in/g", json!({})))?,
+            vec![(id(0), missing)]
+        );
         Ok(())
     }
 

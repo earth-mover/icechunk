@@ -758,6 +758,7 @@ class Session:
         where: dict[str, Any] | None = None,
         transforms: list[dict[str, Any]] | None = None,
         strict: bool = False,
+        index_missing: bool = False,
     ) -> None:
         """
         Create an index (spec version 3 repositories only), built by the next commit.
@@ -781,9 +782,12 @@ class Session:
             ``[{"parse_timestamp": "%Y%jT%H%M%S"}, {"assume_tz": "UTC"}]``.
         strict : bool
             Fail the commit on values that don't convert, instead of skipping them.
+        index_missing : bool
+            Also index the nodes `where` selects that have no value, so that
+            ``Missing`` finds them. Needs `where`.
         """
         definition = definition_json(
-            name, kind, value_type, selector, where, transforms, strict
+            name, kind, value_type, selector, where, transforms, strict, index_missing
         )
         self._session.create_index(json.dumps(definition))
 
@@ -797,10 +801,11 @@ class Session:
         where: dict[str, Any] | None = None,
         transforms: list[dict[str, Any]] | None = None,
         strict: bool = False,
+        index_missing: bool = False,
     ) -> None:
         """Create an index (async version of `create_index`)."""
         definition = definition_json(
-            name, kind, value_type, selector, where, transforms, strict
+            name, kind, value_type, selector, where, transforms, strict, index_missing
         )
         await self._session.create_index_async(json.dumps(definition))
 
@@ -867,8 +872,8 @@ class Session:
         Parameters
         ----------
         q : Query
-            ``Eq``, ``Range``, ``And`` or ``Or`` over index names; combine them with
-            ``&`` and ``|``.
+            ``Eq``, ``Range``, ``Missing``, ``And`` or ``Or`` over index names; combine
+            them with ``&`` and ``|``.
         output : "paths" | "count" | "records"
             Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
         limit : int, optional
