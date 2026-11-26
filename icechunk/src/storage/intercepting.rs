@@ -159,7 +159,7 @@ impl fmt::Display for InterceptingStorage {
 
 impl icechunk_storage::sealed::Sealed for InterceptingStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for InterceptingStorage {
     fn storage_info(&self) -> StorageInfo {

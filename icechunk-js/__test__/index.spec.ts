@@ -7,7 +7,7 @@ import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as zarr from 'zarrita'
 
-import { Storage, Repository, RepositoryConfig } from '../index'
+import { Storage, Repository, RepositoryConfig } from './binding'
 
 const decoder = new TextDecoder()
 function decodeBytes(data: Uint8Array): string {

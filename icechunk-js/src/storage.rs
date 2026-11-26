@@ -1,34 +1,41 @@
+#[cfg(not(browser))]
 use std::fmt;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use icechunk::storage::{
-    DeleteObjectsResult, ETag, Generation, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
-    VersionedUpdateResult, WriteHint, etag_matches, list_objects_filtered_by_id_prefix,
-    root_is_clean_by_listing,
+    ETag, Generation, GetIfMatchResult, GetModifiedResult, Storage, StorageError,
+    StorageResult, VersionInfo, VersionedUpdateResult, etag_matches,
 };
-use napi::bindgen_prelude::{Buffer, Promise};
-use napi::threadsafe_function::ThreadsafeFunction;
+#[cfg(not(browser))]
 use napi_derive::napi;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(not(browser))]
+use {
+    crate::errors::IntoNapiResult,
+    futures::StreamExt,
+    futures::stream::BoxStream,
+    icechunk::storage::{
+        DeleteObjectsResult, ListInfo, PutCondition, RepositoryCreation, Settings,
+        StorageContext, StorageInfo, StorageWriterFeatures, WriteHint,
+        list_objects_filtered_by_id_prefix, root_is_clean_by_listing,
+    },
+    napi::bindgen_prelude::Promise,
+    napi::threadsafe_function::ThreadsafeFunction,
+    serde::{Deserialize, Deserializer, Serialize, Serializer},
+};
 
-use crate::errors::IntoNapiResult;
-
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(browser))]
 use std::collections::HashMap;
 
-#[napi(js_name = "Storage")]
+#[cfg_attr(not(browser), napi(js_name = "Storage"))]
+#[cfg_attr(browser, wasm_bindgen::prelude::wasm_bindgen(js_name = Storage))]
 pub struct JsStorage {
     pub(crate) storage: Arc<dyn Storage + Send + Sync>,
     /// Set by `newFilesystem`, for the operations specific to its format.
-    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[cfg(all(unix, not(browser)))]
     filesystem: Option<Arc<icechunk::storage::FilesystemStorage>>,
 }
 
@@ -36,21 +43,29 @@ impl JsStorage {
     pub(crate) fn new(storage: Arc<dyn Storage + Send + Sync>) -> Self {
         Self {
             storage,
-            #[cfg(all(unix, not(target_family = "wasm")))]
+            #[cfg(all(unix, not(browser)))]
             filesystem: None,
         }
     }
 }
 
+// Bytes crossing into or out of a JS storage callback: a `Buffer` in node, a
+// `Uint8Array` in the browser. The browser type is imported under the napi name
+// because napi writes `index.d.ts` from the field's type name.
+#[cfg(not(browser))]
+use napi::bindgen_prelude::Buffer;
+#[cfg(browser)]
+use serde_bytes::ByteBuf as Buffer;
+
 // --- Custom JS-provided storage backend ---
 
-fn other_storage_error(s: impl Into<String>) -> StorageError {
+pub(crate) fn other_storage_error(s: impl Into<String>) -> StorageError {
     icechunk_storage::other_error(s)
 }
 
 /// Map a JS callback error to the appropriate StorageError.
 /// If the error message contains "ObjectNotFound", return ObjectNotFound.
-fn js_storage_error(context: &str, e: impl std::fmt::Display) -> StorageError {
+pub(crate) fn js_storage_error(context: &str, e: impl std::fmt::Display) -> StorageError {
     let msg = e.to_string();
     if msg.contains("ObjectNotFound") {
         StorageError::capture(icechunk_storage::StorageErrorKind::ObjectNotFound)
@@ -60,7 +75,12 @@ fn js_storage_error(context: &str, e: impl std::fmt::Display) -> StorageError {
 }
 
 /// Version information returned from JS storage callbacks
-#[napi(object, js_name = "StorageVersionInfo")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageVersionInfo"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub struct JsStorageVersionInfo {
     pub etag: Option<String>,
@@ -83,14 +103,44 @@ impl From<&VersionInfo> for JsStorageVersionInfo {
 }
 
 /// Result of a get_object_range call from JS
-#[napi(object, js_name = "StorageGetObjectResponse")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageGetObjectResponse"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 pub(crate) struct JsStorageGetObjectResponse {
     pub data: Buffer,
     pub version: JsStorageVersionInfo,
 }
 
+/// The single-chunk stream `Storage::get_object_range` returns.
+pub(crate) type ObjectStream =
+    Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>;
+
+impl JsStorageGetObjectResponse {
+    pub(crate) fn into_stream(self) -> ObjectStream {
+        let bytes = Bytes::from(self.data.to_vec());
+        Box::pin(futures::stream::once(async move { Ok(bytes) }))
+    }
+
+    /// Compares the etag the callback returned: it has no way to send If-Match.
+    pub(crate) fn into_if_match(self, etag: &ETag) -> StorageResult<GetIfMatchResult> {
+        if etag_matches(etag, self.version.etag.as_deref())? {
+            Ok(GetIfMatchResult::Matched(self.into_stream()))
+        } else {
+            Ok(GetIfMatchResult::Modified)
+        }
+    }
+}
+
 /// Result of a put_object or copy_object call from JS
-#[napi(object, js_name = "StorageVersionedUpdateResult")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageVersionedUpdateResult"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageVersionedUpdateResult {
     /// "updated" or "not_on_latest_version"
@@ -99,7 +149,7 @@ pub(crate) struct JsStorageVersionedUpdateResult {
 }
 
 impl JsStorageVersionedUpdateResult {
-    fn into_rust(self) -> StorageResult<VersionedUpdateResult> {
+    pub(crate) fn into_rust(self) -> StorageResult<VersionedUpdateResult> {
         match self.kind.as_str() {
             "updated" => {
                 let new_version = self
@@ -121,14 +171,21 @@ impl JsStorageVersionedUpdateResult {
 }
 
 /// Result of a delete_batch call from JS
-#[napi(object, js_name = "StorageDeleteObjectsResult")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageDeleteObjectsResult"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageDeleteObjectsResult {
     pub deleted_objects: f64,
     pub deleted_bytes: f64,
 }
 
+// The browser build reads this by hand: `createdAt` is a JS `Date`.
 /// Entry in a list_objects result from JS
+#[cfg(not(browser))]
 #[napi(object, js_name = "StorageListInfo")]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageListInfo {
@@ -138,7 +195,12 @@ pub(crate) struct JsStorageListInfo {
 }
 
 /// Arguments for get_object_range callback
-#[napi(object, js_name = "StorageGetObjectRangeArgs")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageGetObjectRangeArgs"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageGetObjectRangeArgs {
     pub path: String,
@@ -147,7 +209,12 @@ pub(crate) struct JsStorageGetObjectRangeArgs {
 }
 
 /// A key-value pair for object metadata
-#[napi(object, js_name = "StorageKeyValue")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageKeyValue"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageKeyValue {
     pub key: String,
@@ -155,7 +222,12 @@ pub(crate) struct JsStorageKeyValue {
 }
 
 /// Arguments for put_object callback
-#[napi(object, js_name = "StoragePutObjectArgs")]
+#[cfg_attr(not(browser), napi(object, js_name = "StoragePutObjectArgs"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 pub(crate) struct JsStoragePutObjectArgs {
     pub path: String,
     pub data: Buffer,
@@ -165,7 +237,12 @@ pub(crate) struct JsStoragePutObjectArgs {
 }
 
 /// Arguments for copy_object callback
-#[napi(object, js_name = "StorageCopyObjectArgs")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageCopyObjectArgs"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageCopyObjectArgs {
     pub from: String,
@@ -175,7 +252,12 @@ pub(crate) struct JsStorageCopyObjectArgs {
 }
 
 /// An item in a delete_batch call
-#[napi(object, js_name = "StorageDeleteItem")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageDeleteItem"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageDeleteItem {
     pub id: String,
@@ -183,7 +265,12 @@ pub(crate) struct JsStorageDeleteItem {
 }
 
 /// Arguments for delete_batch callback
-#[napi(object, js_name = "StorageDeleteBatchArgs")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageDeleteBatchArgs"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageDeleteBatchArgs {
     pub prefix: String,
@@ -191,7 +278,12 @@ pub(crate) struct JsStorageDeleteBatchArgs {
 }
 
 /// Arguments for get_object_conditional callback
-#[napi(object, js_name = "StorageGetObjectConditionalArgs")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageGetObjectConditionalArgs"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct JsStorageGetObjectConditionalArgs {
     pub path: String,
@@ -199,7 +291,12 @@ pub(crate) struct JsStorageGetObjectConditionalArgs {
 }
 
 /// Result of a get_object_conditional call from JS
-#[napi(object, js_name = "StorageGetModifiedResult")]
+#[cfg_attr(not(browser), napi(object, js_name = "StorageGetModifiedResult"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
 pub(crate) struct JsStorageGetModifiedResult {
     /// "modified" or "on_latest_version"
     pub kind: String,
@@ -207,11 +304,109 @@ pub(crate) struct JsStorageGetModifiedResult {
     pub new_version: Option<JsStorageVersionInfo>,
 }
 
+impl JsStorageGetObjectRangeArgs {
+    pub(crate) fn new(path: &str, range: Option<&Range<u64>>) -> Self {
+        Self {
+            path: path.to_string(),
+            range_start: range.map(|r| r.start as f64),
+            range_end: range.map(|r| r.end as f64),
+        }
+    }
+}
+
+impl JsStoragePutObjectArgs {
+    pub(crate) fn new(
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        previous_version: Option<&VersionInfo>,
+    ) -> Self {
+        Self {
+            path: path.to_string(),
+            data: bytes.to_vec().into(),
+            content_type: content_type.map(|s| s.to_string()),
+            metadata: metadata
+                .into_iter()
+                .map(|(k, v)| JsStorageKeyValue { key: k, value: v })
+                .collect(),
+            previous_version: previous_version.map(|v| v.into()),
+        }
+    }
+}
+
+impl JsStorageCopyObjectArgs {
+    pub(crate) fn new(
+        from: &str,
+        to: &str,
+        content_type: Option<&str>,
+        version: &VersionInfo,
+    ) -> Self {
+        Self {
+            from: from.to_string(),
+            to: to.to_string(),
+            content_type: content_type.map(|s| s.to_string()),
+            version: version.into(),
+        }
+    }
+}
+
+impl JsStorageDeleteBatchArgs {
+    pub(crate) fn new(prefix: &str, batch: Vec<(String, u64)>) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+            batch: batch
+                .into_iter()
+                .map(|(id, size)| JsStorageDeleteItem { id, size: size as f64 })
+                .collect(),
+        }
+    }
+}
+
+impl JsStorageGetObjectConditionalArgs {
+    pub(crate) fn new(path: &str, previous_version: Option<&VersionInfo>) -> Self {
+        Self {
+            path: path.to_string(),
+            previous_version: previous_version.map(|v| v.into()),
+        }
+    }
+}
+
+impl JsStorageGetModifiedResult {
+    pub(crate) fn into_rust(self) -> StorageResult<GetModifiedResult> {
+        match self.kind.as_str() {
+            "modified" => {
+                let data = self.data.ok_or_else(|| {
+                    other_storage_error("GetModifiedResult 'modified' missing data field")
+                })?;
+                let new_version: VersionInfo = self
+                    .new_version
+                    .ok_or_else(|| {
+                        other_storage_error(
+                            "GetModifiedResult 'modified' missing new_version field",
+                        )
+                    })?
+                    .into();
+                let bytes = Bytes::from(data.to_vec());
+                let cursor = std::io::Cursor::new(bytes);
+                Ok(GetModifiedResult::Modified { data: Box::pin(cursor), new_version })
+            }
+            "on_latest_version" => Ok(GetModifiedResult::OnLatestVersion),
+            other => Err(other_storage_error(format!(
+                "Unknown GetModifiedResult kind: {other}"
+            ))),
+        }
+    }
+}
+
 /// Storage backend that delegates all operations to JS callbacks.
 ///
 /// This enables JS users to provide custom storage implementations using
 /// JS libraries (fetch, @aws-sdk/client-s3, etc.), which is especially
 /// useful for WASM builds where native Rust networking is unavailable.
+///
+/// The browser build has its own, in `browser::storage`.
+#[cfg(not(browser))]
 pub(crate) struct JsCallbackStorage {
     can_write_fn: ThreadsafeFunction<(), Promise<bool>>,
     get_object_range_fn: ThreadsafeFunction<
@@ -239,18 +434,21 @@ pub(crate) struct JsCallbackStorage {
     >,
 }
 
+#[cfg(not(browser))]
 impl fmt::Debug for JsCallbackStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JsCallbackStorage").finish()
     }
 }
 
+#[cfg(not(browser))]
 impl fmt::Display for JsCallbackStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "JsCallbackStorage")
     }
 }
 
+#[cfg(not(browser))]
 impl Serialize for JsCallbackStorage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -259,6 +457,7 @@ impl Serialize for JsCallbackStorage {
     }
 }
 
+#[cfg(not(browser))]
 impl<'de> Deserialize<'de> for JsCallbackStorage {
     fn deserialize<D: Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
         Err(serde::de::Error::custom(
@@ -267,6 +466,7 @@ impl<'de> Deserialize<'de> for JsCallbackStorage {
     }
 }
 
+#[cfg(not(browser))]
 impl JsCallbackStorage {
     async fn call_put_object(
         &self,
@@ -274,18 +474,15 @@ impl JsCallbackStorage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<JsStorageVersionInfo>,
+        previous_version: Option<&VersionInfo>,
     ) -> StorageResult<VersionedUpdateResult> {
-        let args = JsStoragePutObjectArgs {
-            path: path.to_string(),
-            data: bytes.to_vec().into(),
-            content_type: content_type.map(|s| s.to_string()),
-            metadata: metadata
-                .into_iter()
-                .map(|(k, v)| JsStorageKeyValue { key: k, value: v })
-                .collect(),
+        let args = JsStoragePutObjectArgs::new(
+            path,
+            bytes,
+            content_type,
+            metadata,
             previous_version,
-        };
+        );
         let result = self
             .put_object_fn
             .call_async(Ok(args))
@@ -297,19 +494,17 @@ impl JsCallbackStorage {
     }
 }
 
+#[cfg(not(browser))]
 impl icechunk_storage::sealed::Sealed for JsCallbackStorage {}
 
+#[cfg(not(browser))]
 impl JsCallbackStorage {
     async fn call_get_object_range(
         &self,
         path: &str,
         range: Option<&Range<u64>>,
     ) -> StorageResult<JsStorageGetObjectResponse> {
-        let args = JsStorageGetObjectRangeArgs {
-            path: path.to_string(),
-            range_start: range.map(|r| r.start as f64),
-            range_end: range.map(|r| r.end as f64),
-        };
+        let args = JsStorageGetObjectRangeArgs::new(path, range);
         self.get_object_range_fn
             .call_async(Ok(args))
             .await
@@ -319,14 +514,8 @@ impl JsCallbackStorage {
     }
 }
 
-fn bytes_stream(
-    data: Buffer,
-) -> Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>> {
-    let bytes = Bytes::from(data.to_vec());
-    Box::pin(futures::stream::once(async move { Ok(bytes) }))
-}
-
-#[async_trait]
+#[cfg(not(browser))]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde(name = "js_callback_storage")]
 impl Storage for JsCallbackStorage {
     fn storage_info(&self) -> StorageInfo {
@@ -389,13 +578,10 @@ impl Storage for JsCallbackStorage {
         _ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
-    {
-        let response = self.call_get_object_range(path, range).await?;
-        Ok(bytes_stream(response.data))
+    ) -> StorageResult<ObjectStream> {
+        Ok(self.call_get_object_range(path, range).await?.into_stream())
     }
 
-    /// Compares the etag the callback returns: it has no way to send If-Match.
     async fn get_object_range_if_match(
         &self,
         _ctx: &StorageContext<'_>,
@@ -403,12 +589,7 @@ impl Storage for JsCallbackStorage {
         range: Option<&Range<u64>>,
         etag: &ETag,
     ) -> StorageResult<GetIfMatchResult> {
-        let response = self.call_get_object_range(path, range).await?;
-        if etag_matches(etag, response.version.etag.as_deref())? {
-            Ok(GetIfMatchResult::Matched(bytes_stream(response.data)))
-        } else {
-            Ok(GetIfMatchResult::Modified)
-        }
+        self.call_get_object_range(path, range).await?.into_if_match(etag)
     }
 
     async fn put_object(
@@ -435,9 +616,10 @@ impl Storage for JsCallbackStorage {
         metadata: Vec<(String, String)>,
         condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
+        let creation = VersionInfo::for_creation();
         let previous_version = match condition {
-            PutCondition::Create => (&VersionInfo::for_creation()).into(),
-            PutCondition::IfVersion(v) => v.into(),
+            PutCondition::Create => &creation,
+            PutCondition::IfVersion(v) => v,
         };
         self.call_put_object(path, bytes, content_type, metadata, Some(previous_version))
             .await
@@ -451,12 +633,7 @@ impl Storage for JsCallbackStorage {
         content_type: Option<&str>,
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
-        let args = JsStorageCopyObjectArgs {
-            from: from.to_string(),
-            to: to.to_string(),
-            content_type: content_type.map(|s| s.to_string()),
-            version: version.into(),
-        };
+        let args = JsStorageCopyObjectArgs::new(from, to, content_type, version);
         let result = self
             .copy_object_fn
             .call_async(Ok(args))
@@ -500,13 +677,7 @@ impl Storage for JsCallbackStorage {
         prefix: &str,
         batch: Vec<(String, u64)>,
     ) -> StorageResult<DeleteObjectsResult> {
-        let args = JsStorageDeleteBatchArgs {
-            prefix: prefix.to_string(),
-            batch: batch
-                .into_iter()
-                .map(|(id, size)| JsStorageDeleteItem { id, size: size as f64 })
-                .collect(),
-        };
+        let args = JsStorageDeleteBatchArgs::new(prefix, batch);
         let result = self
             .delete_batch_fn
             .call_async(Ok(args))
@@ -540,10 +711,7 @@ impl Storage for JsCallbackStorage {
         path: &str,
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<GetModifiedResult> {
-        let args = JsStorageGetObjectConditionalArgs {
-            path: path.to_string(),
-            previous_version: previous_version.map(|v| v.into()),
-        };
+        let args = JsStorageGetObjectConditionalArgs::new(path, previous_version);
         let result = self
             .get_object_conditional_fn
             .call_async(Ok(args))
@@ -551,33 +719,11 @@ impl Storage for JsCallbackStorage {
             .map_err(|e| js_storage_error("JS getObjectConditional call failed", e))?
             .await
             .map_err(|e| js_storage_error("JS getObjectConditional failed", e))?;
-
-        match result.kind.as_str() {
-            "modified" => {
-                let data = result.data.ok_or_else(|| {
-                    other_storage_error("GetModifiedResult 'modified' missing data field")
-                })?;
-                let new_version: VersionInfo = result
-                    .new_version
-                    .ok_or_else(|| {
-                        other_storage_error(
-                            "GetModifiedResult 'modified' missing new_version field",
-                        )
-                    })?
-                    .into();
-                let bytes = Bytes::from(data.to_vec());
-                let cursor = std::io::Cursor::new(bytes);
-                Ok(GetModifiedResult::Modified { data: Box::pin(cursor), new_version })
-            }
-            "on_latest_version" => Ok(GetModifiedResult::OnLatestVersion),
-            other => Err(other_storage_error(format!(
-                "Unknown GetModifiedResult kind: {other}"
-            ))),
-        }
+        result.into_rust()
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(browser))]
 mod native {
     use super::*;
 
@@ -1041,9 +1187,10 @@ mod native {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(browser))]
 pub(crate) use native::*;
 
+#[cfg(not(browser))]
 #[napi]
 impl JsStorage {
     #[napi(factory)]
@@ -1089,14 +1236,14 @@ impl JsStorage {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(browser))]
 fn only_filesystem(method: &str) -> napi::Error {
     napi::Error::from_reason(format!(
         "{method} is only available on storage created with Storage.newFilesystem"
     ))
 }
 
-#[cfg(all(unix, not(target_family = "wasm")))]
+#[cfg(all(unix, not(browser)))]
 impl JsStorage {
     fn filesystem(
         &self,
@@ -1106,12 +1253,12 @@ impl JsStorage {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(browser))]
 fn default_s3_options() -> icechunk::config::S3Options {
     icechunk::config::S3Options::default()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(browser))]
 #[napi]
 impl JsStorage {
     /// Storage on the local filesystem. Not safe for concurrent commits: a commit

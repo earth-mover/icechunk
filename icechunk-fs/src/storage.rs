@@ -11,7 +11,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{
@@ -366,7 +365,7 @@ fn unconditional_write_of_repo() -> StorageError {
 
 impl sealed::Sealed for FilesystemStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for FilesystemStorage {
     fn storage_info(&self) -> StorageInfo {

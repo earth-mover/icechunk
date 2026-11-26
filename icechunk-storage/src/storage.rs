@@ -26,7 +26,6 @@ use tokio::io::AsyncBufRead;
 use tokio_util::io::StreamReader;
 use tracing::{instrument, warn};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -665,7 +664,7 @@ pub async fn root_is_clean_by_listing(
 /// Methods that describe the backend itself (its settings, capabilities and
 /// hooks) have no default, so a wrapper can't silently answer for itself
 /// instead of forwarding to its backend.
-#[async_trait]
+#[crate::maybe_send_async_trait]
 #[typetag::serde(tag = "type")]
 pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
     /// Return structured metadata about this storage backend for display/repr.

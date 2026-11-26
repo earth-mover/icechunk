@@ -13,7 +13,6 @@ use std::{
     sync::Arc,
 };
 
-use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use futures::{TryStreamExt as _, stream::FuturesOrdered};
 #[cfg(any(
@@ -286,7 +285,7 @@ impl VirtualChunkContainer {
 }
 
 /// Trait for fetching byte ranges from external data sources.
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 pub trait ChunkFetcher: std::fmt::Debug + private::Sealed + Send + Sync {
     fn ideal_concurrent_request_size(&self) -> NonZeroU64;
     fn max_concurrent_requests_for_object(&self) -> NonZeroU16;
@@ -377,7 +376,7 @@ pub struct HttpVirtualChunkResponse {
 #[deprecated(
     note = "register a `Storage` for the container instead, with `VirtualChunkResolver::with_container_storage` or `Repository::set_virtual_chunk_storage`"
 )]
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 pub trait HttpVirtualChunkFetcher: std::fmt::Debug + Send + Sync {
     #[expect(deprecated)]
     async fn fetch(
@@ -1163,7 +1162,7 @@ impl S3Fetcher {
 impl private::Sealed for S3Fetcher {}
 
 #[cfg(feature = "s3")]
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 impl ChunkFetcher for S3Fetcher {
     fn ideal_concurrent_request_size(&self) -> NonZeroU64 {
         self.settings.concurrency().ideal_concurrent_request_size()
@@ -1289,7 +1288,7 @@ struct HttpCallbackChunkFetcher {
 
 impl private::Sealed for HttpCallbackChunkFetcher {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[expect(deprecated)]
 impl ChunkFetcher for HttpCallbackChunkFetcher {
     fn ideal_concurrent_request_size(&self) -> NonZeroU64 {
@@ -1348,7 +1347,7 @@ struct StorageChunkFetcher {
 
 impl private::Sealed for StorageChunkFetcher {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 impl ChunkFetcher for StorageChunkFetcher {
     fn ideal_concurrent_request_size(&self) -> NonZeroU64 {
         self.settings.concurrency().ideal_concurrent_request_size()
@@ -1566,7 +1565,7 @@ impl ObjectStoreFetcher {
     feature = "object-store-azure",
     feature = "object-store-http"
 ))]
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 impl ChunkFetcher for ObjectStoreFetcher {
     fn ideal_concurrent_request_size(&self) -> NonZeroU64 {
         self.settings.concurrency().ideal_concurrent_request_size()
@@ -2236,7 +2235,7 @@ mod http_callback_tests {
         etag: Option<String>,
         modified: Option<u32>,
     }
-    #[async_trait]
+    #[icechunk_storage::maybe_send_async_trait]
     impl HttpVirtualChunkFetcher for Fetcher {
         async fn fetch(
             &self,

@@ -37,12 +37,12 @@ static RETRYABLE_ERROR: LazyLock<regex::Regex> = LazyLock::new(|| {
 use tokio::{
     io::{AsyncBufRead, AsyncReadExt as _},
     sync::{OwnedSemaphorePermit, Semaphore},
-    task::JoinError,
 };
 use tracing::{Instrument as _, debug, instrument, trace, warn};
 
 use crate::compat::MaybeSend;
 use crate::format::repo_info::RepoAvailability;
+use crate::rt::JoinError;
 use crate::storage::GetModifiedResult;
 use crate::{
     RepositoryConfig, Storage, StorageError,
@@ -1210,7 +1210,7 @@ impl AssetManager {
                         ?delay,
                         "Repo info updated concurrently, retrying..."
                     );
-                    tokio::time::sleep(delay).await;
+                    crate::rt::sleep(delay).await;
                     attempts += 1;
                 }
                 Err(err) => return Err(err),
@@ -1520,8 +1520,8 @@ impl AssetManager {
                             retries.max_backoff_ms().into(),
                         )),
                 );
-                #[cfg(feature = "napi-send-contract")]
-                let retry = retry.sleep(tokio::time::sleep);
+                // the fill runs in its own task, so its sleeps must be `Send` where tasks are
+                let retry = retry.sleep(crate::rt::sleep);
                 retry
                     .when(|e| RETRYABLE_ERROR.is_match(&format!("{e:?}")))
                     .notify(|err, duration| {
@@ -2265,10 +2265,6 @@ impl FillContext {
 /// other readers of the key wait for the guard, and must not depend on whether the
 /// caller that started the fill is still polled. The task finishes the fill even if
 /// the caller is dropped. A fill must not wait for the guard of another key.
-///
-/// Where futures needn't be `Send` (WASM without `napi-send-contract`), the fill runs
-/// in the caller's future.
-// FIXME(ic3): no own task for fills on WASM without `napi-send-contract`.
 pub(crate) async fn get_or_fill<K, V, W, E, M, F, Fut>(
     cache: &Arc<Cache<K, V, W>>,
     key: &K,
@@ -2297,15 +2293,16 @@ where
             }
         }
     };
-    #[cfg(any(not(target_family = "wasm"), feature = "napi-send-contract"))]
-    return tokio::spawn(lookup.instrument(tracing::Span::current())).await;
-    #[cfg(all(target_family = "wasm", not(feature = "napi-send-contract")))]
-    return Ok(lookup.await);
+    crate::rt::spawn(lookup.instrument(tracing::Span::current())).await
 }
 
 /// Run the CPU bound `decode` on a blocking thread, gated by `decode_semaphore`.
 pub(crate) async fn decode_blocking<T, F>(
-    #[cfg_attr(feature = "shuttle", expect(unused))] decode_semaphore: Arc<Semaphore>,
+    #[cfg_attr(
+        any(feature = "shuttle", all(target_family = "wasm", target_os = "unknown")),
+        expect(unused)
+    )]
+    decode_semaphore: Arc<Semaphore>,
     decode: F,
 ) -> RepositoryResult<T>
 where
@@ -2314,11 +2311,16 @@ where
 {
     // keep error span ancestry on the blocking thread
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || -> RepositoryResult<T> {
+    crate::rt::spawn_blocking(move || -> RepositoryResult<T> {
         let _entered = span.entered();
         // Acquired here, not on the async task: an unpolled async waiter never takes the permit it is handed.
         // release on decode completion, not on cancelled-future drop
-        #[cfg(not(feature = "shuttle"))]
+        // In the browser the decode runs inline on the only thread, so decodes
+        // never overlap and waiting for a permit would park, which panics there.
+        #[cfg(not(any(
+            feature = "shuttle",
+            all(target_family = "wasm", target_os = "unknown")
+        )))]
         let _decode_permit =
             futures::executor::block_on(decode_semaphore.acquire()).capture()?;
         decode()

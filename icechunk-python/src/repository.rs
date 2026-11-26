@@ -79,7 +79,7 @@ pub struct JsonValue(pub serde_json::Value);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PySnapshotProperties(pub HashMap<String, JsonValue>);
 
-#[pyclass(name = "SnapshotInfo", eq)]
+#[pyclass(name = "SnapshotInfo", module = "icechunk", eq)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PySnapshotInfo {
     #[pyo3(get)]
@@ -99,7 +99,7 @@ pub(crate) struct PySnapshotInfo {
 
 impl_pickle!(PySnapshotInfo);
 
-#[pyclass(name = "ManifestFileInfo", eq)]
+#[pyclass(name = "ManifestFileInfo", module = "icechunk", eq)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PyManifestFileInfo {
     #[pyo3(get)]
@@ -315,7 +315,7 @@ struct DiffState {
 
 type ChunksByArray = BTreeMap<String, Vec<Vec<u32>>>;
 
-#[pyclass(name = "Diff")]
+#[pyclass(name = "Diff", module = "icechunk")]
 #[derive(Debug, Default)]
 pub struct PyDiff {
     #[pyo3(get)]
@@ -620,19 +620,28 @@ impl PyDiff {
         Ok(self.state(py)? == other.state(py)?)
     }
 
-    fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let state = rmp_serde::to_vec(&self.state(py)?).map_err(|e| {
-            PyIcechunkStoreError::PickleError(format!("Failed to pickle Diff: {e}"))
-        })?;
-        Ok(PyBytes::new(py, &state))
-    }
-
-    fn __setstate__(&mut self, state: &Bound<'_, PyBytes>) -> PyResult<()> {
+    /// Rebuilds the diff from the state `__reduce__` pickles. Like `impl_pickle!`,
+    /// with [`DiffState`] as the state: a lazy diff reads its chunks to pickle.
+    #[classmethod]
+    fn _from_pickle(
+        cls: &Bound<'_, PyType>,
+        state: &Bound<'_, PyBytes>,
+    ) -> PyResult<Py<Self>> {
         let state: DiffState = rmp_serde::from_slice(state.as_bytes()).map_err(|e| {
             PyIcechunkStoreError::PickleError(format!("Failed to unpickle Diff: {e}"))
         })?;
-        *self = state.into();
-        Ok(())
+        Py::new(cls.py(), Self::from(state))
+    }
+
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let py = slf.py();
+        let state = rmp_serde::to_vec(&slf.borrow().state(py)?).map_err(|e| {
+            PyIcechunkStoreError::PickleError(format!("Failed to pickle Diff: {e}"))
+        })?;
+        let rebuild = py.get_type::<Self>().getattr(pyo3::intern!(py, "_from_pickle"))?;
+        Ok((rebuild, (PyBytes::new(py, &state),)))
     }
 
     pub fn __repr__(&self) -> String {
@@ -728,7 +737,7 @@ impl PyDiff {
     }
 }
 
-#[pyclass(name = "GCSummary", eq)]
+#[pyclass(name = "GCSummary", module = "icechunk", eq)]
 #[derive(Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct PyGCSummary {
     #[pyo3(get)]

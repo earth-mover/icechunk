@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, TryStreamExt as _, stream::BoxStream};
@@ -83,7 +82,7 @@ impl fmt::Display for CreatorStorage {
 
 impl sealed::Sealed for CreatorStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for CreatorStorage {
     fn storage_info(&self) -> StorageInfo {

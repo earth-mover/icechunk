@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::{compat::MaybeSend, rt::JoinError};
 use chrono::{DateTime, Utc};
 use futures::{
     Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _,
@@ -27,7 +28,7 @@ use itertools::Itertools as _;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{sync::AcquireError, task::JoinError, try_join};
+use tokio::{join, sync::AcquireError, try_join};
 use tracing::{Instrument as _, debug, error, instrument, trace, warn};
 
 use crate::{
@@ -76,7 +77,7 @@ use crate::{
         repo_d::RepoDVersion,
         snapshot::SnapshotV3,
     },
-    refs::{self, Ref, RefError, RefErrorKind},
+    refs::{self, Ref, RefError, RefErrorKind, RefResult},
     session::{
         CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
         do_commit_v2,
@@ -689,14 +690,17 @@ impl Repository {
             );
 
             let res = temp_asset_manager.fetch_repo_info().await;
-            Ok(res.and_then(|(ri, _)| {
+            res.and_then(|(ri, _)| {
                 let version = ri.spec_version().inject()?;
                 Ok((version, ri))
-            }))
+            })
         }
         .in_current_span();
 
-        let (is_v1, after_v1) = try_join!(is_v1, after_v1).inject()?;
+        // Use join! (not try_join!) so that an error from the V1 check doesn't
+        // fail the detection of a V2+ repo. Without list permissions, S3 and GCS
+        // answer a missing V1 ref with 403 instead of 404.
+        let (is_v1, after_v1) = join!(is_v1, after_v1);
         match (Self::detected_older(is_v1, after_v1), v3_error) {
             (Ok(Some(older)), _) => Ok(Some(older)),
             (_, Some(err)) => Err(err),
@@ -705,7 +709,7 @@ impl Repository {
     }
 
     fn detected_older(
-        is_v1: bool,
+        is_v1: RefResult<bool>,
         after_v1: RepositoryResult<(SpecVersionBin, Arc<RepoInfo>)>,
     ) -> RepositoryResult<Option<DetectedSpecVersion>> {
         match after_v1 {
@@ -718,7 +722,7 @@ impl Repository {
                 kind: RepositoryErrorKind::RepositoryDoesntExist,
                 ..
             }) => {
-                if is_v1 {
+                if is_v1.inject()? {
                     Ok(Some(DetectedSpecVersion::V1))
                 } else {
                     Ok(None)
@@ -1157,8 +1161,9 @@ impl Repository {
     pub async fn ancestry(
         &self,
         version: &VersionInfo,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         self.ancestry_using(version, None).await
     }
 
@@ -1225,8 +1230,9 @@ impl Repository {
         &self,
         version: &VersionInfo,
         repo_info: Option<Arc<RepoInfo>>,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         match self.spec_version {
             SpecVersionBin::V1 => Ok(self.ancestry_v1(version).await?.left_stream()),
             SpecVersionBin::V2 | SpecVersionBin::V3 => {
@@ -1246,8 +1252,9 @@ impl Repository {
     async fn ancestry_v1(
         &self,
         version: &VersionInfo,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         let snapshot_id = self.resolve_version(version).await?;
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
@@ -1256,8 +1263,9 @@ impl Repository {
     async fn ancestry_ref_v1(
         &self,
         version: &RefVersionInfo,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         let snapshot_id = self.resolve_ref_version_v1(version).await?;
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
@@ -1270,7 +1278,7 @@ impl Repository {
         &self,
     ) -> RepositoryResult<(
         impl Stream<Item = RepositoryResult<(DateTime<Utc>, UpdateType, Option<String>)>>
-        + Send
+        + MaybeSend
         + use<>,
         Arc<RepoInfo>,
         storage::VersionInfo,
@@ -3075,7 +3083,7 @@ impl Repository {
         {
             return;
         }
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             let mut loaded_manifests: HashSet<ManifestId> = HashSet::new();
             let mut loaded_refs: u32 = 0;
             let futures = FuturesUnordered::new();
@@ -6213,5 +6221,34 @@ mod tests {
                 other => panic!("{expected} should be wrapped, got {other}"),
             }
         }
+    }
+
+    /// Without list permission, S3 and GCS answer a read of the missing V1 ref with
+    /// 403 instead of 404. Any error from the V1 check must not fail the open of a
+    /// V2 repo whose `repo` object reads fine.
+    #[tokio_test]
+    async fn test_open_ignores_v1_check_error() -> Result<(), Box<dyn Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await?;
+
+        let settings = storage.default_settings().await?;
+        let labels = AttributionLabels::from(&Attribution::default());
+        storage
+            .put_object(
+                &StorageContext::without_node(&settings, &labels),
+                "refs/branch.main/ref.json",
+                Bytes::from_static(b"unreadable"),
+                None,
+                Vec::new(),
+                storage::WriteHint::default(),
+            )
+            .await?;
+
+        let repo = Repository::open(storage).execute().await?;
+        assert_eq!(repo.spec_version(), SpecVersionBin::V2);
+        Ok(())
     }
 }

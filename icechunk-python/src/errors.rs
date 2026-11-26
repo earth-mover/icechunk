@@ -25,7 +25,7 @@ use pyo3::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{conflicts::PyConflict, impl_pickle, merge::split_cause};
+use crate::{conflicts::PyConflict, impl_exception_pickle_state, merge::split_cause};
 
 /// A simple wrapper around the `StoreError` to make it easier to convert to a `PyErr`
 ///
@@ -951,7 +951,7 @@ impl IcechunkError {
     }
 }
 
-impl_pickle!(IcechunkError);
+impl_exception_pickle_state!(IcechunkError);
 
 #[pyclass(extends=IcechunkError, subclass, name = "ConflictError", module = "icechunk")]
 #[derive(Serialize, Deserialize)]
@@ -1016,7 +1016,7 @@ impl PyConflictError {
     }
 }
 
-impl_pickle!(PyConflictError);
+impl_exception_pickle_state!(PyConflictError);
 
 // FIXME(ic3): API break: in IC3, RebaseFailedError.conflicts holds UnresolvedMergeConflict, not Conflict
 #[pyclass(extends=PyConflictError, name = "RebaseFailedError", module = "icechunk")]
