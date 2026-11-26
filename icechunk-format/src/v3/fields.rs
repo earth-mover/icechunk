@@ -56,8 +56,10 @@ fn json<T: serde::Serialize + ?Sized>(v: &T) -> V3Result<Arc<[u8]>> {
 /// Parses `zarr_json` once and splits it into fields. Documents are normalized:
 /// members (and attributes) come out sorted by name.
 pub fn split_doc(zarr_json: &[u8]) -> V3Result<Doc> {
-    let doc: Value = serde_json::from_slice(zarr_json)
+    let mut doc: Value = serde_json::from_slice(zarr_json)
         .map_err(|e| V3Error::Invalid(format!("zarr.json: {e}")))?;
+    // maps keep insertion order if any crate in the build enables `preserve_order`
+    doc.sort_all_objects();
     let Value::Object(top) = doc else {
         return Err(V3Error::Invalid("zarr.json is not a JSON object".into()));
     };
@@ -376,10 +378,9 @@ mod tests {
         let view = s.view().unwrap();
         assert_eq!(view.doc(1).unwrap(), b02);
         assert_eq!(parse(&view.json(0).unwrap()), parse(&band("B01")));
-        assert_eq!(
-            view.json(1).unwrap(),
-            serde_json::to_vec(&parse(&band("B02"))).unwrap()
-        );
+        let mut normalized = parse(&band("B02"));
+        normalized.sort_all_objects();
+        assert_eq!(view.json(1).unwrap(), serde_json::to_vec(&normalized).unwrap());
         assert_eq!(attribute(&b02, "band"), Some(&b"\"B02\""[..]));
         assert_eq!(attribute(&b02, "eo:cloud_cover"), Some(&b"12"[..]));
         assert_eq!(attribute(&b02, "shape"), None);
