@@ -2802,15 +2802,16 @@ impl Repository {
         merged: &mut Vec<SnapshotId>,
         skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
     ) -> RepositoryResult<()> {
-        let mut members = stream::iter(sources.iter().enumerate())
+        let mut members = stream::iter(sources.iter().cloned().enumerate())
             .map(|(index, source)| {
+                let id = source.id().clone();
                 let task = group::member(
                     Arc::clone(&self.asset_manager),
                     Arc::clone(step.base),
                     index,
-                    Arc::clone(source),
+                    source,
                 );
-                group::spawned(task).map_err(|e| batch_source_failed(e, source.id()))
+                group::spawned(task).map_err(move |e| batch_source_failed(e, &id))
             })
             .buffered(BATCH_TASKS);
         let mut group = Group::default();

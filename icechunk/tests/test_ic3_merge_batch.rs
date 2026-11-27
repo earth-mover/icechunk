@@ -73,6 +73,20 @@ fn opts() -> MergeBatchOptions {
     MergeBatchOptions::default()
 }
 
+/// Compile-only: a future awaiting `merge_batch` can be spawned. A future that holds
+/// borrowed state across an await can fail the `Send` check for every lifetime
+/// (rust-lang/rust#64552).
+#[expect(dead_code)]
+fn merge_batch_future_is_send(
+    repo: Repository,
+    base: SnapshotId,
+    sources: Vec<SnapshotId>,
+) {
+    drop(tokio::spawn(async move {
+        repo.merge_batch("main", &base, &sources, &SkipConflicting, opts()).await
+    }));
+}
+
 /// The chunks of `/a` on main.
 async fn chunks(repo: &Repository) -> TestResult<BTreeMap<Vec<u32>, Bytes>> {
     Ok(state(repo, "main").await?.remove("/a").expect("/a on main").1)
