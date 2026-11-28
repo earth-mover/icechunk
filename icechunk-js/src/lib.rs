@@ -9,6 +9,7 @@
 
 mod config;
 mod errors;
+mod indexes;
 mod repository;
 mod session;
 mod storage;

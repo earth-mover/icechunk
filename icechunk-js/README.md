@@ -166,6 +166,35 @@ allow CORS from your origin and expose `ETag` when references record ETag checks
 `setHttpVirtualChunkFetcher` is a convenience built on the same mechanism: it
 registers the callback for every HTTP container in the repository.
 
+### Indexes and Queries
+
+Spec version 3 repositories can index node attributes and array metadata, and
+query those indexes, in Node.js and in the browser. A new index is built by the
+next commit; queries run against the session's base snapshot.
+
+```typescript
+const session = await repo.writableSession('main')
+await session.createIndex({
+    name: 'datetime',
+    valueType: 'timestamp',
+    selector: '/datetime', // an attribute JSON Pointer, or { meta: 'dtype' }
+    where: { and: [{ node_type: 'group' }, { path_glob: '/2025/*/*/*' }] },
+})
+await session.commit('index datetime')
+
+const read = await repo.readonlySession({ branch: 'main' })
+const july = {
+    range: { index: 'datetime', lo: new Date('2025-07-01'), hi: new Date('2025-08-01') },
+}
+const paths = await read.query(july, 100) // node paths, at most 100
+const n = await read.queryCount({ and: [july, { eq: { index: 'tile', value: 'T01' } }] })
+const records = await read.queryRecords(july) // [{ path, zarrJson }]
+```
+
+`listIndexes`, `renameIndex`, `dropIndex` and `indexStats` manage indexes, and
+`Repository.compactIndexes` folds their deltas into the index trees. The
+`Query` and `IndexDefinition` types document the full forms.
+
 ## Using in the Browser
 
 Bundlers resolve `@earthmover/icechunk` to its browser build (the `browser`

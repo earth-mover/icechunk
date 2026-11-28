@@ -16,10 +16,11 @@ use super::{
 };
 use crate::config::{JsRepositoryConfig, JsStorageSettings};
 use crate::repository::{
-    JsCredentials, JsDiff, JsDiffOptions, JsFeatureFlag, JsManifestFileInfo,
-    JsRepository, JsSnapshotInfo, JsVersionOptions, ReadonlySessionOptions,
-    convert_config, convert_credentials, convert_spec_version, diff_versions,
-    parse_snapshot_id, readonly_session_version, version_options_to_version_info,
+    JsCompactIndexesOptions, JsCredentials, JsDiff, JsDiffOptions, JsFeatureFlag,
+    JsManifestFileInfo, JsRepository, JsSnapshotInfo, JsVersionOptions,
+    ReadonlySessionOptions, convert_config, convert_credentials, convert_spec_version,
+    diff_versions, parse_snapshot_id, readonly_session_version,
+    version_options_to_version_info,
 };
 use crate::session::JsSession;
 use crate::storage::JsStorage;
@@ -316,6 +317,19 @@ impl JsRepository {
                 diff_versions(from_js::<JsDiffOptions>(options)?).map_err(js_error)?;
             let diff = repo.read().await.diff(&from, &to).await.js()?;
             to_js(&JsDiff::from(diff))
+        })
+    }
+
+    #[wasm_bindgen(js_name = compactIndexes)]
+    pub fn compact_indexes(&self, branch: String, options: JsValue) -> Promise {
+        let options = from_js_optional::<JsCompactIndexesOptions>(options);
+        let repo = Arc::clone(&self.0);
+        spawn(async move {
+            let id =
+                JsCompactIndexesOptions::compact(options?, &*repo.read().await, &branch)
+                    .await
+                    .map_err(js_error)?;
+            to_js_nullable(id)
         })
     }
 

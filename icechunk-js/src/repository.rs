@@ -297,6 +297,42 @@ pub struct JsDiffOptions {
     pub to_snapshot_id: Option<String>,
 }
 
+/// Options of `Repository.compactIndexes`.
+#[cfg_attr(not(browser), napi(object, js_name = "CompactIndexesOptions"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
+pub struct JsCompactIndexesOptions {
+    /// Which deltas to fold: `"all"` (the default) leaves no deltas, so queries
+    /// read only the index trees; `"top_tier"` folds only the top tier, which
+    /// commits never merge, and keeps the smaller, lower-tier deltas.
+    #[cfg_attr(not(browser), napi(ts_type = "'all' | 'top_tier'"))]
+    pub scope: Option<String>,
+    /// The names of the indexes to compact, all of them by default. A name the
+    /// branch doesn't have is an error.
+    pub indexes: Option<Vec<String>>,
+}
+
+impl JsCompactIndexesOptions {
+    pub(crate) async fn compact(
+        options: Option<Self>,
+        repo: &Repository,
+        branch: &str,
+    ) -> Result<Option<String>, String> {
+        let options = options.unwrap_or(Self { scope: None, indexes: None });
+        let scope = crate::indexes::parse_compaction_scope(options.scope.as_deref())?;
+        let names: Option<Vec<&str>> =
+            options.indexes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+        let id = repo
+            .compact_indexes(branch, scope, names.as_deref())
+            .await
+            .map_err(|e| crate::errors::chain_message(&e))?;
+        Ok(id.map(|id| id.to_string()))
+    }
+}
+
 #[cfg_attr(not(browser), napi(js_name = "Repository"))]
 #[cfg_attr(browser, wasm_bindgen::prelude::wasm_bindgen(js_name = Repository))]
 pub struct JsRepository(pub(crate) Arc<tokio::sync::RwLock<Repository>>);
@@ -602,6 +638,24 @@ impl JsRepository {
     #[napi(getter)]
     pub fn spec_version(&self) -> u32 {
         self.0.blocking_read().spec_version() as u32
+    }
+
+    // --- Indexes ---
+
+    /// Fold the index deltas of a branch's tip into the index trees (spec version 3
+    /// repositories only). The result is a maintenance snapshot on the branch with
+    /// the same nodes and chunks as the tip: its id, or `null` when the options
+    /// select no delta.
+    #[napi]
+    pub async fn compact_indexes(
+        &self,
+        branch: String,
+        options: Option<JsCompactIndexesOptions>,
+    ) -> napi::Result<Option<String>> {
+        let repo = self.0.read().await;
+        JsCompactIndexesOptions::compact(options, &repo, &branch)
+            .await
+            .map_err(napi::Error::from_reason)
     }
 
     // --- Diff ---
