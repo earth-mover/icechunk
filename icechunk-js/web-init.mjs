@@ -5,18 +5,32 @@
 // await), server-side rendering, and strict CSP setups.
 import init, {
   CompressionAlgorithm,
+  Diff,
   initSync,
   Repository,
   Session,
   Storage,
   Store,
+  UpdatedChunks,
 } from './wasm-bindgen/web/icechunk_js.js'
 import { fetchStorageBackend } from './fetch-storage-backend.mjs'
 
+// wasm-bindgen can't declare it; `next` and `return` come from Rust
+UpdatedChunks.prototype[Symbol.asyncIterator] = function () {
+  return this
+}
+
 export { init, initSync }
-export { CompressionAlgorithm, Repository, Session, Storage, Store }
+export { CompressionAlgorithm, Diff, Repository, Session, Storage, Store, UpdatedChunks }
 // the napi loader exports these names too
-export { Repository as JsRepository, Session as JsSession, Storage as JsStorage, Store as JsStore }
+export {
+  Diff as JsDiff,
+  Repository as JsRepository,
+  Session as JsSession,
+  Storage as JsStorage,
+  Store as JsStore,
+  UpdatedChunks as JsUpdatedChunks,
+}
 export const __napiBindingTarget = 'wasm32-unknown-unknown'
 
 /**

@@ -15,8 +15,9 @@ use super::{
     spawn_void, to_js, to_js_nullable,
 };
 use crate::config::{JsRepositoryConfig, JsStorageSettings};
+use crate::diff::{DiffData, JsDiff};
 use crate::repository::{
-    JsCompactIndexesOptions, JsCredentials, JsDiff, JsDiffOptions, JsFeatureFlag,
+    JsCompactIndexesOptions, JsCredentials, JsDiffOptions, JsFeatureFlag,
     JsManifestFileInfo, JsRepository, JsSnapshotInfo, JsVersionOptions,
     ReadonlySessionOptions, convert_config, convert_credentials, convert_spec_version,
     diff_versions, parse_snapshot_id, readonly_session_version,
@@ -315,8 +316,8 @@ impl JsRepository {
         spawn(async move {
             let (from, to) =
                 diff_versions(from_js::<JsDiffOptions>(options)?).map_err(js_error)?;
-            let diff = repo.read().await.diff(&from, &to).await.js()?;
-            to_js(&JsDiff::from(diff))
+            let diff = DiffData::new(&*repo.read().await, &from, &to).await.js()?;
+            Ok(JsDiff(Arc::new(diff)).into())
         })
     }
 

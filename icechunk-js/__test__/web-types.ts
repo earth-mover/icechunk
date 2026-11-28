@@ -7,6 +7,9 @@ import type * as Web from '../wasm-bindgen/web/icechunk_js'
 
 type NativeOnly = {
   Repository: never
+  Diff: never
+  // web-init.mjs adds it to the prototype; wasm-bindgen can't declare it
+  UpdatedChunks: typeof Symbol.asyncIterator
   Session: 'allVirtualChunkLocations'
   Store: 'setVirtualRef' | 'setVirtualRefs'
   Storage:
@@ -49,8 +52,16 @@ export type Checks = [
   None<MissingMembers<'Store'>>,
   None<MissingStatics<'Storage'>>,
   None<MissingMembers<'Storage'>>,
+  None<MissingStatics<'Diff'>>,
+  None<MissingMembers<'Diff'>>,
+  None<MissingMembers<'UpdatedChunks'>>,
 ]
 
 // and the native-only list stays accurate: each name exists in index.d.ts
 type Stale<C extends Class> = Exclude<NativeOnly[C], keyof (typeof Napi)[C] | keyof (typeof Napi)[C]['prototype']>
-export type NoStaleExceptions = [None<Stale<'Session'>>, None<Stale<'Store'>>, None<Stale<'Storage'>>]
+export type NoStaleExceptions = [
+  None<Stale<'Session'>>,
+  None<Stale<'Store'>>,
+  None<Stale<'Storage'>>,
+  None<Stale<'UpdatedChunks'>>,
+]

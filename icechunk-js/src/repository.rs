@@ -17,6 +17,8 @@ use crate::config::JsRepositoryConfig;
 #[cfg(not(browser))]
 use crate::config::JsStorageSettings;
 #[cfg(not(browser))]
+use crate::diff::{DiffData, JsDiff};
+#[cfg(not(browser))]
 use crate::errors::IntoNapiResult;
 use crate::errors::chain_message;
 #[cfg(not(browser))]
@@ -189,7 +191,7 @@ impl From<SnapshotInfo> for JsSnapshotInfo {
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "camelCase")
 )]
-pub struct JsDiff {
+pub struct JsDiffResult {
     pub new_groups: Vec<String>,
     pub new_arrays: Vec<String>,
     pub deleted_groups: Vec<String>,
@@ -206,12 +208,13 @@ pub struct JsDiff {
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "camelCase")
 )]
+#[derive(Clone)]
 pub struct JsMovedNode {
     pub from: String,
     pub to: String,
 }
 
-impl From<Diff> for JsDiff {
+impl From<Diff> for JsDiffResult {
     fn from(diff: Diff) -> Self {
         let updated_chunks: BTreeMap<String, Vec<Vec<u32>>> = diff
             .updated_chunks
@@ -660,12 +663,16 @@ impl JsRepository {
 
     // --- Diff ---
 
+    /// The changes from version `from` to version `to`. On spec version 3
+    /// repositories `from` and `to` can be any two versions, and chunk coordinates
+    /// are read only when asked for, with `Diff.updatedChunksOf`; on earlier ones
+    /// `from` must be an ancestor of `to`.
     #[napi]
     pub async fn diff(&self, options: JsDiffOptions) -> napi::Result<JsDiff> {
         let (from, to) = diff_versions(options).map_err(napi::Error::from_reason)?;
         let repo = self.0.read().await;
-        let diff = repo.diff(&from, &to).await.map_napi_err()?;
-        Ok(diff.into())
+        let diff = DiffData::new(&repo, &from, &to).await.map_napi_err()?;
+        Ok(JsDiff(Arc::new(diff)))
     }
 
     // --- Feature flags ---

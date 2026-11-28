@@ -8,6 +8,7 @@
 //! in [`browser`].
 
 mod config;
+mod diff;
 mod errors;
 mod indexes;
 mod repository;

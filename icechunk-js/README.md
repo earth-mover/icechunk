@@ -195,6 +195,23 @@ const records = await read.queryRecords(july) // [{ path, zarrJson }]
 `Repository.compactIndexes` folds their deltas into the index trees. The
 `Query` and `IndexDefinition` types document the full forms.
 
+### Diffs
+
+`Repository.diff` compares two versions. On spec version 3 repositories it
+reads only the node trees: chunk coordinates are read when asked for, one array
+at a time.
+
+```typescript
+const diff = await repo.diff({ fromSnapshotId: before, toBranch: 'main' })
+diff.newArrays // also newGroups, deleted*, updated*, movedNodes
+for (const path of diff.arraysWithUpdatedChunks) {
+    for await (const coord of diff.updatedChunksOf(path)) {
+        console.log(path, coord) // e.g. '/temperature' [0, 3]
+    }
+}
+await diff.updatedChunks() // all of them at once
+```
+
 ## Using in the Browser
 
 Bundlers resolve `@earthmover/icechunk` to its browser build (the `browser`

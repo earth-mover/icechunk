@@ -835,6 +835,8 @@ function __napiStampBindingTarget(exportsObject, target) {
 // linked import resolves to `undefined`.
 module.exports.__napiBindingTarget = __napiStampBindingTarget(nativeBinding, __napiLoadedBindingTarget)
 module.exports = nativeBinding
+module.exports.Diff = nativeBinding.Diff
+module.exports.JsDiff = nativeBinding.JsDiff
 module.exports.Repository = nativeBinding.Repository
 module.exports.JsRepository = nativeBinding.JsRepository
 module.exports.Session = nativeBinding.Session
@@ -843,5 +845,7 @@ module.exports.Storage = nativeBinding.Storage
 module.exports.JsStorage = nativeBinding.JsStorage
 module.exports.Store = nativeBinding.Store
 module.exports.JsStore = nativeBinding.JsStore
+module.exports.UpdatedChunks = nativeBinding.UpdatedChunks
+module.exports.JsUpdatedChunks = nativeBinding.JsUpdatedChunks
 module.exports.CompressionAlgorithm = nativeBinding.CompressionAlgorithm
 module.exports.JsCompressionAlgorithm = nativeBinding.JsCompressionAlgorithm

@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 #[cfg(not(browser))]
 use {
     crate::config::JsRepositoryConfig, crate::errors::IntoNapiResult,
-    crate::repository::JsDiff, crate::store::JsStore, icechunk::format::Path,
+    crate::repository::JsDiffResult, crate::store::JsStore, icechunk::format::Path,
     std::ops::Deref as _,
 };
 
@@ -104,7 +104,7 @@ impl JsSession {
     }
 
     #[napi]
-    pub async fn status(&self) -> napi::Result<JsDiff> {
+    pub async fn status(&self) -> napi::Result<JsDiffResult> {
         let session = self.0.read().await;
         let diff = session.status().await.map_napi_err()?;
         Ok(diff.into())

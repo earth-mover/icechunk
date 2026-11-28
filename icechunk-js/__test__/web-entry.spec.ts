@@ -15,6 +15,8 @@ webOnly('exports the napi names', async (t) => {
   t.is(web.JsSession, web.Session)
   t.is(web.JsStorage, web.Storage)
   t.is(web.JsStore, web.Store)
+  t.is(web.JsDiff, web.Diff)
+  t.is(web.JsUpdatedChunks, web.UpdatedChunks)
   t.is(web.CompressionAlgorithm.Zstd, 0)
   t.is(web.__napiBindingTarget, 'wasm32-unknown-unknown')
 })

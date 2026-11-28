@@ -129,6 +129,53 @@ export interface IndexStats {
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+declare global {
+  interface __NapiRsAsyncGenerator<TOwner, T, TReturn, TNext> {
+    next(...[value]: [] | [TNext]): globalThis.Promise<globalThis.IteratorResult<T, TReturn | undefined>>
+    return(...[value]: [] | [TReturn]): globalThis.Promise<globalThis.IteratorResult<T, TReturn | undefined>>
+    throw(exception?: unknown): globalThis.Promise<globalThis.IteratorResult<T, TReturn | undefined>>
+    [globalThis.Symbol.asyncIterator](): this
+  }
+}
+
+/** The comparison of two versions, from `Repository.diff`. */
+export declare class Diff {
+  /** The groups added in `to`. */
+  get newGroups(): Array<string>
+  /** The arrays added in `to`. */
+  get newArrays(): Array<string>
+  /** The groups deleted in `to`. */
+  get deletedGroups(): Array<string>
+  /** The arrays deleted in `to`. */
+  get deletedArrays(): Array<string>
+  /** The groups whose zarr metadata changed. */
+  get updatedGroups(): Array<string>
+  /** The arrays whose zarr metadata changed. */
+  get updatedArrays(): Array<string>
+  /**
+   * The arrays whose chunks may have changed, independent of `updatedArrays`.
+   * In spec version 3 repositories an array can be listed with no changed
+   * chunks, after writes that changed nothing.
+   */
+  get arraysWithUpdatedChunks(): Array<string>
+  /**
+   * The moves: in spec version 3, the net moves, one per moved root, sorted
+   * by `from`.
+   */
+  get movedNodes(): Array<MovedNode>
+  /**
+   * The changed chunk coordinates of the array at `path`, read as iterated
+   * with `for await`; none for an array not in `arraysWithUpdatedChunks`.
+   */
+  updatedChunksOf(path: string): UpdatedChunks
+  /**
+   * Every changed chunk coordinate, by array path. On spec version 3 this
+   * reads the chunk refs of every array in `arraysWithUpdatedChunks`.
+   */
+  updatedChunks(): Promise<Record<string, Array<Array<number>>>>
+}
+export type JsDiff = Diff
+
 export declare class Repository {
   /**
    * Register an HTTP virtual-chunk callback before creating read sessions.
@@ -174,7 +221,13 @@ export declare class Repository {
    * select no delta.
    */
   compactIndexes(branch: string, options?: CompactIndexesOptions | undefined | null): Promise<string | null>
-  diff(options: DiffOptions): Promise<DiffResult>
+  /**
+   * The changes from version `from` to version `to`. On spec version 3
+   * repositories `from` and `to` can be any two versions, and chunk coordinates
+   * are read only when asked for, with `Diff.updatedChunksOf`; on earlier ones
+   * `from` must be an ancestor of `to`.
+   */
+  diff(options: DiffOptions): Promise<Diff>
   featureFlags(): Promise<Array<FeatureFlag>>
   enabledFeatureFlags(): Promise<Array<FeatureFlag>>
   disabledFeatureFlags(): Promise<Array<FeatureFlag>>
@@ -357,6 +410,20 @@ export declare class Store {
   setVirtualRefs(arrayPath: string, chunks: Array<VirtualChunkSpec>, validateContainers: boolean): Promise<Array<Array<number>> | null>
 }
 export type JsStore = Store
+
+/**
+ * One array's changed chunk coordinates, read as iterated with `for await`.
+ *
+ * This type implements JavaScript's async iterable protocol.
+ * It can be used with `for await...of` loops.
+ *
+ * @see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Iteration_protocols#the_async_iterator_and_async_iterable_protocols
+ */
+export declare class UpdatedChunks {
+
+  [globalThis.Symbol.asyncIterator](): globalThis.__NapiRsAsyncGenerator<UpdatedChunks, Array<number>, void, undefined>
+}
+export type JsUpdatedChunks = UpdatedChunks
 
 /** Azure credentials */
 export type AzureCredentials =

@@ -12,7 +12,7 @@ use wasm_bindgen::prelude::*;
 use super::{IntoJsResult as _, JsResult, js_error, spawn, spawn_void, to_js};
 use crate::config::JsRepositoryConfig;
 use crate::indexes;
-use crate::repository::JsDiff;
+use crate::repository::JsDiffResult;
 use crate::session::{JsSession, mode_name};
 use crate::store::JsStore;
 use icechunk::ic3::query::{QueryExpr, QueryOutput};
@@ -155,7 +155,7 @@ impl JsSession {
         let session = Arc::clone(&self.0);
         spawn(async move {
             let diff = session.read().await.status().await.js()?;
-            to_js(&JsDiff::from(diff))
+            to_js(&JsDiffResult::from(diff))
         })
     }
 
