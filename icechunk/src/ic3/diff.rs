@@ -186,7 +186,7 @@ fn leaf_entries<'a, I: CowItem>(
                 Leaf::Embedded(e) => Err(e),
                 Leaf::Page(id) => {
                     let am = Arc::clone(am);
-                    Ok(AbortOnDrop(tokio::spawn(async move {
+                    Ok(AbortOnDrop(crate::rt::spawn(async move {
                         am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await
                     })))
                 }

@@ -327,7 +327,7 @@ pub(crate) enum Visit<'a> {
 }
 
 /// A task aborted when its handle is dropped, e.g. with the scan that started it.
-pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) crate::rt::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -380,7 +380,7 @@ async fn drive_scan(
                     .await
                     .map_err(|_| invalid("a closed scan window"))?;
                 let am = Arc::clone(&am);
-                let fetch = AbortOnDrop(tokio::spawn(async move {
+                let fetch = AbortOnDrop(crate::rt::spawn(async move {
                     am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await
                 }));
                 if leaves.send(Ok((permit, fetch))).is_err() {
@@ -555,7 +555,7 @@ impl<'a> TreeReader<'a> {
                         let window =
                             Arc::new(Semaphore::new(self.am.ic3_config().scan_read_ahead()));
                         let (tx, mut leaves) = mpsc::unbounded_channel();
-                        let mut driver = AbortOnDrop(tokio::spawn(drive_scan(
+                        let mut driver = AbortOnDrop(crate::rt::spawn(drive_scan(
                             Arc::clone(&self.am),
                             tree,
                             Arc::clone(&lo),

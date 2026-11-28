@@ -4,8 +4,10 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt as _, stream::BoxStream};
 use icechunk::storage::{
-    DeleteObjectsResult, GetModifiedResult, ListInfo, Storage, StorageContext,
-    StorageInfo, StorageResult, VersionInfo, VersionedUpdateResult,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageInfo,
+    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+    list_objects_filtered_by_id_prefix, root_is_clean_by_listing,
 };
 use js_sys::{Array, Function, Promise, Reflect};
 use send_wrapper::SendWrapper;
@@ -28,7 +30,7 @@ impl JsStorage {
     pub fn new_in_memory() -> Promise {
         spawn(async {
             let storage = icechunk::storage::new_in_memory_storage().await.js()?;
-            Ok(JsStorage(storage).into())
+            Ok(JsStorage::new(storage).into())
         })
     }
 
@@ -58,7 +60,7 @@ impl JsStorage {
             get_object_conditional: method("getObjectConditional")?,
             backend: SendWrapper::new(backend),
         };
-        Ok(JsStorage(Arc::new(storage)))
+        Ok(JsStorage::new(Arc::new(storage)))
     }
 }
 
@@ -112,6 +114,35 @@ impl JsCallbackStorage {
                 js_message(&e)
             ))
         })
+    }
+
+    async fn call_get_object_range(
+        &self,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<JsStorageGetObjectResponse> {
+        let args = JsStorageGetObjectRangeArgs::new(path, range);
+        self.call_with(&self.get_object_range, &args, "getObjectRange").await
+    }
+
+    async fn call_put_object(
+        &self,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        previous_version: Option<&VersionInfo>,
+    ) -> StorageResult<VersionedUpdateResult> {
+        let args = JsStoragePutObjectArgs::new(
+            path,
+            bytes,
+            content_type,
+            metadata,
+            previous_version,
+        );
+        let result: JsStorageVersionedUpdateResult =
+            self.call_with(&self.put_object, &args, "putObject").await?;
+        result.into_rust()
     }
 }
 
@@ -185,16 +216,65 @@ impl Storage for JsCallbackStorage {
             .ok_or_else(|| other_storage_error("JS canWrite must return a boolean"))
     }
 
+    async fn default_settings(&self) -> StorageResult<Settings> {
+        Ok(Settings::default())
+    }
+
+    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
+        Ok(StorageWriterFeatures::new())
+    }
+
+    async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
+        Ok(RepositoryCreation::Allowed)
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        Ok(())
+    }
+
+    async fn list_objects_with_id_prefixes<'a>(
+        &'a self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+        id_prefixes: &[String],
+    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+        list_objects_filtered_by_id_prefix(self, ctx, prefix, id_prefixes).await
+    }
+
+    fn lists_id_prefixes_natively(&self) -> bool {
+        false
+    }
+
+    async fn sweep_leftovers(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _older_than: DateTime<Utc>,
+        _dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        Ok(DeleteObjectsResult::default())
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        root_is_clean_by_listing(self, ctx).await
+    }
+
     async fn get_object_range(
         &self,
         _ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(ObjectStream, VersionInfo)> {
-        let args = JsStorageGetObjectRangeArgs::new(path, range);
-        let response: JsStorageGetObjectResponse =
-            self.call_with(&self.get_object_range, &args, "getObjectRange").await?;
-        Ok(response.into_rust())
+    ) -> StorageResult<ObjectStream> {
+        Ok(self.call_get_object_range(path, range).await?.into_stream())
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.call_get_object_range(path, range).await?.into_if_match(etag)
     }
 
     async fn put_object(
@@ -204,18 +284,30 @@ impl Storage for JsCallbackStorage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
+        _hint: WriteHint,
+    ) -> StorageResult<()> {
+        self.call_put_object(path, bytes, content_type, metadata, None)
+            .await?
+            .must_write()
+            .map(|_| ())
+    }
+
+    async fn put_object_conditional(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
-        let args = JsStoragePutObjectArgs::new(
-            path,
-            bytes,
-            content_type,
-            metadata,
-            previous_version,
-        );
-        let result: JsStorageVersionedUpdateResult =
-            self.call_with(&self.put_object, &args, "putObject").await?;
-        result.into_rust()
+        let creation = VersionInfo::for_creation();
+        let previous_version = match condition {
+            PutCondition::Create => &creation,
+            PutCondition::IfVersion(v) => v,
+        };
+        self.call_put_object(path, bytes, content_type, metadata, Some(previous_version))
+            .await
     }
 
     async fn copy_object(

@@ -17,7 +17,7 @@ use std::{
     },
 };
 
-use futures::{FutureExt as _, StreamExt as _, stream, try_join};
+use futures::{StreamExt as _, stream, try_join};
 
 use self::{
     chunks::RefsBatcher,
@@ -36,6 +36,7 @@ use super::{
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
 };
+use crate::compat::ic_boxed;
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
@@ -208,7 +209,7 @@ async fn three_way(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
     let mut jobs = pin!(
         stream::iter(planned)
             .map(|plan| {
-                chunks::read_ahead(&snaps, max_bytes, stamp, &discarded, plan).boxed()
+                ic_boxed!(chunks::read_ahead(&snaps, max_bytes, stamp, &discarded, plan))
             })
             .buffered(REFS_COMPARISONS)
     );

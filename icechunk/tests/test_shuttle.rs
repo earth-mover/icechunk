@@ -84,6 +84,9 @@ async fn mk_commit(
         .await?)
 }
 
+/// The zarr.json of the `[10]` array with one chunk the tests create.
+const ARRAY_META: &[u8] = br#"{"zarr_format":3,"node_type":"array","shape":[10],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[10]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes"}]}"#;
+
 async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send + Sync>> {
     let storage = new_in_memory_storage().await?;
     let repo =
@@ -92,7 +95,7 @@ async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send 
     let mut session = repo.writable_session("main").await?;
     let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
     let path: Path = "/array".try_into()?;
-    session.add_array(path.clone(), shape, None, Bytes::new()).await?;
+    session.add_array(path.clone(), shape, None, Bytes::from_static(ARRAY_META)).await?;
 
     let mut snaps = vec![];
     snaps.push(session.commit("init array").execute().await?);
@@ -357,7 +360,7 @@ async fn execute_concurrent_actions(
     let mut session = repo.writable_session("main").await?;
     let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
     let path: Path = "/array".try_into()?;
-    session.add_array(path.clone(), shape, None, Bytes::new()).await?;
+    session.add_array(path.clone(), shape, None, Bytes::from_static(ARRAY_META)).await?;
     session.commit("foo").execute().await?;
 
     setup_branches(repo.clone(), &actions, &branches).await?;

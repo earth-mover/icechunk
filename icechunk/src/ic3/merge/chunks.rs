@@ -13,7 +13,7 @@ use std::{
 
 use async_stream::try_stream;
 use futures::{
-    FutureExt as _, StreamExt as _, TryStreamExt as _,
+    StreamExt as _, TryStreamExt as _,
     stream::{self, BoxStream},
 };
 
@@ -26,6 +26,7 @@ use super::{
         ChunksResolution, NodeConflict, NodeResolution, SolverError,
     },
 };
+use crate::compat::ic_boxed;
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
@@ -799,7 +800,7 @@ pub(super) async fn run_plain_jobs(
     let discarded = AtomicBool::new(batcher.discarded());
     let mut jobs = pin!(
         stream::iter(planned)
-            .map(|plan| read_ahead(snaps, max_bytes, stamp, &discarded, plan).boxed())
+            .map(|plan| ic_boxed!(read_ahead(snaps, max_bytes, stamp, &discarded, plan)))
             .buffered(REFS_COMPARISONS)
     );
     let mut done = Vec::new();

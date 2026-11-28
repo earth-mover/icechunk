@@ -1194,7 +1194,7 @@ impl AssetManager {
                     ))
                     .capture()?;
                 debug!(attempts, ?delay, "Repo info updated concurrently, retrying...");
-                tokio::time::sleep(delay).await;
+                crate::rt::sleep(delay).await;
                 attempts += 1;
                 continue;
             }
@@ -1373,7 +1373,7 @@ impl AssetManager {
         let storage = Arc::clone(&self.storage);
         let settings = self.storage_settings.clone();
         let labels = self.attribution_labels.clone();
-        tokio::spawn(
+        crate::rt::spawn(
             async move {
                 let ctx = StorageContext::without_node(&settings, &labels);
                 repo_d::tidy(storage.as_ref(), &ctx, below, &listed).await;
@@ -1784,7 +1784,11 @@ pub(crate) struct DecodePermit {
 
 impl DecodePermit {
     fn acquire(&mut self) -> Result<(), tokio::sync::AcquireError> {
-        #[cfg(not(feature = "shuttle"))]
+        // in the browser the work runs inline on the only thread: see `decode_blocking`
+        #[cfg(not(any(
+            feature = "shuttle",
+            all(target_family = "wasm", target_os = "unknown")
+        )))]
         {
             self._permit = Some(futures::executor::block_on(
                 Arc::clone(&self.semaphore).acquire_owned(),
@@ -1836,7 +1840,7 @@ impl AssetManager {
     {
         let semaphore = Arc::clone(&self.decode_semaphore);
         let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || -> RepositoryResult<T> {
+        crate::rt::spawn_blocking(move || -> RepositoryResult<T> {
             let _entered = span.entered();
             let mut permit = DecodePermit { semaphore, _permit: None };
             permit.acquire().capture()?;

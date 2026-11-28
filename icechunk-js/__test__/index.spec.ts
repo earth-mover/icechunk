@@ -7,7 +7,7 @@ import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as zarr from 'zarrita'
 
-import { Storage, Repository, RepositoryConfig } from './binding'
+import { Storage, Repository, RepositoryConfig, wasmBindgen } from './binding'
 
 const decoder = new TextDecoder()
 function decodeBytes(data: Uint8Array): string {
@@ -115,14 +115,14 @@ test('commit, branches, and tags', async (t) => {
   assert.equal(readSession.readOnly, true)
   const result = await readSession.store.get('zarr.json')
   assert(result)
-  assert.equal(decodeBytes(result!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(result!), '{"node_type":"group","zarr_format":3}')
 
   // readonly session from tag
   const tagSession = await repo2.readonlySession({ tag: 'v1.0' })
   assert.equal(tagSession.readOnly, true)
   const tagResult = await tagSession.store.get('zarr.json')
   assert(tagResult)
-  assert.equal(decodeBytes(tagResult!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(tagResult!), '{"node_type":"group","zarr_format":3}')
 
   t.pass()
 })
@@ -206,7 +206,8 @@ test('create with manifest splitting config', async (t) => {
     },
   }
 
-  const repo = await Repository.create(storage, config)
+  // FIXME(ic3): pinned to spec version 2: manifests are not supported in ic3
+  const repo = await Repository.create(storage, config, 2)
   assert(repo)
 
   const session = await repo.writableSession('main')
@@ -295,7 +296,7 @@ test('create with full manifest config', async (t) => {
   const readSession = await repo2.readonlySession({ branch: 'main' })
   const result = await readSession.store.get('zarr.json')
   assert(result)
-  assert.equal(decodeBytes(result!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(result!), '{"node_type":"group","zarr_format":3}')
 
   t.pass()
 })
@@ -399,14 +400,17 @@ test('zarrita read and write', async (t) => {
   t.pass()
 })
 
-// js-test-wasi always sets NAPI_RS_FORCE_WASI; filesystem constructors are native-only
-const nativeOnly = process.env.NAPI_RS_FORCE_WASI ? test.skip : test
+// filesystem constructors are native-only: not in js-test-wasi (NAPI_RS_FORCE_WASI) or the browser build
+const nativeOnly = process.env.NAPI_RS_FORCE_WASI || wasmBindgen ? test.skip : test
 const nativeUnixOnly = process.platform === 'win32' ? test.skip : nativeOnly
+// FIXME(ic3): the filesystem storage tests are pinned to spec version 2: filesystem
+// storage is not supported in ic3
+const v2 = 2
 
 nativeUnixOnly('filesystem storage lifecycle', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
-    const repo = await Repository.create(await Storage.newFilesystem(dir))
+    const repo = await Repository.create(await Storage.newFilesystem(dir), undefined, v2)
     const session = await repo.writableSession('main')
     const store = session.store
     const enc = new TextEncoder()
@@ -448,7 +452,7 @@ nativeUnixOnly('filesystem storage conversion changes nothing on its own reposit
       async () => { await storage.convertToFilesystemLayout() },
       { message: /object not found/ },
     )
-    await Repository.create(storage)
+    await Repository.create(storage, undefined, v2)
     assert.equal(await storage.convertToFilesystemLayout(), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -460,7 +464,7 @@ nativeUnixOnly('filesystem storage conversion changes nothing on its own reposit
 nativeUnixOnly('filesystem storage converts between the object store and filesystem layouts', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
-    const legacy = await Repository.create(await Storage.newLocalFilesystem(dir))
+    const legacy = await Repository.create(await Storage.newLocalFilesystem(dir), undefined, v2)
     const main = await legacy.lookupBranch('main')
 
     const storage = await Storage.newFilesystem(dir)
@@ -490,7 +494,7 @@ nativeUnixOnly('filesystem storage refuses writes during an interrupted conversi
     const root = join(dir, 'root')
     const copy = join(dir, 'copy')
     const storage = await Storage.newFilesystem(root)
-    await Repository.create(storage)
+    await Repository.create(storage, undefined, v2)
     await cp(root, copy, { recursive: true })
     assert.equal(await (await Storage.newFilesystem(copy)).convertToObjectStoreLayout(), true)
 

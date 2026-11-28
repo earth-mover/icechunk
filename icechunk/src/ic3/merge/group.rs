@@ -49,7 +49,7 @@ pub(crate) const GROUP_MAX_CHANGES: usize = 1_000_000;
 pub(crate) async fn spawned<T: Send + 'static>(
     task: impl Future<Output = RepositoryResult<T>> + Send + 'static,
 ) -> RepositoryResult<T> {
-    let mut handle = AbortOnDrop(tokio::spawn(task));
+    let mut handle = AbortOnDrop(crate::rt::spawn(task));
     (&mut handle.0).await.capture()?
 }
 

@@ -11,6 +11,9 @@ type NativeOnly = {
   Store: 'setVirtualRef' | 'setVirtualRefs'
   Storage:
     | 'newLocalFilesystem'
+    | 'newFilesystem'
+    | 'convertToFilesystemLayout'
+    | 'convertToObjectStoreLayout'
     | 'newS3'
     | 'newR2'
     | 'newTigris'

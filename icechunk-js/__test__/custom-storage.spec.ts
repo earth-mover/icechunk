@@ -3,7 +3,8 @@ import test from 'ava'
 import { Repository, Storage, wasmBindgen } from './binding'
 import type { StorageVersionInfo } from './binding'
 
-const GROUP = new TextEncoder().encode('{"zarr_format":3,"node_type":"group"}')
+// members in the order a commit stores them, so it reads back byte for byte
+const GROUP = new TextEncoder().encode('{"node_type":"group","zarr_format":3}')
 
 /**
  * An object store kept in a JS Map, implementing the conditional-write rules
@@ -133,7 +134,8 @@ test('writes, commits and reopens through a JS storage', async (t) => {
 
 test('a commit on a stale session is a conflict, and rebasing resolves it', async (t) => {
   const backend = memoryBackend()
-  await Repository.create(backend.storage())
+  // FIXME(ic3): pinned to spec version 2: `Session.rebase` is not available in ic3
+  await Repository.create(backend.storage(), undefined, 2)
   // two writers that do not share any in-memory state
   const [a, b] = await Promise.all([Repository.open(backend.storage()), Repository.open(backend.storage())])
   const sessionA = await a.writableSession('main')

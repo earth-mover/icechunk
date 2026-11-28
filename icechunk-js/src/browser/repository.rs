@@ -70,7 +70,7 @@ impl JsRepository {
         storage: &JsStorage,
     ) -> Promise {
         let repo = Arc::clone(&self.0);
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn_void(async move {
             repo.write().await.set_virtual_chunk_storage(&url_prefix, storage).js()
         })
@@ -84,7 +84,7 @@ impl JsRepository {
         check_clean_root: Option<bool>,
     ) -> Promise {
         spawn(create_or_open(
-            Arc::clone(&storage.0),
+            Arc::clone(&storage.storage),
             config,
             spec_version,
             authorize_virtual_chunk_access,
@@ -98,7 +98,7 @@ impl JsRepository {
         config: JsValue,
         authorize_virtual_chunk_access: JsValue,
     ) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let builder = Repository::open(storage).authorize_virtual_chunk_access(
                 credentials(authorize_virtual_chunk_access)?,
@@ -120,7 +120,7 @@ impl JsRepository {
         check_clean_root: Option<bool>,
     ) -> Promise {
         spawn(create_or_open(
-            Arc::clone(&storage.0),
+            Arc::clone(&storage.storage),
             config,
             spec_version,
             authorize_virtual_chunk_access,
@@ -130,7 +130,7 @@ impl JsRepository {
     }
 
     pub fn exists(storage: &JsStorage, storage_settings: JsValue) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let settings = from_js_optional::<JsStorageSettings>(storage_settings)?;
             let exists =
@@ -270,7 +270,7 @@ impl JsRepository {
 
     #[wasm_bindgen(js_name = fetchSpecVersion)]
     pub fn fetch_spec_version(storage: &JsStorage, storage_settings: JsValue) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let settings = from_js_optional::<JsStorageSettings>(storage_settings)?;
             let detected =
@@ -283,7 +283,7 @@ impl JsRepository {
 
     #[wasm_bindgen(js_name = fetchConfig)]
     pub fn fetch_config(storage: &JsStorage) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let config = Repository::fetch_config(storage).await.js()?;
             to_js_nullable(config.map(|(config, _)| JsRepositoryConfig::from(config)))

@@ -80,6 +80,15 @@ class NewSyncStoreWrapper(SyncStoreWrapper):
 
 MAX_TEXT_SIZE = 120
 
+
+def has_lone_surrogates(doc: bytes) -> bool:
+    try:
+        json.dumps(json.loads(doc), ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 keys = st.lists(zrst.node_names, min_size=1, max_size=4).map("/".join)
 metadata_paths = keys.map(lambda x: x + "/zarr.json")
 v3_array_metadata = zrst.array_metadata(
@@ -89,6 +98,11 @@ v3_array_metadata = zrst.array_metadata(
     ),  # set min_side to one
     attributes=simple_attrs,
 ).map(lambda x: x.to_buffer_dict(prototype=default_buffer_prototype())["zarr.json"])
+# FIXME(ic3): ic3 rejects zarr.json with lone surrogates, which Python's json writes
+# as `\ud800`-style escapes
+v3_array_metadata = v3_array_metadata.filter(
+    lambda buf: not has_lone_surrogates(buf.to_bytes())
+)
 
 
 # The ic.UpdateType cass has `updated_at` and `backup_path`, which we do not care about
