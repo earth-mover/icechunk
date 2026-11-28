@@ -140,6 +140,8 @@ test('create with repository config', async (t) => {
       numTransactionChanges: 50,
       numBytesAttributes: 10000,
       numBytesChunks: 100000,
+      numBytesMetadataPages: 1 << 20,
+      numBytesDecodedMetadataPages: 1 << 20,
     },
     storage: {
       retries: { maxTries: 5, initialBackoffMs: 100, maxBackoffMs: 5000 },

@@ -575,20 +575,25 @@ class CachingConfig:
         num_transaction_changes: int | None = None,
         num_bytes_attributes: int | None = None,
         num_bytes_chunks: int | None = None,
+        num_bytes_metadata_pages: int | None = None,
+        num_bytes_decoded_metadata_pages: int | None = None,
     ) -> Self:
         """
         Create a new `CachingConfig` object
 
+        Each setting applies to the repositories of some spec versions and is ignored
+        by the others, so one configuration works for repositories of any version.
+
         Parameters
         ----------
         num_snapshot_nodes: int | None
-            The number of snapshot nodes to cache.
+            The number of snapshot nodes to cache. Spec versions 1 and 2 only.
             Default: 500,000
         num_chunk_refs: int | None
-            The number of chunk references to cache.
+            The number of chunk references to cache. Spec versions 1 and 2 only.
             Default: 15,000,000
         num_transaction_changes: int | None
-            The number of transaction changes to cache.
+            The number of transaction changes to cache. Spec versions 1 and 2 only.
             Default: 0
         num_bytes_attributes: int | None
             The number of bytes of attributes to cache.
@@ -596,6 +601,14 @@ class CachingConfig:
         num_bytes_chunks: int | None
             The number of bytes of chunks to cache.
             Default: 0
+        num_bytes_metadata_pages: int | None
+            The number of bytes of stored (compressed) metadata pages to cache.
+            Spec version 3 only.
+            Default: 536,870,912 (512 MiB)
+        num_bytes_decoded_metadata_pages: int | None
+            The number of bytes of decoded metadata pages and snapshots to cache.
+            Spec version 3 only.
+            Default: 268,435,456 (256 MiB)
         """
     def _repr_html_(self, /) -> str: ...
     @property
@@ -707,6 +720,50 @@ class CachingConfig:
         ----------
         value: int | None
             The number of bytes of chunks to cache.
+        """
+    @property
+    def num_bytes_metadata_pages(self) -> int | None:
+        """
+        The number of bytes of stored (compressed) metadata pages to cache.
+
+        Spec version 3 only. Default: 536,870,912 (512 MiB)
+
+        Returns
+        -------
+        int | None
+            The number of bytes of stored metadata pages to cache.
+        """
+    @num_bytes_metadata_pages.setter
+    def num_bytes_metadata_pages(self, value: int | None) -> None:
+        """
+        Set the number of bytes of stored (compressed) metadata pages to cache.
+
+        Parameters
+        ----------
+        value: int | None
+            The number of bytes of stored metadata pages to cache.
+        """
+    @property
+    def num_bytes_decoded_metadata_pages(self) -> int | None:
+        """
+        The number of bytes of decoded metadata pages and snapshots to cache.
+
+        Spec version 3 only. Default: 268,435,456 (256 MiB)
+
+        Returns
+        -------
+        int | None
+            The number of bytes of decoded metadata pages to cache.
+        """
+    @num_bytes_decoded_metadata_pages.setter
+    def num_bytes_decoded_metadata_pages(self, value: int | None) -> None:
+        """
+        Set the number of bytes of decoded metadata pages and snapshots to cache.
+
+        Parameters
+        ----------
+        value: int | None
+            The number of bytes of decoded metadata pages to cache.
         """
 
 class ManifestPreloadCondition:

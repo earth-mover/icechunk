@@ -93,6 +93,10 @@ pub struct JsCachingConfig {
     pub num_transaction_changes: Option<i64>,
     pub num_bytes_attributes: Option<i64>,
     pub num_bytes_chunks: Option<i64>,
+    /// Spec version 3 only: bytes of stored (compressed) metadata pages to cache.
+    pub num_bytes_metadata_pages: Option<i64>,
+    /// Spec version 3 only: bytes of decoded metadata pages and snapshots to cache.
+    pub num_bytes_decoded_metadata_pages: Option<i64>,
 }
 
 impl From<JsCachingConfig> for CachingConfig {
@@ -103,6 +107,10 @@ impl From<JsCachingConfig> for CachingConfig {
             num_transaction_changes: value.num_transaction_changes.map(|v| v as u64),
             num_bytes_attributes: value.num_bytes_attributes.map(|v| v as u64),
             num_bytes_chunks: value.num_bytes_chunks.map(|v| v as u64),
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages.map(|v| v as u64),
+            num_bytes_decoded_metadata_pages: value
+                .num_bytes_decoded_metadata_pages
+                .map(|v| v as u64),
         }
     }
 }
@@ -317,6 +325,10 @@ impl From<RepositoryConfig> for JsRepositoryConfig {
                 num_transaction_changes: c.num_transaction_changes.map(|v| v as i64),
                 num_bytes_attributes: c.num_bytes_attributes.map(|v| v as i64),
                 num_bytes_chunks: c.num_bytes_chunks.map(|v| v as i64),
+                num_bytes_metadata_pages: c.num_bytes_metadata_pages.map(|v| v as i64),
+                num_bytes_decoded_metadata_pages: c
+                    .num_bytes_decoded_metadata_pages
+                    .map(|v| v as i64),
             }),
             storage: value.storage.map(|s| JsStorageSettings {
                 concurrency: s.concurrency.map(|c| JsStorageConcurrencySettings {

@@ -152,9 +152,21 @@ pub struct AssetManager {
 
     #[serde(default)]
     ic3_config: Ic3Config,
-    /// Sized from `ic3_config`.
+    #[serde(default = "default_num_bytes_metadata_pages")]
+    num_bytes_metadata_pages: u64,
+    #[serde(default = "default_num_bytes_decoded_metadata_pages")]
+    num_bytes_decoded_metadata_pages: u64,
+    /// Sized by `num_bytes_metadata_pages` and `num_bytes_decoded_metadata_pages`.
     #[serde(skip)]
     ic3_pages: PageCache,
+}
+
+fn default_num_bytes_metadata_pages() -> u64 {
+    CachingConfig::default().num_bytes_metadata_pages()
+}
+
+fn default_num_bytes_decoded_metadata_pages() -> u64 {
+    CachingConfig::default().num_bytes_decoded_metadata_pages()
 }
 
 const fn _default_true() -> bool {
@@ -182,6 +194,10 @@ struct AssetManagerSerializer {
     attribution: Attribution,
     #[serde(default)]
     ic3_config: Ic3Config,
+    #[serde(default = "default_num_bytes_metadata_pages")]
+    num_bytes_metadata_pages: u64,
+    #[serde(default = "default_num_bytes_decoded_metadata_pages")]
+    num_bytes_decoded_metadata_pages: u64,
 }
 
 impl From<AssetManagerSerializer> for AssetManager {
@@ -202,6 +218,10 @@ impl From<AssetManagerSerializer> for AssetManager {
         )
         .with_attribution(value.attribution)
         .with_ic3_config(value.ic3_config)
+        .with_metadata_page_cache(
+            value.num_bytes_metadata_pages,
+            value.num_bytes_decoded_metadata_pages,
+        )
     }
 }
 
@@ -227,6 +247,8 @@ impl AssetManager {
             num_transaction_changes,
             num_bytes_attributes,
             num_bytes_chunks,
+            num_bytes_metadata_pages: default_num_bytes_metadata_pages(),
+            num_bytes_decoded_metadata_pages: default_num_bytes_decoded_metadata_pages(),
             compression_level,
             max_concurrent_requests,
             max_concurrent_decodes,
@@ -262,7 +284,10 @@ impl AssetManager {
             use_repo_info_cache,
             attribution: Attribution::default(),
             attribution_labels: AttributionLabels::default(),
-            ic3_pages: ic3_page_cache(&Ic3Config::default()),
+            ic3_pages: PageCache::new(
+                default_num_bytes_metadata_pages(),
+                default_num_bytes_decoded_metadata_pages(),
+            ),
             ic3_config: Ic3Config::default(),
         }
     }
@@ -273,10 +298,22 @@ impl AssetManager {
         self
     }
 
-    /// Icechunk 3 writer parameters; also sizes the page cache.
+    /// Icechunk 3 writer and operation parameters.
     pub fn with_ic3_config(mut self, config: Ic3Config) -> Self {
-        self.ic3_pages = ic3_page_cache(&config);
         self.ic3_config = config;
+        self
+    }
+
+    /// Replaces the spec version 3 page cache with an empty one of these sizes.
+    pub fn with_metadata_page_cache(
+        mut self,
+        num_bytes_metadata_pages: u64,
+        num_bytes_decoded_metadata_pages: u64,
+    ) -> Self {
+        self.num_bytes_metadata_pages = num_bytes_metadata_pages;
+        self.num_bytes_decoded_metadata_pages = num_bytes_decoded_metadata_pages;
+        self.ic3_pages =
+            PageCache::new(num_bytes_metadata_pages, num_bytes_decoded_metadata_pages);
         self
     }
 
@@ -319,11 +356,7 @@ impl AssetManager {
             crate::config::default_max_concurrent_decodes(),
             false,
         )
-        .with_ic3_config(Ic3Config {
-            page_cache_compressed_bytes: Some(0),
-            page_cache_decoded_bytes: Some(0),
-            ..Ic3Config::default()
-        })
+        .with_metadata_page_cache(0, 0)
     }
 
     pub fn new_with_config(
@@ -349,6 +382,10 @@ impl AssetManager {
             max_concurrent_decodes,
             true,
         )
+        .with_metadata_page_cache(
+            config.num_bytes_metadata_pages(),
+            config.num_bytes_decoded_metadata_pages(),
+        )
     }
 
     pub fn clone_for_spec_version(&self, spec_version: SpecVersionBin) -> Self {
@@ -368,6 +405,10 @@ impl AssetManager {
         )
         .with_attribution(self.attribution.clone())
         .with_ic3_config(self.ic3_config)
+        .with_metadata_page_cache(
+            self.num_bytes_metadata_pages,
+            self.num_bytes_decoded_metadata_pages,
+        )
     }
 
     pub fn spec_version(&self) -> SpecVersionBin {
@@ -1727,13 +1768,6 @@ impl AssetManager {
     }
 }
 
-fn ic3_page_cache(config: &Ic3Config) -> PageCache {
-    PageCache::new(
-        config.page_cache_compressed_bytes(),
-        config.page_cache_decoded_bytes(),
-    )
-}
-
 /// Any `FlatBuffers` buffer is below 2 GiB.
 // FIXME(ic3): a snapshot cap derived from the root budgets and index count.
 const SNAPSHOT_V3_DECODED_CAP: usize = (1 << 31) - 1;
@@ -2932,6 +2966,43 @@ mod test {
     }
 
     #[tokio_test]
+    async fn metadata_page_cache_sizes_survive_serialization_and_spec_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let caching = CachingConfig {
+            num_bytes_metadata_pages: Some(1 << 20),
+            num_bytes_decoded_metadata_pages: Some(0),
+            ..CachingConfig::default()
+        };
+        let am = AssetManager::new_with_config(
+            storage,
+            storage::Settings::default(),
+            SpecVersionBin::V3,
+            &caching,
+            1,
+            100,
+            8,
+        );
+        let sizes = |am: &AssetManager| {
+            (
+                am.num_bytes_metadata_pages,
+                am.num_bytes_decoded_metadata_pages,
+                am.ic3_pages.compressed.capacity(),
+                am.ic3_pages.decoded.capacity(),
+            )
+        };
+        let expected = (1 << 20, 0, 1 << 20, 0);
+        assert_eq!(sizes(&am), expected);
+
+        let bytes = rmp_serde::to_vec(&am)?;
+        let back: AssetManager = rmp_serde::from_slice(&bytes)?;
+        assert_eq!(sizes(&back), expected);
+
+        assert_eq!(sizes(&am.clone_for_spec_version(SpecVersionBin::V2)), expected);
+        Ok(())
+    }
+
+    #[tokio_test]
     async fn compressed_objects_declare_their_decoded_size_and_still_stream()
     -> Result<(), Box<dyn std::error::Error>> {
         let manifest = one_chunk_manifest().await?;
@@ -3189,6 +3260,7 @@ mod test {
                 num_transaction_changes: Some(0),
                 num_bytes_attributes: Some(0),
                 num_bytes_chunks: Some(0),
+                ..CachingConfig::default()
             },
             1,
             100,
@@ -3770,11 +3842,7 @@ mod test {
             100,
             8,
         )
-        .with_ic3_config(Ic3Config {
-            page_cache_compressed_bytes: Some(1 << 20),
-            page_cache_decoded_bytes: Some(1 << 20),
-            ..Ic3Config::default()
-        })
+        .with_metadata_page_cache(1 << 20, 1 << 20)
     }
 
     #[tokio_test]

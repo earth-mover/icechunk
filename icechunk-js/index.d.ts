@@ -223,6 +223,10 @@ export interface CachingConfig {
   numTransactionChanges?: number
   numBytesAttributes?: number
   numBytesChunks?: number
+  /** Spec version 3 only: bytes of stored (compressed) metadata pages to cache. */
+  numBytesMetadataPages?: number
+  /** Spec version 3 only: bytes of decoded metadata pages and snapshots to cache. */
+  numBytesDecodedMetadataPages?: number
 }
 
 /** Compression algorithm */

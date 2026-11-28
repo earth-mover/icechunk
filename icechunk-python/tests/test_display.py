@@ -59,6 +59,11 @@ class TestReprRoundtrip:
     def test_caching_config(self) -> None:
         assert_repr_roundtrips(CachingConfig())
         assert_repr_roundtrips(CachingConfig(num_snapshot_nodes=100, num_chunk_refs=200))
+        assert_repr_roundtrips(
+            CachingConfig(
+                num_bytes_metadata_pages=1_000_000, num_bytes_decoded_metadata_pages=0
+            )
+        )
 
     def test_compression_config(self) -> None:
         assert_repr_roundtrips(CompressionConfig())

@@ -128,7 +128,6 @@ mod tests {
     use crate::{
         Storage,
         asset_manager::AssetManager,
-        config::Ic3Config,
         format::{
             Path,
             format_constants::SpecVersionBin,
@@ -157,11 +156,7 @@ mod tests {
             3,
             16,
         )
-        .with_ic3_config(Ic3Config {
-            page_cache_compressed_bytes: Some(cache.0),
-            page_cache_decoded_bytes: Some(cache.1),
-            ..Ic3Config::default()
-        })
+        .with_metadata_page_cache(cache.0, cache.1)
     }
 
     fn group(path: &str, id: u8) -> NodeRecord {

@@ -137,6 +137,14 @@ pub struct CachingConfig {
 
     #[serde(default)]
     pub num_bytes_chunks: Option<u64>,
+
+    /// Spec version 3 only: bytes of stored (compressed) metadata pages to cache.
+    #[serde(default)]
+    pub num_bytes_metadata_pages: Option<u64>,
+
+    /// Spec version 3 only: bytes of decoded metadata pages and snapshots to cache.
+    #[serde(default)]
+    pub num_bytes_decoded_metadata_pages: Option<u64>,
 }
 
 impl CachingConfig {
@@ -155,6 +163,12 @@ impl CachingConfig {
     pub fn num_bytes_chunks(&self) -> u64 {
         self.num_bytes_chunks.unwrap_or(0)
     }
+    pub fn num_bytes_metadata_pages(&self) -> u64 {
+        self.num_bytes_metadata_pages.unwrap_or(512 << 20)
+    }
+    pub fn num_bytes_decoded_metadata_pages(&self) -> u64 {
+        self.num_bytes_decoded_metadata_pages.unwrap_or(256 << 20)
+    }
 
     pub fn merge(&self, other: Self) -> Self {
         Self {
@@ -167,12 +181,18 @@ impl CachingConfig {
                 .num_bytes_attributes
                 .or(self.num_bytes_attributes),
             num_bytes_chunks: other.num_bytes_chunks.or(self.num_bytes_chunks),
+            num_bytes_metadata_pages: other
+                .num_bytes_metadata_pages
+                .or(self.num_bytes_metadata_pages),
+            num_bytes_decoded_metadata_pages: other
+                .num_bytes_decoded_metadata_pages
+                .or(self.num_bytes_decoded_metadata_pages),
         }
     }
 }
 
-/// Icechunk 3 writer parameters and page cache sizes (format design §15). Readers
-/// accept pages of any size up to the decoded cap.
+/// Icechunk 3 writer and operation parameters (format design §15). Readers accept
+/// pages of any size up to the decoded cap. [`CachingConfig`] sizes the page cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Ic3Config {
     #[serde(default)]
@@ -199,10 +219,6 @@ pub struct Ic3Config {
     pub delta_tiers: Option<u8>,
     #[serde(default)]
     pub zstd_level: Option<i32>,
-    #[serde(default)]
-    pub page_cache_compressed_bytes: Option<u64>,
-    #[serde(default)]
-    pub page_cache_decoded_bytes: Option<u64>,
     #[serde(default)]
     pub scan_read_ahead: Option<u16>,
     #[serde(default)]
@@ -252,12 +268,6 @@ impl Ic3Config {
     }
     pub fn zstd_level(&self) -> i32 {
         self.zstd_level.unwrap_or(3)
-    }
-    pub fn page_cache_compressed_bytes(&self) -> u64 {
-        self.page_cache_compressed_bytes.unwrap_or(512 << 20)
-    }
-    pub fn page_cache_decoded_bytes(&self) -> u64 {
-        self.page_cache_decoded_bytes.unwrap_or(256 << 20)
     }
     /// Leaf fetches a scan keeps in flight ahead of its reader (at least 1).
     pub fn scan_read_ahead(&self) -> usize {
@@ -321,12 +331,6 @@ impl Ic3Config {
             delta_fanout: other.delta_fanout.or(self.delta_fanout),
             delta_tiers: other.delta_tiers.or(self.delta_tiers),
             zstd_level: other.zstd_level.or(self.zstd_level),
-            page_cache_compressed_bytes: other
-                .page_cache_compressed_bytes
-                .or(self.page_cache_compressed_bytes),
-            page_cache_decoded_bytes: other
-                .page_cache_decoded_bytes
-                .or(self.page_cache_decoded_bytes),
             scan_read_ahead: other.scan_read_ahead.or(self.scan_read_ahead),
             merge_refs_batch: other.merge_refs_batch.or(self.merge_refs_batch),
             merge_lookup_batch: other.merge_lookup_batch.or(self.merge_lookup_batch),
@@ -736,7 +740,7 @@ pub struct RepositoryConfig {
     #[serde(default)]
     pub num_updates_per_repo_info_file: Option<u16>,
 
-    /// Icechunk 3 writer parameters and page cache sizes.
+    /// Icechunk 3 writer and operation parameters.
     #[serde(default)]
     pub ic3: Option<Ic3Config>,
 }
@@ -1340,6 +1344,31 @@ mod tests {
     use crate::strategies::azure_static_credentials;
 
     #[icechunk_macros::test]
+    fn metadata_page_cache_sizes_default_and_merge() {
+        let d = CachingConfig::default();
+        assert_eq!(d.num_bytes_metadata_pages(), 512 << 20);
+        assert_eq!(d.num_bytes_decoded_metadata_pages(), 256 << 20);
+
+        let set = CachingConfig {
+            num_bytes_metadata_pages: Some(1 << 20),
+            ..CachingConfig::default()
+        };
+        let other = CachingConfig {
+            num_bytes_decoded_metadata_pages: Some(0),
+            ..CachingConfig::default()
+        };
+        let merged = set.merge(other);
+        assert_eq!(merged.num_bytes_metadata_pages(), 1 << 20);
+        assert_eq!(merged.num_bytes_decoded_metadata_pages(), 0);
+        assert_eq!(merged.merge(d), merged);
+
+        // stored configs from before these fields still decode
+        let old: CachingConfig =
+            serde_json::from_str(r#"{"num_chunk_refs": 3}"#).unwrap();
+        assert_eq!(old.num_bytes_metadata_pages, None);
+    }
+
+    #[icechunk_macros::test]
     fn ic3_config_defaults_round_trip_and_merge() {
         use crate::config::Ic3Config;
 
@@ -1358,8 +1387,6 @@ mod tests {
         assert_eq!(c.delta_fanout(), 10);
         assert_eq!(c.delta_tiers(), 3);
         assert_eq!(c.zstd_level(), 3);
-        assert_eq!(c.page_cache_compressed_bytes(), 512 << 20);
-        assert_eq!(c.page_cache_decoded_bytes(), 256 << 20);
         assert_eq!(c.merge_refs_batch(), 1_000_000);
         assert_eq!(c.merge_lookup_batch(), 4096);
 

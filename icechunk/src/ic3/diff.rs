@@ -539,7 +539,6 @@ mod tests {
     use crate::{
         Storage,
         asset_manager::AssetManager,
-        config::Ic3Config,
         diff::Diff,
         format::{
             NodeId, Path,
@@ -648,11 +647,7 @@ mod tests {
             3,
             16,
         )
-        .with_ic3_config(Ic3Config {
-            page_cache_compressed_bytes: Some(64 << 20),
-            page_cache_decoded_bytes: Some(64 << 20),
-            ..Ic3Config::default()
-        });
+        .with_metadata_page_cache(64 << 20, 64 << 20);
         Arc::new(am)
     }
 

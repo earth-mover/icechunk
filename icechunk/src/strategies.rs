@@ -236,6 +236,8 @@ prop_compose! {
      num_transaction_changes in option::of(0..10_000u64),
      num_bytes_attributes in option::of(0..10_000u64),
      num_bytes_chunks in option::of(0..10_000_000_000u64),
+     num_bytes_metadata_pages in option::of(0..10_000_000_000u64),
+     num_bytes_decoded_metadata_pages in option::of(0..10_000_000_000u64),
 ) -> CachingConfig {
         CachingConfig{
             num_snapshot_nodes,
@@ -243,6 +245,8 @@ prop_compose! {
             num_transaction_changes,
             num_bytes_attributes,
             num_bytes_chunks,
+            num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -508,7 +512,7 @@ prop_compose! {
         (decoded_cap_bytes, root_budget_bytes, delta_root_budget_bytes, index_root_budget_bytes, in_record_refs_max_bytes)
             in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
         (delta_fanout, delta_tiers, zstd_level) in (option::of(any::<u8>()), option::of(any::<u8>()), option::of(any::<i32>())),
-        (page_cache_compressed_bytes, page_cache_decoded_bytes, scan_read_ahead) in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u16>())),
+        scan_read_ahead in option::of(any::<u16>()),
         (merge_refs_batch, merge_lookup_batch) in (option::of(any::<u64>()), option::of(any::<u64>())),
     ) -> Ic3Config {
         Ic3Config {
@@ -524,8 +528,6 @@ prop_compose! {
             delta_fanout,
             delta_tiers,
             zstd_level,
-            page_cache_compressed_bytes,
-            page_cache_decoded_bytes,
             scan_read_ahead,
             merge_refs_batch,
             merge_lookup_batch,

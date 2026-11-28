@@ -1,7 +1,9 @@
 import os
+import pickle
 from collections.abc import Generator
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import icechunk
@@ -171,6 +173,8 @@ def test_can_change_deep_config_values(any_spec_version: int | None) -> None:
     config.compression = icechunk.CompressionConfig(level=8)
     config.compression.level = 2
     config.caching = icechunk.CachingConfig(num_chunk_refs=8)
+    config.caching.num_bytes_metadata_pages = 1_000_000
+    config.caching.num_bytes_decoded_metadata_pages = 0
     config.storage = storage.default_settings()
     assert config.storage.concurrency
     config.storage.concurrency.ideal_concurrent_request_size = 1_000_000
@@ -211,6 +215,8 @@ def test_can_change_deep_config_values(any_spec_version: int | None) -> None:
     assert "get_partial_values_concurrency=42" in repr_str
     assert "icechunk.config.CachingConfig(" in repr_str
     assert "num_chunk_refs=8" in repr_str
+    assert "num_bytes_metadata_pages=1000000" in repr_str
+    assert "num_bytes_decoded_metadata_pages=0" in repr_str
     assert "icechunk.config.CompressionConfig(" in repr_str
     assert "icechunk.storage.StorageSettings(" in repr_str
     assert "icechunk.config.ManifestConfig(" in repr_str
@@ -231,6 +237,8 @@ def test_can_change_deep_config_values(any_spec_version: int | None) -> None:
     assert stored_config.num_updates_per_repo_info_file == 50
     assert stored_config.caching
     assert stored_config.caching.num_chunk_refs == 8
+    assert stored_config.caching.num_bytes_metadata_pages == 1_000_000
+    assert stored_config.caching.num_bytes_decoded_metadata_pages == 0
     assert stored_config.storage
     assert stored_config.storage.concurrency
     assert stored_config.storage.concurrency.ideal_concurrent_request_size == 1_000_000
@@ -263,6 +271,40 @@ def test_can_change_deep_config_values(any_spec_version: int | None) -> None:
     assert vlc.dictionary_max_training_samples == 200
     assert vlc.dictionary_max_size_bytes == 4096
     assert vlc.compression_level == 5
+
+
+@pytest.mark.parametrize(
+    "decoded_pages", [0, 1_000_000], ids=["no-decoded-pages", "decoded-pages"]
+)
+def test_metadata_page_cache_sizes_on_spec_3(tmp_path: Path, decoded_pages: int) -> None:
+    storage = icechunk.local_filesystem_storage(str(tmp_path))
+    config = icechunk.RepositoryConfig(
+        caching=icechunk.CachingConfig(
+            num_bytes_metadata_pages=0,
+            num_bytes_decoded_metadata_pages=decoded_pages,
+        )
+    )
+    repo = icechunk.Repository.create(storage, config=config, spec_version=3)
+    session = repo.writable_session("main")
+    root = zarr.group(store=session.store)
+    root.attrs["v"] = 1
+    array = root.create_array("a", shape=(4,), chunks=(1,), dtype="i4", fill_value=0)
+    array[:] = [1, 2, 3, 4]
+    session.commit("init")
+    repo.save_config()
+
+    stored = icechunk.Repository.fetch_config(storage)
+    assert stored
+    assert stored.caching
+    assert stored.caching.num_bytes_metadata_pages == 0
+    assert stored.caching.num_bytes_decoded_metadata_pages == decoded_pages
+
+    reopened = icechunk.Repository.open(storage)
+    assert reopened.config.caching == config.caching
+    readonly = pickle.loads(pickle.dumps(reopened.readonly_session("main")))
+    assert zarr.open_group(store=readonly.store, mode="r").attrs["v"] == 1
+    array = zarr.open_array(store=readonly.store, path="a", mode="r")
+    np.testing.assert_array_equal(array[:], [1, 2, 3, 4])
 
 
 def test_manifest_preload_magic_methods() -> None:

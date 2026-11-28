@@ -64,7 +64,6 @@ pub(crate) mod test_utils {
     use crate::{
         Storage,
         asset_manager::AssetManager,
-        config::Ic3Config,
         format::{
             format_constants::SpecVersionBin,
             v3::page::{
@@ -87,11 +86,7 @@ pub(crate) mod test_utils {
             3,
             16,
         )
-        .with_ic3_config(Ic3Config {
-            page_cache_compressed_bytes: Some(64 << 20),
-            page_cache_decoded_bytes: Some(64 << 20),
-            ..Ic3Config::default()
-        });
+        .with_metadata_page_cache(64 << 20, 64 << 20);
         (metered, am)
     }
 

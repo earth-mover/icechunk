@@ -1076,6 +1076,10 @@ pub struct PyCachingConfig {
     pub num_bytes_attributes: Option<u64>,
     #[pyo3(get, set)]
     pub num_bytes_chunks: Option<u64>,
+    #[pyo3(get, set)]
+    pub num_bytes_metadata_pages: Option<u64>,
+    #[pyo3(get, set)]
+    pub num_bytes_decoded_metadata_pages: Option<u64>,
 }
 
 impl PyRepr for PyCachingConfig {
@@ -1128,6 +1132,22 @@ impl PyRepr for PyCachingConfig {
                     mode,
                 ),
             ),
+            (
+                "num_bytes_metadata_pages",
+                py_option_or_default(
+                    &self.num_bytes_metadata_pages,
+                    &d.num_bytes_metadata_pages().to_string(),
+                    mode,
+                ),
+            ),
+            (
+                "num_bytes_decoded_metadata_pages",
+                py_option_or_default(
+                    &self.num_bytes_decoded_metadata_pages,
+                    &d.num_bytes_decoded_metadata_pages().to_string(),
+                    mode,
+                ),
+            ),
         ]
     }
 }
@@ -1140,7 +1160,7 @@ impl PyCachingConfig {
         CachingConfig::default().into()
     }
 
-    #[pyo3(signature = (num_snapshot_nodes=None, num_chunk_refs=None, num_transaction_changes=None, num_bytes_attributes=None, num_bytes_chunks=None))]
+    #[pyo3(signature = (num_snapshot_nodes=None, num_chunk_refs=None, num_transaction_changes=None, num_bytes_attributes=None, num_bytes_chunks=None, num_bytes_metadata_pages=None, num_bytes_decoded_metadata_pages=None))]
     #[new]
     pub fn new(
         num_snapshot_nodes: Option<u64>,
@@ -1148,6 +1168,8 @@ impl PyCachingConfig {
         num_transaction_changes: Option<u64>,
         num_bytes_attributes: Option<u64>,
         num_bytes_chunks: Option<u64>,
+        num_bytes_metadata_pages: Option<u64>,
+        num_bytes_decoded_metadata_pages: Option<u64>,
     ) -> Self {
         Self {
             num_snapshot_nodes,
@@ -1155,6 +1177,8 @@ impl PyCachingConfig {
             num_transaction_changes,
             num_bytes_attributes,
             num_bytes_chunks,
+            num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages,
         }
     }
 
@@ -1179,6 +1203,8 @@ impl From<&PyCachingConfig> for CachingConfig {
             num_transaction_changes: value.num_transaction_changes,
             num_bytes_attributes: value.num_bytes_attributes,
             num_bytes_chunks: value.num_bytes_chunks,
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages: value.num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -1191,6 +1217,8 @@ impl From<CachingConfig> for PyCachingConfig {
             num_transaction_changes: value.num_transaction_changes,
             num_bytes_attributes: value.num_bytes_attributes,
             num_bytes_chunks: value.num_bytes_chunks,
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages: value.num_bytes_decoded_metadata_pages,
         }
     }
 }
