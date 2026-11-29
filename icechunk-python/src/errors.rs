@@ -106,6 +106,10 @@ pub(crate) mod codes {
         INVALID_MERGE_RESOLUTION => "invalid-merge-resolution",
         MERGE_RESOLVER_FAILED => "merge-resolver-failed",
         MERGE_ATTEMPTS_EXHAUSTED => "merge-attempts-exhausted",
+        MERGE_BATCH_ABORTED => "merge-batch-aborted",
+        MERGE_BATCH_WRONG_BASE => "merge-batch-wrong-base",
+        MERGE_BATCH_BASE_NOT_IN_BRANCH => "merge-batch-base-not-in-branch",
+        MERGE_BATCH_DUPLICATE_SOURCE => "merge-batch-duplicate-source",
         // not found
         NODE_NOT_FOUND => "node-not-found",
         ANCESTOR_NODE_NOT_FOUND => "ancestor-node-not-found",
@@ -159,6 +163,7 @@ pub(crate) mod codes {
         COMMIT_NOT_ALLOWED => "commit-not-allowed",
         MERGE_NOT_ALLOWED => "merge-not-allowed",
         CANNOT_FORK_READ_ONLY_SESSION => "cannot-fork-read-only-session",
+        NOT_A_DETACHED_SESSION => "not-a-detached-session",
         REARRANGE_SESSION_ONLY => "rearrange-session-only",
         NON_REARRANGE_SESSION => "non-rearrange-session",
         MOVE_INTO_SELF_OR_DESCENDANT => "move-into-self-or-descendant",
@@ -230,6 +235,7 @@ enum Classified {
         source_snapshot: String,
         target_snapshot: String,
         conflicts: Vec<UnresolvedConflict>,
+        code: &'static str,
     },
     /// `class` names a class in `icechunk._exceptions`; `None` is the
     /// Rust-defined `IcechunkError` root.
@@ -262,6 +268,9 @@ fn classify_session(kind: &SessionErrorKind) -> Classified {
         K::MergeNotAllowed => class("SessionStateError", codes::MERGE_NOT_ALLOWED),
         K::CannotForkReadOnlySession => {
             class("SessionStateError", codes::CANNOT_FORK_READ_ONLY_SESSION)
+        }
+        K::NotADetachedSession => {
+            class("SessionStateError", codes::NOT_A_DETACHED_SESSION)
         }
         K::RearrangeSessionOnly => {
             class("SessionStateError", codes::REARRANGE_SESSION_ONLY)
@@ -419,8 +428,28 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
                 source_snapshot: source_snapshot.to_string(),
                 target_snapshot: target_snapshot.to_string(),
                 conflicts: conflicts.clone(),
+                code: codes::MERGE_CONFLICTS_UNRESOLVED,
             }
         }
+        K::MergeBatchAborted { source_snapshot, target_snapshot, conflicts } => {
+            Classified::MergeFailed {
+                source_snapshot: source_snapshot.to_string(),
+                target_snapshot: target_snapshot.to_string(),
+                conflicts: conflicts.clone(),
+                code: codes::MERGE_BATCH_ABORTED,
+            }
+        }
+        K::MergeBatchWrongBase { .. } => {
+            class("InvalidInputError", codes::MERGE_BATCH_WRONG_BASE)
+        }
+        K::MergeBatchBaseNotInBranch { .. } => {
+            class("InvalidInputError", codes::MERGE_BATCH_BASE_NOT_IN_BRANCH)
+        }
+        K::MergeBatchDuplicateSource { .. } => {
+            class("InvalidInputError", codes::MERGE_BATCH_DUPLICATE_SOURCE)
+        }
+        // the message names the source
+        K::MergeBatchSourceFailed { kind, .. } => classify_repository(kind),
         K::MergeBaseAmbiguous { .. } => general(codes::MERGE_BASE_AMBIGUOUS),
         K::MergeIndexConflict { .. } => general(codes::MERGE_INDEX_CONFLICT),
         K::InvalidMergeResolution { .. } => general(codes::INVALID_MERGE_RESOLUTION),
@@ -754,15 +783,19 @@ fn build_pyerr(
             );
             py.get_type::<PyRebaseFailedError>().call1((snapshot, conflicts, message))?
         }
-        Classified::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
+        Classified::MergeFailed { source_snapshot, target_snapshot, conflicts, code } => {
             let conflicts = conflicts
                 .iter()
                 .map(|conflict| unresolved_merge_conflict(py, conflict))
                 .collect::<PyResult<Vec<_>>>()?;
+            // the default message for a branch merge, the Rust one for a batch
+            let message = (code != codes::MERGE_CONFLICTS_UNRESOLVED).then_some(message);
             py.get_type::<PyMergeFailedError>().call1((
                 source_snapshot,
                 target_snapshot,
                 conflicts,
+                message,
+                Some(code),
             ))?
         }
         Classified::Class { class: None, code } => {
@@ -813,7 +846,7 @@ fn unresolved_conflicts_summary(
 }
 
 /// An `icechunk.UnresolvedMergeConflict`.
-fn unresolved_merge_conflict<'py>(
+pub(crate) fn unresolved_merge_conflict<'py>(
     py: Python<'py>,
     conflict: &UnresolvedConflict,
 ) -> PyResult<Bound<'py, PyAny>> {

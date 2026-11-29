@@ -53,7 +53,8 @@ use crate::{
     errors::PyIcechunkStoreError,
     impl_pickle,
     merge::{
-        CustomResolver, PySide, RepositoryId, merge_named, merge_options,
+        CustomResolver, PyBatchConflictPolicy, PySide, RepositoryId, batch_outcome_to_py,
+        merge_batch, merge_batch_options, merge_named, merge_options, parse_snapshot_id,
         raise_if_resolving,
     },
     session::PySession,
@@ -2807,6 +2808,72 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (into, base, sources, *, policy, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    fn merge_batch(
+        &self,
+        py: Python<'_>,
+        into: String,
+        base: String,
+        sources: Vec<String>,
+        policy: PyBatchConflictPolicy,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Py<PyAny>> {
+        let options = merge_batch_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        // the GIL is released: Python resolvers run during the merge
+        let outcome = py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let repository = self.0.read().await;
+                merge_batch(&repository, &into, &base, &sources, policy, options).await
+            })
+        })?;
+        batch_outcome_to_py(py, outcome)
+    }
+
+    #[pyo3(signature = (into, base, sources, *, policy, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    fn merge_batch_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        into: String,
+        base: String,
+        sources: Vec<String>,
+        policy: PyBatchConflictPolicy,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = merge_batch_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let outcome = {
+                let repository = repository.read().await;
+                merge_batch(&repository, &into, &base, &sources, policy, options).await?
+            };
+            Python::attach(|py| batch_outcome_to_py(py, outcome))
+        })
+    }
+
     pub(crate) fn delete_tag(&self, py: Python<'_>, tag: &str) -> PyResult<()> {
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {
@@ -3079,6 +3146,44 @@ impl PyRepository {
             let repository = repository.read().await;
             let session = repository
                 .writable_session(&branch)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(PySession(Arc::new(RwLock::new(session))))
+        })
+    }
+
+    pub(crate) fn detached_session(
+        &self,
+        py: Python<'_>,
+        snapshot_id: &str,
+    ) -> PyResult<PySession> {
+        // This function calls block_on, so we need to allow other thread python to make progress
+        py.detach(move || {
+            let snapshot_id = parse_snapshot_id(snapshot_id)?;
+            let session =
+                pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                    self.0
+                        .read()
+                        .await
+                        .detached_session(&snapshot_id)
+                        .await
+                        .map_err(PyIcechunkStoreError::RepositoryError)
+                })?;
+            Ok(PySession(Arc::new(RwLock::new(session))))
+        })
+    }
+
+    fn detached_session_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        snapshot_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let snapshot_id = parse_snapshot_id(snapshot_id)?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py::<_, PySession>(py, async move {
+            let repository = repository.read().await;
+            let session = repository
+                .detached_session(&snapshot_id)
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(PySession(Arc::new(RwLock::new(session))))

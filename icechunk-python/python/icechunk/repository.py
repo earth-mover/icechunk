@@ -17,6 +17,8 @@ from icechunk.config import Attribution, FeatureFlag, RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.credentials import AnyCredential
 from icechunk.merge import (
+    BatchConflictPolicy,
+    MergeBatchResult,
     MergeConflictResolver,
     Side,
     resolver_args,
@@ -1569,6 +1571,129 @@ class Repository:
             tries=tries,
         )
 
+    def merge_batch(
+        self,
+        into: str,
+        base: str,
+        sources: Sequence[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> MergeBatchResult:
+        """
+        Merge detached snapshots into a branch as one commit (spec version 3
+        repositories only).
+
+        The sources are snapshots `Session.write_detached` wrote on sessions from
+        `detached_session(base)`. They are merged in order; the result is that of
+        merging them one at a time, but sources that change different parts of
+        the hierarchy are merged together, in one pass.
+
+        Garbage collection deletes detached snapshots no branch reaches: merge them
+        before collecting garbage.
+
+        Parameters
+        ----------
+        into : str
+            The branch to merge into. `base` must be on it.
+        base : str
+            The snapshot the detached sessions were created on.
+        sources : Sequence[str]
+            The detached snapshots, each written on `base`, each once.
+        policy : BatchConflictPolicy
+            What happens to a source that keeps conflicts after `solver`: left out
+            of the commit (`Skip`), or the whole batch fails (`Abort`).
+        message : str | None, optional
+            The commit message. Default: "Merge <n> snapshots into <into>".
+        metadata : dict[str, Any] | None, optional
+            Metadata for the batch commit, over the repository's default commit
+            metadata.
+        solver : MergeConflictResolver | None, optional
+            Decides the conflicts. Default: every conflict is unresolved and goes
+            to `policy`. A resolver asked about a source may see a target that
+            already holds later sources of the batch that change other parts of
+            the hierarchy. A resolver must not use the Repository being merged (it
+            can block forever); read through the `ctx` sessions.
+        tries : int, optional
+            Maximum number of attempts. When `into` moves during the batch, the
+            batch is redone from the new tip, asking `solver` again: its answers
+            should be deterministic. Default 10.
+
+        Returns
+        -------
+        MergeBatchResult
+            The batch commit and the merged and skipped sources.
+
+        Raises
+        ------
+        icechunk.MergeFailedError
+            With kind `merge-batch-aborted` when `policy` is `Abort` and a source
+            kept conflicts; `into` is not changed.
+        icechunk.InvalidInputError
+            With kind `merge-batch-wrong-base` when a source was not written on
+            `base`, `merge-batch-base-not-in-branch` when `base` is not on
+            `into`, `merge-batch-duplicate-source` when a source is given twice,
+            and `invalid-snapshot-id` for a malformed id.
+        icechunk.SnapshotNotFoundError
+            If `base` or a source doesn't exist.
+        icechunk.ConflictError
+            With kind `merge-attempts-exhausted` when `into` moved during every
+            attempt.
+        icechunk.IcechunkError
+            As `Repository.merge` for a failure of `solver`; the message names the
+            source.
+        ValueError
+            If `tries` is not between 1 and 65535.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        tip, merged, skipped = self._repository.merge_batch(
+            into,
+            base,
+            list(sources),
+            policy=policy,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+        return MergeBatchResult(tip=tip, merged=merged, skipped=skipped)
+
+    async def merge_batch_async(
+        self,
+        into: str,
+        base: str,
+        sources: Sequence[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> MergeBatchResult:
+        """Merge detached snapshots into a branch as one commit (async version of
+        `merge_batch`).
+
+        A resolver must not use the Repository being merged (it can block
+        forever); read through the `ctx` sessions.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        tip, merged, skipped = await self._repository.merge_batch_async(
+            into,
+            base,
+            list(sources),
+            policy=policy,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+        return MergeBatchResult(tip=tip, merged=merged, skipped=skipped)
+
     def delete_tag(self, tag: str) -> None:
         """
         Delete a tag.
@@ -1888,6 +2013,41 @@ class Repository:
             The writable session on the branch.
         """
         return Session(await self._repository.writable_session_async(branch))
+
+    def detached_session(self, snapshot_id: str) -> Session:
+        """
+        Create a writable session on a snapshot that no branch follows (spec version 3
+        repositories only).
+
+        Write its changes with `Session.write_detached`, then merge the detached
+        snapshots into a branch with `Repository.merge_batch`. Every worker of a
+        distributed write opens its own detached session on the same base: like
+        any writable session, it can't be pickled.
+
+        Parameters
+        ----------
+        snapshot_id : str
+            The snapshot to base the session on, usually the tip of the branch the
+            batch will be merged into.
+
+        Returns
+        -------
+        Session
+            The detached session.
+
+        Raises
+        ------
+        icechunk.SnapshotNotFoundError
+            If the snapshot doesn't exist.
+        """
+        return Session(self._repository.detached_session(snapshot_id))
+
+    async def detached_session_async(self, snapshot_id: str) -> Session:
+        """
+        Create a writable session on a snapshot that no branch follows (async version
+        of `detached_session`).
+        """
+        return Session(await self._repository.detached_session_async(snapshot_id))
 
     def rearrange_session(self, branch: str) -> Session:
         """

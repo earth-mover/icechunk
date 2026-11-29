@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, final
 
 from icechunk._icechunk_python import (
+    BatchConflictPolicy,
     Cause,
     ChunkResolution,
     ChunksResolution,
@@ -26,12 +27,14 @@ from icechunk.session import Session
 __all__ = [
     "ArrayRef",
     "BasicMergeConflictResolver",
+    "BatchConflictPolicy",
     "Cause",
     "ChunkCollision",
     "ChunkRef",
     "ChunkResolution",
     "ChunksConflict",
     "ChunksResolution",
+    "MergeBatchResult",
     "MergeConflictResolver",
     "MetadataConflict",
     "MetadataResolution",
@@ -213,6 +216,26 @@ class UnresolvedMergeConflict:
     chunks: list[tuple[int, ...]]
     target_moved_to: str | None = None
     source_moved_to: str | None = None
+
+
+@dataclass(frozen=True)
+class MergeBatchResult:
+    """What `Repository.merge_batch` did.
+
+    Attributes
+    ----------
+    tip : str | None
+        The id of the batch commit; `None` when no source was merged (no commit).
+    merged : list[str]
+        The merged sources, in input order.
+    skipped : list[tuple[str, list[UnresolvedMergeConflict]]]
+        The sources left out by `BatchConflictPolicy.Skip`, with the conflicts
+        they kept.
+    """
+
+    tip: str | None
+    merged: list[str]
+    skipped: list[tuple[str, list[UnresolvedMergeConflict]]]
 
 
 class MergeConflictResolver:

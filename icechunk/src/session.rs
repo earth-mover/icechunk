@@ -912,7 +912,6 @@ impl Session {
     /// Every detached snapshot on the same base gets the same generation, so their
     /// node ids and commit stamps differ only in their random 56-bit salt; collisions
     /// are negligible at the expected task counts.
-    // FIXME(ic3): Python bindings
     pub async fn write_detached(
         &mut self,
         message: &str,

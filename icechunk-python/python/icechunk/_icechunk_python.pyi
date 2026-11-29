@@ -2654,6 +2654,38 @@ class PyRepository:
         | None = None,
         tries: int = 10,
     ) -> str | None: ...
+    def merge_batch(
+        self,
+        into: str,
+        base: str,
+        sources: list[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> tuple[
+        str | None, list[str], list[tuple[str, list[UnresolvedMergeConflict]]]
+    ]: ...
+    async def merge_batch_async(
+        self,
+        into: str,
+        base: str,
+        sources: list[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> tuple[
+        str | None, list[str], list[tuple[str, list[UnresolvedMergeConflict]]]
+    ]: ...
     def delete_branch(self, branch: str) -> None: ...
     async def delete_branch_async(self, branch: str) -> None: ...
     def delete_tag(self, tag: str) -> None: ...
@@ -2702,6 +2734,8 @@ class PyRepository:
     ) -> PySession: ...
     def writable_session(self, branch: str) -> PySession: ...
     async def writable_session_async(self, branch: str) -> PySession: ...
+    def detached_session(self, snapshot_id: str) -> PySession: ...
+    async def detached_session_async(self, snapshot_id: str) -> PySession: ...
     def rearrange_session(self, branch: str) -> PySession: ...
     async def rearrange_session_async(self, branch: str) -> PySession: ...
     def expire_snapshots(
@@ -2934,6 +2968,12 @@ class PySession:
         self,
         message: str,
         metadata: dict[str, Any] | None,
+    ) -> str: ...
+    def write_detached(
+        self, message: str, metadata: dict[str, Any] | None = None
+    ) -> str: ...
+    async def write_detached_async(
+        self, message: str, metadata: dict[str, Any] | None = None
     ) -> str: ...
     def amend(
         self,
@@ -3875,6 +3915,24 @@ class Side(Enum):
 
     Target = 0
     Source = 1
+
+@final
+class BatchConflictPolicy(Enum):
+    """What `Repository.merge_batch` does with a source that still has conflicts
+    after the resolver.
+
+    Attributes
+    ----------
+    Skip: int
+        Leave the source out of the batch commit; it is reported in
+        `MergeBatchResult.skipped`.
+    Abort: int
+        Fail the whole batch with `MergeFailedError` (kind
+        `merge-batch-aborted`); the target branch is not changed.
+    """
+
+    Skip = 0
+    Abort = 1
 
 @final
 class Cause(Enum):

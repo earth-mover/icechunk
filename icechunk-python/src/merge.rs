@@ -8,7 +8,13 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use icechunk::{
     Repository,
-    format::{NodeType, format_constants::SpecVersionBin, manifest::ChunkPayload},
+    format::{
+        NodeType, SnapshotId, format_constants::SpecVersionBin, manifest::ChunkPayload,
+    },
+    ic3::merge::batch::{
+        AbortOnConflict, BatchConflictPolicy, BatchOutcome, MergeBatchOptions,
+        SkipConflicting,
+    },
     ic3::merge::resolver::{
         self as resolver, ArrayRef, BasicMergeConflictResolver, ChunkCollision,
         ChunksConflict, MetadataConflict, NodeConflict, NodeMetadata, SolverContext,
@@ -29,7 +35,7 @@ use tokio::{
 };
 
 use crate::{
-    errors::{IcechunkError, PyIcechunkStoreError, codes},
+    errors::{IcechunkError, PyIcechunkStoreError, codes, unresolved_merge_conflict},
     repository::PySnapshotProperties,
     session::{PySession, chunk_ref_to_py},
 };
@@ -303,6 +309,112 @@ pub(crate) fn resolver_from_args(
             (None, None) => None,
         };
     Ok(resolver)
+}
+
+/// What `Repository.merge_batch` does with a source that keeps conflicts after the
+/// resolver.
+#[pyclass(
+    from_py_object,
+    name = "BatchConflictPolicy",
+    module = "icechunk",
+    eq,
+    eq_int,
+    frozen,
+    hash
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PyBatchConflictPolicy {
+    Skip = 0,
+    Abort = 1,
+}
+
+#[pymethods]
+impl PyBatchConflictPolicy {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let name = match self {
+            PyBatchConflictPolicy::Skip => "Skip",
+            PyBatchConflictPolicy::Abort => "Abort",
+        };
+        by_name::<Self>(py, name)
+    }
+}
+
+impl PyBatchConflictPolicy {
+    fn policy(self) -> &'static dyn BatchConflictPolicy {
+        match self {
+            PyBatchConflictPolicy::Skip => &SkipConflicting,
+            PyBatchConflictPolicy::Abort => &AbortOnConflict,
+        }
+    }
+}
+
+/// The merge batch options from the arguments of `PyRepository.merge_batch`; see
+/// [`merge_options`].
+pub(crate) fn merge_batch_options(
+    message: Option<String>,
+    metadata: Option<PySnapshotProperties>,
+    basic_resolver: Option<(bool, Option<PySide>)>,
+    custom_resolver: Option<CustomResolver>,
+    tries: u16,
+    repository: RepositoryId,
+) -> PyResult<MergeBatchOptions> {
+    let MergeOptions { message, properties, resolver, tries } = merge_options(
+        message,
+        metadata,
+        basic_resolver,
+        custom_resolver,
+        tries,
+        repository,
+    )?;
+    Ok(MergeBatchOptions { message, properties, resolver, tries })
+}
+
+pub(crate) fn parse_snapshot_id(id: &str) -> Result<SnapshotId, PyIcechunkStoreError> {
+    SnapshotId::try_from(id).map_err(|_| {
+        RepositoryError::capture(RepositoryErrorKind::InvalidSnapshotId(id.to_owned()))
+            .into()
+    })
+}
+
+/// Merges the detached snapshots `sources`, written on `base`, into the branch
+/// `into`.
+pub(crate) async fn merge_batch(
+    repository: &Repository,
+    into: &str,
+    base: &str,
+    sources: &[String],
+    policy: PyBatchConflictPolicy,
+    options: MergeBatchOptions,
+) -> Result<BatchOutcome, PyIcechunkStoreError> {
+    let base = parse_snapshot_id(base)?;
+    let sources =
+        sources.iter().map(|id| parse_snapshot_id(id)).collect::<Result<Vec<_>, _>>()?;
+    Ok(repository.merge_batch(into, &base, &sources, policy.policy(), options).await?)
+}
+
+/// The arguments of `icechunk.merge.MergeBatchResult`: the batch commit, the merged
+/// sources and the skipped sources with their `UnresolvedMergeConflict`s.
+pub(crate) fn batch_outcome_to_py(
+    py: Python<'_>,
+    outcome: BatchOutcome,
+) -> PyResult<Py<PyAny>> {
+    let skipped = outcome
+        .skipped
+        .iter()
+        .map(|(id, conflicts)| {
+            let conflicts = conflicts
+                .iter()
+                .map(|c| unresolved_merge_conflict(py, c))
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok((id.to_string(), conflicts))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    (
+        outcome.tip.map(|id| id.to_string()),
+        outcome.merged.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        skipped,
+    )
+        .into_py_any(py)
 }
 
 /// Merges the version `source` names into the branch `into`; `None` when there

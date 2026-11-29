@@ -299,7 +299,12 @@ pub enum RepositoryErrorKind {
         conflicts.len(),
         conflicts_summary(conflicts)
     )]
-    MergeBatchAborted { source_snapshot: SnapshotId, conflicts: Vec<UnresolvedConflict> },
+    MergeBatchAborted {
+        source_snapshot: SnapshotId,
+        /// The tip of the target branch the attempt started from.
+        target_snapshot: SnapshotId,
+        conflicts: Vec<UnresolvedConflict>,
+    },
     #[error(
         "snapshot {source_snapshot} was not written on the batch base {base}: its parent is {}",
         parent.as_ref().map_or_else(|| "none".to_string(), ToString::to_string)
@@ -2303,7 +2308,6 @@ impl Repository {
 
     /// A writable session on `snapshot_id` that no branch follows. Its changes are
     /// written with [`Session::write_detached`]. Spec version 3 only.
-    // FIXME(ic3): Python bindings
     #[instrument(skip(self))]
     pub async fn detached_session(
         &self,
@@ -2596,7 +2600,6 @@ impl Repository {
     /// happens while sources are merged together, it is logged and those sources are
     /// merged again one at a time.
     // FIXME(ic3): per-source base (the tip a task started from) for smaller late merges
-    // FIXME(ic3): Python bindings
     #[instrument(skip(self, sources, policy, options))]
     pub async fn merge_batch(
         &self,
@@ -3004,6 +3007,7 @@ impl Repository {
                         return Err(RepositoryError::capture(
                             RepositoryErrorKind::MergeBatchAborted {
                                 source_snapshot: source.clone(),
+                                target_snapshot: step.tip.clone(),
                                 conflicts,
                             },
                         ));

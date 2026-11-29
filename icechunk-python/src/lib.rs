@@ -44,8 +44,8 @@ use errors::{
 };
 use icechunk::format::format_constants::SpecVersionBin;
 use merge::{
-    PyCause, PyChunkResolution, PyChunksResolution, PyMetadataResolution,
-    PyNodeResolution, PySide,
+    PyBatchConflictPolicy, PyCause, PyChunkResolution, PyChunksResolution,
+    PyMetadataResolution, PyNodeResolution, PySide,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
@@ -225,6 +225,7 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVersionSelection>()?;
     m.add_class::<PySide>()?;
     m.add_class::<PyCause>()?;
+    m.add_class::<PyBatchConflictPolicy>()?;
     m.add_class::<PyNodeResolution>()?;
     m.add_class::<PyChunksResolution>()?;
     m.add_class::<PyChunkResolution>()?;

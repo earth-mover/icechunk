@@ -185,7 +185,8 @@ async fn abort_publishes_nothing() -> TestResult {
         .merge_batch("main", &b0, &[s1, s2.clone()], &AbortOnConflict, opts())
         .await
         .expect_err("an aborted batch");
-    let RepositoryErrorKind::MergeBatchAborted { source_snapshot, conflicts } = &err.kind
+    let RepositoryErrorKind::MergeBatchAborted { source_snapshot, conflicts, .. } =
+        &err.kind
     else {
         panic!("MergeBatchAborted expected, got {err}");
     };

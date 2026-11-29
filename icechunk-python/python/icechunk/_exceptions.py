@@ -83,6 +83,10 @@ class ErrorKind(StrEnum):
     INVALID_MERGE_RESOLUTION = "invalid-merge-resolution"
     MERGE_RESOLVER_FAILED = "merge-resolver-failed"
     MERGE_ATTEMPTS_EXHAUSTED = "merge-attempts-exhausted"
+    MERGE_BATCH_ABORTED = "merge-batch-aborted"
+    MERGE_BATCH_WRONG_BASE = "merge-batch-wrong-base"
+    MERGE_BATCH_BASE_NOT_IN_BRANCH = "merge-batch-base-not-in-branch"
+    MERGE_BATCH_DUPLICATE_SOURCE = "merge-batch-duplicate-source"
     # not found
     NODE_NOT_FOUND = "node-not-found"
     ANCESTOR_NODE_NOT_FOUND = "ancestor-node-not-found"
@@ -136,6 +140,7 @@ class ErrorKind(StrEnum):
     COMMIT_NOT_ALLOWED = "commit-not-allowed"
     MERGE_NOT_ALLOWED = "merge-not-allowed"
     CANNOT_FORK_READ_ONLY_SESSION = "cannot-fork-read-only-session"
+    NOT_A_DETACHED_SESSION = "not-a-detached-session"
     REARRANGE_SESSION_ONLY = "rearrange-session-only"
     NON_REARRANGE_SESSION = "non-rearrange-session"
     MOVE_INTO_SELF_OR_DESCENDANT = "move-into-self-or-descendant"

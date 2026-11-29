@@ -562,6 +562,47 @@ class Session:
             allow_empty=allow_empty,
         )
 
+    def write_detached(self, message: str, metadata: dict[str, Any] | None = None) -> str:
+        """
+        Write the changes of a session from `Repository.detached_session` as a
+        detached snapshot (spec version 3 repositories only).
+
+        The snapshot is in no branch's history; its parent is the session's base.
+        Merge it into a branch with `Repository.merge_batch`; until then, garbage
+        collection deletes it. Afterwards the session is read-only.
+
+        Parameters
+        ----------
+        message : str
+            The message to write with the snapshot.
+        metadata : dict[str, Any] | None, optional
+            Additional metadata to store with the snapshot.
+
+        Returns
+        -------
+        str
+            The id of the detached snapshot.
+
+        Raises
+        ------
+        icechunk.SessionStateError
+            With kind `not-a-detached-session` if the session doesn't come from
+            `Repository.detached_session`.
+        icechunk.ReadOnlyError
+            If the session is read-only, for example because it already wrote its
+            snapshot.
+        """
+        return self._session.write_detached(message, metadata)
+
+    async def write_detached_async(
+        self, message: str, metadata: dict[str, Any] | None = None
+    ) -> str:
+        """
+        Write the changes of a detached session as a detached snapshot (async
+        version of `write_detached`).
+        """
+        return await self._session.write_detached_async(message, metadata)
+
     def amend(
         self,
         message: str,

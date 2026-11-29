@@ -679,6 +679,50 @@ impl PySession {
         })
     }
 
+    #[pyo3(signature = (message, metadata=None))]
+    pub fn write_detached(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        metadata: Option<PySnapshotProperties>,
+    ) -> PyResult<String> {
+        let metadata = metadata.map(|m| m.into());
+        // This is blocking function, we need to release the Gil
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+                let snapshot_id = self
+                    .0
+                    .write()
+                    .await
+                    .write_detached(message, metadata)
+                    .await
+                    .map_err(PyIcechunkStoreError::SessionError)?;
+                Ok(snapshot_id.to_string())
+            })
+        })
+    }
+
+    #[pyo3(signature = (message, metadata=None))]
+    pub fn write_detached_async<'py>(
+        &self,
+        py: Python<'py>,
+        message: &str,
+        metadata: Option<PySnapshotProperties>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        let message = message.to_owned();
+        let metadata = metadata.map(|m| m.into());
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let snapshot_id = session
+                .write()
+                .await
+                .write_detached(&message, metadata)
+                .await
+                .map_err(PyIcechunkStoreError::SessionError)?;
+            Ok(snapshot_id.to_string())
+        })
+    }
+
     #[pyo3(signature = (message, metadata=None, allow_empty=false))]
     pub fn amend(
         &self,
