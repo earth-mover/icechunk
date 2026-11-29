@@ -35,7 +35,10 @@ use crate::{
     },
     refs::RefErrorKind,
     repository::RepositoryErrorKind,
-    session::{Session, SessionError, SessionErrorKind, get_chunk, is_prefix_match},
+    session::{
+        Session, SessionError, SessionErrorKind, construct_valid_byte_range, get_chunk,
+        is_prefix_match,
+    },
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
@@ -936,7 +939,9 @@ async fn get_metadata(
             e => StoreErrorKind::SessionError(e.kind),
         })
         .capture()?;
-    Ok(range.slice(&node.user_data))
+    let valid =
+        construct_valid_byte_range(range, 0, node.user_data.len() as u64).inject()?;
+    Ok(node.user_data.slice(valid.start as usize..valid.end as usize))
 }
 
 async fn get_chunk_bytes(
@@ -1998,6 +2003,32 @@ mod tests {
         ));
         store.set("array/zarr.json", Bytes::copy_from_slice(group_data)).await.unwrap();
 
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_metadata_get_rejects_out_of_bounds_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository().await;
+        let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
+        let store = Store::from_session(Arc::clone(&ds)).await;
+        let meta = br#"{"zarr_format":3, "node_type":"group"}"#;
+        store.set("zarr.json", Bytes::copy_from_slice(meta)).await?;
+
+        let too_big = meta.len() as u64 + 100;
+        for range in [
+            ByteRange::bounded(0, too_big),
+            ByteRange::from_offset(too_big),
+            ByteRange::Last(too_big),
+            ByteRange::Until(too_big),
+        ] {
+            assert!(
+                store.get("zarr.json", &range).await.is_err(),
+                "{range:?} should be rejected, not panic"
+            );
+        }
+        // In-range requests must keep working.
+        assert_eq!(store.get("zarr.json", &ByteRange::to_offset(5)).await?, meta[..5]);
         Ok(())
     }
 
