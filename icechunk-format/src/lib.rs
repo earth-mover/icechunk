@@ -666,9 +666,10 @@ pub mod format_constants {
 /// resolution, and `previous` may come from another machine whose clock is a
 /// little ahead. Then the result is `previous` plus one microsecond.
 pub fn timestamp_after(now: DateTime<Utc>, previous: DateTime<Utc>) -> DateTime<Utc> {
-    // truncate first: if `now` and `previous` fall in the same microsecond, `now`
-    // would be stored as `previous`
-    now.trunc_subsecs(6).max(previous.trunc_subsecs(6) + TimeDelta::microseconds(1))
+    // The bound is a whole microsecond, and storage truncates to microseconds,
+    // so whichever wins is stored strictly after `previous`. A `now` in the same
+    // microsecond as `previous` loses to the bound.
+    now.max(previous.trunc_subsecs(6) + TimeDelta::microseconds(1))
 }
 
 #[inline(always)]
@@ -746,10 +747,10 @@ mod tests {
     fn test_timestamp_after() {
         let previous = DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap();
         let us = TimeDelta::microseconds;
-        // the clock moved on: keep it, at stored (microsecond) precision
+        // the clock moved on: keep it as is
         assert_eq!(
             timestamp_after(previous + TimeDelta::nanoseconds(2_500), previous),
-            previous + us(2)
+            previous + TimeDelta::nanoseconds(2_500)
         );
         // the same tick, the same microsecond, or behind: one microsecond after
         assert_eq!(timestamp_after(previous, previous), previous + us(1));
