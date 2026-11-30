@@ -13,6 +13,14 @@
 - Garbage collection deletes only files whose names are exactly the encoding of an object id of the right size; other files in `snapshots/`, `manifests/`, `transactions/` and `chunks/` are kept.
 - Reading a malformed repo info file, such as one whose snapshot parents are out of range or form a cycle, raises an error instead of crashing or hanging.
 
+## Python Icechunk Library 2.4.1
+
+No changes to the Python library. This release ships a fix for the `icechunk-js` npm package.
+
+### Fixes
+
+- `icechunk-js`: the package exports the browser build's `.wasm` as `@earthmover/icechunk/web/icechunk_js_bg.wasm`, and exports `@earthmover/icechunk/package.json`. Before, bundlers and `import.meta.resolve` could not resolve the `.wasm` for `@earthmover/icechunk/web/init` and failed with `ERR_PACKAGE_PATH_NOT_EXPORTED` ([#2599](https://github.com/earth-mover/icechunk/pull/2599)).
+
 ## Python Icechunk Library 2.4.0
 
 ### Breaking changes
