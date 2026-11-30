@@ -1,5 +1,13 @@
 # Changelog
 
+## Python Icechunk Library 2.4.1
+
+No changes to the Python library. This release ships a fix for the `icechunk-js` npm package.
+
+### Fixes
+
+- `icechunk-js`: the package exports the browser build's `.wasm` as `@earthmover/icechunk/web/icechunk_js_bg.wasm`, and exports `@earthmover/icechunk/package.json`. Before, bundlers and `import.meta.resolve` could not resolve the `.wasm` for `@earthmover/icechunk/web/init` and failed with `ERR_PACKAGE_PATH_NOT_EXPORTED` ([#2599](https://github.com/earth-mover/icechunk/pull/2599)).
+
 ## Python Icechunk Library 2.4.0
 
 ### Breaking changes
