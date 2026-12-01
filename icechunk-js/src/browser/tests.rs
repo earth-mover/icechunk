@@ -276,7 +276,6 @@ async fn create_write_commit_reopen_read() {
     let big = Bytes::from(vec![7u8; 4096]);
     store.set("temps/c/0", big.clone()).await.unwrap();
     store.set("temps/c/1", Bytes::from_static(&[1, 2])).await.unwrap();
-    next_millisecond().await;
     let snap = session.write().await.commit("from the browser").execute().await.unwrap();
 
     // reopen from scratch: open runs the spec-version fetch on rt::spawn and
@@ -357,12 +356,6 @@ async fn repository_as_bytes_roundtrips() {
 
 // ---- operations that time their progress (walker, deleter) ----
 
-/// Wait out the browser clock's millisecond tick. Commits and repo-info updates
-/// need a timestamp later than the last one, and fail on the same millisecond.
-async fn next_millisecond() {
-    rt::sleep(Duration::from_millis(2)).await;
-}
-
 /// A repository whose `main` holds one real (not inline) 4096 byte chunk, and
 /// the snapshot `main` pointed to before that commit.
 async fn repo_with_one_chunk() -> (Repository, icechunk::format::SnapshotId) {
@@ -373,7 +366,6 @@ async fn repo_with_one_chunk() -> (Repository, icechunk::format::SnapshotId) {
     store.set("zarr.json", Bytes::from_static(GROUP)).await.unwrap();
     store.set("temps/zarr.json", Bytes::from_static(ARRAY)).await.unwrap();
     store.set("temps/c/0", Bytes::from(vec![7u8; 4096])).await.unwrap();
-    next_millisecond().await;
     session.write().await.commit("one chunk").execute().await.unwrap();
     (repo, initial)
 }
@@ -396,7 +388,6 @@ async fn chunk_storage_stats_walks_manifests() {
 #[wasm_bindgen_test]
 async fn garbage_collect_deletes_dangling_chunk() {
     let (repo, initial) = repo_with_one_chunk().await;
-    next_millisecond().await;
     repo.reset_branch("main", &initial, None).await.unwrap();
     let cutoff = Utc::now() + chrono::TimeDelta::hours(1);
     let config = GCConfig::clean_all(

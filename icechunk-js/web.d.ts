@@ -5,7 +5,8 @@ import type { Storage as NapiStorage } from './index'
 
 export * from './index'
 
-type NativeOnlyStorage =
+/** The `Storage` factories that only the native build has. */
+export type NativeOnlyStorage =
   | 'newLocalFilesystem'
   | 'newS3'
   | 'newR2'
@@ -19,7 +20,8 @@ type NativeOnlyStorage =
   | 'newTigrisWithRefreshableCredentials'
   | 'newS3ObjectStoreWithRefreshableCredentials'
   | 'newGcsWithRefreshableCredentials'
-export declare const Storage: Omit<typeof NapiStorage, NativeOnlyStorage>
+// abstract: `instanceof` and `InstanceType` work, `new Storage()` does not
+export declare const Storage: Omit<typeof NapiStorage, NativeOnlyStorage> & (abstract new () => NapiStorage)
 export type Storage = NapiStorage
 export declare const __napiBindingTarget: 'wasm32-unknown-unknown'
 export { createFetchStorage } from './fetch-storage'

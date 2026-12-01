@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `icechunk-js`: an Invalid Date from JS fails the call. Before, it read as 1970-01-01. Under the `browser` condition, `@earthmover/icechunk/fetch-storage` no longer loads the `.wasm`, so call `init()` first with `@earthmover/icechunk/web/init`. The `@earthmover/icechunk/web` types no longer list the native-only `Storage` factories ([#NNNN](https://github.com/earth-mover/icechunk/pull/NNNN)).
+- Rust only: chunk storage stats and garbage collection run on `wasm32-unknown-unknown` ([#NNNN](https://github.com/earth-mover/icechunk/pull/NNNN)).
+
 ## Python Icechunk Library 2.4.1
 
 No changes to the Python library. This release ships a fix for the `icechunk-js` npm package.

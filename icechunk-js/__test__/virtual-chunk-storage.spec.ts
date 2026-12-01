@@ -37,8 +37,8 @@ function sourceStorage(objects: Record<string, Uint8Array>, etag = '"v1"') {
   return { storage, reads }
 }
 
-async function makeRepo() {
-  const storage = await Storage.newInMemory()
+/** A writable session on a repository with the container and an empty array `v`. */
+async function sessionWithArray(storage: Storage) {
   const config = {
     virtualChunkContainers: {
       [PREFIX]: { urlPrefix: PREFIX, store: { type: 'S3' as const, field0: { anonymous: true, allowHttp: false, forcePathStyle: false } } },
@@ -52,6 +52,12 @@ async function makeRepo() {
     dtype: 'uint8',
     codecs: [{ name: 'bytes', configuration: {} }],
   })
+  return session
+}
+
+async function makeRepo() {
+  const storage = await Storage.newInMemory()
+  const session = await sessionWithArray(storage)
   for (let i = 0; i < 4; i++) {
     await session.store.setVirtualRef(`v/c/${i}`, `${PREFIX}nested/f.bin`, 8 + i * 4, 4, 'v1', null, true)
   }
@@ -92,4 +98,19 @@ nativeOnly('rejects a prefix that matches no container', async (t) => {
   await t.throwsAsync(repo.setVirtualChunkStorage('s3://other/', sourceStorage({}).storage), {
     message: /s3:\/\/other\//,
   })
+})
+
+nativeOnly('rejects an Invalid Date lastModified on a virtual ref', async (t) => {
+  const session = await sessionWithArray(await Storage.newInMemory())
+  const invalid = new Date(Number.NaN)
+  const location = `${PREFIX}nested/f.bin`
+  // napi converts arguments before the call, so this throws, not rejects
+  await t.throwsAsync(async () => session.store.setVirtualRef('v/c/0', location, 0, 4, null, invalid, true), {
+    message: /Invalid Date/,
+  })
+  await t.throwsAsync(
+    async () =>
+      session.store.setVirtualRefs('v', [{ index: [0], location, offset: 0, length: 4, lastModified: invalid }], true),
+    { message: /Invalid Date/ },
+  )
 })

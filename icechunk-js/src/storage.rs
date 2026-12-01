@@ -168,10 +168,19 @@ pub(crate) struct JsStorageListInfo {
     pub size_bytes: f64,
 }
 
+/// The time `millis` after the epoch, as JS `Date` counts. `None` for an
+/// Invalid Date (NaN): `NaN as i64` is 0, the epoch.
+pub(crate) fn date_from_js_millis(millis: f64) -> Option<chrono::DateTime<chrono::Utc>> {
+    millis
+        .is_finite()
+        .then(|| chrono::DateTime::from_timestamp_millis(millis as i64))
+        .flatten()
+}
+
 /// A JS `Date` that holds a time. napi reads an Invalid Date as the epoch.
 #[cfg(not(browser))]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ValidDate(pub chrono::DateTime<chrono::Utc>);
+pub struct ValidDate(pub chrono::DateTime<chrono::Utc>);
 
 #[cfg(not(browser))]
 mod valid_date {
@@ -212,10 +221,7 @@ mod valid_date {
                 unsafe { sys::napi_get_date_value(env, napi_val, &mut millis) },
                 "Expected a Date object",
             )?;
-            millis
-                .is_finite()
-                .then(|| DateTime::from_timestamp_millis(millis as i64))
-                .flatten()
+            super::date_from_js_millis(millis)
                 .map(ValidDate)
                 .ok_or_else(|| Error::new(Status::DateExpected, "Invalid Date"))
         }
@@ -675,7 +681,8 @@ mod native {
         pub access_key_id: String,
         pub secret_access_key: String,
         pub session_token: Option<String>,
-        pub expires_after: Option<chrono::DateTime<chrono::Utc>>,
+        #[napi(ts_type = "Date")]
+        pub expires_after: Option<ValidDate>,
     }
 
     impl From<JsS3StaticCredentials> for icechunk::config::S3StaticCredentials {
@@ -684,7 +691,7 @@ mod native {
                 access_key_id: creds.access_key_id,
                 secret_access_key: creds.secret_access_key,
                 session_token: creds.session_token,
-                expires_after: creds.expires_after,
+                expires_after: creds.expires_after.map(|date| date.0),
             }
         }
     }
@@ -804,14 +811,15 @@ mod native {
     #[derive(Clone, Debug)]
     pub struct JsGcsBearerCredential {
         pub bearer: String,
-        pub expires_after: Option<chrono::DateTime<chrono::Utc>>,
+        #[napi(ts_type = "Date")]
+        pub expires_after: Option<ValidDate>,
     }
 
     impl From<JsGcsBearerCredential> for icechunk::config::GcsBearerCredential {
         fn from(cred: JsGcsBearerCredential) -> Self {
             icechunk::config::GcsBearerCredential {
                 bearer: cred.bearer,
-                expires_after: cred.expires_after,
+                expires_after: cred.expires_after.map(|date| date.0),
             }
         }
     }

@@ -87,6 +87,18 @@ nativeTest('refreshable S3 credentials are fetched again after they expire', asy
   })
 })
 
+nativeTest('an Invalid Date expiry fails the request', async (t) => {
+  await withFakeS3(async (endpointUrl) => {
+    const storage = s3Storage(endpointUrl, () => ({
+      accessKeyId: 'key',
+      secretAccessKey: 'secret',
+      expiresAfter: new Date(Number.NaN),
+    }))
+    // napi reports the bad value as a type mismatch, not as an Invalid Date
+    await t.throwsAsync(Repository.exists(storage, noRetries), { message: /credentials callback failed/ })
+  })
+})
+
 nativeTest('a rejected credentials promise fails the request', async (t) => {
   await withFakeS3(async (endpointUrl, accessKeys) => {
     const storage = s3Storage(endpointUrl, async () => {

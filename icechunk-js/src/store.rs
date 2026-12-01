@@ -44,7 +44,7 @@ impl From<JsRangeQuery> for ByteRange {
 }
 
 #[cfg(not(browser))]
-use chrono::{DateTime, Utc};
+use crate::storage::ValidDate;
 #[cfg(not(browser))]
 use icechunk::format::manifest::{
     Checksum, SecondsSinceEpoch, VirtualChunkLocation, VirtualChunkRef,
@@ -61,11 +61,11 @@ use icechunk::store::SetVirtualRefsResult;
 /// etag_checksum takes precedence if both are provided
 fn create_checksum(
     etag: Option<String>,
-    last_modified: Option<DateTime<Utc>>,
+    last_modified: Option<ValidDate>,
 ) -> Option<Checksum> {
     etag.map(|e| Checksum::ETag(ETag(e))).or_else(|| {
         last_modified
-            .map(|dt| Checksum::LastModified(SecondsSinceEpoch(dt.timestamp() as u32)))
+            .map(|dt| Checksum::LastModified(SecondsSinceEpoch(dt.0.timestamp() as u32)))
     })
 }
 
@@ -80,7 +80,8 @@ pub struct JsVirtualChunkSpec {
     pub length: i64,
     pub etag_checksum: Option<String>,
     /// Last modified datetime (accepts JS Date object)
-    pub last_modified: Option<DateTime<Utc>>,
+    #[napi(ts_type = "Date")]
+    pub last_modified: Option<ValidDate>,
 }
 
 #[cfg_attr(not(browser), napi(js_name = "Store"))]
@@ -244,7 +245,7 @@ impl JsStore {
         offset: i64,
         length: i64,
         etag_checksum: Option<String>,
-        last_modified: Option<DateTime<Utc>>,
+        #[napi(ts_arg_type = "Date | undefined | null")] last_modified: Option<ValidDate>,
         validate_container: bool,
     ) -> napi::Result<()> {
         let location = VirtualChunkLocation::from_url(location.as_str())

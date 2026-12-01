@@ -5,25 +5,14 @@
 import type * as Napi from '../index'
 import type * as Web from '../wasm-bindgen/web/icechunk_js'
 import type * as WebEntry from '../web'
+import { Storage as WebStorage } from '../web'
+import type { NativeOnlyStorage } from '../web'
 
 type NativeOnly = {
   Repository: never
   Session: 'allVirtualChunkLocations'
   Store: 'setVirtualRef' | 'setVirtualRefs'
-  Storage:
-    | 'newLocalFilesystem'
-    | 'newS3'
-    | 'newR2'
-    | 'newTigris'
-    | 'newS3ObjectStore'
-    | 'newGcs'
-    | 'newAzureBlob'
-    | 'newHttp'
-    | 'newS3WithRefreshableCredentials'
-    | 'newR2WithRefreshableCredentials'
-    | 'newTigrisWithRefreshableCredentials'
-    | 'newS3ObjectStoreWithRefreshableCredentials'
-    | 'newGcsWithRefreshableCredentials'
+  Storage: NativeOnlyStorage
 }
 type Class = keyof NativeOnly
 
@@ -59,3 +48,9 @@ export type WebEntryChecks = [
   None<Exclude<HiddenStatics, NativeOnly['Storage']>>,
   None<Exclude<NativeOnly['Storage'], HiddenStatics>>,
 ]
+
+// and the web Storage still works as a class in `instanceof` and `InstanceType`
+export const isWebStorage = (value: unknown): value is Napi.Storage => value instanceof WebStorage
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
+type True<T extends true> = T
+export type WebStorageInstance = True<Same<InstanceType<typeof WebStorage>, Napi.Storage>>

@@ -19,7 +19,7 @@ use crate::storage::{
     JsStorageDeleteObjectsResult, JsStorageGetModifiedResult,
     JsStorageGetObjectConditionalArgs, JsStorageGetObjectRangeArgs,
     JsStorageGetObjectResponse, JsStoragePutObjectArgs, JsStorageVersionedUpdateResult,
-    ObjectStream, js_storage_error, other_storage_error,
+    ObjectStream, date_from_js_millis, js_storage_error, other_storage_error,
 };
 
 #[wasm_bindgen(js_class = Storage)]
@@ -118,16 +118,12 @@ impl JsCallbackStorage {
 /// A JS `Date`, an RFC 3339 string, or milliseconds since the epoch.
 /// An Invalid Date or a non-finite number gives `None`.
 fn js_date(value: &JsValue) -> Option<DateTime<Utc>> {
-    // `NaN as i64` is 0, the epoch
-    let from_millis = |ms: f64| {
-        ms.is_finite().then(|| DateTime::from_timestamp_millis(ms as i64)).flatten()
-    };
     if let Some(date) = value.dyn_ref::<js_sys::Date>() {
-        from_millis(date.get_time())
+        date_from_js_millis(date.get_time())
     } else if let Some(s) = value.as_string() {
         DateTime::parse_from_rfc3339(&s).ok().map(|d| d.to_utc())
     } else {
-        value.as_f64().and_then(from_millis)
+        value.as_f64().and_then(date_from_js_millis)
     }
 }
 

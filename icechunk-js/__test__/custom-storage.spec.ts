@@ -14,7 +14,9 @@ const GROUP = new TextEncoder().encode('{"zarr_format":3,"node_type":"group"}')
  * A failed condition is `not_on_latest_version`. This is what a fetch backend
  * talking to S3 (or to a proxy in front of it) must reproduce.
  */
-function memoryBackend({ raceUpdates = false, writeDelayMs = 0, invalidDates = false } = {}) {
+function memoryBackend({ raceUpdates = false, writeDelayMs = 0 } = {}) {
+  // set during a test to return Invalid Dates
+  const faults = { invalidLastModified: false, invalidCreatedAt: false }
   const objects = new Map<string, { data: Uint8Array; etag: string; modified: Date }>()
   const stats = { conditionalPuts: 0, rejectedPuts: 0 }
   // With `raceUpdates`, the first conditional update waits for a second one,
@@ -77,7 +79,11 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0, invalidDates = f
     listObjects: async (_err: null, prefix: string) =>
       [...objects.entries()]
         .filter(([path]) => path.startsWith(prefix))
-        .map(([path, o]) => ({ id: path.slice(prefix.length), createdAt: o.modified, sizeBytes: o.data.length })),
+        .map(([path, o]) => ({
+          id: path.slice(prefix.length),
+          createdAt: faults.invalidCreatedAt ? new Date(Number.NaN) : o.modified,
+          sizeBytes: o.data.length,
+        })),
     deleteBatch: async (
       _err: null,
       { prefix, batch }: { prefix: string; batch: Array<{ id: string; size: number }> },
@@ -95,7 +101,7 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0, invalidDates = f
     getObjectLastModified: async (_err: null, path: string) => {
       const object = objects.get(path)
       if (!object) throw missing(path)
-      return invalidDates ? new Date(Number.NaN) : object.modified
+      return faults.invalidLastModified ? new Date(Number.NaN) : object.modified
     },
     getObjectConditional: async (
       _err: null,
@@ -108,7 +114,7 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0, invalidDates = f
     },
   }
   const storage = () => Storage.newCustom(backend as unknown as Parameters<typeof Storage.newCustom>[0])
-  return { storage, stats, objects }
+  return { storage, stats, objects, faults }
 }
 
 test('writes, commits and reopens through a JS storage', async (t) => {
@@ -169,13 +175,22 @@ test('when two commits race, the storage rejects one write and only one commit l
 })
 
 test('an Invalid Date from getObjectLastModified fails the commit', async (t) => {
-  const backend = memoryBackend({ invalidDates: true })
+  const backend = memoryBackend()
   const repo = await Repository.create(backend.storage())
   const session = await repo.writableSession('main')
   await session.store.set('zarr.json', GROUP)
+  backend.faults.invalidLastModified = true
   await t.throwsAsync(session.commit('invalid date'), {
     message: /getObjectLastModified.*(Invalid Date|must return a Date)/,
   })
+})
+
+test('an Invalid Date from listObjects fails the listing', async (t) => {
+  const backend = memoryBackend()
+  // spec version 1 lists refs through listObjects
+  const repo = await Repository.create(backend.storage(), undefined, 1)
+  backend.faults.invalidCreatedAt = true
+  await t.throwsAsync(repo.listBranches(), { message: /createdAt must be a Date|Invalid Date/ })
 })
 
 // napi getters block until the commit releases the session; the browser build
