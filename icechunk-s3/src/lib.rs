@@ -65,6 +65,9 @@ use tracing::{error, instrument, trace, warn};
 use typed_path::Utf8UnixPath;
 use uuid::Uuid;
 
+mod happy_eyeballs;
+use happy_eyeballs::HappyEyeballsResolver;
+
 /// How object keys are laid out inside the bucket for a given repository.
 ///
 /// Native-S3 repositories written before the fix for
@@ -282,7 +285,10 @@ fn with_timeout(
 }
 
 /// The SDK default HTTPS client, with `pem` as the only trust roots. `None` trusts nothing.
-fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHttpClient {
+fn https_client_with_roots(
+    pem: Option<Vec<u8>>,
+    resolver: HappyEyeballsResolver,
+) -> aws_sdk_s3::config::SharedHttpClient {
     use aws_smithy_http_client::tls;
     let mut trust_store = tls::TrustStore::empty();
     if let Some(pem) = pem {
@@ -293,13 +299,15 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
         .with_trust_store(trust_store)
         .build()
         .expect("TlsContextBuilder::build is infallible");
-    https_client(Some(ctx))
+    https_client(Some(ctx), resolver)
 }
 
 /// The SDK default HTTPS client. Set explicitly so that clients derived with
 /// `Config::to_builder` share its connection pool instead of building their own.
+/// `resolver` puts a reachable address first, see [`happy_eyeballs`].
 fn https_client(
     tls_context: Option<aws_smithy_http_client::tls::TlsContext>,
+    resolver: HappyEyeballsResolver,
 ) -> aws_sdk_s3::config::SharedHttpClient {
     use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
     Builder::new().build_with_connector_fn(move |settings, components| {
@@ -313,7 +321,7 @@ fn https_client(
             conn.set_sleep_impl(components.sleep_impl());
         }
         conn.set_proxy_config(Some(ProxyConfig::from_env()));
-        conn.build()
+        conn.build_with_resolver(resolver.clone())
     })
 }
 
@@ -360,18 +368,20 @@ pub async fn mk_client(
     };
     aws_config = aws_config.stalled_stream_protection(stalled_stream);
 
+    let resolver = HappyEyeballsResolver::for_endpoint(config.endpoint_url.as_deref());
     match icechunk_storage::tls::tls_ca_bundle() {
         Ok(None) => {
-            aws_config = aws_config.http_client(https_client(None));
+            aws_config = aws_config.http_client(https_client(None, resolver));
         }
         Ok(Some(pem)) => {
-            aws_config = aws_config.http_client(https_client_with_roots(Some(pem)));
+            aws_config =
+                aws_config.http_client(https_client_with_roots(Some(pem), resolver));
         }
         // S3Storage::new rejects a bad file, so only a deserialized storage gets here.
         // An empty trust store fails every request instead of a silent fallback to system roots.
         Err(err) => {
             tracing::error!("{err}");
-            aws_config = aws_config.http_client(https_client_with_roots(None));
+            aws_config = aws_config.http_client(https_client_with_roots(None, resolver));
         }
     }
 
@@ -2218,9 +2228,66 @@ mod tests {
 
     const TEST_CA: &[u8] = include_bytes!("../../icechunk-python/tests/data/tls/ca.pem");
 
+    /// GH2442: a name whose first address drops packets, before a live one of the
+    /// same family. hyper alone tries the dead one until the connect timeout.
+    #[tokio_test]
+    async fn get_object_skips_unreachable_address() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener =
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return, // a resolver probe
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                        .await;
+                });
+            }
+        });
+
+        // RFC 5737 TEST-NET-1, never assigned: with a default route the SYN is dropped.
+        let blackhole = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let resolver = HappyEyeballsResolver::with_static_addrs(
+            port,
+            vec![blackhole, IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
+        let sdk_config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://s3.example.invalid:{port}"))
+            .credentials_provider(aws_credential_types::Credentials::for_tests())
+            .http_client(https_client(None, resolver))
+            .timeout_config(
+                TimeoutConfig::builder().connect_timeout(Duration::from_secs(2)).build(),
+            )
+            .retry_config(RetryConfig::disabled())
+            .load()
+            .await;
+        let client =
+            Client::from_conf(Builder::from(&sdk_config).force_path_style(true).build());
+
+        let start = std::time::Instant::now();
+        let object =
+            client.get_object().bucket("bucket").key("key").send().await.unwrap();
+        let body = object.body.collect().await.unwrap().into_bytes();
+        assert_eq!(&body[..], b"hello");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
     #[test]
     fn https_client_with_roots_builds() {
-        https_client_with_roots(Some(TEST_CA.to_vec()));
+        https_client_with_roots(Some(TEST_CA.to_vec()), HappyEyeballsResolver::new(443));
     }
 
     #[test]
