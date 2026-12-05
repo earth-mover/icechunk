@@ -133,6 +133,7 @@ default = [
   "object-store-http",
   "object-store-fs",
   "redirect",
+  "storage-serde",
 ]
 s3 = ["dep:icechunk-s3"]
 object-store-s3 = ["icechunk-arrow-object-store/s3"]
@@ -141,6 +142,11 @@ object-store-azure = ["icechunk-arrow-object-store/azure"]
 object-store-http = ["icechunk-arrow-object-store/http"]
 object-store-fs = ["icechunk-arrow-object-store/fs"]
 redirect = ["dep:reqwest"]
+storage-serde = [
+  "icechunk-storage/storage-serde",
+  "icechunk-arrow-object-store/storage-serde",
+  "icechunk-s3?/storage-serde",
+]
 logs = ["dep:tracing-subscriber"]
 otel = [
   "logs",

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Rust only: new default feature `storage-serde` of `icechunk`. Without it, `Storage` implementations are not registered with `typetag` at startup, so wasm builds that never serialize a storage leave out the unused backends and `erased_serde`; serializing a `Repository`, `Session` or `Store` then returns an error ([#2607](https://github.com/earth-mover/icechunk/issues/2607)).
+
 ## Python Icechunk Library 2.4.1
 
 No changes to the Python library. This release ships a fix for the `icechunk-js` npm package.

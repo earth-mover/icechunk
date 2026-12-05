@@ -1132,7 +1132,7 @@ pub fn range_to_header(range: &Range<u64>) -> String {
 impl sealed::Sealed for S3Storage {}
 
 #[icechunk_storage::maybe_send_async_trait]
-#[typetag::serde]
+#[cfg_attr(feature = "storage-serde", typetag::serde)]
 impl Storage for S3Storage {
     fn storage_info(&self) -> StorageInfo {
         let mut fields = vec![("bucket", self.bucket.clone())];

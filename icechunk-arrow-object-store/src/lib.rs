@@ -591,7 +591,7 @@ impl Display for ObjectStorage {
 impl sealed::Sealed for ObjectStorage {}
 
 #[icechunk_storage::maybe_send_async_trait]
-#[typetag::serde]
+#[cfg_attr(feature = "storage-serde", typetag::serde)]
 impl Storage for ObjectStorage {
     fn storage_info(&self) -> StorageInfo {
         self.backend.storage_info()
@@ -1022,7 +1022,10 @@ impl ObjectStorage {
     }
 }
 
-#[typetag::serde(tag = "object_store_provider_type")]
+#[cfg(not(feature = "storage-serde"))]
+icechunk_storage::unserializable_trait_object!(dyn ObjectStoreBackend);
+
+#[cfg_attr(feature = "storage-serde", typetag::serde(tag = "object_store_provider_type"))]
 pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
     /// Build the underlying `object_store` client for the given `role`.
     ///
@@ -1093,7 +1096,10 @@ impl Display for InMemoryObjectStoreBackend {
     }
 }
 
-#[typetag::serde(name = "in_memory_object_store_provider")]
+#[cfg_attr(
+    feature = "storage-serde",
+    typetag::serde(name = "in_memory_object_store_provider")
+)]
 impl ObjectStoreBackend for InMemoryObjectStoreBackend {
     fn storage_info(&self) -> StorageInfo {
         StorageInfo { backend_type: "in-memory", fields: vec![] }
@@ -1147,7 +1153,10 @@ impl Display for LocalFileSystemObjectStoreBackend {
 }
 
 #[cfg(feature = "fs")]
-#[typetag::serde(name = "local_file_system_object_store_provider")]
+#[cfg_attr(
+    feature = "storage-serde",
+    typetag::serde(name = "local_file_system_object_store_provider")
+)]
 impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
     fn storage_info(&self) -> StorageInfo {
         StorageInfo {
@@ -1246,7 +1255,10 @@ impl Display for HttpObjectStoreBackend {
 }
 
 #[cfg(feature = "http")]
-#[typetag::serde(name = "http_object_store_provider")]
+#[cfg_attr(
+    feature = "storage-serde",
+    typetag::serde(name = "http_object_store_provider")
+)]
 impl ObjectStoreBackend for HttpObjectStoreBackend {
     fn storage_info(&self) -> StorageInfo {
         StorageInfo { backend_type: "HTTP", fields: vec![("url", self.url.clone())] }
@@ -1360,7 +1372,7 @@ impl Display for S3ObjectStoreBackend {
 }
 
 #[cfg(feature = "s3")]
-#[typetag::serde(name = "s3_object_store_provider")]
+#[cfg_attr(feature = "storage-serde", typetag::serde(name = "s3_object_store_provider"))]
 impl ObjectStoreBackend for S3ObjectStoreBackend {
     fn storage_info(&self) -> StorageInfo {
         let mut fields = vec![("bucket", self.bucket.clone())];
@@ -1503,7 +1515,10 @@ impl Display for AzureObjectStoreBackend {
 }
 
 #[cfg(feature = "azure")]
-#[typetag::serde(name = "azure_object_store_provider")]
+#[cfg_attr(
+    feature = "storage-serde",
+    typetag::serde(name = "azure_object_store_provider")
+)]
 impl ObjectStoreBackend for AzureObjectStoreBackend {
     fn storage_info(&self) -> StorageInfo {
         let mut fields = vec![
@@ -1628,7 +1643,7 @@ impl Display for GcsObjectStoreBackend {
 }
 
 #[cfg(feature = "gcs")]
-#[typetag::serde(name = "gcs_object_store_provider")]
+#[cfg_attr(feature = "storage-serde", typetag::serde(name = "gcs_object_store_provider"))]
 impl ObjectStoreBackend for GcsObjectStoreBackend {
     fn storage_info(&self) -> StorageInfo {
         let mut fields = vec![("bucket", self.bucket.clone())];
