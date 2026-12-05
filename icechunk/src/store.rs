@@ -2924,7 +2924,7 @@ mod tests {
         assert!(correct_error);
     }
 
-    #[cfg(feature = "object-store-fs")]
+    #[cfg(all(feature = "object-store-fs", feature = "storage-serde"))]
     #[tokio::test]
     async fn test_serialize() {
         let repo_dir = TempDir::new().expect("could not create temp dir");

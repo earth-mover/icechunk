@@ -4163,7 +4163,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "object-store-fs")]
+    #[cfg(all(feature = "object-store-fs", feature = "storage-serde"))]
     #[tokio_test]
     async fn test_concurrent_distributer_writers_with_base_state()
     -> Result<(), Box<dyn Error>> {
