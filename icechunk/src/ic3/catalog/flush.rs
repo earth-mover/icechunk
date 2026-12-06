@@ -331,25 +331,18 @@ mod tests {
             assert_eq!(in_info.len(), 1);
             assert!(in_tree.last().is_some_and(|max| max < in_info[0]));
 
+            // the newest op's time is still known, so the next op goes after it
             let (_, newest) = info.data.newest_op().ok_or("no op")?;
             let edit = set_metadata("late", 1);
-            let err = crate::ic3::catalog::edit::apply(
+            let next = crate::ic3::catalog::edit::apply(
                 &repo.am,
                 &info,
                 &edit,
                 newest.updated_at,
             )
-            .await
-            .expect_err("not after the newest op");
-            assert!(
-                matches!(
-                    err.kind,
-                    crate::repository::RepositoryErrorKind::FormatError(
-                        crate::format::IcechunkFormatErrorKind::InvalidUpdateTimestamp { .. }
-                    )
-                ),
-                "{err}"
-            );
+            .await?;
+            let (_, op) = next.newest_op().ok_or("no op")?;
+            assert_eq!(op.updated_at, newest.updated_at + TimeDelta::microseconds(1));
         }
         Ok(())
     }

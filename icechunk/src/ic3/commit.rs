@@ -35,6 +35,7 @@ use crate::{
         NodeId, Path, SnapshotId,
         manifest::ChunkPayload,
         snapshot::{ArrayShape, NodeData, NodeSnapshot, SnapshotProperties},
+        timestamp_after,
         v3::{
             fields::{Doc, split_doc},
             ids::{CommitStamp, IndexId, is_handle, new_snapshot_id, node_id},
@@ -48,7 +49,7 @@ use crate::{
         },
     },
     repository::RepositoryResult,
-    session::{CommitMethod, SessionError, SessionErrorKind, SessionResult},
+    session::{CommitMethod, SessionError, SessionResult},
 };
 
 #[derive(Debug)]
@@ -140,7 +141,7 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
         indexes.write(&reader, am, config, index_entries, &replaced)
     )?;
 
-    let flushed_at = flushed_after(&[&base])?;
+    let flushed_at = flushed_after(&[&base]);
     let metadata = stored_metadata(&properties).inject()?;
     let data = SnapshotData {
         id: new_snapshot_id(flushed_at).or_repo().inject()?,
@@ -161,20 +162,17 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     Ok(CommitResult { snapshot, assigned })
 }
 
-/// Now, truncated to µs; an error unless later than every snapshot of `after`.
-pub(super) fn flushed_after(after: &[&SnapshotV3]) -> SessionResult<DateTime<Utc>> {
+/// Now, truncated to µs, but strictly after every snapshot of `after`: see
+/// [`timestamp_after`].
+pub(super) fn flushed_after(after: &[&SnapshotV3]) -> DateTime<Utc> {
     // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
     // store's clock) not implemented.
-    let flushed_at = Utc::now().trunc_subsecs(6);
-    match after.iter().map(|s| s.data.flushed_at).max() {
-        Some(parent) if flushed_at <= parent => Err(SessionError::capture(
-            SessionErrorKind::InvalidSnapshotTimestampOrdering {
-                parent,
-                child: flushed_at,
-            },
-        )),
-        _ => Ok(flushed_at),
-    }
+    let now = Utc::now().trunc_subsecs(6);
+    after
+        .iter()
+        .map(|s| s.data.flushed_at)
+        .max()
+        .map_or(now, |parent| timestamp_after(now, parent))
 }
 
 /// Property names and their JSON-encoded values, as a snapshot stores them.
@@ -868,7 +866,40 @@ mod tests {
         },
         new_in_memory_storage,
         repository::{RepositoryErrorKind, VersionInfo},
+        session::SessionErrorKind,
     };
+
+    /// A coarse clock, such as `Date.now()` in the browser, or a parent from a machine
+    /// whose clock is ahead, can leave now not after the parent: the new snapshot goes
+    /// one microsecond after the newest of them.
+    #[tokio::test]
+    async fn flushed_after_a_parent_ahead_of_the_clock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = new_in_memory_storage().await?;
+        let repo = Repository::create(storage)
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let am = repo.asset_manager();
+        let tip = am.fetch_snapshot_v3(&repo.lookup_branch("main").await?).await?;
+        let ahead = |secs| -> Result<_, Box<dyn std::error::Error>> {
+            let mut data = tip.data.clone();
+            data.id = SnapshotId::random();
+            data.flushed_at =
+                Utc::now().trunc_subsecs(6) + chrono::TimeDelta::seconds(secs);
+            Ok(data)
+        };
+        let near = am.write_snapshot_v3(&ahead(5)?).await?;
+        let far = am.write_snapshot_v3(&ahead(10)?).await?;
+        let one_us = chrono::TimeDelta::microseconds(1);
+        assert_eq!(flushed_after(&[&near]), near.data.flushed_at + one_us);
+        assert_eq!(flushed_after(&[&far, &near]), far.data.flushed_at + one_us);
+
+        let now = Utc::now();
+        let after_tip = flushed_after(&[&tip]);
+        assert!(after_tip > tip.data.flushed_at && after_tip >= now.trunc_subsecs(6));
+        Ok(())
+    }
 
     /// A move onto a node of the base, which `Session::move_node` refuses, fails the
     /// commit instead of replacing the node.

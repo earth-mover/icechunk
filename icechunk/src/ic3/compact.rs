@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use chrono::{SubsecRound as _, Utc};
 use futures::future::try_join_all;
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{
     V3ResultExt as _,
+    commit::flushed_after,
     cow::{self, Mutation},
     index::{
         btree_data,
@@ -27,7 +27,7 @@ use crate::{
         ids::new_snapshot_id,
         page::{BTreeIndexData, IndexData, IndexEntryData, SnapshotData, SnapshotKind},
     },
-    session::{SessionError, SessionErrorKind, SessionResult},
+    session::{SessionError, SessionResult},
 };
 
 pub const COMPACTION_MESSAGE: &str = "compaction";
@@ -137,16 +137,7 @@ pub async fn compact(
         .checked_add(1)
         .ok_or_else(|| invalid("snapshot generation overflow"))
         .inject()?;
-    // FIXME(ic3): clock-drift check, as for commits.
-    let flushed_at = Utc::now().trunc_subsecs(6);
-    if flushed_at <= tip.data.flushed_at {
-        return Err(SessionError::capture(
-            SessionErrorKind::InvalidSnapshotTimestampOrdering {
-                parent: tip.data.flushed_at,
-                child: flushed_at,
-            },
-        ));
-    }
+    let flushed_at = flushed_after(&[tip]);
     Ok(Some(SnapshotData {
         id: new_snapshot_id(flushed_at).or_repo().inject()?,
         flushed_at,

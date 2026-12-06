@@ -114,7 +114,7 @@ fn generation_after(target: &SnapshotV3, source: &SnapshotV3) -> RepositoryResul
 async fn into_unmoved_target(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
     let MergeRequest { am, target, source, parent, message, properties, .. } = req;
     // after the parent only: the source may come from a machine whose clock is ahead
-    let flushed_at = flushed_after(&[target]).or_repository()?;
+    let flushed_at = flushed_after(&[target]);
     let data = SnapshotData {
         id: new_snapshot_id(flushed_at).or_repo()?,
         flushed_at,
@@ -321,7 +321,7 @@ async fn write_merged(f: Finish<'_>) -> RepositoryResult<Arc<SnapshotV3>> {
     )
     .or_repository()?;
 
-    let flushed_at = flushed_after(&[target]).or_repository()?;
+    let flushed_at = flushed_after(&[target]);
     let data = SnapshotData {
         id: new_snapshot_id(flushed_at).or_repo()?,
         flushed_at,

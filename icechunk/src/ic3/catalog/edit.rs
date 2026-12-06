@@ -20,6 +20,7 @@ use crate::{
         IcechunkFormatErrorKind, SnapshotId,
         repo_info::{RepoAvailability, RepoHeader, RepoStatus, UpdateType},
         snapshot::SnapshotProperties,
+        timestamp_after,
         v3::repo_info::{Op, RepoInfoData, SnapshotEntry},
         writer_features::WriterFeature,
     },
@@ -198,7 +199,8 @@ pub(crate) fn initial(
     })
 }
 
-/// `base` with `edit` applied and its op added at `base.n + 1`. The trees are untouched.
+/// `base` with `edit` applied and its op added at `base.n + 1`, at `now` or, if
+/// `now` is not after the newest op, one microsecond after it. The trees are untouched.
 pub(crate) async fn apply(
     am: &Arc<AssetManager>,
     base: &RepoInfoV3,
@@ -207,14 +209,11 @@ pub(crate) async fn apply(
 ) -> RepositoryResult<RepoInfoData> {
     let mut next = base.data.clone();
     let update_type = change(am, &base.data, &mut next, edit).await?;
-    if let Some((_, newest)) = base.data.newest_op()
-        && now <= newest.updated_at
-    {
-        return Err(format_error(IcechunkFormatErrorKind::InvalidUpdateTimestamp {
-            latest_time: newest.updated_at,
-            new_time: now,
-        }));
-    }
+    // the ops are strictly ordered by time
+    let now = base
+        .data
+        .newest_op()
+        .map_or(now, |(_, newest)| timestamp_after(now, newest.updated_at));
     let version = base
         .n
         .checked_add(1)
@@ -988,19 +987,22 @@ mod tests {
         let base = repo.latest();
         let (_, newest) = base.data.newest_op().ok_or("no op")?;
         let edit = create_tag("t", repo.first.id());
-        let err = apply(&repo.am, &base, &edit, newest.updated_at)
-            .await
-            .expect_err("too early");
-        assert!(
-            is_format(&err.kind, |k| matches!(
-                k,
-                IcechunkFormatErrorKind::InvalidUpdateTimestamp { latest_time, new_time }
-                    if latest_time == new_time
-            )),
-            "{err}"
-        );
-        let later = newest.updated_at + chrono::TimeDelta::microseconds(1);
-        assert!(apply(&repo.am, &base, &edit, later).await?.tags.contains_key("t"));
+        let us = chrono::TimeDelta::microseconds;
+        // a clock that did not advance, or is behind, goes one microsecond after the
+        // newest op; one that moved on is kept
+        for (now, expected) in [
+            (newest.updated_at, newest.updated_at + us(1)),
+            (
+                newest.updated_at - chrono::TimeDelta::seconds(1),
+                newest.updated_at + us(1),
+            ),
+            (newest.updated_at + us(5), newest.updated_at + us(5)),
+        ] {
+            let next = apply(&repo.am, &base, &edit, now).await?;
+            assert!(next.tags.contains_key("t"));
+            let (_, op) = next.newest_op().ok_or("no op")?;
+            assert_eq!(op.updated_at, expected);
+        }
         Ok(())
     }
 }
