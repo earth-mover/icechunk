@@ -14,7 +14,7 @@ use crate::{
     format::{
         format_constants::SpecVersionBin,
         v3::{
-            ids::{CATALOG_CREATED, CATALOG_ROOTS_DIR, REPO_D_DIR},
+            ids::{CATALOG_CREATED, REPO_D_DIR, catalog_root_path},
             page::{ObjectKind, decode_object, encode_object},
             repo_info::{RepoInfoData, decode_repo_info, encode_repo_info},
         },
@@ -49,10 +49,6 @@ pub(crate) fn version_number(v: &VersionInfo) -> Option<u64> {
 fn parse_name(name: &str) -> Option<u64> {
     let n: u64 = name.parse().ok()?;
     (n.to_string() == name).then_some(n)
-}
-
-pub(crate) fn root_path(n: u64) -> String {
-    format!("{CATALOG_ROOTS_DIR}/{n}")
 }
 
 pub(crate) fn marker_path(n: u64) -> String {
@@ -97,14 +93,14 @@ fn decode_version(
     Ok(RepoInfoV3 { n, data: decode_repo_info(&payload).or_repo()? })
 }
 
-/// Version `n` and its stored bytes; `None` if `catalog/roots/<n>` doesn't exist.
+/// Version `n` and its stored bytes; `None` if [`catalog_root_path`] of `n` doesn't exist.
 pub(crate) async fn fetch_version(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     n: u64,
     decoded_cap: usize,
 ) -> RepositoryResult<Option<(Arc<RepoInfoV3>, Bytes)>> {
-    let Some(stored) = read_object(storage, ctx, &root_path(n)).await? else {
+    let Some(stored) = read_object(storage, ctx, &catalog_root_path(n)).await? else {
         return Ok(None);
     };
     let version = decode_version(n, &stored, decoded_cap)?;
@@ -150,7 +146,7 @@ pub(crate) async fn fetch_latest(
             malformed(format!(
                 "{} names version {}, which doesn't exist; repositories written by Icechunk 3.0.0-alpha.1 are not supported",
                 marker_path(latest),
-                root_path(latest)
+                catalog_root_path(latest)
             ))
         })?;
     Ok((version, listed))
@@ -158,7 +154,7 @@ pub(crate) async fn fetch_latest(
 
 #[derive(Debug)]
 pub(crate) enum Published {
-    /// `catalog/roots/<n>` holds the given bytes and its marker is written.
+    /// [`catalog_root_path`] of `n` holds the given bytes and its marker is written.
     Won,
     /// Another change wrote version `n` first. Its marker is written.
     Lost(Arc<RepoInfoV3>),
@@ -218,7 +214,8 @@ async fn claim_version(
 ) -> RepositoryResult<Option<Bytes>> {
     let metadata = repo_info_metadata(SpecVersionBin::V3);
     let current =
-        create_or_read(storage, ctx, &root_path(n), stored.clone(), metadata).await?;
+        create_or_read(storage, ctx, &catalog_root_path(n), stored.clone(), metadata)
+            .await?;
     Ok(current.filter(|current| *current != stored))
 }
 
@@ -333,8 +330,10 @@ mod tests {
     use super::*;
     use crate::{
         format::{
-            IcechunkFormatErrorKind, SnapshotId, flatbuffers::generated,
-            repo_info::StoredRepoStatus, v3::V3Error,
+            IcechunkFormatErrorKind, SnapshotId,
+            flatbuffers::generated,
+            repo_info::StoredRepoStatus,
+            v3::{V3Error, ids::CATALOG_ROOTS_DIR},
         },
         ic3::snapshot::TreeSel,
         new_in_memory_storage,
@@ -635,7 +634,7 @@ mod tests {
                 V3Error::Malformed(m),
             )) => {
                 assert!(m.contains("repo.d/5"), "{m}");
-                assert!(m.contains("catalog/roots/5"), "{m}");
+                assert!(m.contains(&catalog_root_path(5)), "{m}");
                 assert!(m.contains("3.0.0-alpha.1"), "{m}");
             }
             _ => panic!("expected a malformed repository: {err}"),
@@ -684,7 +683,10 @@ mod tests {
         let (latest, _) =
             fetch_latest(storage.as_ref(), &ctx, CAP, Some(&cached)).await?;
         assert_eq!(*latest, RepoInfoV3 { n: 2, data: data("2") });
-        assert_eq!(hooks.take(), vec!["LIST repo.d/", "GET catalog/roots/2"]);
+        assert_eq!(
+            hooks.take(),
+            vec!["LIST repo.d/".to_string(), format!("GET {}", catalog_root_path(2))]
+        );
         Ok(())
     }
 
@@ -706,7 +708,10 @@ mod tests {
         let at = |op: &str| {
             log.iter().position(|o| o == op).unwrap_or_else(|| panic!("{op}: {log:?}"))
         };
-        assert!(at("CREATE catalog/roots/4") < at("PUT repo.d/4"), "{log:?}");
+        assert!(
+            at(&format!("CREATE {}", catalog_root_path(4))) < at("PUT repo.d/4"),
+            "{log:?}"
+        );
         assert!(at("DELETE repo.d") < at("PUT repo.d/4"), "{log:?}");
         assert_eq!(markers(storage.as_ref(), &ctx).await?, vec![3, 4]);
         let (version, bytes) =
@@ -860,7 +865,7 @@ mod tests {
         Ok(storage
             .list_objects(ctx, &format!("{CATALOG_ROOTS_DIR}/"))
             .await?
-            .map_ok(|info| info.id)
+            .map_ok(|info| format!("{CATALOG_ROOTS_DIR}/{}", info.id))
             .try_collect()
             .await?)
     }
@@ -872,7 +877,7 @@ mod tests {
         n: u64,
         tag: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(roots(storage, ctx).await?, vec![n.to_string()]);
+        assert_eq!(roots(storage, ctx).await?, vec![catalog_root_path(n)]);
         assert_eq!(markers(storage, ctx).await?, vec![n]);
         let (latest, _) = fetch_latest(storage, ctx, CAP, None).await?;
         assert_eq!(*latest, RepoInfoV3 { n, data: data(tag) });
@@ -931,7 +936,8 @@ mod tests {
         let settings = Settings::default();
         let ctx = StorageContext::unattributed(&settings);
         // the rival comes before the marker of version 5
-        let rival = rival_after(&hooks, &storage, "CREATE catalog/roots/5", 8, "rival");
+        let op = format!("CREATE {}", catalog_root_path(5));
+        let rival = rival_after(&hooks, &storage, &op, 8, "rival");
         let created = create(storage.as_ref(), &ctx, 5, "mine").await?;
         assert_eq!(created, RepoInfoV3 { n: 5, data: data("mine") });
         let err = outcome(&rival).expect_err("version 5 is the first creator's");
@@ -942,11 +948,11 @@ mod tests {
     #[tokio_test]
     async fn a_refused_create_of_nothing_is_tried_again()
     -> Result<(), Box<dyn std::error::Error>> {
-        for path in [CATALOG_CREATED, "catalog/roots/5"] {
+        for path in [CATALOG_CREATED.to_string(), catalog_root_path(5)] {
             let (storage, hooks) = hooked().await;
             let settings = Settings::default();
             let ctx = StorageContext::unattributed(&settings);
-            hooks.refuse(path, 1);
+            hooks.refuse(&path, 1);
             let created = create(storage.as_ref(), &ctx, 5, "mine").await?;
             assert_eq!(created, RepoInfoV3 { n: 5, data: data("mine") });
             let creates = hooks
@@ -963,11 +969,11 @@ mod tests {
     #[tokio_test]
     async fn a_create_refused_with_nothing_stored_is_a_conflict()
     -> Result<(), Box<dyn std::error::Error>> {
-        for path in [CATALOG_CREATED, "catalog/roots/5"] {
+        for path in [CATALOG_CREATED.to_string(), catalog_root_path(5)] {
             let (storage, hooks) = hooked().await;
             let settings = Settings::default();
             let ctx = StorageContext::unattributed(&settings);
-            hooks.refuse(path, usize::MAX);
+            hooks.refuse(&path, usize::MAX);
             let err = create(storage.as_ref(), &ctx, 5, "mine")
                 .await
                 .expect_err("the create stays refused");

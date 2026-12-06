@@ -162,6 +162,16 @@ pub fn snapshot_path(id: &SnapshotId) -> String {
     format!("{SNAPSHOTS_DIR}/{xx}/{yy}/{name}")
 }
 
+/// `catalog/roots/<xx>/<yy>/<n>`, `n` in canonical decimal: `xx` and `yy` are the first
+/// four characters of the Crockford base32 of SHA-256(`n` as u64 big-endian).
+pub fn catalog_root_path(n: u64) -> String {
+    let digest = Sha256::digest(n.to_be_bytes());
+    let hash = base32::encode(base32::Alphabet::Crockford, &digest[0..3]);
+    let xx = hash.get(0..2).unwrap_or_default();
+    let yy = hash.get(2..4).unwrap_or_default();
+    format!("{CATALOG_ROOTS_DIR}/{xx}/{yy}/{n}")
+}
+
 /// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`. `name` is base32, so ASCII.
 pub fn fanout_path(dir: &str, name: &str) -> String {
     let xx = name.get(0..2).unwrap_or_default();
@@ -305,6 +315,21 @@ mod tests {
             );
         }
         assert_ne!(snapshot_path(&a)[10..15], snapshot_path(&b)[10..15]);
+    }
+
+    #[test]
+    fn catalog_root_paths() {
+        assert_eq!(catalog_root_path(7), "catalog/roots/MF/NR/7");
+        assert_eq!(
+            catalog_root_path(1_765_000_000_000),
+            "catalog/roots/16/1Q/1765000000000"
+        );
+        // consecutive versions spread over the fan-out directories
+        let start = 1_765_000_000_000;
+        let prefixes: std::collections::HashSet<String> = (start..start + 64)
+            .map(|n| catalog_root_path(n)[14..19].to_string())
+            .collect();
+        assert!(prefixes.len() > 60);
     }
 
     #[test]

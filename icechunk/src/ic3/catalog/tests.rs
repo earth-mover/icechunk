@@ -15,7 +15,7 @@ use crate::{
         format_constants::SpecVersionBin,
         repo_info::{MergeBase, UpdateType},
         snapshot::SnapshotInfo,
-        v3::V3Error,
+        v3::{V3Error, ids::catalog_root_path},
     },
     ic3::test_utils::{Fault, Recorder, Req, create_v3, recorded_storage},
     new_in_memory_storage,
@@ -483,13 +483,13 @@ async fn a_late_creator_cannot_root_a_second_history() -> TestResult {
         requests.contains(&(Req::Create, "catalog/created".to_string())),
         "{requests:?}"
     );
-    assert!(requests.contains(&(Req::Get, format!("catalog/roots/{created}"))));
+    assert!(requests.contains(&(Req::Get, catalog_root_path(created))));
     let versions: Vec<_> = requests
         .iter()
         .filter(|(req, path)| *req == Req::Create && path.starts_with("catalog/roots/"))
         .map(|(_, path)| path.clone())
         .collect();
-    assert_eq!(versions, [format!("catalog/roots/{created}")]);
+    assert_eq!(versions, [catalog_root_path(created)]);
 
     let changes = usize::try_from(proposed_at_most - created)? + 1;
     extend(&repo, &mut ids, changes).await?;
@@ -518,6 +518,8 @@ async fn a_creation_after_a_crash_uses_the_reserved_number() -> TestResult {
             (req == Req::Create)
                 .then_some(path)?
                 .strip_prefix("catalog/roots/")?
+                .rsplit('/')
+                .next()?
                 .parse()
                 .ok()
         })
@@ -582,7 +584,7 @@ async fn an_alpha_repository_is_refused() -> TestResult {
     match &err.kind {
         RepositoryErrorKind::FormatError(IcechunkFormatErrorKind::V3(
             V3Error::Malformed(m),
-        )) => assert!(m.contains("catalog/roots/1700000000000"), "{m}"),
+        )) => assert!(m.contains(&catalog_root_path(1_700_000_000_000)), "{m}"),
         _ => return Err(format!("expected a malformed repository: {err}").into()),
     }
     Ok(())

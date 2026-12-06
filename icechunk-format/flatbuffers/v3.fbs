@@ -191,7 +191,7 @@ table RepoStatus {
 // |      |                           | 1, then the reason string if 1                       |
 // | 17   | BranchMergedUpdate        | branch, new snapshot id, source snapshot id          |
 
-// Version N of the repository's state, stored at catalog/roots/<N>.
+// Version N of the repository's state, stored at catalog/roots/<xx>/<yy>/<N>.
 table RepoInfo {
   spec_version: ubyte;               // 3
   nonce: ObjectId12 (required);      // random per write: no two writes store the same bytes

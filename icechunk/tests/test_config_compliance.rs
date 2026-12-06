@@ -15,7 +15,7 @@ use icechunk::{
         repo_info::UpdateType,
         snapshot::ArrayShape,
         v3::{
-            ids::{CATALOG_ROOTS_DIR, REPO_D_DIR},
+            ids::{REPO_D_DIR, catalog_root_path},
             page::{ObjectKind, encode_object},
             repo_info::{Op, encode_repo_info},
         },
@@ -126,7 +126,7 @@ async fn write_stored_config(repo: &Repository, config: &Value) -> TestResult {
         .storage()
         .put_object_conditional(
             &ctx,
-            &format!("{CATALOG_ROOTS_DIR}/{n}"),
+            &catalog_root_path(n),
             stored.into(),
             None,
             vec![],

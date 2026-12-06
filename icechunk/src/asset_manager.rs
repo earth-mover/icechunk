@@ -4021,7 +4021,7 @@ pub(crate) mod catalog_tests {
             repo_info::UpdateType,
             snapshot::SnapshotProperties,
             v3::{
-                ids::new_snapshot_id,
+                ids::{catalog_root_path, new_snapshot_id},
                 page::{SnapshotData, SnapshotKind},
             },
         },
@@ -4369,8 +4369,8 @@ pub(crate) mod catalog_tests {
             log[..4],
             [
                 "LIST repo.d/".to_string(),
-                format!("CREATE catalog/roots/{n1}"),
-                format!("GET catalog/roots/{n1}"),
+                format!("CREATE {}", catalog_root_path(n1)),
+                format!("GET {}", catalog_root_path(n1)),
                 format!("PUT repo.d/{n1}"),
             ]
         );
@@ -4378,7 +4378,7 @@ pub(crate) mod catalog_tests {
         parallel.sort();
         assert_eq!(
             parallel,
-            [format!("CREATE catalog/roots/{n2}"), "DELETE repo.d".to_string()]
+            [format!("CREATE {}", catalog_root_path(n2)), "DELETE repo.d".to_string()]
         );
         assert_eq!(log[6..], [format!("PUT repo.d/{n2}")]);
         assert_eq!(repo.markers().await?, [n1, n2]);
@@ -4507,7 +4507,9 @@ pub(crate) mod catalog_tests {
         repo.hooks.take();
         let info = repo.change(tag("mine", repo.first.id())).await?;
         assert_eq!(info.n, n0 + 1);
-        assert!(repo.hooks.take().contains(&format!("GET catalog/roots/{}", n0 + 1)));
+        assert!(
+            repo.hooks.take().contains(&format!("GET {}", catalog_root_path(n0 + 1)))
+        );
         assert_eq!(repo.markers().await?, [n0, n0 + 1]);
         let seen = repo.rival().fetch_repo_info_v3().await?;
         assert_eq!(*seen, *info);

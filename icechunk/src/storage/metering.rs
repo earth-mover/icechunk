@@ -724,8 +724,8 @@ mod tests {
             CHUNKS_FILE_PATH, CONFIG_FILE_PATH, MANIFESTS_FILE_PATH, REPO_INFO_FILE_PATH,
             SNAPSHOTS_FILE_PATH, TRANSACTION_LOGS_FILE_PATH,
             v3::ids::{
-                CATALOG_OPS_DIR, CATALOG_ROOTS_DIR, CATALOG_SNAPSHOTS_DIR,
-                CHUNK_REFS_DIR, INDEX_BASE_DIR, INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR,
+                CATALOG_OPS_DIR, CATALOG_SNAPSHOTS_DIR, CHUNK_REFS_DIR, INDEX_BASE_DIR,
+                INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR, catalog_root_path,
             },
         };
         let cases = [
@@ -740,7 +740,7 @@ mod tests {
             (format!("{MANIFESTS_FILE_PATH}/x"), ObjectKind::Manifests),
             (format!("{TRANSACTION_LOGS_FILE_PATH}/x"), ObjectKind::Transactions),
             (format!("{REPO_D_DIR}/stage.1"), ObjectKind::RepoD),
-            (format!("{CATALOG_ROOTS_DIR}/7"), ObjectKind::Catalog),
+            (catalog_root_path(7), ObjectKind::Catalog),
             (format!("{CATALOG_SNAPSHOTS_DIR}/ab/cd/x"), ObjectKind::Catalog),
             (format!("{CATALOG_OPS_DIR}/ab/cd/x"), ObjectKind::Catalog),
             // list prefixes, with or without the trailing slash

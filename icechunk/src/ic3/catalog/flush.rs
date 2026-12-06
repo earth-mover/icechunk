@@ -179,7 +179,10 @@ mod tests {
         config::Ic3Config,
         format::{
             SnapshotId,
-            v3::repo_info::{op_version_of, snapshot_id_of},
+            v3::{
+                ids::catalog_root_path,
+                repo_info::{op_version_of, snapshot_id_of},
+            },
         },
         ic3::{
             catalog::{
@@ -366,7 +369,7 @@ mod tests {
             if pages.is_empty() {
                 continue;
             }
-            let version = format!("CREATE catalog/roots/{}", info.n);
+            let version = format!("CREATE {}", catalog_root_path(info.n));
             let at = log.iter().position(|op| *op == version).ok_or("no version")?;
             assert!(pages.iter().all(|p| *p < at), "{log:?}");
             return Ok(());

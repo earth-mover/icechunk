@@ -22,8 +22,8 @@ use icechunk::{
         },
         v3::{
             ids::{
-                CATALOG_ROOTS_DIR, IndexId, REPO_D_DIR, chunk_name, is_handle,
-                node_generation, snapshot_path,
+                CATALOG_ROOTS_DIR, IndexId, REPO_D_DIR, catalog_root_path, chunk_name,
+                is_handle, node_generation, snapshot_path,
             },
             keys::node_key,
             page::{
@@ -101,7 +101,10 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(markers.len(), 1);
     let n: u64 = markers[0].parse()?;
     assert!(n >= before && n <= chrono::Utc::now().timestamp_millis() as u64);
-    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?, vec![n.to_string()]);
+    assert_eq!(
+        listed(&storage, CATALOG_ROOTS_DIR).await?,
+        vec![catalog_root_path(n).replacen(&format!("{CATALOG_ROOTS_DIR}/"), "", 1)]
+    );
     let settings = Settings::default();
     let marker = storage
         .get_object(
@@ -116,7 +119,7 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
     let all = listed(&storage, "").await?;
     assert!(!all.contains(&"repo".to_string()), "{all:?}");
     assert!(all.contains(&format!("{REPO_D_DIR}/{n}")), "{all:?}");
-    assert!(all.contains(&format!("{CATALOG_ROOTS_DIR}/{n}")), "{all:?}");
+    assert!(all.contains(&catalog_root_path(n)), "{all:?}");
     assert!(all.iter().all(|name| !name.starts_with("refs/")), "{all:?}");
 
     let main = repo.lookup_branch("main").await?;
