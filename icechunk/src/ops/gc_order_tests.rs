@@ -4,8 +4,8 @@
 //!
 //! Compiled only for tests, and not with the `shuttle` feature.
 //!
-//! FIXME(ic3): pinned to spec version 2: GC and the filesystem layout are not
-//! supported in ic3.
+//! FIXME(ic3): pinned to spec version 2: the filesystem layout is not supported
+//! in ic3.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},

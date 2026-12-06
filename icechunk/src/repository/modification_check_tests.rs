@@ -206,7 +206,7 @@ struct Fixture {
 
 async fn fixture(storage: Arc<dyn Storage + Send + Sync>) -> TestResult<Fixture> {
     // FIXME(ic3): pinned to spec version 2: the test storage intercepts writes of
-    // the spec 2 `repo` object, and the op table includes GC and expiration
+    // the spec 2 `repo` object
     let repo =
         Repository::create(storage).spec_version(SpecVersionBin::V2).execute().await?;
     let mut session = repo.writable_session("main").await?;

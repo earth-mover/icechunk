@@ -134,6 +134,20 @@ pub fn chunk_name(writer: &WriterId, seq: u64) -> String {
     base32::encode(base32::Alphabet::Crockford, &key)
 }
 
+/// The writer and sequence number of a native chunk's name. `None` unless `name` is
+/// exactly the name [`chunk_name`] computes for them: GC deletes a listed chunk by
+/// the name it computes, so a lenient parse could delete another object.
+pub fn parse_chunk_name(name: &str) -> Option<(WriterId, u64)> {
+    let key: [u8; 27] =
+        base32::decode(base32::Alphabet::Crockford, name)?.try_into().ok()?;
+    let mut writer = [0u8; 16];
+    writer.copy_from_slice(&key[3..19]);
+    let mut seq = [0u8; 8];
+    seq.copy_from_slice(&key[19..27]);
+    let (writer, seq) = (WriterId(writer), u64::from_be_bytes(seq));
+    (chunk_name(&writer, seq) == name).then_some((writer, seq))
+}
+
 /// A snapshot id that sorts by creation time: `at` in milliseconds since the epoch
 /// (6 bytes, big-endian), then 6 random bytes.
 pub fn new_snapshot_id(at: DateTime<Utc>) -> V3Result<SnapshotId> {
@@ -153,13 +167,18 @@ fn snapshot_id_from(millis: u64, random: [u8; 6]) -> SnapshotId {
     SnapshotId::new(buf)
 }
 
-/// `snapshots/<xx>/<yy>/<id>`: `xx` and `yy` are `text[10..12]` and `text[12..14]` of
-/// the id's text, which come from its random half.
-pub fn snapshot_path(id: &SnapshotId) -> String {
+/// `<xx>/<yy>/<id>`, the key of a snapshot under `snapshots/`: `xx` and `yy` are
+/// `text[10..12]` and `text[12..14]` of the id's text, which come from its random half.
+pub fn snapshot_fanout_name(id: &SnapshotId) -> String {
     let name = id.to_string();
     let xx = name.get(10..12).unwrap_or_default();
     let yy = name.get(12..14).unwrap_or_default();
-    format!("{SNAPSHOTS_DIR}/{xx}/{yy}/{name}")
+    format!("{xx}/{yy}/{name}")
+}
+
+/// `snapshots/<xx>/<yy>/<id>`, see [`snapshot_fanout_name`].
+pub fn snapshot_path(id: &SnapshotId) -> String {
+    format!("{SNAPSHOTS_DIR}/{}", snapshot_fanout_name(id))
 }
 
 /// `catalog/roots/<xx>/<yy>/<n>`, `n` in canonical decimal: `xx` and `yy` are the first
@@ -172,11 +191,17 @@ pub fn catalog_root_path(n: u64) -> String {
     format!("{CATALOG_ROOTS_DIR}/{xx}/{yy}/{n}")
 }
 
-/// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`. `name` is base32, so ASCII.
-pub fn fanout_path(dir: &str, name: &str) -> String {
+/// `<name[0..2]>/<name[2..4]>/<name>`, the key of `name` under its directory. `name`
+/// is base32, so ASCII.
+pub fn fanout_name(name: &str) -> String {
     let xx = name.get(0..2).unwrap_or_default();
     let yy = name.get(2..4).unwrap_or_default();
-    format!("{dir}/{xx}/{yy}/{name}")
+    format!("{xx}/{yy}/{name}")
+}
+
+/// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`.
+pub fn fanout_path(dir: &str, name: &str) -> String {
+    format!("{dir}/{}", fanout_name(name))
 }
 
 #[cfg(test)]
@@ -338,5 +363,49 @@ mod tests {
             fanout_path("nodes", "XP44D64XGR6Y157T7B7G"),
             "nodes/XP/44/XP44D64XGR6Y157T7B7G"
         );
+    }
+
+    #[test]
+    fn fanout_names() {
+        assert_eq!(fanout_name("XP44D64XGR6Y157T7B7G"), "XP/44/XP44D64XGR6Y157T7B7G");
+        assert_eq!(
+            snapshot_fanout_name(&crate::snapshot::Snapshot::INITIAL_SNAPSHOT_ID),
+            "0F/1R/1CECHNKREP0F1RSTCMT0"
+        );
+    }
+
+    #[test]
+    fn chunk_names_parse_back() {
+        let writer = WriterId([0xAB; 16]);
+        for seq in [0, 1, 0x0102_0304_0506_0708, u64::MAX] {
+            assert_eq!(parse_chunk_name(&chunk_name(&writer, seq)), Some((writer, seq)));
+        }
+    }
+
+    #[test]
+    fn only_canonical_chunk_names_parse() {
+        let name = chunk_name(&WriterId([0xAB; 16]), 7);
+        // another hash prefix
+        let first = if name.starts_with('0') { '1' } else { '0' };
+        assert_eq!(parse_chunk_name(&format!("{first}{}", &name[1..])), None);
+        assert_ne!(name, name.to_lowercase());
+        assert_eq!(parse_chunk_name(&name.to_lowercase()), None);
+        assert_eq!(parse_chunk_name(&name[..43]), None);
+        assert_eq!(parse_chunk_name(&format!("{name}0")), None);
+        assert_eq!(parse_chunk_name(""), None);
+        assert_eq!(parse_chunk_name("not base32 !"), None);
+        // an Icechunk 2 chunk id is not a chunk name
+        assert_eq!(parse_chunk_name(&crate::ChunkId::random().to_string()), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn chunk_names_round_trip(writer: [u8; 16], seq: u64) {
+            let writer = WriterId(writer);
+            proptest::prop_assert_eq!(
+                parse_chunk_name(&chunk_name(&writer, seq)),
+                Some((writer, seq))
+            );
+        }
     }
 }

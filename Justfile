@@ -125,7 +125,8 @@ test-integration rooted="true" *args:
   # exclude icechunk-python: no Rust tests, but its PyO3 lib-test binary aborts loading libpython
   # exclude icechunk-fs-stress: its ignored tests spawn stress processes, see fs-stress-process-tests
   # skip the protocol model checks: they need a release build, see fs-model-check
-  cargo test --profile {{profile}} --workspace --exclude icechunk-python --exclude icechunk-fs-stress --tests "$@" -- --ignored --skip rooted_roundtrip --skip two_writers_everything --skip three_writers_everything || rc=1
+  # skip the 10M-entry timing run of expiration: run it by hand, see ten_million_entries
+  cargo test --profile {{profile}} --workspace --exclude icechunk-python --exclude icechunk-fs-stress --tests "$@" -- --ignored --skip rooted_roundtrip --skip two_writers_everything --skip three_writers_everything --skip ten_million_entries || rc=1
   if [ "{{rooted}}" = "true" ]; then
     cargo test --profile {{profile}} -p icechunk --test main rooted_roundtrip -- --ignored || rc=1
   fi

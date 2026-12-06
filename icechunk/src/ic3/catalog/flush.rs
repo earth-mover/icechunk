@@ -73,11 +73,12 @@ fn to_move(records: &[Record], low: u64, high: u64) -> usize {
         .min(records.len().saturating_sub(1))
 }
 
-/// Moves the smallest of `records` into `tree` of `base`: the number moved and the new
-/// root, or `None` when nothing moves.
+/// Moves the smallest of `records` into `tree`, one of the two `trees` (the snapshot
+/// tree, then the ops tree): the number moved and the new root, or `None` when
+/// nothing moves.
 async fn flush_tree(
     am: &Arc<AssetManager>,
-    base: &RepoInfoData,
+    trees: (&TreeRootData, &TreeRootData),
     tree: TreeSel,
     mut records: Vec<Record>,
     memo: &mut Option<Moved>,
@@ -89,8 +90,8 @@ async fn flush_tree(
     }
     records.truncate(count);
     let before = match tree {
-        TreeSel::CatalogOps => &base.ops_tree,
-        _ => &base.snapshot_tree,
+        TreeSel::CatalogOps => trees.1,
+        _ => trees.0,
     };
     if let Some(moved) =
         memo.as_ref().filter(|m| m.before == *before && m.records == records)
@@ -111,8 +112,7 @@ async fn flush_tree(
             Mutation::Update(key.clone(), update)
         })
         .collect();
-    let reader =
-        TreeReader::for_repo_info(Arc::clone(am), &base.snapshot_tree, &base.ops_tree);
+    let reader = TreeReader::for_repo_info(Arc::clone(am), trees.0, trees.1);
     let policy = TreePolicy::for_tree(am.ic3_config(), tree);
     let after = cow::apply(&reader, am, tree, muts, &policy)
         .await
@@ -137,20 +137,21 @@ fn drop_first<K: Ord, V>(map: &mut BTreeMap<K, V>, count: usize) {
     }
 }
 
-/// Applies the flush rule to the snapshot entries and to the ops of `next`, whose
-/// trees are `base`'s.
+/// Applies the flush rule to the snapshot entries and to the ops of `next`, on
+/// `next`'s own trees: the edit may have changed them.
 pub(crate) async fn flush(
     am: &Arc<AssetManager>,
-    base: &RepoInfoData,
     next: &mut RepoInfoData,
     memo: &mut FlushMemo,
 ) -> RepositoryResult<()> {
     let snapshots = encoded(&next.snapshots, snapshot_key, |e| e.encode())?;
     let ops = encoded(&next.ops, |v| op_key(*v), |op| op.encode())?;
+    let (snapshot_tree, ops_tree) = (next.snapshot_tree.clone(), next.ops_tree.clone());
+    let trees = (&snapshot_tree, &ops_tree);
     let FlushMemo { snapshots: snapshots_memo, ops: ops_memo } = memo;
     let (snapshots, ops) = futures::try_join!(
-        flush_tree(am, base, TreeSel::CatalogSnapshots, snapshots, snapshots_memo),
-        flush_tree(am, base, TreeSel::CatalogOps, ops, ops_memo),
+        flush_tree(am, trees, TreeSel::CatalogSnapshots, snapshots, snapshots_memo),
+        flush_tree(am, trees, TreeSel::CatalogOps, ops, ops_memo),
     )?;
     if let Some((count, root)) = snapshots {
         drop_first(&mut next.snapshots, count);
@@ -181,7 +182,7 @@ mod tests {
             SnapshotId,
             v3::{
                 ids::catalog_root_path,
-                repo_info::{op_version_of, snapshot_id_of},
+                repo_info::{SnapshotEntry, op_version_of, snapshot_id_of},
             },
         },
         ic3::{
@@ -342,6 +343,7 @@ mod tests {
                 &info,
                 &edit,
                 newest.updated_at,
+                &mut crate::ic3::catalog::edit::EditMemo::default(),
             )
             .await?;
             let (_, op) = next.newest_op().ok_or("no op")?;
@@ -400,6 +402,71 @@ mod tests {
         let entry = table.get(old.id()).await?.ok_or("old snapshot not found")?;
         assert_eq!(entry.parent_id, Some(parent));
         assert_eq!(entry.flushed_at, long_ago);
+        Ok(())
+    }
+
+    /// An edit may change the snapshot tree before the flush runs.
+    #[tokio_test]
+    async fn a_flush_keeps_the_changes_an_edit_made_to_the_tree() -> TestResult {
+        let repo = repo(&sizes((400, 800), (1 << 20, 1 << 20))).await?;
+        let mut tip = Arc::clone(&repo.first);
+        let base = commit_until_flush(&repo, &mut tip).await?;
+        let in_tree = ids_in_tree(&repo, &base).await?;
+        let gone = in_tree.first().ok_or("an empty tree")?.clone();
+
+        // what an edit does: `next` is a copy of the base with another tree
+        let mut next = base.data.clone();
+        let reader = TreeReader::for_repo_info(
+            Arc::clone(&repo.am),
+            &base.data.snapshot_tree,
+            &base.data.ops_tree,
+        );
+        let policy =
+            TreePolicy::for_tree(repo.am.ic3_config(), TreeSel::CatalogSnapshots);
+        let muts: Vec<Mutation<Vec<u8>>> = vec![Mutation::Delete(snapshot_key(&gone))];
+        next.snapshot_tree =
+            cow::apply(&reader, &repo.am, TreeSel::CatalogSnapshots, muts, &policy)
+                .await
+                .map_err(session_to_repository_error)?
+                .root;
+        assert_ne!(next.snapshot_tree, base.data.snapshot_tree);
+
+        // enough new entries to pass the high mark
+        let mut added = Vec::new();
+        for i in 0..20 {
+            let at = Utc::now().trunc_subsecs(3) + TimeDelta::milliseconds(i + 1);
+            let snap =
+                snapshot(&repo.am, Some(tip.id()), tip.data.generation + 1, at).await?;
+            let entry = SnapshotEntry {
+                parent_id: Some(tip.id().clone()),
+                merge_source: None,
+                merged_ancestors: Vec::new(),
+                flushed_at: at,
+                generation: snap.data.generation,
+                message: snap.data.message.clone(),
+                metadata: snap.metadata().clone(),
+            };
+            next.snapshots.insert(snap.id().clone(), entry);
+            added.push(snap.id().clone());
+            tip = snap;
+        }
+        let edited_tree = next.snapshot_tree.clone();
+        let mut memo = FlushMemo::default();
+        flush(&repo.am, &mut next, &mut memo).await?;
+        assert_ne!(next.snapshot_tree, edited_tree, "nothing was flushed");
+
+        let after = RepoInfoV3 { n: base.n + 1, data: next };
+        let now_in_tree = ids_in_tree(&repo, &after).await?;
+        assert!(!now_in_tree.contains(&gone), "the edit's delete was lost");
+        let all: BTreeSet<SnapshotId> =
+            now_in_tree.into_iter().chain(after.data.snapshots.keys().cloned()).collect();
+        let expected: BTreeSet<SnapshotId> = in_tree
+            .into_iter()
+            .chain(base.data.snapshots.keys().cloned())
+            .chain(added)
+            .filter(|id| *id != gone)
+            .collect();
+        assert_eq!(all, expected);
         Ok(())
     }
 }

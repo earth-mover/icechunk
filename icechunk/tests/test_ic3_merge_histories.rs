@@ -14,6 +14,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use icechunk::{
     Repository,
     config::Ic3Config,
@@ -28,6 +29,7 @@ use icechunk::{
         SolverResult, UnresolvedConflict,
     },
     new_in_memory_storage,
+    ops::gc::ExpiredRefAction,
     repository::{MergeOptions, MergeOutcome, RepositoryErrorKind, VersionInfo},
     session::Session,
 };
@@ -39,8 +41,9 @@ use crate::{
         add_array, array_meta, chunk_bytes, coords, create_v3_with, dims, group_meta,
         path, record_at, shape, small_tree_config, write_chunk,
     },
+    test_ic3_gc::{collect, expire_before},
     test_ic3_merge::{
-        State, TestResult, branch, commit, snapshot_state, state, state_at,
+        State, TestResult, ancestry, branch, commit, snapshot_state, state, state_at,
     },
 };
 
@@ -427,19 +430,112 @@ struct ArraysStats {
     nothing: usize,
 }
 
-/// Strict merges, or with the basic resolver taking the source's chunks.
+#[derive(Debug, Default)]
+struct MaintenanceStats {
+    expirations: usize,
+    released: usize,
+    collections: usize,
+    snapshots_deleted: u64,
+    pages_deleted: u64,
+    chunks_deleted: u64,
+}
+
+/// The merge base of every ordered pair of branch tips.
+async fn bases(repo: &Repository) -> TestResult<Vec<MergeBase>> {
+    let mut out = Vec::new();
+    for target in BRANCHES {
+        for source in BRANCHES {
+            if target != source {
+                let tip = repo.lookup_branch(target).await?;
+                let src = repo.lookup_branch(source).await?;
+                out.push(repo.merge_base(&tip, &src).await?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Expires or collects with a cutoff some step recorded, or now. Then checks what
+/// neither may change: the merge base of every pair of branches, and the contents of
+/// every snapshot the branches reach.
+async fn maintain(
+    repo: &Repository,
+    rng: &mut Rng,
+    times: &[DateTime<Utc>],
+    contents: &BTreeMap<SnapshotId, State>,
+    stats: &mut MaintenanceStats,
+) -> TestResult<String> {
+    let bases_before = bases(repo).await?;
+    let cutoff = match rng.below(3) {
+        0 => Utc::now(),
+        _ => times[rng.below(times.len() as u64) as usize],
+    };
+    let what = if rng.below(2) == 0 {
+        let ignore = ExpiredRefAction::Ignore;
+        let result = expire_before(repo, cutoff, ignore, ignore).await?;
+        stats.expirations += 1;
+        stats.released += result.released_snapshots.len();
+        format!(
+            "expire: {} released, {} kept as merge base",
+            result.released_snapshots.len(),
+            result.kept_as_merge_base.len()
+        )
+    } else {
+        let summary = collect(repo, cutoff, false).await?;
+        assert!(summary.skipped_phases.is_empty(), "{summary:?}");
+        stats.collections += 1;
+        stats.snapshots_deleted += summary.snapshots_deleted;
+        stats.pages_deleted += summary.pages_deleted;
+        stats.chunks_deleted += summary.chunks_deleted;
+        format!(
+            "gc: {} snapshots, {} pages, {} chunks",
+            summary.snapshots_deleted, summary.pages_deleted, summary.chunks_deleted
+        )
+    };
+    assert_eq!(bases(repo).await?, bases_before, "{what}");
+    // through a repository that has nothing in memory
+    let cold = Repository::open(Arc::clone(repo.storage())).execute().await?;
+    for name in BRANCHES {
+        for id in ancestry(&cold, name).await? {
+            let want =
+                contents.get(&id).unwrap_or_else(|| panic!("{what}: unknown {id}"));
+            assert_eq!(&snapshot_state(&cold, &id).await?, want, "{what}: {id}");
+        }
+    }
+    Ok(what)
+}
+
+/// Strict merges, or with the basic resolver taking the source's chunks. With
+/// `maintenance`, one step in eight expires or collects garbage.
 async fn arrays_history(
     config: &Ic3Config,
     seed: u64,
     steps: usize,
     source_wins: bool,
     stats: &mut ArraysStats,
+    mut maintenance: Option<&mut MaintenanceStats>,
 ) -> TestResult {
     let mut log = Steps::new("arrays_history", seed);
     let mut rng = Rng(seed);
     let mut counter = 0usize;
     let repo = arrays_start(config, &mut counter).await?;
+    // the state of every snapshot, by id, and a time per step
+    let mut contents: BTreeMap<SnapshotId, State> = BTreeMap::new();
+    let mut times: Vec<DateTime<Utc>> = Vec::new();
+    if maintenance.is_some() {
+        let history = ancestry(&repo, "main").await?;
+        contents.insert(history[0].clone(), state(&repo, "main").await?);
+        contents.insert(history[history.len() - 1].clone(), State::new());
+    }
     for step in 0..steps {
+        if let Some(stats) = maintenance.as_deref_mut() {
+            times.push(Utc::now());
+            if rng.below(8) == 0 {
+                let what = maintain(&repo, &mut rng, &times, &contents, stats).await?;
+                log.push(step, what);
+                continue;
+            }
+        }
         if rng.below(10) < 6 {
             let lane = rng.below(3);
             let on = BRANCHES[lane as usize];
@@ -448,6 +544,9 @@ async fn arrays_history(
                 step,
                 format!("commit on {on}: {}", ops.join("; ")).trim_end().to_string(),
             );
+            if maintenance.is_some() {
+                contents.insert(repo.lookup_branch(on).await?, state(&repo, on).await?);
+            }
             continue;
         }
         let Some((source, target)) = pick_merge(&mut rng) else { continue };
@@ -486,9 +585,10 @@ async fn arrays_history(
                     source_wins.then_some(Side::Source),
                 );
                 match (want, result) {
-                    (Ok(want), Ok(MergeOutcome::Merged(_))) => {
+                    (Ok(want), Ok(MergeOutcome::Merged(id))) => {
                         stats.merged += 1;
                         assert_eq!(state(&repo, target).await?, want, "{ctx}");
+                        contents.insert(id, want);
                     }
                     (Err(_), Err(err)) => {
                         stats.conflicts += 1;
@@ -511,7 +611,7 @@ async fn arrays_history(
 async fn arrays_histories(config: &Ic3Config, default_seeds: u64) -> TestResult {
     let mut stats = ArraysStats::default();
     for seed in seeds(default_seeds) {
-        arrays_history(config, seed, 60, seed % 2 == 0, &mut stats).await?;
+        arrays_history(config, seed, 60, seed % 2 == 0, &mut stats, None).await?;
     }
     println!("{stats:?}");
     assert!(stats.merged > 0 && stats.conflicts > 0, "{stats:?}");
@@ -521,6 +621,35 @@ async fn arrays_histories(config: &Ic3Config, default_seeds: u64) -> TestResult 
 #[tokio_test]
 async fn random_array_histories() -> TestResult {
     arrays_histories(&history_config(), HISTORIES).await
+}
+
+#[tokio_test]
+async fn random_array_histories_with_expiration_and_gc() -> TestResult {
+    let mut stats = ArraysStats::default();
+    let mut maintenance = MaintenanceStats::default();
+    for seed in seeds(HISTORIES / 2) {
+        arrays_history(
+            &history_config(),
+            seed,
+            60,
+            seed % 2 == 0,
+            &mut stats,
+            Some(&mut maintenance),
+        )
+        .await?;
+    }
+    println!("{stats:?} {maintenance:?}");
+    assert!(stats.merged > 0 && stats.conflicts > 0, "{stats:?}");
+    assert!(
+        maintenance.expirations > 0
+            && maintenance.collections > 0
+            && maintenance.released > 0
+            && maintenance.snapshots_deleted > 0
+            && maintenance.pages_deleted > 0
+            && maintenance.chunks_deleted > 0,
+        "{maintenance:?}"
+    );
+    Ok(())
 }
 
 // ---- the same arrays, every merge with a resolver that answers each layer with a

@@ -692,8 +692,6 @@ pub(crate) mod testing {
     use futures::stream::BoxStream;
 
     use super::*;
-    #[cfg(not(feature = "shuttle"))]
-    use crate::format::format_constants::SpecVersionBin;
     use crate::storage::{
         StorageErrorKind, StorageResult,
         intercepting::{Intercept, InterceptingStorage},
@@ -944,13 +942,16 @@ pub(crate) mod testing {
         });
         let storage: Arc<dyn Storage + Send + Sync> =
             InterceptingStorage::new(Arc::clone(backend), Arc::clone(&flaky) as _);
-        let am = Arc::new(AssetManager::new_no_cache(
-            storage,
-            repo.storage_settings().clone(),
-            SpecVersionBin::V2,
-            1,
-            100,
-        ));
+        let am = Arc::new(
+            AssetManager::new_no_cache(
+                storage,
+                repo.storage_settings().clone(),
+                repo.asset_manager().spec_version(),
+                1,
+                100,
+            )
+            .with_ic3_config(*repo.asset_manager().ic3_config()),
+        );
         (am, flaky)
     }
 

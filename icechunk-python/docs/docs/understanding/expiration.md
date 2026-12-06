@@ -135,6 +135,8 @@ what was deleted, but also what wasn't:
   If a phase has failures, the phases that depend on it are skipped, so a
   surviving object is never left pointing at something that was deleted. Those
   phases are simply picked up by the next run.
+  In spec version 3 repositories the phases are snapshots, then pages
+  (`pages_deleted`) and chunks.
 - `throttled_batches` counts delete requests the store asked us to slow down.
   Each was retried after a pause; none of them is a failure.
 

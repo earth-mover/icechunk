@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_stream::try_stream;
-use futures::Stream;
+use futures::{Stream, StreamExt as _};
 
 use super::RepoInfoV3;
 use crate::{
@@ -130,6 +130,31 @@ impl<'a> SnapshotTable<'a> {
     }
 }
 
+/// Every snapshot entry of `info`: the repo info's, then the snapshot tree's in key
+/// order.
+pub(crate) fn all_entries<'a>(
+    am: Arc<AssetManager>,
+    info: &'a RepoInfoData,
+) -> impl Stream<Item = RepositoryResult<(SnapshotId, SnapshotEntry)>> + MaybeSend + 'a {
+    try_stream! {
+        for (id, entry) in &info.snapshots {
+            yield (id.clone(), entry.clone());
+        }
+        let reader = TreeReader::for_repo_info(am, &info.snapshot_tree, &info.ops_tree);
+        let leaves = reader.scan(TreeSel::CatalogSnapshots, Vec::new(), None);
+        let mut leaves = std::pin::pin!(leaves);
+        while let Some(next) = leaves.next().await {
+            let (leaf, range) = next?;
+            let keys = leaf.keys_in(range.clone())?;
+            for (key, i) in keys.iter().zip(range) {
+                let id = snapshot_id_of(key).or_repo()?;
+                let entry = SnapshotEntry::decode(&leaf.record_value(i)?).or_repo()?;
+                yield (id, entry);
+            }
+        }
+    }
+}
+
 pub(crate) fn snapshot_info(id: SnapshotId, entry: SnapshotEntry) -> SnapshotInfo {
     SnapshotInfo {
         id,
@@ -201,10 +226,10 @@ const STALE: u8 = 4;
 struct Reached {
     marks: u8,
     generation: u64,
-    edges: [Option<SnapshotId>; 2],
+    edges: Vec<SnapshotId>,
 }
 
-/// As `RepoInfo::merge_base`: the lowest common ancestors over parents and merge sources.
+/// As `RepoInfo::merge_base`: the merge bases over parents, merge sources and merged ancestors.
 pub(crate) async fn merge_base(
     table: &mut SnapshotTable<'_>,
     target: &SnapshotId,
@@ -227,7 +252,7 @@ pub(crate) async fn merge_base(
             Reached {
                 marks: mark,
                 generation: entry.generation,
-                edges: [entry.parent_id, entry.merge_source],
+                edges: entry.links().cloned().collect(),
             },
         );
         live += 1;
@@ -254,7 +279,7 @@ pub(crate) async fn merge_base(
         if live == 0 && marks & STALE != 0 {
             break;
         }
-        for to in edges.into_iter().flatten() {
+        for to in edges {
             match reached.entry(to) {
                 Entry::Occupied(mut e) => {
                     check_edge(&id, generation, e.key(), e.get().generation)?;
@@ -279,7 +304,7 @@ pub(crate) async fn merge_base(
                     e.insert(Reached {
                         marks,
                         generation: entry.generation,
-                        edges: [entry.parent_id, entry.merge_source],
+                        edges: entry.links().cloned().collect(),
                     });
                 }
             }
@@ -338,7 +363,7 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use chrono::{DateTime, TimeZone as _, Utc};
-    use futures::{Stream, StreamExt as _, TryStreamExt as _};
+    use futures::{Stream, TryStreamExt as _};
     use icechunk_macros::tokio_test;
     use rand::{RngExt as _, SeedableRng as _, rngs::SmallRng};
 
@@ -461,6 +486,7 @@ pub(crate) mod tests {
             let entry = SnapshotEntry {
                 parent_id: edge(parent).map(|(id, _)| id.clone()),
                 merge_source: edge(merge_source).map(|(id, _)| id.clone()),
+                merged_ancestors: Vec::new(),
                 flushed_at: at(i as i64),
                 generation,
                 message: format!("snapshot {i}"),
@@ -632,6 +658,7 @@ pub(crate) mod tests {
         SnapshotEntry {
             parent_id: Some(parent_id.clone()),
             merge_source: None,
+            merged_ancestors: Vec::new(),
             flushed_at: at(0),
             generation,
             message: String::new(),
@@ -639,7 +666,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn hand_built(entries: Vec<(SnapshotId, SnapshotEntry)>) -> Arc<RepoInfoV3> {
+    pub(crate) fn hand_built(
+        entries: Vec<(SnapshotId, SnapshotEntry)>,
+    ) -> Arc<RepoInfoV3> {
         Arc::new(info_of(
             1,
             entries.into_iter().collect(),
@@ -722,6 +751,68 @@ pub(crate) mod tests {
         let unknown = new_snapshot_id(at(100))?;
         assert!(is_not_found(merge_base(&mut table, &unknown, &id(3)).await));
         assert!(is_not_found(merge_base(&mut table, &id(3), &unknown).await));
+        Ok(())
+    }
+
+    /// `x` reaches `q` only through its merged ancestors.
+    fn with_merged_ancestors()
+    -> Result<(Arc<RepoInfoV3>, [SnapshotId; 5]), Box<dyn std::error::Error>> {
+        let ids =
+            (0..5).map(|i| new_snapshot_id(at(i))).collect::<Result<Vec<_>, _>>()?;
+        let [r, p, q, x, y]: [SnapshotId; 5] = ids.try_into().map_err(|_| "five ids")?;
+        let root = SnapshotEntry { parent_id: None, ..entry(&r, 0) };
+        let merged = SnapshotEntry { merged_ancestors: vec![q.clone()], ..entry(&p, 2) };
+        let info = hand_built(vec![
+            (r.clone(), root),
+            (p.clone(), entry(&r, 1)),
+            (q.clone(), entry(&r, 1)),
+            (x.clone(), merged),
+            (y.clone(), entry(&q, 2)),
+        ]);
+        Ok((info, [r, p, q, x, y]))
+    }
+
+    #[tokio_test]
+    async fn merge_base_follows_merged_ancestors() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let (info, [_, p, q, x, y]) = with_merged_ancestors()?;
+        let mut table = SnapshotTable::new(Arc::new(am), &info.data);
+        assert_eq!(merge_base(&mut table, &x, &y).await?, MergeBase::Unique(q.clone()));
+        assert_eq!(merge_base(&mut table, &y, &x).await?, MergeBase::Unique(q.clone()));
+        assert_eq!(merge_base(&mut table, &x, &q).await?, MergeBase::AlreadyMerged);
+        assert_eq!(merge_base(&mut table, &x, &p).await?, MergeBase::AlreadyMerged);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_bad_merged_ancestor_is_malformed() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let (info, [r, p, q, x, y]) = with_merged_ancestors()?;
+
+        // not in the repo info
+        let missing = new_snapshot_id(at(50))?;
+        let mut entries: Vec<_> = info.data.snapshots.clone().into_iter().collect();
+        for (id, e) in &mut entries {
+            if *id == x {
+                e.merged_ancestors = vec![missing.clone()];
+            }
+        }
+        let broken = hand_built(entries);
+        let mut table = SnapshotTable::new(Arc::clone(&am), &broken.data);
+        assert!(is_malformed(merge_base(&mut table, &x, &y).await));
+
+        // not at a lower generation
+        let same = SnapshotEntry { merged_ancestors: vec![y.clone()], ..entry(&p, 2) };
+        let broken = hand_built(vec![
+            (r.clone(), SnapshotEntry { parent_id: None, ..entry(&r, 0) }),
+            (p.clone(), entry(&r, 1)),
+            (q.clone(), entry(&r, 1)),
+            (x.clone(), same),
+            (y.clone(), entry(&q, 2)),
+        ]);
+        let mut table = SnapshotTable::new(am, &broken.data);
+        assert!(is_malformed(merge_base(&mut table, &x, &q).await));
         Ok(())
     }
 
@@ -874,6 +965,48 @@ pub(crate) mod tests {
         assert!(!is_ancestor(&mut table, &id(3), &id(1)).await?);
         let unknown = new_snapshot_id(at(100))?;
         assert!(!is_ancestor(&mut table, &unknown, &id(3)).await?);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn all_entries_reads_the_repo_info_and_the_tree() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        for in_info in [0, 7, 300] {
+            let (info, snaps) =
+                history(&am, &chain(300), in_info, &tiny_policy(128, 256, 256)).await?;
+            let mut got: Vec<(SnapshotId, SnapshotEntry)> =
+                all_entries(Arc::clone(&am), &info.data).try_collect().await?;
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut expected = snaps.clone();
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got, expected, "{in_info} entries in the repo info");
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn all_entries_fails_on_a_malformed_entry() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let records = vec![(snapshot_key(&new_snapshot_id(at(1))?), vec![0xff])];
+        let snapshot_tree = build_tree(
+            &am,
+            TreeSel::CatalogSnapshots,
+            LeafEntries::Record(records),
+            &tiny_policy(128, 256, 256),
+        )
+        .await?;
+        let info = info_of(
+            1,
+            BTreeMap::new(),
+            snapshot_tree,
+            BTreeMap::new(),
+            TreeSel::CatalogOps.empty_root(),
+        );
+        let got: RepositoryResult<Vec<(SnapshotId, SnapshotEntry)>> =
+            all_entries(am, &info.data).try_collect().await;
+        assert!(is_malformed(got));
         Ok(())
     }
 }

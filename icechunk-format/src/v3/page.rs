@@ -202,6 +202,36 @@ impl LeafEntries {
         self.len() == 0
     }
 
+    /// Calls `f` with the writer and sequence number of every native chunk ref of a
+    /// leaf embedded in a tree root.
+    pub fn for_each_native_ref(&self, mut f: impl FnMut(&WriterId, u64)) {
+        let mut native = |payload: &ChunkPayload| {
+            if let ChunkPayload::Native(r) = payload {
+                f(&r.writer, r.seq);
+            }
+        };
+        match self {
+            LeafEntries::Node(records) => {
+                for record in records {
+                    let RecordBody::Array(meta) = &record.body else { continue };
+                    match &meta.refs {
+                        RecordRefs::InTree => {}
+                        RecordRefs::Dense(refs) => refs.iter().for_each(&mut native),
+                        RecordRefs::Sparse(refs) => {
+                            refs.iter().for_each(|(_, payload)| native(payload));
+                        }
+                    }
+                }
+            }
+            LeafEntries::ChunkRefs(refs) => {
+                refs.iter().for_each(|(_, payload)| native(payload));
+            }
+            LeafEntries::BTree(_)
+            | LeafEntries::BTreeDelta(_)
+            | LeafEntries::Record(_) => {}
+        }
+    }
+
     /// Key of entry `i`.
     pub fn key(&self, i: usize) -> Option<&[u8]> {
         match self {
@@ -1371,6 +1401,29 @@ impl Page {
     pub fn entries(&self) -> V3Result<LeafEntries> {
         self.r().entries()
     }
+
+    /// Calls `f` with the writer and sequence number of every native chunk ref the
+    /// page holds: a node leaf's refs stored in records, or a chunk-refs leaf's.
+    pub fn for_each_native_ref(&self, f: impl FnMut(&WriterId, u64)) -> V3Result<()> {
+        match &self.cols.body {
+            Body::Node(n) => self.r().refs_view(&n.refs).for_each_native(f),
+            Body::ChunkRefs(refs) => self.r().refs_view(refs).for_each_native(f),
+            _ => Err(wrong_kind(self.cols.kind, "native refs")),
+        }
+    }
+
+    /// The ids of an internal page's children, in key order, without their keys.
+    pub fn child_ids(&self) -> V3Result<impl Iterator<Item = PageId> + '_> {
+        let Body::Internal { children, .. } = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "child ids"));
+        };
+        // `parse_internal` checked that the column holds whole ids.
+        Ok(self.buf[children.clone()]
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|id| PageId::new(*id)))
+    }
 }
 
 // Snapshot
@@ -2090,6 +2143,57 @@ mod tests {
                 objects: 1 + u64::from(i),
             })
             .collect()
+    }
+
+    fn natives_of(entries: &LeafEntries) -> Vec<(WriterId, u64)> {
+        let mut out = Vec::new();
+        entries.for_each_native_ref(|writer, seq| out.push((*writer, seq)));
+        out
+    }
+
+    fn natives_in(page: &Page) -> V3Result<Vec<(WriterId, u64)>> {
+        let mut out = Vec::new();
+        page.for_each_native_ref(|writer, seq| out.push((*writer, seq)))?;
+        Ok(out)
+    }
+
+    #[test]
+    fn native_refs_of_leaves() {
+        // `native(seq)` uses this writer
+        let writer = |seq: u64| WriterId([seq as u8 % 3; 16]);
+
+        // a node leaf holds the refs its records store: dense 1 and 2, sparse 5 and 6
+        let nodes = LeafEntries::Node(node_records());
+        let mut expected: Vec<_> = [1, 2, 5, 6].map(|seq| (writer(seq), seq)).to_vec();
+        expected.sort();
+        let mut embedded = natives_of(&nodes);
+        embedded.sort();
+        assert_eq!(embedded, expected);
+        let mut stored = natives_in(&round_trip(&nodes)).unwrap();
+        stored.sort();
+        assert_eq!(stored, expected);
+
+        // a chunk-refs leaf: every third ref of `chunk_refs` is native, in key order
+        let refs = LeafEntries::ChunkRefs(chunk_refs(40));
+        let expected: Vec<_> = (0..40).step_by(3).map(|seq| (writer(seq), seq)).collect();
+        assert_eq!(natives_of(&refs), expected);
+        assert_eq!(natives_in(&round_trip(&refs)).unwrap(), expected);
+
+        // index leaves hold none
+        let btree = LeafEntries::BTree(vec![]);
+        assert!(natives_of(&btree).is_empty());
+        assert!(natives_in(&round_trip(&btree)).is_err());
+    }
+
+    #[test]
+    fn child_ids_of_internal_pages() {
+        let kids = children(5);
+        let page = Page::decode(ObjectKind::Internal, build_internal(2, &kids).unwrap())
+            .unwrap();
+        let ids: Vec<PageId> = page.child_ids().unwrap().collect();
+        assert_eq!(ids, kids.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+        assert!(natives_in(&page).is_err());
+        assert!(round_trip(&LeafEntries::ChunkRefs(chunk_refs(3))).child_ids().is_err());
     }
 
     #[test]

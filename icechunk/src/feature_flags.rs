@@ -1212,54 +1212,55 @@ mod tests {
 
         use crate::ops::gc::{ExpiredRefAction, GCConfig, expire, garbage_collect};
 
-        // FIXME(ic3): pinned to spec version 2: GC and expiration are not supported in ic3
-        let repo = new_repo_v2().await;
-        commit_root_and_array(&repo).await;
+        for repo in [new_repo_v2().await, new_repo().await] {
+            commit_root_and_array(&repo).await;
 
-        let gc_config = GCConfig::clean_all(
-            Utc::now(),
-            Utc::now(),
-            None,
-            NonZeroU16::new(50).unwrap(),
-            NonZeroUsize::new(512 * 1024 * 1024).unwrap(),
-            NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap(),
-            NonZeroU16::new(500).unwrap(),
-            NonZeroU16::new(10).unwrap(),
-            NonZeroU16::new(50).unwrap(),
-            None,
-            false,
-        );
-        let run_gc =
-            || garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100);
-        let run_expire = || {
-            expire(
-                Arc::clone(repo.asset_manager()),
+            let gc_config = GCConfig::clean_all(
                 Utc::now(),
-                ExpiredRefAction::Ignore,
-                ExpiredRefAction::Ignore,
+                Utc::now(),
                 None,
-                100,
-            )
-        };
+                NonZeroU16::new(50).unwrap(),
+                NonZeroUsize::new(512 * 1024 * 1024).unwrap(),
+                NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap(),
+                NonZeroU16::new(500).unwrap(),
+                NonZeroU16::new(10).unwrap(),
+                NonZeroU16::new(50).unwrap(),
+                None,
+                false,
+            );
+            let run_gc = || {
+                garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100)
+            };
+            let run_expire = || {
+                expire(
+                    Arc::clone(repo.asset_manager()),
+                    Utc::now(),
+                    ExpiredRefAction::Ignore,
+                    ExpiredRefAction::Ignore,
+                    None,
+                    100,
+                )
+            };
 
-        run_gc().await.unwrap();
-        run_expire().await.unwrap();
+            run_gc().await.unwrap();
+            run_expire().await.unwrap();
 
-        repo.set_feature_flag("garbage_collection", Some(false)).await.unwrap();
-        repo.set_feature_flag("expiration", Some(false)).await.unwrap();
+            repo.set_feature_flag("garbage_collection", Some(false)).await.unwrap();
+            repo.set_feature_flag("expiration", Some(false)).await.unwrap();
 
-        assert_flag_disabled_gc(
-            run_gc().await,
-            "garbage_collection",
-            "garbage collection",
-        );
-        assert_flag_disabled_gc(run_expire().await, "expiration", "expiration");
+            assert_flag_disabled_gc(
+                run_gc().await,
+                "garbage_collection",
+                "garbage collection",
+            );
+            assert_flag_disabled_gc(run_expire().await, "expiration", "expiration");
 
-        repo.set_feature_flag("garbage_collection", None).await.unwrap();
-        repo.set_feature_flag("expiration", None).await.unwrap();
+            repo.set_feature_flag("garbage_collection", None).await.unwrap();
+            repo.set_feature_flag("expiration", None).await.unwrap();
 
-        run_gc().await.unwrap();
-        run_expire().await.unwrap();
+            run_gc().await.unwrap();
+            run_expire().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1268,40 +1269,40 @@ mod tests {
 
         use crate::ops::gc::{ExpiredRefAction, expire};
 
-        // FIXME(ic3): pinned to spec version 2: expiration is not supported in ic3
-        let repo = new_repo_v2().await;
-        let snap = commit_root_and_array(&repo).await;
-        repo.create_branch("expired", &snap).await.unwrap();
-        repo.create_tag("expired", &snap).await.unwrap();
+        for repo in [new_repo_v2().await, new_repo().await] {
+            let snap = commit_root_and_array(&repo).await;
+            repo.create_branch("expired", &snap).await.unwrap();
+            repo.create_tag("expired", &snap).await.unwrap();
 
-        let run_expire = |branches, tags| {
-            expire(
-                Arc::clone(repo.asset_manager()),
-                Utc::now(),
-                branches,
-                tags,
-                None,
-                100,
-            )
-        };
+            let run_expire = |branches, tags| {
+                expire(
+                    Arc::clone(repo.asset_manager()),
+                    Utc::now(),
+                    branches,
+                    tags,
+                    None,
+                    100,
+                )
+            };
 
-        repo.set_feature_flag("delete_branch", Some(false)).await.unwrap();
-        repo.set_feature_flag("delete_tag", Some(false)).await.unwrap();
+            repo.set_feature_flag("delete_branch", Some(false)).await.unwrap();
+            repo.set_feature_flag("delete_tag", Some(false)).await.unwrap();
 
-        assert_flag_disabled_gc(
-            run_expire(ExpiredRefAction::Delete, ExpiredRefAction::Ignore).await,
-            "delete_branch",
-            "branch delete",
-        );
-        assert_flag_disabled_gc(
-            run_expire(ExpiredRefAction::Ignore, ExpiredRefAction::Delete).await,
-            "delete_tag",
-            "tag delete",
-        );
-        run_expire(ExpiredRefAction::Ignore, ExpiredRefAction::Ignore).await.unwrap();
+            assert_flag_disabled_gc(
+                run_expire(ExpiredRefAction::Delete, ExpiredRefAction::Ignore).await,
+                "delete_branch",
+                "branch delete",
+            );
+            assert_flag_disabled_gc(
+                run_expire(ExpiredRefAction::Ignore, ExpiredRefAction::Delete).await,
+                "delete_tag",
+                "tag delete",
+            );
+            run_expire(ExpiredRefAction::Ignore, ExpiredRefAction::Ignore).await.unwrap();
 
-        assert!(repo.list_branches().await.unwrap().contains("expired"));
-        assert!(repo.list_tags().await.unwrap().contains("expired"));
+            assert!(repo.list_branches().await.unwrap().contains("expired"));
+            assert!(repo.list_tags().await.unwrap().contains("expired"));
+        }
     }
 
     /// `merge` exists from spec version 3: older repositories neither list it nor

@@ -67,7 +67,10 @@ use crate::{
         transaction_log::TransactionLog,
         v3::{
             V3Error,
-            ids::{WriterId, chunk_name, fanout_path, new_snapshot_id, snapshot_path},
+            ids::{
+                CHUNKS_DIR, SNAPSHOTS_DIR, WriterId, chunk_name, fanout_path,
+                new_snapshot_id, snapshot_path,
+            },
             page::{
                 ObjectKind, Page, PageId, SnapshotData, decode_object, decode_snapshot,
                 encode_object, encode_snapshot,
@@ -79,7 +82,7 @@ use crate::{
         V3ResultExt as _,
         catalog::{
             RepoInfoV3,
-            edit::{self, RepoEdit},
+            edit::{self, EditMemo, RepoEdit},
             flush::{self, FlushMemo},
             store::{self, Published},
         },
@@ -94,7 +97,8 @@ use crate::{
     storage::{
         self, Attribution, AttributionLabels, ListInfo, PutCondition, RequestAttribution,
         StorageContext, StorageErrorKind, StorageWriterFeatures, VersionInfo,
-        VersionedUpdateResult, WriteHint, listing,
+        VersionedUpdateResult, WriteHint,
+        listing::{self, ListedChunk, ListedPage, ListedSnapshot},
     },
 };
 
@@ -1324,11 +1328,12 @@ impl AssetManager {
         let zstd_level = self.ic3_config.zstd_level();
         let (mut base, mut known) = self.fetch_repo_info_v3_listed().await?;
         let mut memo = FlushMemo::default();
+        let mut edit_memo = EditMemo::default();
         loop {
             check_modifiable(&base.data, &storage_features, edit.modification(), None)?;
             let now = Utc::now().trunc_subsecs(6);
-            let mut next = edit::apply(self, &base, edit, now).await?;
-            flush::flush(self, &base.data, &mut next, &mut memo).await?;
+            let mut next = edit::apply(self, &base, edit, now, &mut edit_memo).await?;
+            flush::flush(self, &mut next, &mut memo).await?;
             next.nonce = rand::rng().random();
             let stored = store::encode_version(&next, zstd_level)?;
             let n = base
@@ -1601,7 +1606,43 @@ impl AssetManager {
         &self,
         concurrency: NonZeroU16,
     ) -> RepositoryResult<BoxStream<'_, RepositoryResult<ListInfo<SnapshotId>>>> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let listed = self.list_ic3_snapshots(concurrency).await?;
+            return Ok(listed
+                .map_ok(|info| ListInfo {
+                    id: info.id.0,
+                    created_at: info.created_at,
+                    size_bytes: info.size_bytes,
+                })
+                .boxed());
+        }
         self.list_object_ids(SNAPSHOTS_FILE_PATH, concurrency).await
+    }
+
+    /// The snapshot objects of a spec version 3 repository. Keys that are not the
+    /// canonical path of a snapshot id are left out.
+    pub(crate) async fn list_ic3_snapshots(
+        &self,
+        concurrency: NonZeroU16,
+    ) -> RepositoryResult<BoxStream<'_, RepositoryResult<ListInfo<ListedSnapshot>>>> {
+        self.list_object_ids(SNAPSHOTS_DIR, concurrency).await
+    }
+
+    /// The pages stored under `dir`.
+    pub(crate) async fn list_ic3_pages(
+        &self,
+        dir: PageDir,
+        concurrency: NonZeroU16,
+    ) -> RepositoryResult<BoxStream<'_, RepositoryResult<ListInfo<ListedPage>>>> {
+        self.list_object_ids(dir.prefix(), concurrency).await
+    }
+
+    /// The native chunks of a spec version 3 repository.
+    pub(crate) async fn list_ic3_chunks(
+        &self,
+        concurrency: NonZeroU16,
+    ) -> RepositoryResult<BoxStream<'_, RepositoryResult<ListInfo<ListedChunk>>>> {
+        self.list_object_ids(CHUNKS_DIR, concurrency).await
     }
 
     #[instrument(skip(self))]
@@ -1793,7 +1834,8 @@ fn ic3_object_metadata() -> Vec<(String, String)> {
 
 /// Icechunk 3 objects: pages through the two-tier page cache, and snapshots.
 impl AssetManager {
-    fn ic3_decoded_cap(&self) -> usize {
+    /// The largest decoded page a read accepts.
+    pub(crate) fn ic3_decoded_cap(&self) -> usize {
         let cap = self.ic3_config.decoded_cap_bytes().max(IC3_MIN_READ_CAP);
         usize::try_from(cap).unwrap_or(usize::MAX)
     }
@@ -4329,11 +4371,11 @@ pub(crate) mod catalog_tests {
         RepoEdit::SetMetadata { metadata, merge: true }
     }
 
-    fn tag(name: &str, snapshot: &SnapshotId) -> RepoEdit {
+    pub(crate) fn tag(name: &str, snapshot: &SnapshotId) -> RepoEdit {
         RepoEdit::CreateTag { name: name.to_string(), snapshot: snapshot.clone() }
     }
 
-    fn rival_change(rival: Arc<AssetManager>, edit: RepoEdit) -> Rival {
+    pub(crate) fn rival_change(rival: Arc<AssetManager>, edit: RepoEdit) -> Rival {
         Arc::new(move || {
             let (rival, edit) = (Arc::clone(&rival), edit.clone());
             Box::pin(async move {

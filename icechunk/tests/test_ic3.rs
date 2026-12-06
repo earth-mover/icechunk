@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU16, NonZeroUsize},
     sync::Arc,
 };
 
@@ -44,10 +43,6 @@ use icechunk::{
         tree::TreeReader,
     },
     new_in_memory_storage, new_local_filesystem_storage,
-    ops::{
-        GCError,
-        gc::{GCConfig, garbage_collect},
-    },
     repository::{MergeOptions, MergeOutcome, RepositoryErrorKind, VersionInfo},
     session::{Session, SessionErrorKind, get_chunk},
     storage::{Settings, StorageContext, latency::LatencyStorage},
@@ -264,34 +259,6 @@ async fn unsupported_operations() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
     let repo = create_v3(&storage).await?;
     let main = repo.lookup_branch("main").await?;
-
-    let gc = garbage_collect(
-        Arc::clone(repo.asset_manager()),
-        &GCConfig::clean_all(
-            chrono::Utc::now(),
-            chrono::Utc::now(),
-            None,
-            NonZeroU16::MIN,
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            NonZeroU16::MIN,
-            NonZeroU16::MIN,
-            NonZeroU16::MIN,
-            None,
-            false,
-        ),
-        None,
-        100,
-    )
-    .await
-    .expect_err("no GC in ic3");
-    assert!(
-        matches!(
-            &gc,
-            GCError::Repository(err) if matches!(&err.kind, RepositoryErrorKind::Unsupported(_))
-        ),
-        "{gc}"
-    );
     let err = repo.lookup_manifest_files(&main).await.err().expect("no manifests in ic3");
     assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
     Ok(())

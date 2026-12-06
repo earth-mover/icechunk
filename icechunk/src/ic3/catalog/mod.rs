@@ -6,6 +6,7 @@ pub(crate) mod edit;
 pub(crate) mod flush;
 pub(crate) mod ops;
 pub(crate) mod snapshots;
+pub(crate) mod squash;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;

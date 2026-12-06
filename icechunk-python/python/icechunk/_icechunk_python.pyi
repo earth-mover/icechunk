@@ -2172,7 +2172,8 @@ class GCSummary:
     @property
     def manifests_deleted(self) -> int:
         """
-        How many manifests were deleted.
+        How many manifests were deleted. Always 0 in spec version 3 repositories,
+        which have pages instead.
         """
     @property
     def snapshots_deleted(self) -> int:
@@ -2182,12 +2183,19 @@ class GCSummary:
     @property
     def attributes_deleted(self) -> int:
         """
-        How many attributes were deleted.
+        How many attributes were deleted. Always 0 in spec version 3 repositories.
         """
     @property
     def transaction_logs_deleted(self) -> int:
         """
-        How many transaction logs were deleted.
+        How many transaction logs were deleted. Always 0 in spec version 3
+        repositories, which have none.
+        """
+    @property
+    def pages_deleted(self) -> int:
+        """
+        How many node, chunk-refs and index pages were deleted. Always 0 in
+        repositories of spec version 1 or 2, which have manifests instead.
         """
     @property
     def objects_failed_to_delete(self) -> int:
@@ -2210,7 +2218,8 @@ class GCSummary:
     def skipped_phases(self) -> list[str]:
         """
         Delete phases skipped because an earlier phase had failures, in order.
-        Possible values: "transaction_logs", "manifests", "chunks".
+        Possible values: "transaction_logs", "manifests", "chunks"; in spec
+        version 3 repositories, "pages", "chunks".
         """
     @property
     def storage_leftovers_deleted(self) -> int:

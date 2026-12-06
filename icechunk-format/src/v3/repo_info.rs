@@ -148,12 +148,16 @@ pub fn op_version_of(key: &[u8]) -> V3Result<u64> {
 
 const HAS_PARENT: u8 = 1;
 const HAS_MERGE_SOURCE: u8 = 2;
+const HAS_MERGED_ANCESTORS: u8 = 4;
 
 /// The repo info's record of a snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotEntry {
     pub parent_id: Option<SnapshotId>,
     pub merge_source: Option<SnapshotId>,
+    /// Kept ancestors reached through merges that expiration released. Ascending,
+    /// and neither the parent nor the merge source.
+    pub merged_ancestors: Vec<SnapshotId>,
     /// Stored in µs.
     pub flushed_at: DateTime<Utc>,
     pub generation: u64,
@@ -162,14 +166,41 @@ pub struct SnapshotEntry {
 }
 
 impl SnapshotEntry {
+    /// The parent, the merge source and the merged ancestors.
+    pub fn links(&self) -> impl Iterator<Item = &SnapshotId> {
+        self.parent_id.iter().chain(&self.merge_source).chain(&self.merged_ancestors)
+    }
+
+    /// Why `merged_ancestors` can't be stored, if it can't.
+    fn merged_ancestors_error(&self) -> Option<String> {
+        let m = &self.merged_ancestors;
+        if !m.windows(2).all(|w| w[0] < w[1]) {
+            return Some("merged ancestors don't ascend".to_string());
+        }
+        m.iter()
+            .find(|id| {
+                Some(*id) == self.parent_id.as_ref()
+                    || Some(*id) == self.merge_source.as_ref()
+            })
+            .map(|id| format!("merged ancestor {id} is the parent or the merge source"))
+    }
+
     pub fn encode(&self) -> V3Result<Vec<u8>> {
+        if let Some(why) = self.merged_ancestors_error() {
+            return Err(V3Error::Invalid(why));
+        }
         let flags = self.parent_id.as_ref().map_or(0, |_| HAS_PARENT)
-            | self.merge_source.as_ref().map_or(0, |_| HAS_MERGE_SOURCE);
+            | self.merge_source.as_ref().map_or(0, |_| HAS_MERGE_SOURCE)
+            | if self.merged_ancestors.is_empty() { 0 } else { HAS_MERGED_ANCESTORS };
         let mut out = vec![flags];
         self.parent_id
             .iter()
             .chain(&self.merge_source)
             .for_each(|id| put_id(&mut out, id));
+        if !self.merged_ancestors.is_empty() {
+            put_uvarint(&mut out, self.merged_ancestors.len() as u64);
+            self.merged_ancestors.iter().for_each(|id| put_id(&mut out, id));
+        }
         put_time(&mut out, self.flushed_at, "flushed_at")?;
         put_uvarint(&mut out, self.generation);
         put_bytes(&mut out, self.message.as_bytes());
@@ -184,11 +215,21 @@ impl SnapshotEntry {
     pub fn decode(value: &[u8]) -> V3Result<Self> {
         let mut r = ValueReader::new(value);
         let flags = r.byte()?;
-        if flags & !(HAS_PARENT | HAS_MERGE_SOURCE) != 0 {
+        if flags & !(HAS_PARENT | HAS_MERGE_SOURCE | HAS_MERGED_ANCESTORS) != 0 {
             return Err(malformed(format!("snapshot entry flags {flags:#04x}")));
         }
         let parent_id = (flags & HAS_PARENT != 0).then(|| r.id()).transpose()?;
         let merge_source = (flags & HAS_MERGE_SOURCE != 0).then(|| r.id()).transpose()?;
+        let mut merged_ancestors = Vec::new();
+        if flags & HAS_MERGED_ANCESTORS != 0 {
+            let count = r.uvarint()?;
+            if count == 0 {
+                return Err(malformed("snapshot entry with 0 merged ancestors"));
+            }
+            for _ in 0..count {
+                merged_ancestors.push(r.id()?);
+            }
+        }
         let flushed_at = r.time()?;
         let generation = r.uvarint()?;
         let message = r.string()?;
@@ -204,14 +245,19 @@ impl SnapshotEntry {
             metadata.insert(name, value);
         }
         r.finish()?;
-        Ok(SnapshotEntry {
+        let entry = SnapshotEntry {
             parent_id,
             merge_source,
+            merged_ancestors,
             flushed_at,
             generation,
             message,
             metadata,
-        })
+        };
+        match entry.merged_ancestors_error() {
+            Some(why) => Err(malformed(format!("snapshot entry: {why}"))),
+            None => Ok(entry),
+        }
     }
 }
 
@@ -739,6 +785,7 @@ mod tests {
         SnapshotEntry {
             parent_id,
             merge_source,
+            merged_ancestors: Vec::new(),
             flushed_at: t(1_700_000_000_123_456),
             generation: 42,
             message: "a commit".into(),
@@ -798,7 +845,7 @@ mod tests {
         let valid = entry(Some(id(1)), Some(id(2))).encode().unwrap();
 
         let mut unknown_flag = valid.clone();
-        unknown_flag[0] |= 0b100;
+        unknown_flag[0] |= 0b1000;
         assert!(is_malformed(SnapshotEntry::decode(&unknown_flag)));
 
         assert!(is_malformed(SnapshotEntry::decode(&valid[..valid.len() - 1])));
@@ -820,6 +867,76 @@ mod tests {
         assert!(is_malformed(SnapshotEntry::decode(&raw_entry(&[0xff], &[]))));
         let bad_name = raw_entry(b"m", &[(&[0xc3], b"1")]);
         assert!(is_malformed(SnapshotEntry::decode(&bad_name)));
+    }
+
+    #[test]
+    fn snapshot_entries_round_trip_merged_ancestors() {
+        for merged in [vec![id(3)], vec![id(3), id(4), id(9)]] {
+            for (parent, merge) in
+                [(None, None), (Some(id(1)), None), (Some(id(1)), Some(id(2)))]
+            {
+                let e = SnapshotEntry {
+                    merged_ancestors: merged.clone(),
+                    ..entry(parent, merge)
+                };
+                let stored = e.encode().unwrap();
+                assert_eq!(stored[0] & 0b100, 0b100);
+                assert_eq!(SnapshotEntry::decode(&stored).unwrap(), e);
+            }
+        }
+        // an entry without merged ancestors is stored as before
+        let stored = entry(Some(id(1)), Some(id(2))).encode().unwrap();
+        assert_eq!(stored[0], 0b011);
+    }
+
+    #[test]
+    fn snapshot_entry_links() {
+        let e = SnapshotEntry {
+            merged_ancestors: vec![id(3), id(4)],
+            ..entry(Some(id(1)), Some(id(2)))
+        };
+        assert_eq!(e.links().cloned().collect::<Vec<_>>(), [id(1), id(2), id(3), id(4)]);
+        assert_eq!(entry(None, None).links().count(), 0);
+    }
+
+    /// Flags, parent 1, merge source 2, then `merged` as stored, then the rest of a
+    /// valid entry.
+    fn raw_merged(count: u64, merged: &[SnapshotId]) -> Vec<u8> {
+        let mut out = vec![0b111];
+        out.extend_from_slice(&id(1).0);
+        out.extend_from_slice(&id(2).0);
+        put_uvarint(&mut out, count);
+        for m in merged {
+            out.extend_from_slice(&m.0);
+        }
+        out.extend_from_slice(&raw_entry(b"m", &[])[1..]);
+        out
+    }
+
+    #[test]
+    fn malformed_merged_ancestors_are_refused() {
+        assert!(SnapshotEntry::decode(&raw_merged(2, &[id(3), id(4)])).is_ok());
+        // a count of 0
+        assert!(is_malformed(SnapshotEntry::decode(&raw_merged(0, &[]))));
+        // not ascending, repeated
+        assert!(is_malformed(SnapshotEntry::decode(&raw_merged(2, &[id(4), id(3)]))));
+        assert!(is_malformed(SnapshotEntry::decode(&raw_merged(2, &[id(3), id(3)]))));
+        // the parent, the merge source
+        assert!(is_malformed(SnapshotEntry::decode(&raw_merged(1, &[id(1)]))));
+        assert!(is_malformed(SnapshotEntry::decode(&raw_merged(1, &[id(2)]))));
+        // fewer ids than the count
+        assert!(is_malformed(SnapshotEntry::decode(&raw_merged(3, &[id(3), id(4)]))));
+
+        let invalid = |merged: Vec<SnapshotId>| {
+            let e = SnapshotEntry {
+                merged_ancestors: merged,
+                ..entry(Some(id(1)), Some(id(2)))
+            };
+            matches!(e.encode(), Err(V3Error::Invalid(_)))
+        };
+        assert!(invalid(vec![id(4), id(3)]));
+        assert!(invalid(vec![id(1)]));
+        assert!(invalid(vec![id(2)]));
     }
 
     #[test]

@@ -59,19 +59,28 @@ pub(crate) async fn ensure_repo_writable(
             .capture()
             .map_err(GCError::Repository);
     }
-    // the repo info only exists on IC2+
-    if asset_manager.spec_version() >= SpecVersionBin::V2 {
-        let (repo_info, _) = asset_manager.fetch_repo_info().await?;
-        asset_manager
-            .ensure_modifiable(
-                &*repo_info,
-                Modification::Any,
-                Some(&format!("Cannot {op_name}")),
-            )
-            .await?;
-        raise_if_feature_flag_disabled(repo_info.as_ref(), flag, flag_description)
-            .inject()
-            .map_err(GCError::Repository)?;
+    let cannot = format!("Cannot {op_name}");
+    match asset_manager.spec_version() {
+        // no repo info
+        SpecVersionBin::V1 => {}
+        SpecVersionBin::V2 => {
+            let (repo_info, _) = asset_manager.fetch_repo_info().await?;
+            asset_manager
+                .ensure_modifiable(&*repo_info, Modification::Any, Some(&cannot))
+                .await?;
+            raise_if_feature_flag_disabled(repo_info.as_ref(), flag, flag_description)
+                .inject()
+                .map_err(GCError::Repository)?;
+        }
+        SpecVersionBin::V3 => {
+            let info = asset_manager.fetch_repo_info_v3().await?;
+            asset_manager
+                .ensure_modifiable(&info.data, Modification::Any, Some(&cannot))
+                .await?;
+            raise_if_feature_flag_disabled(&info.data, flag, flag_description)
+                .inject()
+                .map_err(GCError::Repository)?;
+        }
     }
     Ok(())
 }
@@ -442,7 +451,8 @@ mod tests {
     async fn test_pointed_snapshots_duplicate() -> Result<(), Box<dyn std::error::Error>>
     {
         let storage = new_in_memory_storage().await?;
-        // FIXME(ic3): pinned to spec version 2: GC's snapshot walk is not supported in ic3
+        // Spec version 2: `pointed_snapshots` is the Icechunk 2 walk. On spec
+        // version 3 GC marks through `ic3::mark`.
         let repo = Repository::create(Arc::clone(&storage))
             .spec_version(SpecVersionBin::V2)
             .execute()
@@ -503,5 +513,62 @@ mod tests {
             .count();
         assert_eq!(snapshot_reads, 6);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn ensure_repo_writable_reads_the_ic3_repo_info() {
+        use chrono::Utc;
+
+        use crate::{
+            feature_flags::EXPIRATION_FLAG,
+            format::{
+                IcechunkFormatErrorKind,
+                repo_info::{RepoAvailability, RepoStatus},
+            },
+            ops::{GCError, ensure_repo_writable},
+            repository::RepositoryErrorKind,
+        };
+
+        let storage: Arc<dyn Storage + Send + Sync> =
+            new_in_memory_storage().await.unwrap();
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await
+            .unwrap();
+        let check = || {
+            ensure_repo_writable(
+                repo.asset_manager(),
+                "expire",
+                EXPIRATION_FLAG,
+                "expiration",
+            )
+        };
+        check().await.unwrap();
+
+        repo.set_feature_flag("expiration", Some(false)).await.unwrap();
+        assert!(matches!(
+            check().await,
+            Err(GCError::Repository(e)) if matches!(
+                e.kind,
+                RepositoryErrorKind::FormatError(
+                    IcechunkFormatErrorKind::FeatureFlagDisabled { .. }
+                )
+            )
+        ));
+        repo.set_feature_flag("expiration", None).await.unwrap();
+        check().await.unwrap();
+
+        let read_only = RepoStatus {
+            availability: RepoAvailability::ReadOnly,
+            set_at: Utc::now(),
+            limited_availability_reason: Some("maintenance".to_string()),
+        };
+        repo.set_status(&read_only).await.unwrap();
+        assert!(matches!(
+            check().await,
+            Err(GCError::Repository(e))
+                if matches!(e.kind, RepositoryErrorKind::ReadonlyRepository(_))
+        ));
     }
 }

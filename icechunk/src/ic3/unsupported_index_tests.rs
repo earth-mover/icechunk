@@ -21,6 +21,7 @@ use crate::{
     ic3::{
         compact::CompactionScope,
         index::{IndexDefinition, IndexListing},
+        mark::{MarkLimits, mark},
         merge::{
             batch::{BatchOutcome, MergeBatchOptions, SkipConflicting},
             resolver::Strict,
@@ -526,5 +527,27 @@ async fn batch_sources_with_it_are_named() -> TestResult {
             assert_eq!(repo.lookup_branch("main").await?, base, "{how:?} {batch:?}");
         }
     }
+    Ok(())
+}
+
+/// A snapshot whose index data this client didn't decode hides its pages: the mark
+/// of garbage collection fails instead of letting the sweep delete them.
+#[tokio_test]
+async fn marks_are_refused_when_the_data_is_not_decoded() -> TestResult {
+    let mut seen_undecoded = false;
+    for how in DOCTORS {
+        let repo = doctored(how).await?;
+        let tip = repo.lookup_branch("main").await?;
+        let snap = repo.asset_manager().fetch_snapshot_v3(&tip).await?;
+        let undecoded =
+            snap.data.indexes.iter().any(|i| matches!(i.data, IndexData::Unsupported));
+        seen_undecoded |= undecoded;
+        let limits = MarkLimits { pages_in_flight: 4, snapshots_in_flight: 2 };
+        match mark(repo.asset_manager(), vec![tip], true, limits).await {
+            Err(e) => assert!(undecoded && unsupported_repo(&e), "{how:?}: {e}"),
+            Ok(_) => assert!(!undecoded, "{how:?}"),
+        }
+    }
+    assert!(seen_undecoded);
     Ok(())
 }

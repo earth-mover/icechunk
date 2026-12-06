@@ -206,8 +206,11 @@ table RepoInfo {
   deleted_tags: [string];            // ascending
   // The snapshot entries that are not in `snapshot_tree`.
   // Key: the snapshot id (12 bytes).
-  // Value: flags byte (bit 0: parent, bit 1: merge source; other bits 0);
-  // parent id (12 bytes) if flagged; merge source id (12 bytes) if flagged;
+  // Value: flags byte (bit 0: parent, bit 1: merge source, bit 2: merged
+  // ancestors; other bits 0); parent id (12 bytes) if flagged; merge source id
+  // (12 bytes) if flagged; if flagged, varint count (at least 1) of merged
+  // ancestors, then their ids (12 bytes each), ascending, none equal to the
+  // parent or the merge source;
   // varint flush time in µs; varint generation; varint length and UTF-8 of the
   // message; varint metadata count, then per item, names ascending: varint length
   // and UTF-8 of the name, varint length and bytes of the JSON value.

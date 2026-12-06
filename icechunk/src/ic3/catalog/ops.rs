@@ -1,10 +1,10 @@
 //! The ops log over the repo info and the ops tree.
 
-use std::sync::Arc;
+use std::{pin::pin, sync::Arc};
 
 use async_stream::try_stream;
 use chrono::{DateTime, Utc};
-use futures::Stream;
+use futures::{Stream, StreamExt as _};
 
 use super::RepoInfoV3;
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     compat::MaybeSend,
     format::{
         repo_info::UpdateType,
-        v3::repo_info::{Op, op_version_of},
+        v3::repo_info::{Op, op_key, op_version_of},
     },
     ic3::{
         V3ResultExt as _, malformed,
@@ -81,11 +81,54 @@ pub(crate) fn ops_log(
     }
 }
 
+/// The ops of versions `after + 1 ..= info.n`, ascending.
+pub(crate) async fn ops_since(
+    am: &Arc<AssetManager>,
+    info: &RepoInfoV3,
+    after: u64,
+) -> RepositoryResult<Vec<(u64, Op)>> {
+    if after >= info.n {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<(u64, Op)> = Vec::new();
+    let lowest_in_info = info.data.ops.keys().next().copied();
+    // the ops below the repo info's are in the tree
+    if lowest_in_info.is_none_or(|lowest| lowest > after + 1) {
+        let reader = TreeReader::for_repo_info(
+            Arc::clone(am),
+            &info.data.snapshot_tree,
+            &info.data.ops_tree,
+        );
+        let leaves = reader.scan(
+            TreeSel::CatalogOps,
+            op_key(after + 1),
+            lowest_in_info.map(op_key),
+        );
+        let mut leaves = pin!(leaves);
+        while let Some(next) = leaves.next().await {
+            let (leaf, range) = next?;
+            let keys = leaf.keys_in(range.clone())?;
+            for (key, i) in keys.iter().zip(range) {
+                let op = Op::decode(&leaf.record_value(i)?).or_repo()?;
+                out.push((op_version_of(key).or_repo()?, op));
+            }
+        }
+    }
+    out.extend(info.data.ops.range(after + 1..).map(|(v, op)| (*v, op.clone())));
+    if !out.iter().map(|(v, _)| *v).eq(after + 1..=info.n) {
+        return Err(malformed(format!(
+            "the ops log of version {} doesn't hold every version after {after}",
+            info.n
+        )));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, sync::Arc};
 
-    use futures::{StreamExt as _, TryStreamExt as _};
+    use futures::TryStreamExt as _;
     use icechunk_macros::tokio_test;
 
     use super::*;
@@ -211,6 +254,31 @@ mod tests {
         assert_eq!(log.len(), 199);
         assert!(log.iter().all(Result::is_ok));
         assert!(is_malformed(last));
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn ops_since_reads_the_repo_info_and_the_tree() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let info = ops_info(&am, 300, 40, None).await?;
+        let last = FIRST + 299;
+        for after in [last, last - 1, last - 40, last - 41, last - 200, FIRST - 1] {
+            let got = ops_since(&am, &info, after).await?;
+            let expected: Vec<(u64, Op)> =
+                (after + 1..=last).map(|v| (v, op(v))).collect();
+            assert_eq!(got, expected, "after {after}");
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn ops_since_needs_every_version() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let skipped = ops_info(&am, 300, 40, Some(FIRST + 100)).await?;
+        assert!(is_malformed(ops_since(&am, &skipped, FIRST + 50).await));
+        assert!(ops_since(&am, &skipped, FIRST + 100).await.is_ok());
         Ok(())
     }
 }

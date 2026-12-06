@@ -570,9 +570,9 @@ impl RepoInfo {
                         })
                         .capture()
                     }
-                    // FIXME(ic3): a merge source must stay in the snapshot list
-                    // while its merge commit exists; GC and expiration on V3 must keep
-                    // it (design-docs/021-merge.md, "Garbage collection and expiration").
+                    // FIXME(ic3): written before spec version 3 had its own repo
+                    // info (`v3::repo_info`), which is where expiration and GC keep
+                    // or clear merge sources now. Check if this arm is still used.
                     Some(source_id) => {
                         let index = snapshot_index
                             .get(source_id)
@@ -2060,9 +2060,8 @@ impl RepoInfo {
         }
     }
 
-    // FIXME(ic3): parents only. GC and expiration reachability must also follow merge
-    // edges: use `mark_reachable` (design-docs/021-merge.md, "Garbage collection and
-    // expiration").
+    // FIXME(ic3): parents only. Spec version 3 reachability follows merge sources
+    // and merged ancestors, in `ic3::catalog::squash::Graph`, not here.
     pub fn ancestry<'a>(
         &'a self,
         snapshot: &SnapshotId,

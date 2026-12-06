@@ -786,8 +786,6 @@ async def test_session_with_as_of_async(any_spec_version: int | None) -> None:
 
 
 async def test_tag_expiration_async(any_spec_version: int | None) -> None:
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): expiration is not supported in ic3")
     repo = await ic.Repository.create_async(
         storage=ic.in_memory_storage(), spec_version=any_spec_version
     )
@@ -819,8 +817,6 @@ async def test_tag_expiration_async(any_spec_version: int | None) -> None:
 
 
 async def test_branch_expiration_async(any_spec_version: int | None) -> None:
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): expiration is not supported in ic3")
     repo = await ic.Repository.open_or_create_async(
         storage=ic.in_memory_storage(),
         create_version=any_spec_version,
@@ -849,7 +845,7 @@ async def test_branch_expiration_async(any_spec_version: int | None) -> None:
 
     for snap in (a, b):
         # In IC > 1 expired snapshot can no longer be reached
-        if any_spec_version > 1:
+        if any_spec_version is None or any_spec_version > 1:
             with pytest.raises(ic.IcechunkError):
                 await repo.lookup_snapshot_async(snap)
         else:
@@ -860,8 +856,6 @@ async def test_branch_expiration_async(any_spec_version: int | None) -> None:
 
 
 def test_tag_expiration(any_spec_version: int | None) -> None:
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): expiration is not supported in ic3")
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(), spec_version=any_spec_version
     )
@@ -892,8 +886,6 @@ def test_tag_expiration(any_spec_version: int | None) -> None:
 
 
 def test_branch_expiration(any_spec_version: int | None) -> None:
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): expiration is not supported in ic3")
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(), spec_version=any_spec_version
     )
@@ -921,7 +913,7 @@ def test_branch_expiration(any_spec_version: int | None) -> None:
 
     for snap in (a, b):
         # In IC > 1 expired snapshot can no longer be reached
-        if any_spec_version > 1:
+        if any_spec_version is None or any_spec_version > 1:
             with pytest.raises(ic.IcechunkError):
                 repo.lookup_snapshot(snap)
         else:

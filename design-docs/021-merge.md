@@ -484,21 +484,12 @@ table BranchMergedUpdate {
 
 Snapshots are unchanged: parents and merge edges live only in the repo info.
 
-## Garbage collection and expiration
+## Upgrade from Icechunk 2
 
-Both must keep this invariant: any two snapshots that remain have the same
-lowest common ancestor as before.
-
-A snapshot can be removed only if at most one remaining snapshot has it as
-parent or merge source. So:
-
-- the snapshot where two branches diverged is kept while both exist;
-- a merge source is kept, fully readable, while its merge commit exists;
-- the rest of a deleted branch's history is removed.
-
-Expiration in Icechunk 2 doesn't keep this invariant. An upgrade from Icechunk
-2 must mark the history that was expired there, so that a merge can refuse a
-base that may have been removed. That mark is part of the upgrade's design.
+Expiration in Icechunk 2 doesn't guarantee that any two remaining snapshots
+keep their merge base. An upgrade from Icechunk 2 must mark the history that
+was expired there, so that a merge can refuse a base that may have been
+removed. That mark is part of the upgrade's design.
 
 ## API
 

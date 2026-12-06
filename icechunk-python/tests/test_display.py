@@ -579,8 +579,6 @@ class TestReprStructural:
         assert "<summary" in html and "Chunks updated" in html
         assert "5 chunks in 1 array" in html
 
-    # FIXME(ic3): pinned to spec version 2: GC is not supported in ic3
-    @pytest.mark.parametrize("repo", [2], indirect=True)
     def test_gc_summary(self, repo: Repository) -> None:
         session = repo.writable_session("main")
         zarr.group(session.store)
@@ -590,6 +588,8 @@ class TestReprStructural:
         assert "<icechunk.ops.GCSummary>" in repr_str
         assert "bytes_deleted:" in repr_str
         assert "chunks_deleted:" in repr_str
+        assert "pages_deleted:" in repr_str
+        assert gc.pages_deleted == 0
         html = gc._repr_html_()
         assert "icechunk.ops.GCSummary" in html
 

@@ -754,6 +754,8 @@ pub(crate) struct PyGCSummary {
     #[pyo3(get)]
     pub transaction_logs_deleted: u64,
     #[pyo3(get)]
+    pub pages_deleted: u64,
+    #[pyo3(get)]
     pub objects_failed_to_delete: u64,
     #[pyo3(get)]
     pub throttled_batches: u64,
@@ -774,6 +776,7 @@ impl From<GCSummary> for PyGCSummary {
             snapshots_deleted: value.snapshots_deleted,
             attributes_deleted: value.attributes_deleted,
             transaction_logs_deleted: value.transaction_logs_deleted,
+            pages_deleted: value.pages_deleted,
             objects_failed_to_delete: value.objects_failed_to_delete,
             throttled_batches: value.throttled_batches,
             delete_errors: value.delete_errors,
@@ -796,6 +799,7 @@ impl PyRepr for PyGCSummary {
             ("snapshots_deleted", self.snapshots_deleted.to_string()),
             ("attributes_deleted", self.attributes_deleted.to_string()),
             ("transaction_logs_deleted", self.transaction_logs_deleted.to_string()),
+            ("pages_deleted", self.pages_deleted.to_string()),
             ("objects_failed_to_delete", self.objects_failed_to_delete.to_string()),
             ("throttled_batches", self.throttled_batches.to_string()),
             ("delete_errors", format!("{:?}", self.delete_errors)),

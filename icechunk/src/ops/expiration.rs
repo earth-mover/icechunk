@@ -28,12 +28,13 @@ use crate::{
         retry_on_repo_info_update,
     },
     refs::Ref,
-    repository::{RepositoryError, RepositoryErrorKind, ic3_unsupported_error},
+    repository::{RepositoryError, RepositoryErrorKind},
     storage,
 };
 use icechunk_types::error::ICResultCtxExt as _;
 
 mod v1;
+mod v3;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ExpiredRefAction {
@@ -46,6 +47,9 @@ pub struct ExpireResult {
     pub released_snapshots: HashSet<SnapshotId>,
     pub edited_snapshots: HashSet<SnapshotId>,
     pub deleted_refs: HashSet<Ref>,
+    /// Expired snapshots that stay because a later merge needs them as its merge
+    /// base. Always empty on spec versions 1 and 2.
+    pub kept_as_merge_base: HashSet<SnapshotId>,
 }
 
 /// Expire all snapshots older than a threshold.
@@ -65,6 +69,11 @@ pub struct ExpireResult {
 /// available for garbage collection, they could still be pointed by
 /// ether refs.
 ///
+/// On spec version 3 the operation keeps, besides the snapshots that are not
+/// expired and the ones refs point to, the merge bases of every pair of kept
+/// snapshots, and re-parents a kept snapshot to its nearest kept ancestor. Snapshot
+/// objects are not rewritten.
+///
 /// See: <https://github.com/earth-mover/icechunk/blob/main/design-docs/007-basic-expiration.md>
 #[instrument(skip(asset_manager))]
 pub async fn expire(
@@ -75,12 +84,6 @@ pub async fn expire(
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
-    // FIXME(ic3): expiration must keep merge sources and lowest common ancestors
-    // (design-docs/021-merge.md, "Garbage collection and expiration"), and mark the
-    // snapshots whose history it cuts, so a merge can refuse a base behind the cut.
-    if asset_manager.spec_version() >= SpecVersionBin::V3 {
-        return Err(GCError::Repository(ic3_unsupported_error("expiration")));
-    }
     ensure_repo_writable(asset_manager.as_ref(), "expire", EXPIRATION_FLAG, "expiration")
         .await?;
 
@@ -100,7 +103,14 @@ pub async fn expire(
             .await
         }
         SpecVersionBin::V3 => {
-            Err(GCError::Repository(ic3_unsupported_error("expiration")))
+            v3::expire(
+                asset_manager,
+                older_than,
+                expired_branches,
+                expired_tags,
+                repo_update_retries,
+            )
+            .await
         }
     }
 }
@@ -395,5 +405,10 @@ async fn expire_v2_one_attempt(
     deleted_tags.extend(deleted_branches);
 
     debug!("Expiration done");
-    Ok(ExpireResult { released_snapshots, edited_snapshots, deleted_refs: deleted_tags })
+    Ok(ExpireResult {
+        released_snapshots,
+        edited_snapshots,
+        deleted_refs: deleted_tags,
+        kept_as_merge_base: HashSet::new(),
+    })
 }

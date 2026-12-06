@@ -35,9 +35,7 @@ use crate::{
         walker::{ManifestConsumer, WalkLimits, walk_manifests},
         warn_on_low_fd_limit,
     },
-    repository::{
-        RepositoryError, RepositoryErrorKind, RepositoryResult, ic3_unsupported_error,
-    },
+    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
     storage::{self, DeleteObjectsResult, ListInfo},
 };
 use icechunk_types::error::ICResultCtxExt as _;
@@ -47,6 +45,8 @@ pub use crate::ops::{
     deleter::DeleteReport,
     expiration::{ExpireResult, ExpiredRefAction, expire, expire_v2},
 };
+
+mod v3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -270,10 +270,15 @@ fn created_entirely_before(created_at: DateTime<Utc>, cutoff: DateTime<Utc>) -> 
 pub struct GCSummary {
     pub bytes_deleted: u64,
     pub chunks_deleted: u64,
+    /// Always 0 on spec version 3.
     pub manifests_deleted: u64,
     pub snapshots_deleted: u64,
+    /// Always 0 on spec version 3.
     pub attributes_deleted: u64,
+    /// Always 0 on spec version 3.
     pub transaction_logs_deleted: u64,
+    /// Node, chunk-refs and index pages. Always 0 on spec versions 1 and 2.
+    pub pages_deleted: u64,
     /// Objects whose delete request failed; they stay garbage for the next run.
     pub objects_failed_to_delete: u64,
     /// Delete requests the store throttled; each was retried, none failed.
@@ -281,9 +286,11 @@ pub struct GCSummary {
     /// First distinct delete error messages, at most 10.
     pub delete_errors: Vec<String>,
     /// Delete phases not run because an earlier phase had failed deletes, in
-    /// order. GC deletes one kind of object per phase: snapshots, then
-    /// transaction logs, manifests and chunks, each kind only after the kind
-    /// that references it. Values: `transaction_logs`, `manifests`, `chunks`.
+    /// order. GC deletes one kind of object per phase, each kind only after the
+    /// kind that references it. Spec versions 1 and 2: snapshots, then transaction
+    /// logs, manifests and chunks; values `transaction_logs`, `manifests`,
+    /// `chunks`. Spec version 3: snapshots, then pages and chunks; values `pages`,
+    /// `chunks`.
     pub skipped_phases: Vec<String>,
     /// Leftovers of crashed or abandoned writes the storage backend swept
     /// (see `Storage::sweep_leftovers`); their bytes are in `bytes_deleted`.
@@ -395,22 +402,18 @@ pub async fn find_retained(
 /// 5. Deletes the garbage.
 ///
 /// A dry run only reports what steps 4 and 5 would delete.
+///
+/// On spec version 3 the garbage is: the snapshots no ref, extra root or too-new
+/// unreachable snapshot reaches over parents, merge sources and merged ancestors;
+/// the pages their trees alone reach; and the chunks those pages alone reference.
+/// `dangling_manifests` and the manifest limits apply to pages.
+/// `dangling_attributes` and `dangling_transaction_logs` are ignored.
 pub async fn garbage_collect(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<GCSummary> {
-    // FIXME(ic3): reachability must follow merge edges as well as parents, and keep
-    // merge sources and lowest common ancestors (design-docs/021-merge.md, "Garbage
-    // collection and expiration"); a merge base must never cross expired history
-    // (needs a history-cut mark first). Pages are shared across snapshots, detached
-    // ones included: a merge references the chunk-refs leaf pages of its sources' new
-    // arrays. Live pages are those the trees of the kept snapshots reach; a page must
-    // never be freed because the snapshot that wrote it is not in history.
-    if asset_manager.spec_version() >= SpecVersionBin::V3 {
-        return Err(GCError::Repository(ic3_unsupported_error("garbage collection")));
-    }
     ensure_repo_writable(
         asset_manager.as_ref(),
         "garbage collect",
@@ -423,6 +426,9 @@ pub async fn garbage_collect(
         return Ok(GCSummary::default());
     }
     warn_on_low_fd_limit(config.peak_concurrent_requests(), "Garbage collection");
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return v3::garbage_collect(&asset_manager, config, repo_update_retries).await;
+    }
     let plan = retry_on_repo_info_update(repo_update_retries, "GC", async || {
         garbage_collect_one_attempt(
             Arc::clone(&asset_manager),

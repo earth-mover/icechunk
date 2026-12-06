@@ -9,6 +9,7 @@ pub mod diff;
 pub mod index;
 pub(crate) mod leaf_run;
 pub mod logical;
+pub(crate) mod mark;
 pub mod merge;
 pub mod moves;
 pub mod pack;
