@@ -514,6 +514,10 @@ prop_compose! {
         (delta_fanout, delta_tiers, zstd_level) in (option::of(any::<u8>()), option::of(any::<u8>()), option::of(any::<i32>())),
         scan_read_ahead in option::of(any::<u16>()),
         (merge_refs_batch, merge_lookup_batch) in (option::of(any::<u64>()), option::of(any::<u64>())),
+        (catalog_snapshots_low_bytes, catalog_snapshots_high_bytes, catalog_ops_low_bytes, catalog_ops_high_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+        (catalog_snapshot_leaf_target_bytes, catalog_ops_leaf_target_bytes, catalog_internal_target_bytes, catalog_root_budget_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
     ) -> Ic3Config {
         Ic3Config {
             node_leaf_target_bytes,
@@ -531,6 +535,14 @@ prop_compose! {
             scan_read_ahead,
             merge_refs_batch,
             merge_lookup_batch,
+            catalog_snapshots_low_bytes,
+            catalog_snapshots_high_bytes,
+            catalog_ops_low_bytes,
+            catalog_ops_high_bytes,
+            catalog_snapshot_leaf_target_bytes,
+            catalog_ops_leaf_target_bytes,
+            catalog_internal_target_bytes,
+            catalog_root_budget_bytes,
         }
     }
 }

@@ -21,7 +21,10 @@ use icechunk::{
             ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
         },
         v3::{
-            ids::{IndexId, REPO_D_DIR, chunk_name, is_handle, node_generation},
+            ids::{
+                CATALOG_ROOTS_DIR, IndexId, REPO_D_DIR, chunk_name, is_handle,
+                node_generation, snapshot_path,
+            },
             keys::node_key,
             page::{
                 BTreeDeltaData, BTreeIndexData, IndexEntryData, PageId, SnapshotKind,
@@ -80,19 +83,6 @@ pub(crate) async fn listed(
     Ok(names)
 }
 
-/// Waits for the background tidy-up of `repo.d/` to leave the current version alone.
-async fn tidied(
-    storage: &Arc<dyn Storage + Send + Sync>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for _ in 0..500 {
-        if listed(storage, REPO_D_DIR).await?.len() == 1 {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    Err(format!("repo.d/ holds {:?}", listed(storage, REPO_D_DIR).await?).into())
-}
-
 fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
     names.into_iter().map(String::from).collect()
 }
@@ -107,15 +97,26 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
     assert!(Repository::exists(Arc::clone(&storage), None).await?);
 
     // the first version is numbered with the creation time in milliseconds
-    let versions = listed(&storage, REPO_D_DIR).await?;
-    assert_eq!(versions.len(), 1);
-    let n: u64 = versions[0].parse()?;
+    let markers = listed(&storage, REPO_D_DIR).await?;
+    assert_eq!(markers.len(), 1);
+    let n: u64 = markers[0].parse()?;
     assert!(n >= before && n <= chrono::Utc::now().timestamp_millis() as u64);
+    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?, vec![n.to_string()]);
+    let settings = Settings::default();
+    let marker = storage
+        .get_object(
+            &StorageContext::unattributed(&settings),
+            &format!("{REPO_D_DIR}/{n}"),
+            None,
+        )
+        .await?;
+    assert!(icechunk::asset_manager::async_reader_to_bytes(marker, 0).await?.is_empty());
     // no IC2 repo object, no transaction log
     assert!(listed(&storage, "transactions").await?.is_empty());
     let all = listed(&storage, "").await?;
     assert!(!all.contains(&"repo".to_string()), "{all:?}");
     assert!(all.contains(&format!("{REPO_D_DIR}/{n}")), "{all:?}");
+    assert!(all.contains(&format!("{CATALOG_ROOTS_DIR}/{n}")), "{all:?}");
     assert!(all.iter().all(|name| !name.starts_with("refs/")), "{all:?}");
 
     let main = repo.lookup_branch("main").await?;
@@ -207,17 +208,15 @@ async fn repo_info_changes() -> Result<(), Box<dyn std::error::Error>> {
     let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
     assert_eq!(reopened.get_status().await?.availability, RepoAvailability::Online);
 
-    let (ops, _, _) = reopened.ops_log().await?;
+    let (ops, _) = reopened.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
     // initialization, metadata, config, flag, flag, tag, status, status
     assert_eq!(ops.len(), 8);
-    tidied(&storage).await?;
     Ok(())
 }
 
 #[tokio_test]
-async fn changes_leave_one_version_and_backups() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn changes_keep_every_version() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
     // creation and four changes: five versions
     let repo = create_v3(&storage).await?;
@@ -227,8 +226,9 @@ async fn changes_leave_one_version_and_backups() -> Result<(), Box<dyn std::erro
     repo.create_tag("t", &main).await?;
     repo.delete_branch("a").await?;
 
-    tidied(&storage).await?;
-    assert_eq!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.len(), 4);
+    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?.len(), 5);
+    assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 2);
+    assert!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.is_empty());
     assert_eq!(repo.list_branches().await?, names(["b", "main"]));
     Ok(())
 }
@@ -250,9 +250,9 @@ async fn concurrent_changes_retry() -> Result<(), Box<dyn std::error::Error>> {
     b?;
     let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
     assert_eq!(reopened.list_branches().await?, names(["a", "b", "main"]));
-    tidied(&storage).await?;
-    // two winning changes and the attempt that lost
-    assert_eq!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.len(), 3);
+    // creation and the two changes; the attempt that lost wrote no version
+    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?.len(), 3);
+    assert!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.is_empty());
     Ok(())
 }
 
@@ -591,6 +591,27 @@ async fn many_groups() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[tokio_test]
+async fn snapshot_ids_ascend_along_a_branch() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut ids = Vec::new();
+    for name in ["/a", "/b", "/c"] {
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(path(name), group_meta(&serde_json::json!({}))).await?;
+        ids.push(session.commit(name).execute().await?);
+        // ids order by the millisecond
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(ids.is_sorted(), "{ids:?}");
+    assert!(ids.iter().map(|id| id.to_string()).is_sorted(), "{ids:?}");
+    let stored = listed(&storage, "").await?;
+    for id in &ids {
+        assert!(stored.contains(&snapshot_path(id)), "{id} not in {stored:?}");
+    }
+    Ok(())
+}
+
 /// A commit whose branch moved fails with a conflict; standalone rebase is refused.
 #[tokio_test]
 async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::Error>> {
@@ -781,9 +802,9 @@ pub(crate) async fn chunk_refs_entries(
 
 pub(crate) async fn create_v3_with(
     storage: &Arc<dyn Storage + Send + Sync>,
-    ic3: Ic3Config,
+    ic3: &Ic3Config,
 ) -> Result<Repository, Box<dyn std::error::Error>> {
-    let config = RepositoryConfig { ic3: Some(ic3), ..RepositoryConfig::default() };
+    let config = RepositoryConfig { ic3: Some(*ic3), ..RepositoryConfig::default() };
     Ok(Repository::create(Arc::clone(storage))
         .spec_version(SpecVersionBin::V3)
         .config(config)
@@ -903,7 +924,7 @@ pub(crate) fn small_tree_config() -> Ic3Config {
 #[tokio_test]
 async fn sparse_refs_in_the_tree() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[100, 100]).await?;
     let mut model = BTreeMap::new();
@@ -936,7 +957,7 @@ async fn sparse_refs_in_the_tree() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn refs_move_to_the_tree() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[20, 20]).await?;
     let all = random_coords(108, 20, 20).into_iter().collect_vec();
@@ -984,7 +1005,7 @@ async fn virtual_and_inline_refs() -> Result<(), Box<dyn std::error::Error>> {
         let storage = new_in_memory_storage().await?;
         let ic3 =
             Ic3Config { in_record_refs_max_bytes: in_record_max, ..Ic3Config::default() };
-        let repo = create_v3_with(&storage, ic3).await?;
+        let repo = create_v3_with(&storage, &ic3).await?;
         let mut session = repo.writable_session("main").await?;
         add_array(&mut session, "/v", &[50, 1]).await?;
         add_array(&mut session, "/i", &[4, 1]).await?;
@@ -1051,7 +1072,7 @@ async fn virtual_and_inline_refs() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn delete_chunks_and_shrink() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/t", &[10, 10]).await?;
     add_array(&mut session, "/r", &[4, 1]).await?;
@@ -1104,7 +1125,7 @@ async fn delete_chunks_and_shrink() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn delete_an_in_tree_array() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[10, 10]).await?;
     add_array(&mut session, "/b", &[10, 10]).await?;
@@ -1171,7 +1192,7 @@ async fn zarr_round_trip() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn regrow_after_shrink() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/t", &[10, 10]).await?;
     let written = random_coords(40, 10, 10).into_iter().collect_vec();
@@ -1252,7 +1273,7 @@ async fn shift_a_committed_array() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn recreate_an_in_tree_array() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[10, 10]).await?;
     let old = random_coords(40, 10, 10).into_iter().collect_vec();
@@ -1323,7 +1344,7 @@ async fn dense_to_sparse() -> Result<(), Box<dyn std::error::Error>> {
 pub(crate) async fn last_change(
     repo: &Repository,
 ) -> Result<UpdateType, Box<dyn std::error::Error>> {
-    let (ops, _, _) = repo.ops_log().await?;
+    let (ops, _) = repo.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
     Ok(ops.into_iter().next().expect("a change").1)
 }
@@ -1501,7 +1522,7 @@ async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> 
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(
         &storage,
-        Ic3Config { delta_tiers: Some(1), ..Ic3Config::default() },
+        &Ic3Config { delta_tiers: Some(1), ..Ic3Config::default() },
     )
     .await?;
     let mut s = repo.writable_session("main").await?;
@@ -1755,7 +1776,7 @@ impl GranuleHistory {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let repo = create_v3_with(
             storage,
-            Ic3Config {
+            &Ic3Config {
                 node_leaf_target_bytes: Some(4 << 10),
                 index_leaf_target_bytes: Some(1 << 10),
                 internal_target_bytes: Some(1 << 10),
@@ -1893,7 +1914,7 @@ async fn indexed_granules(
 ) -> Result<(Repository, SnapshotId), Box<dyn std::error::Error>> {
     let repo = create_v3_with(
         storage,
-        Ic3Config {
+        &Ic3Config {
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
             delta_root_budget_bytes: Some(256),
@@ -2113,7 +2134,7 @@ async fn indexes_created_together_equal_one_per_commit()
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(
         &storage,
-        Ic3Config {
+        &Ic3Config {
             node_leaf_target_bytes: Some(4 << 10),
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
@@ -2508,7 +2529,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     let id = repo.compact_indexes("main", TOP, None).await?.expect("a top-tier delta");
     assert_eq!(repo.lookup_branch("main").await?, id);
     assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(tip_id.clone()));
-    let (ops, _, _) = repo.ops_log().await?;
+    let (ops, _) = repo.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
     assert_eq!(
         ops[0].1,
@@ -2633,7 +2654,11 @@ async fn two_index_history(
 ) -> Result<(Repository, Vec<SnapshotId>), Box<dyn std::error::Error>> {
     let repo = create_v3_with(
         storage,
-        Ic3Config { delta_fanout: Some(3), delta_tiers: Some(2), ..Ic3Config::default() },
+        &Ic3Config {
+            delta_fanout: Some(3),
+            delta_tiers: Some(2),
+            ..Ic3Config::default()
+        },
     )
     .await?;
     let def = |name: &str| -> IndexDefinition {
@@ -2944,7 +2969,7 @@ async fn large_index_trees_are_not_embedded() -> Result<(), Box<dyn std::error::
         let storage = new_in_memory_storage().await?;
         let repo = create_v3_with(
             &storage,
-            Ic3Config { index_root_budget_bytes, ..Ic3Config::default() },
+            &Ic3Config { index_root_budget_bytes, ..Ic3Config::default() },
         )
         .await?;
         let mut session = repo.writable_session("main").await?;
@@ -3042,7 +3067,7 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(
         &storage,
-        Ic3Config {
+        &Ic3Config {
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
             root_budget_bytes: Some(2 << 10),

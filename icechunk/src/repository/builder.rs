@@ -20,11 +20,11 @@ use crate::{
         Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, RepositoryConfig, UndecodableConfig,
     },
     format::{
+        IcechunkFormatErrorKind,
         format_constants::SpecVersionBin,
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
-    ic3::{repo_d::RepoDVersion, snapshot::SnapshotV3},
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -366,22 +366,22 @@ async fn create(
         if spec_version >= SpecVersionBin::V3 {
             // Concurrent creators write the same well-known id: the repo info
             // copies the snapshot that stays.
-            let stored =
-                asset_manager_c.write_snapshot_v3(&SnapshotV3::initial()).await?;
-            let config_to_store = if has_overriden_config {
-                Some(config_ref.to_stored(&UndecodableConfig::default(), None).inject()?)
+            let stored = asset_manager_c.write_initial_snapshot_v3().await?;
+            let config_bytes = if has_overriden_config {
+                let stored_config =
+                    config_ref.to_stored(&UndecodableConfig::default(), None).inject()?;
+                Some(
+                    flexbuffers::to_vec(&stored_config)
+                        .map_err(Box::new)
+                        .capture::<IcechunkFormatErrorKind>()
+                        .inject()?,
+                )
             } else {
                 None
             };
-            let repo_info = Arc::new(RepoInfo::initial(
-                spec_version,
-                stored.info(None),
-                num_updates,
-                config_to_store.as_ref(),
-                None,
-                &required_features,
-            ));
-            asset_manager_c.create_repo_info(repo_info).await?;
+            asset_manager_c
+                .create_repo_info_v3(&stored, config_bytes, &required_features)
+                .await?;
             return Ok(());
         }
 
@@ -542,24 +542,15 @@ async fn open(
     trace!(%spec_version, "Repository version found");
     raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
 
-    let repo_d_seed = match &detected {
-        DetectedSpecVersion::V3(latest) => Some(latest.clone()),
+    let repo_info_v3_seed = match &detected {
+        DetectedSpecVersion::V3(latest) => Some(Arc::clone(latest)),
         DetectedSpecVersion::V1 | DetectedSpecVersion::V2Plus { .. } => None,
     };
     let (persisted_config, undecodable_config, config_version) = match detected {
-        DetectedSpecVersion::V2Plus { repo_info, .. }
-        | DetectedSpecVersion::V3(RepoDVersion { info: repo_info, .. }) => {
-            let (config, undecodable) = repo_info
-                .config_bytes_raw()
-                .inject()?
-                .map(|bytes| RepositoryConfig::from_stored(&bytes))
-                .unzip();
-            (
-                config,
-                undecodable.unwrap_or_default(),
-                storage::VersionInfo::for_creation(),
-            )
+        DetectedSpecVersion::V2Plus { repo_info, .. } => {
+            stored_config(repo_info.config_bytes_raw().inject()?.as_deref())
         }
+        DetectedSpecVersion::V3(latest) => stored_config(latest.data.config.as_deref()),
         DetectedSpecVersion::V1 => {
             // V1 repos: use the config.yaml result we already fetched
             match config_yaml_result? {
@@ -609,8 +600,8 @@ async fn open(
     )
     .with_attribution(attribution)
     .with_ic3_config(*final_config.ic3());
-    if let Some(latest) = repo_d_seed {
-        asset_manager = asset_manager.with_repo_d_version(latest);
+    if let Some(latest) = repo_info_v3_seed {
+        asset_manager = asset_manager.with_repo_info_v3(latest);
     }
     let asset_manager = Arc::new(asset_manager);
 
@@ -624,6 +615,14 @@ async fn open(
         asset_manager,
         authorize_virtual_chunk_access,
     )
+}
+
+/// The configuration stored in a repo info.
+fn stored_config(
+    bytes: Option<&[u8]>,
+) -> (Option<RepositoryConfig>, UndecodableConfig, storage::VersionInfo) {
+    let (config, undecodable) = bytes.map(RepositoryConfig::from_stored).unzip();
+    (config, undecodable.unwrap_or_default(), storage::VersionInfo::for_creation())
 }
 
 /// IC1 repositories can't list writer features, so a storage that has any

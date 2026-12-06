@@ -418,7 +418,7 @@ async fn branch_moving_during_the_batch_retries() -> TestResult {
 #[tokio_test]
 async fn grouped_batch_retries_when_the_branch_moves() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let b0 = setup(&repo).await?;
     let t = commit(&repo, "main", async |s| {
         write_chunk(s, "/a", &[0], Bytes::from_static(&[9])).await?;
@@ -788,7 +788,7 @@ async fn merging_a_source_again() -> TestResult {
 #[tokio_test]
 async fn disjoint_sources_merge_in_one_pass() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let b0 = setup(&repo).await?;
     let mut sources = Vec::new();
     let mut want = BTreeMap::new();
@@ -1001,7 +1001,7 @@ async fn a_source_missing_a_chunk_refs_leaf_is_named() -> TestResult {
     // a leaf storing at least 2/5 of the leaf target is referenced by id
     let reused_from =
         (2 * config.chunk_refs_leaf_target_bytes.ok_or("a leaf target")?).div_ceil(5);
-    let repo = create_v3_with(&storage, config).await?;
+    let repo = create_v3_with(&storage, &config).await?;
     let b0 = setup(&repo).await?;
     // leaves referenced by id, the first of them not read by the walk
     let big = own_arrays(&repo, &b0, "/big", 4, 150).await?;
@@ -1059,7 +1059,7 @@ async fn a_source_missing_a_chunk_refs_leaf_is_named() -> TestResult {
 #[tokio_test]
 async fn an_earlier_abort_wins_over_a_later_failure() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let b0 = setup(&repo).await?;
     commit(&repo, "main", async |s| {
         write_chunk(s, "/a", &[0], Bytes::from_static(&[9])).await?;

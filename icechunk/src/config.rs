@@ -225,6 +225,22 @@ pub struct Ic3Config {
     pub merge_refs_batch: Option<u64>,
     #[serde(default)]
     pub merge_lookup_batch: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshots_low_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshots_high_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_low_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_high_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshot_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_internal_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_root_budget_bytes: Option<u64>,
 }
 
 impl Ic3Config {
@@ -303,6 +319,42 @@ impl Ic3Config {
             .unwrap_or(usize::MAX)
     }
 
+    /// Uncompressed size of the snapshot entries a flush leaves in the repo info.
+    pub fn catalog_snapshots_low_bytes(&self) -> u64 {
+        self.catalog_snapshots_low_bytes.unwrap_or(32 << 10)
+    }
+    /// Uncompressed size of the snapshot entries in the repo info above which a
+    /// change moves those with the smallest keys into the snapshot tree, down to
+    /// the low mark.
+    pub fn catalog_snapshots_high_bytes(&self) -> u64 {
+        self.catalog_snapshots_high_bytes.unwrap_or(64 << 10)
+    }
+    /// As [`Self::catalog_snapshots_low_bytes`], for the ops in the repo info.
+    pub fn catalog_ops_low_bytes(&self) -> u64 {
+        self.catalog_ops_low_bytes.unwrap_or(8 << 10)
+    }
+    /// As [`Self::catalog_snapshots_high_bytes`], for the ops in the repo info.
+    pub fn catalog_ops_high_bytes(&self) -> u64 {
+        self.catalog_ops_high_bytes.unwrap_or(16 << 10)
+    }
+    /// Stored size at which a leaf of the repo info's snapshot tree closes.
+    pub fn catalog_snapshot_leaf_target_bytes(&self) -> u64 {
+        self.catalog_snapshot_leaf_target_bytes.unwrap_or(256 << 10)
+    }
+    /// Stored size at which a leaf of the repo info's ops tree closes.
+    pub fn catalog_ops_leaf_target_bytes(&self) -> u64 {
+        self.catalog_ops_leaf_target_bytes.unwrap_or(64 << 10)
+    }
+    /// Stored size at which an internal page of the repo info's trees closes.
+    pub fn catalog_internal_target_bytes(&self) -> u64 {
+        self.catalog_internal_target_bytes.unwrap_or(64 << 10)
+    }
+    /// Decoded size up to which a repo info tree's top level is embedded in the
+    /// repo info.
+    pub fn catalog_root_budget_bytes(&self) -> u64 {
+        self.catalog_root_budget_bytes.unwrap_or(4 << 10)
+    }
+
     pub fn merge(&self, other: Self) -> Self {
         Self {
             node_leaf_target_bytes: other
@@ -334,6 +386,30 @@ impl Ic3Config {
             scan_read_ahead: other.scan_read_ahead.or(self.scan_read_ahead),
             merge_refs_batch: other.merge_refs_batch.or(self.merge_refs_batch),
             merge_lookup_batch: other.merge_lookup_batch.or(self.merge_lookup_batch),
+            catalog_snapshots_low_bytes: other
+                .catalog_snapshots_low_bytes
+                .or(self.catalog_snapshots_low_bytes),
+            catalog_snapshots_high_bytes: other
+                .catalog_snapshots_high_bytes
+                .or(self.catalog_snapshots_high_bytes),
+            catalog_ops_low_bytes: other
+                .catalog_ops_low_bytes
+                .or(self.catalog_ops_low_bytes),
+            catalog_ops_high_bytes: other
+                .catalog_ops_high_bytes
+                .or(self.catalog_ops_high_bytes),
+            catalog_snapshot_leaf_target_bytes: other
+                .catalog_snapshot_leaf_target_bytes
+                .or(self.catalog_snapshot_leaf_target_bytes),
+            catalog_ops_leaf_target_bytes: other
+                .catalog_ops_leaf_target_bytes
+                .or(self.catalog_ops_leaf_target_bytes),
+            catalog_internal_target_bytes: other
+                .catalog_internal_target_bytes
+                .or(self.catalog_internal_target_bytes),
+            catalog_root_budget_bytes: other
+                .catalog_root_budget_bytes
+                .or(self.catalog_root_budget_bytes),
         }
     }
 }
@@ -1389,17 +1465,30 @@ mod tests {
         assert_eq!(c.zstd_level(), 3);
         assert_eq!(c.merge_refs_batch(), 1_000_000);
         assert_eq!(c.merge_lookup_batch(), 4096);
+        assert_eq!(c.catalog_snapshots_low_bytes(), 32 << 10);
+        assert_eq!(c.catalog_snapshots_high_bytes(), 64 << 10);
+        assert_eq!(c.catalog_ops_low_bytes(), 8 << 10);
+        assert_eq!(c.catalog_ops_high_bytes(), 16 << 10);
+        assert_eq!(c.catalog_snapshot_leaf_target_bytes(), 256 << 10);
+        assert_eq!(c.catalog_ops_leaf_target_bytes(), 64 << 10);
+        assert_eq!(c.catalog_internal_target_bytes(), 64 << 10);
+        assert_eq!(c.catalog_root_budget_bytes(), 4 << 10);
 
         let set = Ic3Config {
             node_leaf_target_bytes: Some(2048),
             zstd_level: Some(-1),
             delta_fanout: Some(4),
+            catalog_snapshots_low_bytes: Some(300),
+            catalog_ops_leaf_target_bytes: Some(1000),
             ..Ic3Config::default()
         };
         let with = RepositoryConfig { ic3: Some(set), ..RepositoryConfig::default() };
         assert_eq!(with.ic3().node_leaf_target_bytes(), 2048);
         assert_eq!(with.ic3().zstd_level(), -1);
         assert_eq!(with.ic3().internal_target_bytes(), 400_000);
+        assert_eq!(with.ic3().catalog_snapshots_low_bytes(), 300);
+        assert_eq!(with.ic3().catalog_ops_leaf_target_bytes(), 1000);
+        assert_eq!(with.ic3().catalog_snapshots_high_bytes(), 64 << 10);
 
         for config in [d.clone(), with.clone()] {
             let json = serde_json::to_string(&config).unwrap();
@@ -1429,6 +1518,13 @@ mod tests {
             zstd_level: Some(5),
             root_budget_bytes: Some(4096),
             index_root_budget_bytes: Some(2048),
+            catalog_snapshots_low_bytes: Some(500),
+            catalog_snapshots_high_bytes: Some(1),
+            catalog_ops_low_bytes: Some(2),
+            catalog_ops_high_bytes: Some(3),
+            catalog_snapshot_leaf_target_bytes: Some(4),
+            catalog_internal_target_bytes: Some(6),
+            catalog_root_budget_bytes: Some(7),
             ..Ic3Config::default()
         };
         let merged = with
@@ -1439,6 +1535,14 @@ mod tests {
             delta_fanout: Some(4),
             root_budget_bytes: Some(4096),
             index_root_budget_bytes: Some(2048),
+            catalog_snapshots_low_bytes: Some(500),
+            catalog_snapshots_high_bytes: Some(1),
+            catalog_ops_low_bytes: Some(2),
+            catalog_ops_high_bytes: Some(3),
+            catalog_snapshot_leaf_target_bytes: Some(4),
+            catalog_ops_leaf_target_bytes: Some(1000),
+            catalog_internal_target_bytes: Some(6),
+            catalog_root_budget_bytes: Some(7),
             ..Ic3Config::default()
         };
         assert_eq!(merged.ic3, Some(expected));

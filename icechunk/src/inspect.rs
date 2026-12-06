@@ -69,6 +69,7 @@ impl From<FileHeader> for FileHeaderInspect {
                 FileTypeBin::V3BTreeLeaf => "btree-leaf",
                 FileTypeBin::V3BTreeDeltaLeaf => "btree-delta-leaf",
                 FileTypeBin::V3Internal => "internal-page",
+                FileTypeBin::V3RecordLeaf => "record-leaf",
             }
             .to_string(),
             compression: match value.compression {

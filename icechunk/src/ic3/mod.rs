@@ -1,6 +1,7 @@
 //! Icechunk 3 (spec version 3): page I/O and cache, tree packing, tree reads,
 //! copy-on-write tree updates, node reads, commits, index compaction and merges.
 
+pub mod catalog;
 pub mod commit;
 pub mod compact;
 pub mod cow;
@@ -14,7 +15,6 @@ pub mod pack;
 pub mod pages;
 pub mod query;
 pub mod read;
-pub mod repo_d;
 #[cfg(test)]
 mod request_count_tests;
 pub mod snapshot;
@@ -55,24 +55,319 @@ impl<T> V3ResultExt<T> for Result<T, V3Error> {
 
 #[cfg(test)]
 pub(crate) mod test_utils {
-    use std::sync::Arc;
+    use std::{
+        fmt,
+        ops::Range,
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use chrono::Utc;
+    use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
 
     use super::{
         pack::{ClosePolicy, TreePolicy},
         snapshot::TreeSel,
     };
     use crate::{
-        Storage,
+        Repository, RepositoryConfig, Storage, StorageError,
         asset_manager::AssetManager,
+        config::Ic3Config,
         format::{
             format_constants::SpecVersionBin,
-            v3::page::{
-                ChildRef, LeafOrInternal, ObjectKind, Page, PageId, TreeRootData,
+            v3::{
+                ids::{CATALOG_ROOTS_DIR, CHUNK_REFS_DIR, REPO_D_DIR},
+                page::{
+                    ChildRef, LeafOrInternal, ObjectKind, Page, PageId, TreeRootData,
+                },
             },
         },
         new_in_memory_storage,
-        storage::{Settings, metering::MeteringStorage},
+        storage::{
+            self, DeleteObjectsResult, GetModifiedResult, ListInfo, PutCondition,
+            Settings, StorageContext, StorageErrorKind, StorageResult,
+            VersionedUpdateResult, WriteHint,
+            intercepting::{Intercept, InterceptingStorage},
+            metering::MeteringStorage,
+        },
     };
+
+    type Backend<'a> = &'a (dyn Storage + Send + Sync);
+
+    /// A request a [`Recorder`] sees.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Req {
+        List,
+        /// A conditional or a ranged GET.
+        Get,
+        Put,
+        /// A conditional PUT.
+        Create,
+        Delete,
+    }
+
+    /// Fails the next `req` whose path starts with `prefix`. With `after`, only a
+    /// request that a request matching `after` preceded since the last one.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Fault {
+        pub req: Req,
+        pub prefix: &'static str,
+        pub after: Option<(Req, &'static str)>,
+    }
+
+    /// Rewrites the names a LIST returns.
+    type ListHook = Box<dyn FnOnce(Vec<String>) -> Vec<String> + Send>;
+
+    /// Records every request with its path, and the repo-info requests in order; counts
+    /// the page reads in flight, each delayed by `read_delay_ms`. Fails requests, rewrites
+    /// LISTs and refuses writes on demand.
+    #[derive(Default)]
+    pub(crate) struct Recorder {
+        repo_info: Mutex<Vec<&'static str>>,
+        requests: Mutex<Vec<(Req, String)>>,
+        /// With whether a request matching `after` came since the last match.
+        faults: Mutex<Vec<(Fault, bool)>>,
+        list_hooks: Mutex<Vec<(String, ListHook)>>,
+        read_only: AtomicBool,
+        pub read_delay_ms: AtomicU64,
+        in_flight: AtomicUsize,
+        pub max_in_flight: AtomicUsize,
+        pub reads: AtomicUsize,
+        pub chunk_refs_puts: AtomicUsize,
+    }
+
+    impl fmt::Debug for Recorder {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Recorder")
+                .field("requests", &self.requests)
+                .field("faults", &self.faults)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Recorder {
+        fn record(&self, op: &'static str) {
+            self.repo_info.lock().expect("poison lock").push(op);
+        }
+
+        /// The repo-info requests since the last call.
+        pub(crate) fn take(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.repo_info.lock().expect("poison lock"))
+        }
+
+        pub(crate) fn reset_reads(&self) {
+            self.max_in_flight.store(0, Ordering::SeqCst);
+            self.reads.store(0, Ordering::SeqCst);
+        }
+
+        /// Every request since the last call, in order.
+        pub(crate) fn take_requests(&self) -> Vec<(Req, String)> {
+            std::mem::take(&mut *self.requests.lock().expect("poison lock"))
+        }
+
+        pub(crate) fn arm(&self, fault: Fault) {
+            self.faults.lock().expect("poison lock").push((fault, false));
+        }
+
+        /// The next LIST of `prefix` returns `hook` of the names it found.
+        pub(crate) fn hook_next_list(
+            &self,
+            prefix: &str,
+            hook: impl FnOnce(Vec<String>) -> Vec<String> + Send + 'static,
+        ) {
+            self.list_hooks
+                .lock()
+                .expect("poison lock")
+                .push((prefix.to_string(), Box::new(hook)));
+        }
+
+        pub(crate) fn set_read_only(&self, read_only: bool) {
+            self.read_only.store(read_only, Ordering::SeqCst);
+        }
+
+        /// Records the request and fails it if a fault says so.
+        fn request(&self, req: Req, path: &str) -> StorageResult<()> {
+            self.requests.lock().expect("poison lock").push((req, path.to_string()));
+            let mut faults = self.faults.lock().expect("poison lock");
+            let mut failed = None;
+            for (i, (fault, preceded)) in faults.iter_mut().enumerate() {
+                if fault.after.is_some_and(|(r, p)| r == req && path.starts_with(p)) {
+                    *preceded = true;
+                }
+                if failed.is_none() && fault.req == req && path.starts_with(fault.prefix)
+                {
+                    if fault.after.is_none() || *preceded {
+                        failed = Some(i);
+                    } else {
+                        *preceded = false;
+                    }
+                }
+            }
+            match failed {
+                Some(i) => {
+                    faults.remove(i);
+                    Err(StorageError::capture(StorageErrorKind::Other(format!(
+                        "injected failure of {req:?} {path}"
+                    ))))
+                }
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Intercept for Recorder {
+        async fn can_write(&self, backend: Backend<'_>) -> StorageResult<bool> {
+            Ok(!self.read_only.load(Ordering::SeqCst) && backend.can_write().await?)
+        }
+
+        async fn list_objects<'a>(
+            &self,
+            backend: Backend<'a>,
+            ctx: &StorageContext<'_>,
+            prefix: &str,
+        ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+            self.request(Req::List, prefix)?;
+            if prefix == format!("{REPO_D_DIR}/") {
+                self.record("LIST");
+            }
+            let listing = backend.list_objects(ctx, prefix).await?;
+            let hook = {
+                let mut hooks = self.list_hooks.lock().expect("poison lock");
+                hooks.iter().position(|(p, _)| p == prefix).map(|i| hooks.remove(i).1)
+            };
+            let Some(hook) = hook else { return Ok(listing) };
+            let names: Vec<String> = listing.map_ok(|info| info.id).try_collect().await?;
+            let listed = hook(names)
+                .into_iter()
+                .map(|id| Ok(ListInfo { id, created_at: Utc::now(), size_bytes: 0 }));
+            Ok(futures::stream::iter(listed.collect::<Vec<_>>()).boxed())
+        }
+
+        async fn get_object_conditional(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            previous_version: Option<&storage::VersionInfo>,
+        ) -> StorageResult<GetModifiedResult> {
+            self.request(Req::Get, path)?;
+            if path.starts_with(&format!("{CATALOG_ROOTS_DIR}/")) {
+                self.record("GET");
+            }
+            backend.get_object_conditional(ctx, path, previous_version).await
+        }
+
+        async fn put_object(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            bytes: Bytes,
+            content_type: Option<&str>,
+            metadata: Vec<(String, String)>,
+            hint: WriteHint,
+        ) -> StorageResult<()> {
+            self.request(Req::Put, path)?;
+            if path.starts_with(&format!("{REPO_D_DIR}/")) {
+                self.record("PUT marker");
+            }
+            if path.starts_with(&format!("{CHUNK_REFS_DIR}/")) {
+                self.chunk_refs_puts.fetch_add(1, Ordering::SeqCst);
+            }
+            backend.put_object(ctx, path, bytes, content_type, metadata, hint).await
+        }
+
+        async fn put_object_conditional(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            bytes: Bytes,
+            content_type: Option<&str>,
+            metadata: Vec<(String, String)>,
+            condition: PutCondition<'_>,
+        ) -> StorageResult<VersionedUpdateResult> {
+            self.request(Req::Create, path)?;
+            if path.starts_with(&format!("{CATALOG_ROOTS_DIR}/")) {
+                self.record("PUT");
+            }
+            backend
+                .put_object_conditional(
+                    ctx,
+                    path,
+                    bytes,
+                    content_type,
+                    metadata,
+                    condition,
+                )
+                .await
+        }
+
+        async fn delete_batch(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            prefix: &str,
+            batch: Vec<(String, u64)>,
+        ) -> StorageResult<DeleteObjectsResult> {
+            self.request(Req::Delete, prefix)?;
+            if prefix == REPO_D_DIR {
+                self.record("DELETE");
+            }
+            backend.delete_batch(ctx, prefix, batch).await
+        }
+
+        async fn get_object_range(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            range: Option<&Range<u64>>,
+        ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+        {
+            self.request(Req::Get, path)?;
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let delay = self.read_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let res = backend.get_object_range(ctx, path, range).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+    }
+
+    pub(crate) async fn recorded_storage()
+    -> (Arc<dyn Storage + Send + Sync>, Arc<Recorder>) {
+        let backend = new_in_memory_storage().await.expect("in-memory storage");
+        let recorder = Arc::new(Recorder::default());
+        let storage: Arc<dyn Storage + Send + Sync> = InterceptingStorage::new(
+            backend,
+            Arc::clone(&recorder) as Arc<dyn Intercept>,
+        );
+        (storage, recorder)
+    }
+
+    pub(crate) async fn create_v3(
+        storage: &Arc<dyn Storage + Send + Sync>,
+        ic3: &Ic3Config,
+    ) -> Result<Repository, Box<dyn std::error::Error>> {
+        let config = RepositoryConfig { ic3: Some(*ic3), ..RepositoryConfig::default() };
+        Ok(Repository::create(Arc::clone(storage))
+            .spec_version(SpecVersionBin::V3)
+            .config(config)
+            .execute()
+            .await?)
+    }
 
     /// An asset manager over metered in-memory storage, with page caches.
     pub(crate) async fn metered_manager() -> (Arc<MeteringStorage>, AssetManager) {

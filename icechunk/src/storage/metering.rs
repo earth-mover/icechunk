@@ -73,11 +73,12 @@ pub enum ObjectKind {
     Manifests,
     Transactions,
     RepoD,
+    Catalog,
     Other,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Repo,
         Self::Config,
         Self::Snapshots,
@@ -89,6 +90,7 @@ impl ObjectKind {
         Self::Manifests,
         Self::Transactions,
         Self::RepoD,
+        Self::Catalog,
         Self::Other,
     ];
 
@@ -106,6 +108,7 @@ impl ObjectKind {
             (Some("manifests"), _) => Self::Manifests,
             (Some("transactions"), _) => Self::Transactions,
             (Some("repo.d"), _) => Self::RepoD,
+            (Some("catalog"), _) => Self::Catalog,
             _ => Self::Other,
         }
     }
@@ -123,6 +126,7 @@ impl ObjectKind {
             Self::Manifests => "manifests",
             Self::Transactions => "transactions",
             Self::RepoD => "repo.d",
+            Self::Catalog => "catalog",
             Self::Other => "other",
         }
     }
@@ -720,6 +724,7 @@ mod tests {
             CHUNKS_FILE_PATH, CONFIG_FILE_PATH, MANIFESTS_FILE_PATH, REPO_INFO_FILE_PATH,
             SNAPSHOTS_FILE_PATH, TRANSACTION_LOGS_FILE_PATH,
             v3::ids::{
+                CATALOG_OPS_DIR, CATALOG_ROOTS_DIR, CATALOG_SNAPSHOTS_DIR,
                 CHUNK_REFS_DIR, INDEX_BASE_DIR, INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR,
             },
         };
@@ -735,6 +740,9 @@ mod tests {
             (format!("{MANIFESTS_FILE_PATH}/x"), ObjectKind::Manifests),
             (format!("{TRANSACTION_LOGS_FILE_PATH}/x"), ObjectKind::Transactions),
             (format!("{REPO_D_DIR}/stage.1"), ObjectKind::RepoD),
+            (format!("{CATALOG_ROOTS_DIR}/7"), ObjectKind::Catalog),
+            (format!("{CATALOG_SNAPSHOTS_DIR}/ab/cd/x"), ObjectKind::Catalog),
+            (format!("{CATALOG_OPS_DIR}/ab/cd/x"), ObjectKind::Catalog),
             // list prefixes, with or without the trailing slash
             (format!("{NODES_DIR}/"), ObjectKind::Nodes),
             ("/snapshots".to_string(), ObjectKind::Snapshots),

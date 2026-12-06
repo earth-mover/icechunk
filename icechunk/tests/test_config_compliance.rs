@@ -4,6 +4,7 @@
 use std::{error::Error, sync::Arc};
 
 use bytes::Bytes;
+use chrono::SubsecRound as _;
 use icechunk::{
     ObjectStoreConfig, Repository, RepositoryConfig, Storage,
     config::{CompressionConfig, S3Options},
@@ -11,15 +12,21 @@ use icechunk::{
         ByteRange, ChunkIndices, Path,
         format_constants::SpecVersionBin,
         manifest::{ChunkPayload, VirtualChunkLocation, VirtualChunkRef},
+        repo_info::UpdateType,
         snapshot::ArrayShape,
+        v3::{
+            ids::{CATALOG_ROOTS_DIR, REPO_D_DIR},
+            page::{ObjectKind, encode_object},
+            repo_info::{Op, encode_repo_info},
+        },
     },
     new_in_memory_storage,
     repository::VersionInfo,
     session::get_chunk,
+    storage::{PutCondition, VersionedUpdateResult, WriteHint},
     virtual_chunks::VirtualChunkContainer,
 };
 use icechunk_macros::tokio_test;
-use icechunk_types::error::ICResultCtxExt as _;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
@@ -37,9 +44,9 @@ fn s3_container(name: &str, url_prefix: &str) -> VirtualChunkContainer {
 
 async fn stored_config(storage: &Arc<dyn Storage + Send + Sync>) -> TestResult<Value> {
     let repo = Repository::open(Arc::clone(storage)).execute().await?;
-    let (repo_info, _) = repo.asset_manager().fetch_repo_info().await?;
-    let bytes = repo_info.config_bytes_raw()?.ok_or("no stored configuration")?;
-    Ok(flexbuffers::from_slice(&bytes)?)
+    let latest = repo.asset_manager().fetch_repo_info_v3().await?;
+    let bytes = latest.data.config.as_deref().ok_or("no stored configuration")?;
+    Ok(flexbuffers::from_slice(bytes)?)
 }
 
 /// Commits virtual refs to both containers while they still decode, then
@@ -97,13 +104,45 @@ async fn repo_with_later_configuration(
     Ok(later)
 }
 
-/// Writes `config` as the stored configuration, as another library would.
+/// Writes `config` as the stored configuration, as another library would: the next
+/// version of the repo info, then its marker.
 async fn write_stored_config(repo: &Repository, config: &Value) -> TestResult {
-    let spec_version = repo.spec_version();
-    repo.asset_manager()
-        .update_repo_info(repo.config().repo_update_retries(), |info, backup, _| {
-            Ok(Arc::new(info.set_config(spec_version, config, backup, 100).inject()?))
-        })
+    let am = repo.asset_manager();
+    let latest = am.fetch_repo_info_v3().await?;
+    let n = latest.n + 1;
+    let mut next = latest.data.clone();
+    next.config = Some(flexbuffers::to_vec(config)?);
+    next.nonce = [n as u8; 12];
+    next.ops.insert(
+        n,
+        Op {
+            updated_at: chrono::Utc::now().trunc_subsecs(6),
+            update_type: UpdateType::ConfigChangedUpdate,
+        },
+    );
+    let stored = encode_object(ObjectKind::RepoInfo, &encode_repo_info(&next)?, 3)?;
+    let ctx = am.storage_context();
+    let put = am
+        .storage()
+        .put_object_conditional(
+            &ctx,
+            &format!("{CATALOG_ROOTS_DIR}/{n}"),
+            stored.into(),
+            None,
+            vec![],
+            PutCondition::Create,
+        )
+        .await?;
+    assert!(matches!(put, VersionedUpdateResult::Updated { .. }), "{put:?}");
+    am.storage()
+        .put_object(
+            &ctx,
+            &format!("{REPO_D_DIR}/{n}"),
+            Bytes::new(),
+            None,
+            vec![],
+            WriteHint::Atomic,
+        )
         .await?;
     Ok(())
 }

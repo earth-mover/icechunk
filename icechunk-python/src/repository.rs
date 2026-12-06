@@ -2368,7 +2368,7 @@ impl PyRepository {
         // A blocking call here stalls the caller's asyncio event loop.
         let ops = futures::stream::once(async move {
             let repo = repo.read().await;
-            repo.ops_log().await.map(|(stream, _, _)| stream)
+            repo.ops_log().await.map(|(stream, _)| stream)
         })
         .try_flatten()
         .map_err(PyIcechunkStoreError::RepositoryError)

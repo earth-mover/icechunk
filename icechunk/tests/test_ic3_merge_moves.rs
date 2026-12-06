@@ -602,7 +602,7 @@ async fn target_move_reads_nothing_extra() -> TestResult {
     let metered = Arc::new(MeteringStorage::new(new_in_memory_storage().await?));
     let storage: Arc<dyn Storage + Send + Sync> = Arc::clone(&metered) as _;
     let ic3 = Ic3Config { node_leaf_target_bytes: Some(1 << 10), ..small_tree_config() };
-    let repo = create_v3_with(&storage, ic3).await?;
+    let repo = create_v3_with(&storage, &ic3).await?;
     let fork = commit(&repo, "main", async |s| {
         for g in ["/", "/a"] {
             s.add_group(path(g), group_meta(&serde_json::json!({}))).await?;
@@ -1639,7 +1639,7 @@ async fn check_merge(
 
 async fn run_histories(base: &[Op], on_main: &[Op], on_dev: &[Op]) -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     new_group_in(&repo, "main", "/").await?;
     let mut moved_away = Vec::new();
     for op in base {

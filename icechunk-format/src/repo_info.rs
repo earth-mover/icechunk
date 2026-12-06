@@ -78,6 +78,30 @@ impl StoredRepoStatus {
         }
     }
 
+    pub(crate) fn from_stored(
+        availability: u8,
+        set_at: DateTime<Utc>,
+        limited_availability_reason: Option<String>,
+    ) -> Self {
+        StoredRepoStatus {
+            availability: generated::RepoAvailability(availability),
+            set_at,
+            limited_availability_reason,
+        }
+    }
+
+    pub(crate) fn availability_code(&self) -> u8 {
+        self.availability.0
+    }
+
+    pub(crate) fn set_at(&self) -> DateTime<Utc> {
+        self.set_at
+    }
+
+    pub(crate) fn limited_availability_reason(&self) -> Option<&str> {
+        self.limited_availability_reason.as_deref()
+    }
+
     /// Any status as stored, including values this library never writes.
     #[cfg(any(test, feature = "fault-injection"))]
     pub fn for_tests(
@@ -147,6 +171,42 @@ fn writer_features_defects(writer_features: &[FeatureName]) -> Vec<String> {
         defects.push("writer_features has duplicates".into());
     }
     defects
+}
+
+/// The status of a repo info storing `status` and `writer_features`: a malformed
+/// repo info reads as `ReadOnly`, with a reason naming the defects before any
+/// other reason.
+pub(crate) fn status_as_read(
+    status: &StoredRepoStatus,
+    writer_features: &[FeatureName],
+) -> RepoStatus {
+    let status = status.repo_status();
+    let defects = writer_features_defects(writer_features);
+    if defects.is_empty() {
+        return status;
+    }
+    let malformed = format!("malformed repo info: {}", defects.join("; "));
+    let reason = match status.limited_availability_reason {
+        Some(reason) => format!("{malformed}; {reason}"),
+        None => malformed,
+    };
+    RepoStatus {
+        availability: RepoAvailability::ReadOnly,
+        set_at: status.set_at,
+        limited_availability_reason: Some(reason),
+    }
+}
+
+/// See [`RepoInfo::check_writable_shape`].
+pub(crate) fn check_writer_features_shape(
+    writer_features: &[FeatureName],
+) -> IcechunkResult<()> {
+    let defects = writer_features_defects(writer_features);
+    if defects.is_empty() {
+        Ok(())
+    } else {
+        Err(IcechunkFormatErrorKind::MalformedRepoInfo(defects.join("; "))).capture()
+    }
 }
 
 impl TryFrom<generated::RepoStatus<'_>> for StoredRepoStatus {
@@ -894,21 +954,7 @@ impl RepoInfo {
     /// The repository status. A malformed repo info reads as `ReadOnly`, with
     /// a reason naming the defects before any other reason.
     pub fn status(&self) -> IcechunkResult<RepoStatus> {
-        let status = self.raw_status()?.repo_status();
-        let defects = writer_features_defects(&self.raw_writer_features()?);
-        if defects.is_empty() {
-            return Ok(status);
-        }
-        let malformed = format!("malformed repo info: {}", defects.join("; "));
-        let reason = match status.limited_availability_reason {
-            Some(reason) => format!("{malformed}; {reason}"),
-            None => malformed,
-        };
-        Ok(RepoStatus {
-            availability: RepoAvailability::ReadOnly,
-            set_at: status.set_at,
-            limited_availability_reason: Some(reason),
-        })
+        Ok(status_as_read(&self.raw_status()?, &self.raw_writer_features()?))
     }
 
     /// The status as stored.
@@ -942,12 +988,7 @@ impl RepoInfo {
     /// info is malformed: its writer features, as stored, are unsorted or
     /// duplicated. A malformed repo info is readable but not modifiable.
     pub fn check_writable_shape(&self) -> IcechunkResult<()> {
-        let defects = writer_features_defects(&self.raw_writer_features()?);
-        if defects.is_empty() {
-            Ok(())
-        } else {
-            Err(IcechunkFormatErrorKind::MalformedRepoInfo(defects.join("; "))).capture()
-        }
+        check_writer_features_shape(&self.raw_writer_features()?)
     }
 
     /// The same repo info with `writer_features` and `status` stored exactly
@@ -2138,6 +2179,33 @@ impl RepoInfo {
         Ok(lookup_index_by_key(self.root()?.snapshots(), &id.0, |snap, key| {
             snap.id().0.cmp(key)
         }))
+    }
+}
+
+/// What the write checks read from a repo info of any spec version.
+pub trait RepoState {
+    /// The stored setting of a feature flag; `None` if the repo info doesn't set it.
+    fn feature_flag_enabled(&self, id: u16) -> IcechunkResult<Option<bool>>;
+    fn writer_features(&self) -> IcechunkResult<BTreeSet<FeatureName>>;
+    fn check_writable_shape(&self) -> IcechunkResult<()>;
+    fn status(&self) -> IcechunkResult<RepoStatus>;
+}
+
+impl RepoState for RepoInfo {
+    fn feature_flag_enabled(&self, id: u16) -> IcechunkResult<Option<bool>> {
+        RepoInfo::feature_flag_enabled(self, id)
+    }
+
+    fn writer_features(&self) -> IcechunkResult<BTreeSet<FeatureName>> {
+        RepoInfo::writer_features(self)
+    }
+
+    fn check_writable_shape(&self) -> IcechunkResult<()> {
+        RepoInfo::check_writable_shape(self)
+    }
+
+    fn status(&self) -> IcechunkResult<RepoStatus> {
+        RepoInfo::status(self)
     }
 }
 

@@ -731,7 +731,7 @@ async fn run(
         in_record_refs_max_bytes: Some(one_ref_bytes()),
         ..small_tree_config()
     };
-    let repo = create_v3_with(&storage, config).await?;
+    let repo = create_v3_with(&storage, &config).await?;
     let (mut counter, mut node_ids) = (0, NodeIds::new());
     let (b, _) =
         build(&repo, "main", &Model::new(), base, &mut counter, &mut node_ids).await?;

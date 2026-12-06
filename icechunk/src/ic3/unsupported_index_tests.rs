@@ -34,7 +34,7 @@ use crate::{
     },
     session::{
         CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
-        do_commit_v2,
+        do_commit_v3,
     },
 };
 
@@ -187,19 +187,19 @@ async fn doctor(repo: &Repository, branch: &str, how: Doctor) -> TestResult<Snap
     data.parent_id = Some(tip_id.clone());
     data.kind = SnapshotKind::Commit;
     let snapshot = am.write_snapshot_v3(&data).await?;
-    do_commit_v2(
+    do_commit_v3(
         Arc::clone(am),
         branch,
         &tip_id,
-        snapshot.info(None),
+        &snapshot,
+        None,
         CommitMethod::NewCommit,
         &[CommitFlag { id: COMMIT_FLAG, noun: None }],
         repo.config().repo_update_retries(),
-        repo.config().num_updates_per_repo_info_file(),
         None,
     )
     .await?;
-    Ok(data.id)
+    Ok(snapshot.id().clone())
 }
 
 /// `repo` opened again: after [`doctor`], the writer's cache holds the doctored snapshot

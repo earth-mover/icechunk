@@ -50,7 +50,7 @@ pub(crate) struct Fixture {
 /// records, `/a/g/y` with refs in the chunk-refs tree.
 pub(crate) async fn fixture() -> TestResult<Fixture> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let arrays = [
         ("/a/x", [20, 20], vec![vec![0, 1], vec![3, 2]]),
         ("/a/g/y", [64, 64], random_coords(100, 64, 64).into_iter().collect()),

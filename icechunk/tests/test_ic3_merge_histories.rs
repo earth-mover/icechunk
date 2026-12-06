@@ -120,7 +120,7 @@ pub(crate) fn history_config() -> Ic3Config {
 
 /// Commits `change` on `main` and branches `dev` and `feat` from it.
 async fn start(
-    config: Ic3Config,
+    config: &Ic3Config,
     change: impl AsyncFnOnce(&mut Session) -> TestResult,
 ) -> TestResult<Repository> {
     let storage = new_in_memory_storage().await?;
@@ -146,8 +146,7 @@ async fn base_of(
 ) -> TestResult<(SnapshotId, MergeBase)> {
     let (tip, src) =
         (repo.lookup_branch(target).await?, repo.lookup_branch(source).await?);
-    let (_, repo_info, _) = repo.ops_log().await?;
-    let base = repo_info.merge_base(&tip, &src)?;
+    let base = repo.merge_base(&tip, &src).await?;
     Ok((src, base))
 }
 
@@ -398,7 +397,7 @@ async fn random_commit(
     Ok(ops)
 }
 
-async fn arrays_start(config: Ic3Config, counter: &mut usize) -> TestResult<Repository> {
+async fn arrays_start(config: &Ic3Config, counter: &mut usize) -> TestResult<Repository> {
     let repo = start(config, async |s| {
         for p in ARRAYS {
             add_array(s, p, &[6, 6]).await?;
@@ -430,7 +429,7 @@ struct ArraysStats {
 
 /// Strict merges, or with the basic resolver taking the source's chunks.
 async fn arrays_history(
-    config: Ic3Config,
+    config: &Ic3Config,
     seed: u64,
     steps: usize,
     source_wins: bool,
@@ -509,7 +508,7 @@ async fn arrays_history(
     Ok(())
 }
 
-async fn arrays_histories(config: Ic3Config, default_seeds: u64) -> TestResult {
+async fn arrays_histories(config: &Ic3Config, default_seeds: u64) -> TestResult {
     let mut stats = ArraysStats::default();
     for seed in seeds(default_seeds) {
         arrays_history(config, seed, 60, seed % 2 == 0, &mut stats).await?;
@@ -521,14 +520,14 @@ async fn arrays_histories(config: Ic3Config, default_seeds: u64) -> TestResult {
 
 #[tokio_test]
 async fn random_array_histories() -> TestResult {
-    arrays_histories(history_config(), HISTORIES).await
+    arrays_histories(&history_config(), HISTORIES).await
 }
 
 // ---- the same arrays, every merge with a resolver that answers each layer with a
 // fixed side: the result must be the three-way merge with those answers ----
 
 async fn layered_history(
-    config: Ic3Config,
+    config: &Ic3Config,
     seed: u64,
     steps: usize,
     resolved: &mut usize,
@@ -590,7 +589,7 @@ async fn layered_history(
     Ok(())
 }
 
-async fn layered_histories(config: Ic3Config, default_seeds: u64) -> TestResult {
+async fn layered_histories(config: &Ic3Config, default_seeds: u64) -> TestResult {
     let mut resolved = 0;
     for seed in seeds(default_seeds) {
         layered_history(config, seed, 60, &mut resolved).await?;
@@ -602,7 +601,7 @@ async fn layered_histories(config: Ic3Config, default_seeds: u64) -> TestResult 
 
 #[tokio_test]
 async fn random_layered_histories() -> TestResult {
-    layered_histories(history_config(), HISTORIES).await
+    layered_histories(&history_config(), HISTORIES).await
 }
 
 // ---- node creates, deletes and replacements on a small pool of paths ----
@@ -822,7 +821,7 @@ pub(crate) async fn random_tree_commit(
 }
 
 pub(crate) async fn tree_start(
-    config: Ic3Config,
+    config: &Ic3Config,
     counter: &mut usize,
     x_chunk: bool,
 ) -> TestResult<Repository> {
@@ -912,7 +911,7 @@ struct TreeStats {
 }
 
 async fn tree_history(
-    config: Ic3Config,
+    config: &Ic3Config,
     seed: u64,
     steps: usize,
     stats: &mut TreeStats,
@@ -1028,7 +1027,7 @@ async fn tree_history(
     Ok(())
 }
 
-async fn tree_histories(config: Ic3Config, default_seeds: u64) -> TestResult {
+async fn tree_histories(config: &Ic3Config, default_seeds: u64) -> TestResult {
     let mut stats = TreeStats::default();
     for seed in seeds(default_seeds) {
         tree_history(config, seed, 60, &mut stats).await?;
@@ -1041,7 +1040,7 @@ async fn tree_histories(config: Ic3Config, default_seeds: u64) -> TestResult {
 /// The engine may be stricter than the oracle only in the [`Stricter`] classes.
 #[tokio_test]
 async fn random_tree_histories() -> TestResult {
-    tree_histories(history_config(), HISTORIES).await
+    tree_histories(&history_config(), HISTORIES).await
 }
 
 // ---- the tree histories, every merge with a resolver that answers all conflicts at
@@ -1153,7 +1152,7 @@ struct ResolvedStats {
 }
 
 async fn resolved_history(
-    config: Ic3Config,
+    config: &Ic3Config,
     seed: u64,
     steps: usize,
     stats: &mut ResolvedStats,
@@ -1225,7 +1224,7 @@ async fn resolved_history(
     Ok(())
 }
 
-async fn resolved_histories(config: Ic3Config, default_seeds: u64) -> TestResult {
+async fn resolved_histories(config: &Ic3Config, default_seeds: u64) -> TestResult {
     let mut stats = ResolvedStats::default();
     for seed in seeds(default_seeds) {
         resolved_history(config, seed, 60, &mut stats).await?;
@@ -1237,14 +1236,14 @@ async fn resolved_histories(config: Ic3Config, default_seeds: u64) -> TestResult
 
 #[tokio_test]
 async fn random_resolved_histories() -> TestResult {
-    resolved_histories(history_config(), HISTORIES).await
+    resolved_histories(&history_config(), HISTORIES).await
 }
 
 // ---- batch sizes ----
 
 /// In-tree arrays changed on both sides, new ones from the source and one deleted by
 /// the source: a strict merge of many arrays whose refs are blended in the tree.
-async fn multi_array_in_tree_merge(config: Ic3Config) -> TestResult {
+async fn multi_array_in_tree_merge(config: &Ic3Config) -> TestResult {
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(&storage, config).await?;
     let arrays: Vec<String> = (0..6).map(|i| format!("/g/a{i}")).collect();
@@ -1306,7 +1305,7 @@ async fn multi_array_in_tree_merge(config: Ic3Config) -> TestResult {
 
 #[tokio_test]
 async fn many_in_tree_arrays_merge() -> TestResult {
-    multi_array_in_tree_merge(history_config()).await
+    multi_array_in_tree_merge(&history_config()).await
 }
 
 /// Batches of chunk-refs mutations and of target lookups are crossed in most merges.
@@ -1317,9 +1316,9 @@ async fn tiny_merge_batches() -> TestResult {
         merge_lookup_batch: Some(3),
         ..history_config()
     };
-    multi_array_in_tree_merge(config).await?;
-    arrays_histories(config, 10).await?;
-    layered_histories(config, 10).await?;
-    tree_histories(config, 10).await?;
-    resolved_histories(config, 10).await
+    multi_array_in_tree_merge(&config).await?;
+    arrays_histories(&config, 10).await?;
+    layered_histories(&config, 10).await?;
+    tree_histories(&config, 10).await?;
+    resolved_histories(&config, 10).await
 }

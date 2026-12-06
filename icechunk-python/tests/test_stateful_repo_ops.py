@@ -1427,7 +1427,9 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             else:
                 assert snapshots - {INITIAL_SNAPSHOT} == transactions
 
-        if self.model.spec_version >= 2:
+        if self.model.spec_version >= 3:
+            assert not any(p.startswith("overwritten/") for p in paths)
+        elif self.model.spec_version >= 2:
             ops = list(self.repo.ops_log())
             backups = set(
                 f"overwritten/{update.backup_path}"

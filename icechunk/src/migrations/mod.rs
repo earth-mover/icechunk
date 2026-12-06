@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(deleted_tags, vec!["deleted"]);
 
         // Verify the generated ops log
-        let (ops_log_stream, _, _) = repo.ops_log().await?;
+        let (ops_log_stream, _) = repo.ops_log().await?;
         let ops_log: Vec<_> = ops_log_stream.try_collect().await?;
 
         // Newest entry should be RepoMigratedUpdate
@@ -953,7 +953,7 @@ mod tests {
             Repository::open(Arc::clone(&storage)).config(config).execute().await?;
 
         // Record initial ops log length after migration
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         let mut expected_len = ops.len();
 
@@ -969,7 +969,7 @@ mod tests {
             repo.create_tag(&format!("post-migration-tag-{i}"), &snap_id).await?;
             expected_len += 1;
 
-            let (stream, _, _) = repo.ops_log().await?;
+            let (stream, _) = repo.ops_log().await?;
             let ops: Vec<_> = stream.try_collect().await?;
 
             assert_eq!(

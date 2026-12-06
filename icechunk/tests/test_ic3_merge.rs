@@ -111,7 +111,7 @@ pub(crate) async fn ancestry(
 }
 
 pub(crate) async fn ops_count(repo: &Repository) -> TestResult<usize> {
-    let (ops, _, _) = repo.ops_log().await?;
+    let (ops, _) = repo.ops_log().await?;
     Ok(ops.try_collect::<Vec<_>>().await?.len())
 }
 
@@ -391,8 +391,7 @@ async fn amend_keeps_the_merge_edge() -> TestResult {
         Ok(())
     })
     .await?;
-    let (_, repo_info, _) = repo.ops_log().await?;
-    assert_eq!(repo_info.merge_base(&amended, &s4)?, MergeBase::Unique(s3));
+    assert_eq!(repo.merge_base(&amended, &s4).await?, MergeBase::Unique(s3));
     let mut want = state(&repo, "dev").await?;
     want.insert("/h".to_string(), state(&repo, "main").await?["/h"].clone());
     let MergeOutcome::Merged(y) = merge(&repo, "dev", "main").await? else {
@@ -516,7 +515,7 @@ async fn write_chunks(
 #[tokio_test]
 async fn disjoint_nodes() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let m = fork(&repo, async |s| {
         s.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
         Ok(())
@@ -574,7 +573,7 @@ async fn source_writes_chunks_in_record() -> TestResult {
 #[tokio_test]
 async fn source_writes_chunks_in_tree() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let before: Vec<Vec<u32>> = random_coords(100, 64, 64).into_iter().collect();
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[64, 64]).await?;
@@ -611,7 +610,7 @@ async fn source_writes_chunks_in_tree() -> TestResult {
 #[tokio_test]
 async fn source_moves_refs_to_the_tree() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(302, 20, 20).into_iter().collect();
     let m = fork(&repo, async |s| {
         for a in ["/a", "/c"] {
@@ -714,7 +713,7 @@ async fn metadata_on_one_side() -> TestResult {
 #[tokio_test]
 async fn source_deletes() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
         write_chunks(s, "/a", random_coords(50, 20, 20), 0).await?;
@@ -751,7 +750,7 @@ async fn source_deletes() -> TestResult {
 #[tokio_test]
 async fn source_replaces_a_node() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
         write_chunks(s, "/a", random_coords(50, 20, 20), 0).await
@@ -807,7 +806,7 @@ async fn same_change_on_both_sides() -> TestResult {
 #[tokio_test]
 async fn source_shrinks_an_array() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let written: Vec<Vec<u32>> = random_coords(60, 10, 10).into_iter().collect();
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[10, 10]).await?;
@@ -1462,7 +1461,7 @@ async fn group_recreated_on_both_sides() -> TestResult {
 async fn source_placement_is_kept() -> TestResult {
     for reverse in [false, true] {
         let storage = new_in_memory_storage().await?;
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         let all: Vec<Vec<u32>> = random_coords(61, 20, 20).into_iter().collect();
         let m = fork(&repo, async |s| {
             add_array(s, "/a", &[20, 20]).await?;
@@ -1544,7 +1543,7 @@ async fn empty_arrays_created_on_both_sides() -> TestResult {
 #[tokio_test]
 async fn emptied_in_tree_array_created_on_both_sides() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let m = unrelated_group(&repo, "main", "/g").await?;
     repo.create_branch("dev", &m).await?;
     commit(&repo, "main", async |s| add_array(s, "/a", &[20, 20]).await).await?;
@@ -1640,7 +1639,7 @@ fn inline_bytes(i: u8) -> Bytes {
 #[tokio_test]
 async fn disjoint_chunks_in_record() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[4, 4]).await?;
         write_chunks(s, "/a", [vec![0, 0], vec![1, 1]], 0).await
@@ -1669,7 +1668,7 @@ async fn disjoint_chunks_in_record() -> TestResult {
 #[tokio_test]
 async fn disjoint_chunks_in_tree() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(160, 20, 20).into_iter().collect();
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
@@ -1706,7 +1705,7 @@ async fn disjoint_chunks_in_tree() -> TestResult {
 #[tokio_test]
 async fn target_in_record_source_in_tree() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(304, 20, 20).into_iter().collect();
     let m = fork(&repo, async |s| {
         for a in ["/a", "/c"] {
@@ -1751,7 +1750,7 @@ async fn target_in_record_source_in_tree() -> TestResult {
 #[tokio_test]
 async fn target_in_tree_source_in_record() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(104, 20, 20).into_iter().collect();
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
@@ -1868,7 +1867,7 @@ async fn delete_against_write() -> TestResult {
 #[tokio_test]
 async fn many_collisions() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let colliding: Vec<Vec<u32>> = random_coords(25, 20, 20).into_iter().collect();
     let others: Vec<Vec<u32>> = random_coords(60, 20, 20)
         .into_iter()
@@ -2018,7 +2017,7 @@ async fn both_replace_a_group_by_equal_refless_arrays() -> TestResult {
 async fn three_way_refs_equal_to_the_source() -> TestResult {
     for in_tree in [true, false] {
         let storage = new_in_memory_storage().await?;
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         let (lens, written): ([u64; 2], Vec<Vec<u32>>) = if in_tree {
             ([20, 20], random_coords(100, 20, 20).into_iter().collect())
         } else {
@@ -2091,7 +2090,7 @@ async fn cancelling_chunk_ops_change_no_refs() -> TestResult {
                 let case =
                     format!("rewrite {rewrite}, {other:?}, cancels on {cancels_on}");
                 let storage = new_in_memory_storage().await?;
-                let repo = create_v3_with(&storage, small_tree_config()).await?;
+                let repo = create_v3_with(&storage, &small_tree_config()).await?;
                 let all: Vec<Vec<u32>> = random_coords(41, 20, 20).into_iter().collect();
                 let m = fork(&repo, async |s| {
                     add_array(s, "/a", &[20, 20]).await?;
@@ -2654,7 +2653,7 @@ async fn resolutions_table() -> TestResult {
                 let case = format!("{name}, {column:?}, in tree: {in_tree}");
                 let storage = new_in_memory_storage().await?;
                 let repo = if in_tree {
-                    create_v3_with(&storage, small_tree_config()).await?
+                    create_v3_with(&storage, &small_tree_config()).await?
                 } else {
                     create_v3(&storage).await?
                 };
@@ -2801,7 +2800,7 @@ async fn colliding_state(
 #[tokio_test]
 async fn chunks_take_target() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let c = colliding(&repo).await?;
     let want = colliding_state(&repo, &c, |_| false).await?;
     let resolver = Arc::new(Scripted::chunks(ChunksResolution::TakeTarget));
@@ -2817,7 +2816,7 @@ async fn chunks_take_target() -> TestResult {
 #[tokio_test]
 async fn chunks_take_source() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let c = colliding(&repo).await?;
     let want = colliding_state(&repo, &c, |_| true).await?;
     let resolver = Arc::new(Scripted::chunks(ChunksResolution::TakeSource));
@@ -2836,7 +2835,7 @@ async fn chunks_take_source() -> TestResult {
 async fn chunks_take_source_of_every_target_change() -> TestResult {
     for in_tree in [false, true] {
         let storage = new_in_memory_storage().await?;
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         let all: Vec<Vec<u32>> = random_coords(43, 20, 20).into_iter().collect();
         let n = if in_tree { 40 } else { 1 };
         fork(&repo, async |s| {
@@ -2876,7 +2875,7 @@ async fn chunks_take_source_of_every_target_change() -> TestResult {
 #[tokio_test]
 async fn chunks_per_chunk() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let c = colliding(&repo).await?;
     let want = colliding_state(&repo, &c, |i| i % 2 == 1).await?;
     let resolver = Arc::new(Scripted {
@@ -2905,7 +2904,7 @@ async fn chunks_per_chunk() -> TestResult {
 #[tokio_test]
 async fn chunk_fail_is_unresolved() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let c = colliding(&repo).await?;
     let main_tip = repo.lookup_branch("main").await?;
     let resolver = Arc::new(Scripted {
@@ -2931,7 +2930,7 @@ async fn chunk_fail_is_unresolved() -> TestResult {
 async fn collisions_stream_is_lazy_and_complete() -> TestResult {
     for reads in [Some(1), None] {
         let storage = new_in_memory_storage().await?;
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         let c = colliding(&repo).await?;
         let want = colliding_state(&repo, &c, |_| true).await?;
         let sessions = [
@@ -3014,7 +3013,7 @@ async fn metadata_then_chunks() -> TestResult {
 #[tokio_test]
 async fn whole_node_from_source_drops_target_chunks() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(41, 20, 20).into_iter().collect();
     fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
@@ -3053,7 +3052,7 @@ async fn whole_node_from_source_drops_target_chunks() -> TestResult {
 #[tokio_test]
 async fn source_in_record_over_target_in_tree() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(62, 20, 20).into_iter().collect();
     fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
@@ -3430,7 +3429,7 @@ fn inside(chunks: &BTreeMap<Vec<u32>, Bytes>, lens: u32) -> BTreeMap<Vec<u32>, B
 async fn metadata_resolution_shrinks_an_array() -> TestResult {
     for in_tree in [false, true] {
         let storage = new_in_memory_storage().await?;
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         resize_base(&repo, in_tree).await?;
         // (7, 7) collides with the source's resize: outside the grid it doesn't count
         commit(&repo, "main", async |s| {
@@ -3467,7 +3466,7 @@ async fn metadata_resolution_shrinks_an_array() -> TestResult {
 //         for deleted_by in [Side::Source, Side::Target] {
 //             let case = format!("in tree: {in_tree}, deleted by {deleted_by:?}");
 //             let storage = new_in_memory_storage().await?;
-//             let repo = create_v3_with(&storage, small_tree_config()).await?;
+//             let repo = create_v3_with(&storage, &small_tree_config()).await?;
 //             resize_base(&repo, in_tree).await?;
 //             let (deletes, changes) = match deleted_by {
 //                 Side::Source => ("dev", "main"),
@@ -3523,7 +3522,7 @@ async fn metadata_resolution_shrinks_an_array() -> TestResult {
 // #[tokio_test]
 // async fn replace_with_a_grid_without_source_refs() -> TestResult {
 //     let storage = new_in_memory_storage().await?;
-//     let repo = create_v3_with(&storage, small_tree_config()).await?;
+//     let repo = create_v3_with(&storage, &small_tree_config()).await?;
 //     let rows: Vec<Vec<u32>> =
 //         (4..8).flat_map(|i| (0..8).map(move |j| vec![i, j])).collect();
 //     fork(&repo, async |s| {
@@ -3562,7 +3561,7 @@ async fn metadata_resolution_shrinks_an_array() -> TestResult {
 #[tokio_test]
 async fn merge_stamps_mark_changes_for_later_merges() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let all: Vec<Vec<u32>> = random_coords(130, 20, 20).into_iter().collect();
     let m = fork(&repo, async |s| {
         add_array(s, "/a", &[20, 20]).await?;
@@ -3614,7 +3613,7 @@ async fn merge_stamps_mark_changes_for_later_merges() -> TestResult {
 async fn collisions_outside_the_final_grid_are_ignored() -> TestResult {
     for in_tree in [false, true] {
         let storage = new_in_memory_storage().await?;
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         resize_base(&repo, in_tree).await?;
         commit(&repo, "main", async |s| {
             write_chunks(s, "/a", [vec![6, 6], vec![1, 1]], 100).await
@@ -3652,7 +3651,7 @@ async fn collisions_inside_a_grid_kept_larger_are_asked() -> TestResult {
         for replace in [false, true] {
             let case = format!("in tree: {in_tree}, replace: {replace}");
             let storage = new_in_memory_storage().await?;
-            let repo = create_v3_with(&storage, small_tree_config()).await?;
+            let repo = create_v3_with(&storage, &small_tree_config()).await?;
             resize_base(&repo, in_tree).await?;
             commit(&repo, "main", async |s| {
                 write_chunks(s, "/a", [vec![6, 6], vec![1, 1]], 100).await
@@ -4060,7 +4059,7 @@ mod merge_size_benches {
             in_record_refs_max_bytes: Some(max_bytes),
             ..Ic3Config::default()
         };
-        let repo = create_v3_with(&storage, config).await?;
+        let repo = create_v3_with(&storage, &config).await?;
         Ok((repo, storage, metered))
     }
 
@@ -4776,7 +4775,7 @@ mod merge_cost {
         let metered = Arc::new(MeteringStorage::new(Arc::clone(&inner)));
         let storage: Arc<dyn Storage + Send + Sync> =
             Arc::<MeteringStorage>::clone(&metered);
-        let repo = create_v3_with(&storage, small_tree_config()).await?;
+        let repo = create_v3_with(&storage, &small_tree_config()).await?;
         let all: Vec<Vec<u32>> = random_coords(8000, 200, 200).into_iter().collect();
         fork(&repo, async |s| {
             add_array(s, "/a", &[200, 200]).await?;
@@ -4840,7 +4839,7 @@ mod merge_cost {
         for in_tree in [false, true] {
             let case = format!("in tree: {in_tree}");
             let storage = new_in_memory_storage().await?;
-            let repo = create_v3_with(&storage, small_tree_config()).await?;
+            let repo = create_v3_with(&storage, &small_tree_config()).await?;
             resize_base(&repo, in_tree).await?;
             // a resolution that shrinks the array regrids the target's refs
             // (DeletedVsChanged + Replace no longer reaches copy_regridded, review 1 F6)
@@ -4860,7 +4859,7 @@ mod merge_cost {
 
             // refs blended or taken from the source, in merges both ways
             let storage = new_in_memory_storage().await?;
-            let repo = create_v3_with(&storage, small_tree_config()).await?;
+            let repo = create_v3_with(&storage, &small_tree_config()).await?;
             let n = if in_tree { 40 } else { 2 };
             let all: Vec<Vec<u32>> = random_coords(n + 8, 20, 20).into_iter().collect();
             fork(&repo, async |s| {
@@ -4894,7 +4893,7 @@ mod merge_cost {
     #[tokio_test]
     async fn chunk_phase_reads_concurrently() -> TestResult {
         let inner = new_in_memory_storage().await?;
-        let repo = create_v3_with(&inner, small_tree_config()).await?;
+        let repo = create_v3_with(&inner, &small_tree_config()).await?;
         let (arrays, latency) = (64, 20);
         let all: Vec<Vec<u32>> = random_coords(202, 20, 20).into_iter().collect();
         let names: Vec<String> = (0..arrays).map(|i| format!("/a{i}")).collect();
@@ -4967,7 +4966,7 @@ mod unpolled_cache_fills {
             merge_refs_batch: batch,
             ..small_tree_config()
         };
-        let repo = create_v3_with(storage, config).await?;
+        let repo = create_v3_with(storage, &config).await?;
         let names: Vec<String> = (0..40).map(|i| format!("/a{i:03}")).collect();
         let m = fork(&repo, async |s| {
             for a in &names {

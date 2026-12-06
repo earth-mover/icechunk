@@ -217,7 +217,7 @@ pub fn visible_entries<'a>(
     hi: Option<Vec<u8>>,
 ) -> impl Stream<Item = SessionResult<Vec<u8>>> + 'a {
     try_stream! {
-        let btree = btree_data(reader.snap, index)?;
+        let btree = btree_data(reader.snapshot().inject()?, index)?;
         let deltas = overlapping_deltas(index, &btree.deltas, &lo, hi.as_deref());
         let mut leaves =
             pin!(reader.scan(TreeSel::Index(index), lo.clone(), hi.clone()).peekable());

@@ -541,6 +541,7 @@ pub mod format_constants {
         V3BTreeLeaf = 10,
         V3BTreeDeltaLeaf = 11,
         V3Internal = 12,
+        V3RecordLeaf = 13,
     }
 
     impl TryFrom<u8> for FileTypeBin {
@@ -565,6 +566,9 @@ pub mod format_constants {
                     Ok(FileTypeBin::V3BTreeDeltaLeaf)
                 }
                 n if n == FileTypeBin::V3Internal as u8 => Ok(FileTypeBin::V3Internal),
+                n if n == FileTypeBin::V3RecordLeaf as u8 => {
+                    Ok(FileTypeBin::V3RecordLeaf)
+                }
                 n => Err(format!("Bad file type code: {n}")),
             }
         }
@@ -1081,13 +1085,13 @@ mod tests {
         let buf = make_header(
             "ic-1.0.0",
             SpecVersionBin::V2 as u8,
-            13,
+            14,
             CompressionAlgorithmBin::Zstd as u8,
         );
         let err = parse_file_header(&buf).unwrap_err();
         assert!(matches!(
             err.kind(),
-            IcechunkFormatErrorKind::UnknownFileType { got: 13 }
+            IcechunkFormatErrorKind::UnknownFileType { got: 14 }
         ));
     }
 

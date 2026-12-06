@@ -155,7 +155,7 @@ async fn metadata_and_chunk_updates() -> TestResult {
 #[tokio_test]
 async fn in_tree_chunk_updates() -> TestResult {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let written = random_coords(300, 100, 100).into_iter().collect_vec();
     let a = commit(&repo, "main", async |s| {
         group(s, "/", serde_json::json!({})).await?;
@@ -326,18 +326,18 @@ async fn chunk_refs_height(repo: &Repository, snap: &SnapshotId) -> TestResult<u
 #[tokio_test]
 async fn in_tree_updates_embedded_root() -> TestResult {
     let config = Ic3Config { root_budget_bytes: Some(1 << 20), ..small_tree_config() };
-    check_in_tree_updates(config, true).await
+    check_in_tree_updates(&config, true).await
 }
 
 /// In-tree refs in a chunk-refs tree of pages.
 #[tokio_test]
 async fn in_tree_updates_paged_tree() -> TestResult {
-    check_in_tree_updates(small_tree_config(), false).await
+    check_in_tree_updates(&small_tree_config(), false).await
 }
 
 /// A metadata-only change keeps the refs stamp and reports no chunks; a shrink and a
 /// chunk write renew it and report the chunks they changed.
-async fn check_in_tree_updates(config: Ic3Config, embedded: bool) -> TestResult {
+async fn check_in_tree_updates(config: &Ic3Config, embedded: bool) -> TestResult {
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(&storage, config).await?;
     let written = random_coords(300, 100, 100).into_iter().collect_vec();
@@ -408,7 +408,7 @@ async fn check_in_tree_updates(config: Ic3Config, embedded: bool) -> TestResult 
 /// in the chunk-refs tree), and `/other`.
 async fn movable() -> TestResult<(Repository, SnapshotId)> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let snap = commit(&repo, "main", async |s| {
         group(s, "/", serde_json::json!({})).await?;
         group(s, "/a", serde_json::json!({"n": 1})).await?;
@@ -661,7 +661,7 @@ async fn lazy_in_record_metadata_change() -> TestResult {
 async fn lazy_in_tree_delete_of_absent_chunk() -> TestResult {
     let storage = new_in_memory_storage().await?;
     let config = Ic3Config { in_record_refs_max_bytes: Some(0), ..Ic3Config::default() };
-    let repo = create_v3_with(&storage, config).await?;
+    let repo = create_v3_with(&storage, &config).await?;
     let a = populated(&repo).await?;
     assert!(matches!(record_at(&repo, &a, "/a/x").await?.refs, RecordRefs::InTree));
     let b = commit(&repo, "main", async |s| {
@@ -679,7 +679,7 @@ async fn lazy_diff_reads_no_chunk_refs() -> TestResult {
     let inner = new_in_memory_storage().await?;
     let metered = Arc::new(MeteringStorage::new(Arc::clone(&inner)));
     let storage: Arc<dyn Storage + Send + Sync> = Arc::clone(&metered) as _;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let written = random_coords(300, 100, 100).into_iter().collect_vec();
     let a = commit(&repo, "main", async |s| {
         group(s, "/", serde_json::json!({})).await?;

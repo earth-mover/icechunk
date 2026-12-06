@@ -75,12 +75,17 @@ use crate::{
     },
     ic3::{
         self,
+        catalog::{
+            edit::{NewSnapshot, RepoEdit, SnapshotTarget},
+            store,
+        },
         index::{IndexDefinition, IndexListing, IndexOp},
         merge::{
             MergeRequest, MergeResult, merge_snapshots,
             resolver::{MergeConflictResolver, SolverContext, UnresolvedConflict},
         },
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
+        snapshot::SnapshotV3,
         tree::TreeReader,
     },
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
@@ -1679,7 +1684,7 @@ impl Session {
     /// The base snapshot (spec version 3), with its trees' roots, index definitions
     /// and deltas.
     #[instrument(skip(self))]
-    pub async fn snapshot_v3(&self) -> SessionResult<Arc<ic3::snapshot::SnapshotV3>> {
+    pub async fn snapshot_v3(&self) -> SessionResult<Arc<SnapshotV3>> {
         self.require_indexes("snapshot_v3")?;
         self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()
     }
@@ -2243,6 +2248,25 @@ impl Session {
         Ok(())
     }
 
+    async fn flush_v3(
+        &mut self,
+        new_snap: &SnapshotV3,
+        required_flags: &[CommitFlag],
+    ) -> SessionResult<()> {
+        let target = SnapshotTarget::Detached { parent: self.snapshot_id().clone() };
+        let edit = RepoEdit::AddSnapshot(NewSnapshot::new(
+            new_snap,
+            None,
+            target,
+            required_flags,
+        ));
+        self.asset_manager
+            .update_repo_info_v3(self.config.repo_update_retries(), &edit)
+            .await
+            .inject()?;
+        Ok(())
+    }
+
     async fn flush_v1(&mut self, _: Arc<Snapshot>) -> SessionResult<()> {
         // In IC1 there is nothing to do here, the snapshot is already saved
         Ok(())
@@ -2371,8 +2395,11 @@ impl Session {
             (FlushedSnapshot::Info(info), true) => {
                 self.flush_v2(info, &required_flags).await
             }
+            (FlushedSnapshot::V3(snap), true) => {
+                self.flush_v3(&snap, &required_flags).await
+            }
             // unregistered snapshots don't touch the repo info
-            (FlushedSnapshot::Info(_), false) => Ok(()),
+            (FlushedSnapshot::Info(_) | FlushedSnapshot::V3(_), false) => Ok(()),
         }?;
 
         info!(
@@ -2638,19 +2665,19 @@ impl Session {
         let (base_session, source_session) =
             (session_on(&base_id), session_on(source.id()));
 
-        let mut info = source.info(None);
+        let mut committed = Arc::clone(&source);
         let mut parent = base_id.clone();
         let mut attempt = 0;
         loop {
-            let res = do_commit_v2(
+            let res = do_commit_v3(
                 Arc::clone(&am),
                 &branch_name,
                 &parent,
-                info.clone(),
+                &committed,
+                None,
                 CommitMethod::NewCommit,
                 &required_flags,
                 self.config.repo_update_retries(),
-                self.config.num_updates_per_repo_info_file(),
                 None,
             )
             .await;
@@ -2659,7 +2686,7 @@ impl Session {
                     info!(
                         branch_name,
                         new_commit_object_version=?new_version,
-                        new_snapshot_id=%info.id,
+                        new_snapshot_id=%committed.id(),
                         "Commit done"
                     );
                     break;
@@ -2724,8 +2751,8 @@ impl Session {
                         },
                         err => err.inject(),
                     })?;
-                    info = match merged {
-                        MergeResult::Snapshot(merged) => merged.info(None),
+                    committed = match merged {
+                        MergeResult::Snapshot(merged) => merged,
                         MergeResult::Unresolved(conflicts) => {
                             return Err(SessionError::capture(
                                 SessionErrorKind::RebaseConflicts {
@@ -2756,7 +2783,7 @@ impl Session {
             }
         }
 
-        let id = info.id;
+        let id = committed.id().clone();
         self.change_set = ChangeSet::for_edits();
         self.snapshot_id = id.clone();
         self.read_only = true;
@@ -3505,7 +3532,7 @@ async fn existing_node_v3(
     change_set: &ChangeSet,
     snapshot_id: &SnapshotId,
     path: &Path,
-) -> SessionResult<(NodeSnapshot, Arc<ic3::snapshot::SnapshotV3>, NodeRecord)> {
+) -> SessionResult<(NodeSnapshot, Arc<SnapshotV3>, NodeRecord)> {
     let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
     let moves = change_set.move_tracker();
     let rec = ic3::read::moved_record(asset_manager, &snap, moves, path)
@@ -4038,12 +4065,14 @@ pub enum CommitMethod {
     Amend,
 }
 
-/// A written snapshot: spec version 1 branches point at the snapshot file, later
-/// versions record its info in the repo info.
+/// A written snapshot: spec version 1 branches point at the snapshot file, spec
+/// version 2 records its info in the repo info, spec version 3 an entry made from the
+/// stored snapshot.
 enum FlushedSnapshot {
     File(Arc<Snapshot>),
     /// Without a parent.
     Info(SnapshotInfo),
+    V3(Arc<SnapshotV3>),
 }
 
 impl FlushedSnapshot {
@@ -4051,6 +4080,7 @@ impl FlushedSnapshot {
         match self {
             FlushedSnapshot::File(snap) => snap.id(),
             FlushedSnapshot::Info(info) => info.id.clone(),
+            FlushedSnapshot::V3(snap) => snap.id().clone(),
         }
     }
 }
@@ -4085,7 +4115,7 @@ async fn flush_snapshot(
                 kind: V3SnapshotKind::Commit,
             })
             .await?;
-            Ok((FlushedSnapshot::Info(res.snapshot.info(None)), res.assigned))
+            Ok((FlushedSnapshot::V3(res.snapshot), res.assigned))
         }
         spec_version @ (SpecVersionBin::V1 | SpecVersionBin::V2) => {
             let flush_data = FlushProcess::new(
@@ -4460,10 +4490,17 @@ async fn raise_if_flags_disabled_before_upload(
     verb: &str,
     required_flags: &[CommitFlag],
 ) -> SessionResult<()> {
-    if asset_manager.spec_version() >= SpecVersionBin::V2 {
-        let (repo_info, _) = asset_manager.fetch_repo_info().await.inject()?;
-        raise_if_commit_flags_disabled(repo_info.as_ref(), verb, required_flags)
-            .inject()?;
+    match asset_manager.spec_version() {
+        SpecVersionBin::V1 => {}
+        SpecVersionBin::V2 => {
+            let (repo_info, _) = asset_manager.fetch_repo_info().await.inject()?;
+            raise_if_commit_flags_disabled(repo_info.as_ref(), verb, required_flags)
+                .inject()?;
+        }
+        SpecVersionBin::V3 => {
+            let info = asset_manager.fetch_repo_info_v3().await.inject()?;
+            raise_if_commit_flags_disabled(&info.data, verb, required_flags).inject()?;
+        }
     }
     Ok(())
 }
@@ -4476,8 +4513,8 @@ async fn raise_if_commit_disabled_before_upload(
     required_flags: &[CommitFlag],
 ) -> SessionResult<()> {
     if asset_manager.spec_version() >= SpecVersionBin::V3
-        && let Some(seen) = asset_manager.last_seen_repo_d_info().inject()?
-        && raise_if_commit_flags_disabled(seen.as_ref(), "commit", required_flags).is_ok()
+        && let Some(seen) = asset_manager.last_seen_repo_info_v3().inject()?
+        && raise_if_commit_flags_disabled(&seen.data, "commit", required_flags).is_ok()
     {
         return Ok(());
     }
@@ -4549,6 +4586,20 @@ async fn do_commit(
                 required_flags,
                 config.repo_update_retries(),
                 num_updates_per_repo_info_file,
+                None,
+            )
+            .await
+        }
+        FlushedSnapshot::V3(snap) => {
+            do_commit_v3(
+                asset_manager,
+                branch_name,
+                snapshot_id,
+                &snap,
+                None,
+                commit_method,
+                required_flags,
+                config.repo_update_retries(),
                 None,
             )
             .await
@@ -4718,6 +4769,37 @@ pub(crate) async fn do_commit_v2(
 
     let res = asset_manager.update_repo_info(repo_update_retries, do_update).await?;
     Ok(res)
+}
+
+/// The commit of `new_snapshot` on `branch_name`, whose tip must be
+/// `parent_snapshot_id`. `merge_source_branch`: for a merge commit, the branch its
+/// source must still be the tip of (`MergeSourceMoved` otherwise).
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn do_commit_v3(
+    asset_manager: Arc<AssetManager>,
+    branch_name: &str,
+    parent_snapshot_id: &SnapshotId,
+    new_snapshot: &SnapshotV3,
+    merge_source: Option<SnapshotId>,
+    commit_method: CommitMethod,
+    required_flags: &[CommitFlag],
+    repo_update_retries: &RepoUpdateRetryConfig,
+    merge_source_branch: Option<&str>,
+) -> RepositoryResult<storage::VersionInfo> {
+    let target = SnapshotTarget::Branch {
+        name: branch_name.to_string(),
+        expected_tip: parent_snapshot_id.clone(),
+        method: commit_method,
+        merge_source_branch: merge_source_branch.map(str::to_string),
+    };
+    let edit = RepoEdit::AddSnapshot(NewSnapshot::new(
+        new_snapshot,
+        merge_source,
+        target,
+        required_flags,
+    ));
+    let new = asset_manager.update_repo_info_v3(repo_update_retries, &edit).await?;
+    Ok(store::version_info(new.n))
 }
 
 async fn fetch_manifest(

@@ -23,6 +23,10 @@ type Backend<'a> = &'a (dyn Storage + Send + Sync);
 /// The calls tests intercept. Each one defaults to forwarding to `backend`.
 #[async_trait]
 pub(crate) trait Intercept: fmt::Debug + Send + Sync {
+    async fn can_write(&self, backend: Backend<'_>) -> StorageResult<bool> {
+        backend.can_write().await
+    }
+
     async fn writer_features(
         &self,
         backend: Backend<'_>,
@@ -171,7 +175,7 @@ impl Storage for InterceptingStorage {
     }
 
     async fn can_write(&self) -> StorageResult<bool> {
-        self.backend.can_write().await
+        self.intercept.can_write(self.backend.as_ref()).await
     }
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {

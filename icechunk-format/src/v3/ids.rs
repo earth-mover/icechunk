@@ -1,12 +1,13 @@
-//! Icechunk 3 identifiers: commit stamps, node ids, index ids, writer ids and
-//! the computed names of native chunks.
+//! Icechunk 3 identifiers: snapshot ids, commit stamps, node ids, index ids, writer
+//! ids and the computed names of native chunks.
 
+use chrono::{DateTime, Utc};
 use rand::{RngExt as _, rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{V3Error, V3Result};
-use crate::NodeId;
+use crate::{NodeId, SnapshotId};
 
 /// The generation field of a session-local handle. No committed id carries it.
 pub const HANDLE_GENERATION: u64 = (1 << 40) - 1;
@@ -21,6 +22,11 @@ pub const INDEX_BASE_DIR: &str = "indexes/base";
 pub const INDEX_DELTA_DIR: &str = "indexes/delta";
 pub const CHUNKS_DIR: &str = "chunks";
 pub const REPO_D_DIR: &str = "repo.d";
+pub const CATALOG_ROOTS_DIR: &str = "catalog/roots";
+/// Holds the repository's first version number, in canonical decimal.
+pub const CATALOG_CREATED: &str = "catalog/created";
+pub const CATALOG_SNAPSHOTS_DIR: &str = "catalog/snapshots";
+pub const CATALOG_OPS_DIR: &str = "catalog/ops";
 
 /// One commit attempt: generation (40 bits) ‖ salt (56 bits), big-endian.
 #[derive(
@@ -128,6 +134,34 @@ pub fn chunk_name(writer: &WriterId, seq: u64) -> String {
     base32::encode(base32::Alphabet::Crockford, &key)
 }
 
+/// A snapshot id that sorts by creation time: `at` in milliseconds since the epoch
+/// (6 bytes, big-endian), then 6 random bytes.
+pub fn new_snapshot_id(at: DateTime<Utc>) -> V3Result<SnapshotId> {
+    let millis = u64::try_from(at.timestamp_millis())
+        .ok()
+        .filter(|millis| *millis < 1 << 48)
+        .ok_or_else(|| {
+            V3Error::Invalid(format!("snapshot time {at} is out of the id's range"))
+        })?;
+    Ok(snapshot_id_from(millis, rng().random()))
+}
+
+fn snapshot_id_from(millis: u64, random: [u8; 6]) -> SnapshotId {
+    let mut buf = [0u8; 12];
+    buf[0..6].copy_from_slice(&millis.to_be_bytes()[2..8]);
+    buf[6..12].copy_from_slice(&random);
+    SnapshotId::new(buf)
+}
+
+/// `snapshots/<xx>/<yy>/<id>`: `xx` and `yy` are `text[10..12]` and `text[12..14]` of
+/// the id's text, which come from its random half.
+pub fn snapshot_path(id: &SnapshotId) -> String {
+    let name = id.to_string();
+    let xx = name.get(10..12).unwrap_or_default();
+    let yy = name.get(12..14).unwrap_or_default();
+    format!("{SNAPSHOTS_DIR}/{xx}/{yy}/{name}")
+}
+
 /// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`. `name` is base32, so ASCII.
 pub fn fanout_path(dir: &str, name: &str) -> String {
     let xx = name.get(0..2).unwrap_or_default();
@@ -215,6 +249,62 @@ mod tests {
         assert_eq!(decoded.len(), 27);
         assert_eq!(&decoded[3..19], &writer.0);
         assert_eq!(&decoded[19..27], &0x0102_0304_0506_0708u64.to_be_bytes());
+    }
+
+    fn at_millis(millis: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(millis).unwrap()
+    }
+
+    #[test]
+    fn snapshot_ids_sort_by_time() -> V3Result<()> {
+        let start = 1_765_000_000_000;
+        let ids: Vec<SnapshotId> = (0..64)
+            .map(|i| new_snapshot_id(at_millis(start + i)))
+            .collect::<V3Result<_>>()?;
+        assert!(ids.is_sorted());
+        assert!(ids.iter().map(|id| id.to_string()).is_sorted());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_ids_hold_their_time() -> V3Result<()> {
+        for millis in [0, 1, 1_765_000_000_123, (1 << 48) - 1] {
+            let id = new_snapshot_id(at_millis(millis))?;
+            let mut buf = [0u8; 8];
+            buf[2..8].copy_from_slice(&id.0[0..6]);
+            assert_eq!(u64::from_be_bytes(buf), millis as u64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_ids_need_a_time_in_range() {
+        for millis in [-1, 1 << 48] {
+            assert!(matches!(
+                new_snapshot_id(at_millis(millis)),
+                Err(V3Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn snapshot_paths_use_the_random_half() {
+        assert_eq!(
+            snapshot_path(&crate::snapshot::Snapshot::INITIAL_SNAPSHOT_ID),
+            "snapshots/0F/1R/1CECHNKREP0F1RSTCMT0"
+        );
+        let millis = 1_765_000_000_000;
+        let a = snapshot_id_from(millis, [0x00; 6]);
+        let b = snapshot_id_from(millis, [0xFF; 6]);
+        assert_eq!(&a.0[0..6], &b.0[0..6]);
+        for id in [&a, &b] {
+            let text = id.to_string();
+            assert_eq!(
+                snapshot_path(id),
+                format!("snapshots/{}/{}/{text}", &text[10..12], &text[12..14])
+            );
+        }
+        assert_ne!(snapshot_path(&a)[10..15], snapshot_path(&b)[10..15]);
     }
 
     #[test]

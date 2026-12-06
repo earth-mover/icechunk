@@ -47,6 +47,9 @@ pub enum ObjectKind {
     BTreeLeaf,
     BTreeDeltaLeaf,
     Internal,
+    RecordLeaf,
+    /// Not a page: the repo info object.
+    RepoInfo,
 }
 
 impl ObjectKind {
@@ -58,6 +61,8 @@ impl ObjectKind {
             ObjectKind::BTreeLeaf => FileTypeBin::V3BTreeLeaf,
             ObjectKind::BTreeDeltaLeaf => FileTypeBin::V3BTreeDeltaLeaf,
             ObjectKind::Internal => FileTypeBin::V3Internal,
+            ObjectKind::RecordLeaf => FileTypeBin::V3RecordLeaf,
+            ObjectKind::RepoInfo => FileTypeBin::RepoInfo,
         }
     }
 }
@@ -168,6 +173,8 @@ pub enum LeafEntries {
     BTree(Vec<Vec<u8>>),
     /// `true`: a put, `false`: a tombstone.
     BTreeDelta(Vec<(Vec<u8>, bool)>),
+    /// `(key, value)`.
+    Record(Vec<(Vec<u8>, Vec<u8>)>),
 }
 
 impl LeafEntries {
@@ -177,6 +184,7 @@ impl LeafEntries {
             LeafEntries::ChunkRefs(_) => ObjectKind::ChunkRefsLeaf,
             LeafEntries::BTree(_) => ObjectKind::BTreeLeaf,
             LeafEntries::BTreeDelta(_) => ObjectKind::BTreeDeltaLeaf,
+            LeafEntries::Record(_) => ObjectKind::RecordLeaf,
         }
     }
 
@@ -186,6 +194,7 @@ impl LeafEntries {
             LeafEntries::ChunkRefs(v) => v.len(),
             LeafEntries::BTree(v) => v.len(),
             LeafEntries::BTreeDelta(v) => v.len(),
+            LeafEntries::Record(v) => v.len(),
         }
     }
 
@@ -200,6 +209,7 @@ impl LeafEntries {
             LeafEntries::ChunkRefs(v) => v.get(i).map(|(k, _)| k.as_slice()),
             LeafEntries::BTree(v) => v.get(i).map(Vec::as_slice),
             LeafEntries::BTreeDelta(v) => v.get(i).map(|(k, _)| k.as_slice()),
+            LeafEntries::Record(v) => v.get(i).map(|(k, _)| k.as_slice()),
         }
     }
 }
@@ -398,6 +408,35 @@ fn write_btree_delta_leaf<'a>(
     ))
 }
 
+pub(super) fn write_record_leaf<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    entries: &[(Vec<u8>, Vec<u8>)],
+) -> V3Result<WIPOffset<fb::RecordLeaf<'a>>> {
+    let values: Vec<u8> = entries.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+    let value_ends = entries
+        .iter()
+        .scan(0usize, |end, (_, v)| {
+            *end += v.len();
+            Some(*end)
+        })
+        .map(|end| {
+            u32::try_from(end)
+                .map_err(|_| V3Error::Invalid("record values exceed 4 GiB".into()))
+        })
+        .collect::<V3Result<Vec<u32>>>()?;
+    let keys = write_keys(fbb, entries.iter().map(|(k, _)| k.as_slice()))?;
+    let values = fbb.create_vector(&values);
+    let value_ends = fbb.create_vector(&value_ends);
+    Ok(fb::RecordLeaf::create(
+        fbb,
+        &fb::RecordLeafArgs {
+            keys: Some(keys),
+            values: Some(values),
+            value_ends: Some(value_ends),
+        },
+    ))
+}
+
 fn write_internal<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     level: u8,
@@ -465,6 +504,10 @@ fn write_leaf_range(
             fb::Page::BTreeDeltaLeaf,
             write_btree_delta_leaf(fbb, part(e, range)?)?.as_union_value(),
         ),
+        LeafEntries::Record(e) => (
+            fb::Page::RecordLeaf,
+            write_record_leaf(fbb, part(e, range)?)?.as_union_value(),
+        ),
     })
 }
 
@@ -499,7 +542,9 @@ static VERIFIER_OPTIONS: VerifierOptions = VerifierOptions {
     ignore_missing_null_terminator: true,
 };
 
-fn root<'a, T: Follow<'a> + Verifiable + 'a>(buf: &'a [u8]) -> V3Result<T::Inner> {
+pub(super) fn root<'a, T: Follow<'a> + Verifiable + 'a>(
+    buf: &'a [u8],
+) -> V3Result<T::Inner> {
     flatbuffers::root_with_opts::<T>(&VERIFIER_OPTIONS, buf)
         .map_err(|e| malformed(format!("flatbuffers: {e}")))
 }
@@ -586,6 +631,10 @@ enum Body {
     BTree,
     BTreeDelta {
         puts: Range<usize>,
+    },
+    Record {
+        values: Range<usize>,
+        value_ends: Vec<u32>,
     },
 }
 
@@ -804,6 +853,38 @@ fn parse_btree_delta_leaf(base: &[u8], l: fb::BTreeDeltaLeaf<'_>) -> V3Result<Pa
         keys,
         body: Body::BTreeDelta { puts: span(base, puts)? },
     })
+}
+
+fn parse_record_leaf(base: &[u8], l: fb::RecordLeaf<'_>) -> V3Result<PageCols> {
+    let keys = parse_keys(base, l.keys())?;
+    let n = keys.count as usize;
+    let values = bytes_of(l.values());
+    let value_ends = u32s(l.value_ends());
+    let last = value_ends.last().map_or(0, |&e| e as usize);
+    if value_ends.len() != n || !value_ends.is_sorted() || last != values.len() {
+        return Err(malformed(format!(
+            "record leaf of {n} keys, {} value ends ending at {last} of {} value bytes",
+            value_ends.len(),
+            values.len()
+        )));
+    }
+    Ok(PageCols {
+        kind: ObjectKind::RecordLeaf,
+        keys,
+        body: Body::Record { values: span(base, values)?, value_ends },
+    })
+}
+
+/// The records of a record leaf embedded in the buffer `base`.
+pub(super) fn read_record_leaf(
+    base: &[u8],
+    l: fb::RecordLeaf<'_>,
+) -> V3Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let cols = parse_record_leaf(base, l)?;
+    match (PageRef { buf: base, cols: &cols }).entries()? {
+        LeafEntries::Record(records) => Ok(records),
+        e => Err(malformed(format!("a record leaf decoded as {:?}", e.kind()))),
+    }
 }
 
 fn parse_internal(base: &[u8], p: fb::InternalPage<'_>) -> V3Result<PageCols> {
@@ -1098,6 +1179,16 @@ impl<'a> PageRef<'a> {
         Ok(self.bytes(puts)[i / 8] >> (i % 8) & 1 == 1)
     }
 
+    fn record_value(&self, i: usize) -> V3Result<&'a [u8]> {
+        let Body::Record { values, value_ends } = &self.cols.body else {
+            return Err(wrong_kind(self.cols.kind, "record value"));
+        };
+        self.check_index(i)?;
+        // `parse_record_leaf` checked that the ends ascend up to the values' length.
+        let start = if i == 0 { 0 } else { value_ends[i - 1] as usize };
+        Ok(&self.bytes(values)[start..value_ends[i] as usize])
+    }
+
     fn entries(&self) -> V3Result<LeafEntries> {
         let keys = self.keys()?;
         let mut keys = keys.iter_from(0);
@@ -1129,6 +1220,11 @@ impl<'a> PageRef<'a> {
                     .map(|(i, k)| Ok((k?, self.delta_put(i)?)))
                     .collect::<V3Result<_>>()?,
             ),
+            Body::Record { .. } => LeafEntries::Record(
+                keys.enumerate()
+                    .map(|(i, k)| Ok((k?, self.record_value(i)?.to_vec())))
+                    .collect::<V3Result<_>>()?,
+            ),
         })
     }
 }
@@ -1156,6 +1252,9 @@ impl Page {
             ObjectKind::Snapshot => {
                 return Err(V3Error::Invalid("a snapshot is not a page".into()));
             }
+            ObjectKind::RepoInfo => {
+                return Err(V3Error::Invalid("a repo info is not a page".into()));
+            }
             ObjectKind::NodeLeaf => {
                 parse_node_leaf(&payload, root::<fb::NodeLeaf<'_>>(&payload)?)?
             }
@@ -1171,6 +1270,9 @@ impl Page {
             )?,
             ObjectKind::Internal => {
                 parse_internal(&payload, root::<fb::InternalPage<'_>>(&payload)?)?
+            }
+            ObjectKind::RecordLeaf => {
+                parse_record_leaf(&payload, root::<fb::RecordLeaf<'_>>(&payload)?)?
             }
         };
         Ok(Page { buf: payload, cols })
@@ -1250,6 +1352,10 @@ impl Page {
 
     pub fn delta_put(&self, i: usize) -> V3Result<bool> {
         self.r().delta_put(i)
+    }
+
+    pub fn record_value(&self, i: usize) -> V3Result<&[u8]> {
+        self.r().record_value(i)
     }
 
     /// The keys and refs of the chunk-refs entries in `range`, decoding only the
@@ -1403,7 +1509,7 @@ fn check_ascending<'a>(
     Ok(())
 }
 
-fn write_tree_root<'a>(
+pub(super) fn write_tree_root<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     t: &TreeRootData,
     leaf_kind: ObjectKind,
@@ -1436,7 +1542,7 @@ fn write_tree_root<'a>(
     ))
 }
 
-fn read_tree_root(
+pub(super) fn read_tree_root(
     base: &[u8],
     t: fb::TreeRoot<'_>,
     leaf_kind: ObjectKind,
@@ -1458,6 +1564,9 @@ fn read_tree_root(
         )?,
         fb::Page::InternalPage => {
             parse_internal(base, t.root_as_internal_page().ok_or_else(missing)?)?
+        }
+        fb::Page::RecordLeaf => {
+            parse_record_leaf(base, t.root_as_record_leaf().ok_or_else(missing)?)?
         }
         p => return Err(malformed(format!("tree root page type {}", p.0))),
     };
@@ -1895,6 +2004,80 @@ mod tests {
             assert_eq!(page.delta_put(i).unwrap(), *put);
         }
         assert!(page.delta_put(delta.len()).is_err());
+    }
+
+    fn records() -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![
+            (b"a".to_vec(), b"first value".to_vec()),
+            (b"ab".to_vec(), Vec::new()),
+            (b"b".to_vec(), vec![7; 300]),
+        ]
+    }
+
+    #[test]
+    fn record_leaves_round_trip() {
+        let records = records();
+        let page = round_trip(&LeafEntries::Record(records.clone()));
+        let keys = page.keys().unwrap();
+        for (i, (k, v)) in records.iter().enumerate() {
+            assert_eq!(page.record_value(i).unwrap(), v.as_slice());
+            assert_eq!(keys.find(k).unwrap(), Some(i));
+        }
+        assert_eq!(keys.find(b"aa").unwrap(), None);
+        assert!(page.record_value(records.len()).is_err());
+        assert!(page.delta_put(0).is_err());
+        round_trip(&LeafEntries::Record(vec![]));
+    }
+
+    fn raw_record_leaf(keys: &[&[u8]], values: &[u8], value_ends: &[u32]) -> Vec<u8> {
+        let mut fbb = FlatBufferBuilder::new();
+        let keys = write_keys(&mut fbb, keys.iter().copied()).unwrap();
+        let values = fbb.create_vector(values);
+        let value_ends = fbb.create_vector(value_ends);
+        let leaf = fb::RecordLeaf::create(
+            &mut fbb,
+            &fb::RecordLeafArgs {
+                keys: Some(keys),
+                values: Some(values),
+                value_ends: Some(value_ends),
+            },
+        );
+        fbb.finish(leaf, None);
+        finished(&fbb)
+    }
+
+    #[test]
+    fn record_leaves_with_bad_value_ends_are_malformed() {
+        let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+        Page::decode(ObjectKind::RecordLeaf, raw_record_leaf(&keys, b"xyz", &[1, 1, 3]))
+            .unwrap();
+        for (values, ends) in [
+            (b"xyz".as_slice(), [1u32, 3].as_slice()),
+            (b"xyz", &[2, 1, 3]),
+            (b"xyz", &[1, 2, 2]),
+            (b"xyz", &[1, 2, 4]),
+        ] {
+            let err = Page::decode(
+                ObjectKind::RecordLeaf,
+                raw_record_leaf(&keys, values, ends),
+            )
+            .unwrap_err();
+            assert!(matches!(err, V3Error::Malformed(_)), "{ends:?}: {err:?}");
+        }
+        let err = Page::decode(ObjectKind::RecordLeaf, raw_record_leaf(&[], b"x", &[]))
+            .unwrap_err();
+        assert!(matches!(err, V3Error::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn record_leaf_objects_carry_their_file_type() {
+        let payload = build_leaf(&LeafEntries::Record(records())).unwrap();
+        let object = encode_object(ObjectKind::RecordLeaf, &payload, 3).unwrap();
+        let header = parse_file_header(&object).unwrap();
+        assert_eq!(header.file_type as u8, 13);
+        assert_eq!(FileTypeBin::try_from(13), Ok(FileTypeBin::V3RecordLeaf));
+        assert_eq!(decode_object(ObjectKind::RecordLeaf, &object, CAP).unwrap(), payload);
+        assert!(decode_object(ObjectKind::BTreeDeltaLeaf, &object, CAP).is_err());
     }
 
     fn children(n: u8) -> Vec<ChildRef> {

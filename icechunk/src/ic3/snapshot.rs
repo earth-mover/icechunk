@@ -25,7 +25,7 @@ pub struct SnapshotV3 {
     metadata: SnapshotProperties,
 }
 
-/// A tree of a snapshot.
+/// A tree of a snapshot or of the repo info.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TreeSel {
     Nodes,
@@ -37,6 +37,8 @@ pub enum TreeSel {
         index: usize,
         delta: usize,
     },
+    CatalogSnapshots,
+    CatalogOps,
 }
 
 impl TreeSel {
@@ -46,6 +48,8 @@ impl TreeSel {
             TreeSel::ChunkRefs => PageDir::ChunkRefs,
             TreeSel::Index(_) => PageDir::IndexBase,
             TreeSel::Delta { .. } => PageDir::IndexDelta,
+            TreeSel::CatalogSnapshots => PageDir::CatalogSnapshots,
+            TreeSel::CatalogOps => PageDir::CatalogOps,
         }
     }
 
@@ -55,6 +59,7 @@ impl TreeSel {
             TreeSel::ChunkRefs => ObjectKind::ChunkRefsLeaf,
             TreeSel::Index(_) => ObjectKind::BTreeLeaf,
             TreeSel::Delta { .. } => ObjectKind::BTreeDeltaLeaf,
+            TreeSel::CatalogSnapshots | TreeSel::CatalogOps => ObjectKind::RecordLeaf,
         }
     }
 
@@ -65,6 +70,9 @@ impl TreeSel {
             TreeSel::ChunkRefs => LeafEntries::ChunkRefs(Vec::new()),
             TreeSel::Index(_) => LeafEntries::BTree(Vec::new()),
             TreeSel::Delta { .. } => LeafEntries::BTreeDelta(Vec::new()),
+            TreeSel::CatalogSnapshots | TreeSel::CatalogOps => {
+                LeafEntries::Record(Vec::new())
+            }
         }
     }
 
@@ -114,6 +122,10 @@ impl SnapshotV3 {
         &self.data.id
     }
 
+    pub fn metadata(&self) -> &SnapshotProperties {
+        &self.metadata
+    }
+
     pub fn root(&self, tree: TreeSel) -> Option<&TreeRootData> {
         match tree {
             TreeSel::Nodes => Some(&self.data.nodes),
@@ -122,6 +134,7 @@ impl SnapshotV3 {
             TreeSel::Delta { index, delta } => {
                 self.btree(index)?.deltas.get(delta).map(|d| &d.tree)
             }
+            TreeSel::CatalogSnapshots | TreeSel::CatalogOps => None,
         }
     }
 

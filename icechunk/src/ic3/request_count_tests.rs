@@ -2,192 +2,30 @@
 //! §10.1) and the leaf fetches a scan keeps in flight (§9.1).
 
 use std::{
-    ops::Range,
-    pin::{Pin, pin},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    pin::pin,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt as _};
+use futures::TryStreamExt as _;
 use icechunk_macros::tokio_test;
-use tokio::sync::RwLock;
 
 use crate::{
-    Repository, RepositoryConfig, Storage, StorageError,
+    Repository,
     config::Ic3Config,
     format::{
-        ChunkIndices, OVERWRITTEN_FILES_PATH, Path,
-        format_constants::SpecVersionBin,
+        ChunkIndices, Path,
         manifest::ChunkPayload,
         snapshot::{ArrayShape, DimensionName},
-        v3::ids::{CHUNK_REFS_DIR, REPO_D_DIR},
     },
-    ic3::{snapshot::TreeSel, tree::TreeReader},
-    new_in_memory_storage,
+    ic3::{
+        snapshot::TreeSel,
+        test_utils::{create_v3, recorded_storage},
+        tree::TreeReader,
+    },
     repository::{MergeOptions, VersionInfo},
-    storage::{
-        self, DeleteObjectsResult, GetModifiedResult, ListInfo, PutCondition,
-        StorageContext, StorageResult, VersionedUpdateResult, WriteHint,
-        intercepting::{Intercept, InterceptingStorage},
-    },
 };
-
-type Backend<'a> = &'a (dyn Storage + Send + Sync);
-
-/// Records the repo-info requests in order, holds `repo.d/` deletes while
-/// `deletes` is write-locked, and counts the page reads in flight, each delayed
-/// by `read_delay_ms`.
-#[derive(Debug, Default)]
-struct Recorder {
-    repo_info: Mutex<Vec<&'static str>>,
-    deletes: RwLock<()>,
-    read_delay_ms: AtomicU64,
-    in_flight: AtomicUsize,
-    max_in_flight: AtomicUsize,
-    reads: AtomicUsize,
-    chunk_refs_puts: AtomicUsize,
-}
-
-impl Recorder {
-    fn record(&self, op: &'static str) {
-        self.repo_info.lock().expect("poison lock").push(op);
-    }
-
-    /// The repo-info requests since the last call.
-    fn take(&self) -> Vec<&'static str> {
-        std::mem::take(&mut *self.repo_info.lock().expect("poison lock"))
-    }
-
-    fn reset_reads(&self) {
-        self.max_in_flight.store(0, Ordering::SeqCst);
-        self.reads.store(0, Ordering::SeqCst);
-    }
-}
-
-#[async_trait]
-impl Intercept for Recorder {
-    async fn list_objects<'a>(
-        &self,
-        backend: Backend<'a>,
-        ctx: &StorageContext<'_>,
-        prefix: &str,
-    ) -> StorageResult<futures::stream::BoxStream<'a, StorageResult<ListInfo<String>>>>
-    {
-        if prefix == format!("{REPO_D_DIR}/") {
-            self.record("LIST");
-        }
-        backend.list_objects(ctx, prefix).await
-    }
-
-    async fn get_object_conditional(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        path: &str,
-        previous_version: Option<&storage::VersionInfo>,
-    ) -> StorageResult<GetModifiedResult> {
-        if path.starts_with(REPO_D_DIR) {
-            self.record("GET");
-        }
-        backend.get_object_conditional(ctx, path, previous_version).await
-    }
-
-    async fn put_object(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        path: &str,
-        bytes: Bytes,
-        content_type: Option<&str>,
-        metadata: Vec<(String, String)>,
-        hint: WriteHint,
-    ) -> StorageResult<()> {
-        if path.starts_with(OVERWRITTEN_FILES_PATH) {
-            self.record("PUT backup");
-        }
-        if path.starts_with(&format!("{CHUNK_REFS_DIR}/")) {
-            self.chunk_refs_puts.fetch_add(1, Ordering::SeqCst);
-        }
-        backend.put_object(ctx, path, bytes, content_type, metadata, hint).await
-    }
-
-    async fn put_object_conditional(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        path: &str,
-        bytes: Bytes,
-        content_type: Option<&str>,
-        metadata: Vec<(String, String)>,
-        condition: PutCondition<'_>,
-    ) -> StorageResult<VersionedUpdateResult> {
-        if path.starts_with(REPO_D_DIR) {
-            self.record("PUT");
-        }
-        backend
-            .put_object_conditional(ctx, path, bytes, content_type, metadata, condition)
-            .await
-    }
-
-    async fn delete_batch(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        prefix: &str,
-        batch: Vec<(String, u64)>,
-    ) -> StorageResult<DeleteObjectsResult> {
-        if prefix == REPO_D_DIR {
-            let _held = self.deletes.read().await;
-            self.record("DELETE");
-        }
-        backend.delete_batch(ctx, prefix, batch).await
-    }
-
-    async fn get_object_range(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        path: &str,
-        range: Option<&Range<u64>>,
-    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
-    {
-        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        let delay = self.read_delay_ms.load(Ordering::SeqCst);
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        let res = backend.get_object_range(ctx, path, range).await;
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        res
-    }
-}
-
-async fn recorded_storage() -> (Arc<dyn Storage + Send + Sync>, Arc<Recorder>) {
-    let backend = new_in_memory_storage().await.expect("in-memory storage");
-    let recorder = Arc::new(Recorder::default());
-    let storage: Arc<dyn Storage + Send + Sync> =
-        InterceptingStorage::new(backend, Arc::clone(&recorder) as Arc<dyn Intercept>);
-    (storage, recorder)
-}
-
-async fn create_v3(
-    storage: &Arc<dyn Storage + Send + Sync>,
-    ic3: Ic3Config,
-) -> Result<Repository, Box<dyn std::error::Error>> {
-    let config = RepositoryConfig { ic3: Some(ic3), ..RepositoryConfig::default() };
-    Ok(Repository::create(Arc::clone(storage))
-        .spec_version(SpecVersionBin::V3)
-        .config(config)
-        .execute()
-        .await?)
-}
 
 fn path(p: &str) -> Path {
     Path::new(p).expect("valid path")
@@ -207,7 +45,7 @@ fn group_meta() -> Bytes {
 async fn open_and_readonly_session_round_trips() -> Result<(), Box<dyn std::error::Error>>
 {
     let (storage, recorder) = recorded_storage().await;
-    create_v3(&storage, Ic3Config::default()).await?;
+    create_v3(&storage, &Ic3Config::default()).await?;
     recorder.take();
 
     let repo = Repository::open(Arc::clone(&storage)).execute().await?;
@@ -217,32 +55,38 @@ async fn open_and_readonly_session_round_trips() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// A writable session lists `repo.d/` once; a commit lists for its base, backs
-/// it up, creates the next version, lists again (R15) and returns before the
-/// tidy-up DELETE, which runs in the background.
+/// A writable session lists `repo.d/` once; a commit lists for its base, creates
+/// the next version, deletes the stale markers alongside, and writes its marker.
+/// Nothing runs after the commit returns.
 #[tokio_test]
 async fn writable_session_and_commit_round_trips()
 -> Result<(), Box<dyn std::error::Error>> {
     let (storage, recorder) = recorded_storage().await;
-    create_v3(&storage, Ic3Config::default()).await?;
+    create_v3(&storage, &Ic3Config::default()).await?;
     let repo = Repository::open(Arc::clone(&storage)).execute().await?;
     recorder.take();
 
     let mut session = repo.writable_session("main").await?;
     assert_eq!(recorder.take(), ["LIST"]);
-
     session.add_group(path("/"), group_meta()).await?;
-    let held = recorder.deletes.write().await;
     session.commit("first").execute().await?;
-    assert_eq!(recorder.take(), ["LIST", "PUT backup", "PUT", "LIST"]);
-    drop(held);
+    // only the creation's marker exists: none is stale
+    assert_eq!(recorder.take(), ["LIST", "PUT", "PUT marker"]);
 
-    let mut waited = 0;
-    while recorder.take() != ["DELETE"] {
-        assert!(waited < 500, "the tidy-up DELETE never ran");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        waited += 1;
-    }
+    let mut session = repo.writable_session("main").await?;
+    assert_eq!(recorder.take(), ["LIST"]);
+    session.add_group(path("/g"), group_meta()).await?;
+    session.commit("second").execute().await?;
+    let second = recorder.take();
+    assert_eq!(second.len(), 4, "{second:?}");
+    assert_eq!(second[0], "LIST");
+    let mut middle = second[1..3].to_vec();
+    middle.sort();
+    assert_eq!(middle, ["DELETE", "PUT"], "{second:?}");
+    assert_eq!(second[3], "PUT marker");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(recorder.take().is_empty());
     Ok(())
 }
 
@@ -273,7 +117,7 @@ async fn scans_keep_their_window_of_leaf_reads_in_flight()
             scan_read_ahead,
             ..Ic3Config::default()
         };
-        let repo = create_v3(&storage, ic3).await?;
+        let repo = create_v3(&storage, &ic3).await?;
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), group_meta()).await?;
         let shape = ArrayShape::new([(u64::from(ROWS), ROWS), (1, 1)]).expect("shape");
@@ -332,7 +176,7 @@ async fn merges_reuse_the_leaves_of_new_arrays() -> Result<(), Box<dyn std::erro
         root_budget_bytes: Some(1 << 10),
         ..Ic3Config::default()
     };
-    let repo = create_v3(&storage, ic3).await?;
+    let repo = create_v3(&storage, &ic3).await?;
     let mut session = repo.writable_session("main").await?;
     session.add_group(Path::root(), group_meta()).await?;
     let base = session.commit("base").execute().await?;
@@ -409,7 +253,7 @@ async fn merges_of_arrays_from_two_source_commits_around_a_target_array()
     const ATTEMPTS: usize = 64;
     for _ in 0..ATTEMPTS {
         let (storage, _) = recorded_storage().await;
-        let repo = create_v3(&storage, Ic3Config::default()).await?;
+        let repo = create_v3(&storage, &Ic3Config::default()).await?;
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), group_meta()).await?;
         let base = session.commit("base").execute().await?;

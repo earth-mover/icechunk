@@ -117,8 +117,8 @@ pub struct LeafRun<I> {
 type Entries<I> = Vec<(Vec<u8>, I)>;
 
 /// The item type of each tree kind: [`NodeRecord`] (nodes), [`ChunkPayload`] (chunk
-/// refs), `()` (index), `bool` (delta put flag). A replacement by an equal item leaves
-/// the tree unchanged.
+/// refs), `()` (index), `bool` (delta put flag), `Vec<u8>` (record value). A
+/// replacement by an equal item leaves the tree unchanged.
 pub trait CowItem: Clone + PartialEq + fmt::Debug + Send + Sync + 'static {
     fn leaf_kind() -> ObjectKind;
     fn decompose(leaf: LeafEntries) -> RepositoryResult<Entries<Self>>;
@@ -206,6 +206,23 @@ impl CowItem for bool {
 
     fn compose(entries: Entries<Self>) -> RepositoryResult<LeafEntries> {
         Ok(LeafEntries::BTreeDelta(entries))
+    }
+}
+
+impl CowItem for Vec<u8> {
+    fn leaf_kind() -> ObjectKind {
+        ObjectKind::RecordLeaf
+    }
+
+    fn decompose(leaf: LeafEntries) -> RepositoryResult<Entries<Self>> {
+        match leaf {
+            LeafEntries::Record(v) => Ok(v),
+            other => wrong_leaf(&other, Self::leaf_kind()),
+        }
+    }
+
+    fn compose(entries: Entries<Self>) -> RepositoryResult<LeafEntries> {
+        Ok(LeafEntries::Record(entries))
     }
 }
 
@@ -366,7 +383,7 @@ async fn capture_inner<I: CowItem>(
         return Err(invalid("a leaf run in an apply that keeps the entries it puts"))
             .inject();
     }
-    let root = reader.snap.existing_root(tree).inject()?.clone();
+    let root = reader.tree_root(tree).inject()?.clone();
     // Owned bounds, so the descent holds no borrow of the closures (not `Sync`).
     let bounds: Vec<(Vec<u8>, Option<Vec<u8>>)> = muts
         .iter()
@@ -1689,7 +1706,7 @@ mod tests {
             pack::build_tree,
             snapshot::SnapshotV3,
             test_utils::{metered_manager, tiny_policy, walk_tree},
-            tree::LeafRef,
+            tree::{LeafAt, LeafRef},
         },
         repository::RepositoryErrorKind,
         session::{SessionError, SessionErrorKind},
@@ -3068,6 +3085,146 @@ mod tests {
         assert!(beside >= 2);
         let kept = leaves.iter().filter(|id| from_src.contains(id)).count();
         assert!(kept + 2 >= src_leaves.len(), "{kept} of {}", src_leaves.len());
+        Ok(())
+    }
+
+    fn record_key(n: u32) -> Key {
+        (n * 2).to_be_bytes().to_vec()
+    }
+
+    fn record_value(key: &[u8]) -> Vec<u8> {
+        [b"value ", key].concat()
+    }
+
+    async fn apply_records(
+        am: &Arc<AssetManager>,
+        root: &TreeRootData,
+        muts: Vec<Mutation<Vec<u8>>>,
+        policy: &TreePolicy,
+    ) -> SessionResult<CowOutcome<Vec<u8>>> {
+        let ops = TreeSel::CatalogOps.empty_root();
+        let reader = TreeReader::for_repo_info(Arc::clone(am), root, &ops);
+        apply(&reader, am, TreeSel::CatalogSnapshots, muts, policy).await
+    }
+
+    /// A snapshot entries tree grown by 30 rounds of 20 ascending puts, checked after
+    /// every round, and its keys.
+    async fn grown_record_tree(
+        am: &Arc<AssetManager>,
+        policy: &TreePolicy,
+    ) -> TestResult<(TreeRootData, Vec<Key>)> {
+        let tree = TreeSel::CatalogSnapshots;
+        let mut root = tree.empty_root();
+        let mut keys = Vec::new();
+        for round in 0..30 {
+            let fresh: Vec<Key> =
+                (round * 20..(round + 1) * 20).map(record_key).collect();
+            let muts =
+                fresh.iter().map(|k| Mutation::Put(k.clone(), record_value(k))).collect();
+            root = apply_records(am, &root, muts, policy).await?.root;
+            keys.extend(fresh);
+            assert_eq!(walk_tree(am, tree, &root).await?.keys, keys);
+        }
+        Ok((root, keys))
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn record_trees_grow_at_the_right_edge() -> TestResult {
+        use crate::storage::{Settings, Storage as _, StorageContext};
+
+        let (storage, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let tree = TreeSel::CatalogSnapshots;
+        let policy = tiny_policy(512, 512, 512);
+        let (root, keys) = grown_record_tree(&am, &policy).await?;
+        assert!(root.height >= 2, "height {}", root.height);
+
+        let ops = TreeSel::CatalogOps.empty_root();
+        let reader = TreeReader::for_repo_info(Arc::clone(&am), &root, &ops);
+        for k in &keys {
+            let (leaf, i) = reader.find(tree, k).await?.ok_or("missing record")?;
+            assert_eq!(leaf.record_value(i)?, record_value(k));
+        }
+        let leaves = reader.leaves_back(tree, LeafAt::Last, usize::MAX).await?;
+        let descending: Vec<Key> = leaves
+            .iter()
+            .flat_map(|leaf| (0..leaf.len()).rev().map(|i| leaf.key(i)))
+            .collect::<RepositoryResult<_>>()?;
+        assert_eq!(descending, keys.iter().rev().cloned().collect::<Vec<_>>());
+
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let stored: Vec<String> = storage
+            .list_objects(&ctx, "")
+            .await?
+            .map_ok(|info| info.id)
+            .try_collect()
+            .await?;
+        assert!(!stored.is_empty());
+        assert!(stored.iter().all(|k| k.starts_with("catalog/snapshots/")), "{stored:?}");
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn record_trees_take_a_key_in_the_middle() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let tree = TreeSel::CatalogSnapshots;
+        let policy = tiny_policy(512, 512, 512);
+        let (root, mut keys) = grown_record_tree(&am, &policy).await?;
+
+        let middle = (300u32 * 2 + 1).to_be_bytes().to_vec();
+        assert!(keys.last().is_some_and(|max| &middle < max));
+        let muts = vec![Mutation::Put(middle.clone(), record_value(&middle))];
+        let root = apply_records(&am, &root, muts, &policy).await?.root;
+        keys.push(middle.clone());
+        keys.sort();
+        assert_eq!(walk_tree(&am, tree, &root).await?.keys, keys);
+
+        let ops = TreeSel::CatalogOps.empty_root();
+        let reader = TreeReader::for_repo_info(Arc::clone(&am), &root, &ops);
+        let (leaf, i) = reader.find(tree, &middle).await?.ok_or("missing record")?;
+        assert_eq!(leaf.record_value(i)?, record_value(&middle));
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn an_update_can_refuse_an_existing_record() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let tree = TreeSel::CatalogSnapshots;
+        let policy = tiny_policy(512, 512, 512);
+        let present = record_key(1);
+        let muts = vec![Mutation::Put(present.clone(), record_value(&present))];
+        let root = apply_records(&am, &tree.empty_root(), muts, &policy).await?.root;
+
+        let refuse = |key: &Key| -> Mutation<Vec<u8>> {
+            let value = record_value(key);
+            Mutation::Update(
+                key.clone(),
+                Box::new(move |old| match old {
+                    Some(_) => Err(SessionError::capture(SessionErrorKind::Unsupported(
+                        "taken".into(),
+                    ))),
+                    None => Ok(Some(value)),
+                }),
+            )
+        };
+        let err = apply_records(&am, &root, vec![refuse(&present)], &policy)
+            .await
+            .err()
+            .ok_or("no error")?;
+        assert!(matches!(err.kind(), SessionErrorKind::Unsupported(m) if m == "taken"));
+
+        let absent = record_key(2);
+        let root = apply_records(&am, &root, vec![refuse(&absent)], &policy).await?.root;
+        assert_eq!(
+            root.root,
+            LeafOrInternal::Leaf(LeafEntries::Record(vec![
+                (present.clone(), record_value(&present)),
+                (absent.clone(), record_value(&absent)),
+            ]))
+        );
         Ok(())
     }
 }

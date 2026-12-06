@@ -154,7 +154,7 @@ pub async fn run_query_with(
     limit: Option<u64>,
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
-    let pred = compile(reader.snap, expr)?;
+    let pred = compile(reader.snapshot().inject()?, expr)?;
     // Entry counts are node counts only where a node has at most one entry in range:
     // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
     // single-valued flag would allow `Range` too.
@@ -315,7 +315,7 @@ fn range_leaf(
 
 /// The deltas of the predicate's index overlapping its range, oldest first.
 fn deltas(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Vec<TreeSel>> {
-    let btree = btree_data(reader.snap, l.pos)?;
+    let btree = btree_data(reader.snapshot().inject()?, l.pos)?;
     Ok(overlapping_deltas(l.pos, &btree.deltas, &l.lo, l.hi.as_deref()))
 }
 
@@ -351,7 +351,7 @@ fn delta_data<'a>(
 ) -> SessionResult<&'a crate::format::v3::page::BTreeDeltaData> {
     let found = match sel {
         TreeSel::Delta { index, delta } => {
-            reader.snap.btree(index).and_then(|b| b.deltas.get(delta))
+            reader.snapshot().inject()?.btree(index).and_then(|b| b.deltas.get(delta))
         }
         _ => None,
     };

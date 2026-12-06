@@ -7,7 +7,7 @@ use icechunk_types::ICResultExt as _;
 
 use crate::format::{
     IcechunkFormatErrorKind, IcechunkResult, format_constants::SpecVersionBin,
-    repo_info::RepoInfo,
+    repo_info::RepoState,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,15 +92,18 @@ pub const MERGE_FLAG: u16 = 22;
 /// If this function returns `true` it means the feature must be enabled, either
 /// because it's enabled by default or because the user enabled it by choice.
 /// Same is true for `false` return values.
-fn feature_flag_enabled(repo_info: &RepoInfo, flag_id: u16) -> IcechunkResult<bool> {
+fn feature_flag_enabled<R: RepoState + ?Sized>(
+    repo_info: &R,
+    flag_id: u16,
+) -> IcechunkResult<bool> {
     repo_info
         .feature_flag_enabled(flag_id)?
         .map(Ok)
         .unwrap_or_else(|| find_flag_by_id(flag_id).map(|(_, default)| default))
 }
 
-pub fn raise_if_feature_flag_disabled(
-    repo_info: &RepoInfo,
+pub fn raise_if_feature_flag_disabled<R: RepoState + ?Sized>(
+    repo_info: &R,
     flag_id: u16,
     feature_description: &str,
 ) -> IcechunkResult<()> {
@@ -125,8 +128,8 @@ pub(crate) struct CommitFlag {
 }
 
 /// Checks every entry of `required_flags`. `verb` is `commit` or `flush`.
-pub(crate) fn raise_if_commit_flags_disabled(
-    repo_info: &RepoInfo,
+pub(crate) fn raise_if_commit_flags_disabled<R: RepoState + ?Sized>(
+    repo_info: &R,
     verb: &str,
     required_flags: &[CommitFlag],
 ) -> IcechunkResult<()> {
@@ -225,7 +228,7 @@ mod tests {
             ChunkIndices, IcechunkFormatError, SnapshotId,
             format_constants::SpecVersionBin,
             manifest::ChunkPayload,
-            repo_info::UpdateType,
+            repo_info::{RepoInfo, UpdateType},
             snapshot::{ArrayShape, Snapshot, SnapshotInfo, SnapshotProperties},
         },
         new_in_memory_storage,

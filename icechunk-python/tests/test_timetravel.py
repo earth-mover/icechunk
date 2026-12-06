@@ -1154,15 +1154,16 @@ async def test_long_ops_log(spec_version: int | None) -> None:
     updates = [update async for update in repo.ops_log_async()]
     assert len(updates) == NUM_BRANCHES + 1
 
-    assert isinstance(updates[0].kind, ic.UpdateType.BranchCreated)
-    assert updates[0].backup_path is None
-
+    assert all(
+        isinstance(update.kind, ic.UpdateType.BranchCreated) for update in updates[:-1]
+    )
     assert isinstance(updates[-1].kind, ic.UpdateType.RepoInitialized)
-    assert updates[-1].backup_path is not None
 
-    for i in range(1, NUM_BRANCHES):
-        assert updates[i].backup_path is not None
-        assert isinstance(updates[i].kind, ic.UpdateType.BranchCreated)
+    if spec_version is None:
+        assert all(update.backup_path is None for update in updates)
+    else:
+        assert updates[0].backup_path is None
+        assert all(update.backup_path is not None for update in updates[1:])
 
     # TODO: add check for next updates page path
 

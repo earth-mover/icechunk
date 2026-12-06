@@ -52,21 +52,34 @@ impl TreePolicy {
             decoded_cap: cfg.decoded_cap_bytes(),
             zstd_level: cfg.zstd_level(),
         };
-        let (leaf_target, root_budget) = match tree {
-            TreeSel::Nodes => (cfg.node_leaf_target_bytes(), cfg.root_budget_bytes()),
+        let internal = cfg.internal_target_bytes();
+        let (leaf_target, internal_target, root_budget) = match tree {
+            TreeSel::Nodes => {
+                (cfg.node_leaf_target_bytes(), internal, cfg.root_budget_bytes())
+            }
             TreeSel::ChunkRefs => {
-                (cfg.chunk_refs_leaf_target_bytes(), cfg.root_budget_bytes())
+                (cfg.chunk_refs_leaf_target_bytes(), internal, cfg.root_budget_bytes())
             }
             TreeSel::Index(_) => {
-                (cfg.index_leaf_target_bytes(), cfg.index_root_budget_bytes())
+                (cfg.index_leaf_target_bytes(), internal, cfg.index_root_budget_bytes())
             }
             TreeSel::Delta { .. } => {
-                (cfg.index_leaf_target_bytes(), cfg.delta_root_budget_bytes())
+                (cfg.index_leaf_target_bytes(), internal, cfg.delta_root_budget_bytes())
             }
+            TreeSel::CatalogSnapshots => (
+                cfg.catalog_snapshot_leaf_target_bytes(),
+                cfg.catalog_internal_target_bytes(),
+                cfg.catalog_root_budget_bytes(),
+            ),
+            TreeSel::CatalogOps => (
+                cfg.catalog_ops_leaf_target_bytes(),
+                cfg.catalog_internal_target_bytes(),
+                cfg.catalog_root_budget_bytes(),
+            ),
         };
         TreePolicy {
             leaf: close(leaf_target),
-            internal: close(cfg.internal_target_bytes()),
+            internal: close(internal_target),
             root_budget,
         }
     }
@@ -183,6 +196,7 @@ impl PageSource for LeafEntries {
             LeafEntries::Node(v) => v.get(i).map_or(0, node_estimate),
             LeafEntries::ChunkRefs(v) => v.get(i).map_or(0, |(_, p)| payload_estimate(p)),
             LeafEntries::BTree(_) | LeafEntries::BTreeDelta(_) => 2,
+            LeafEntries::Record(v) => v.get(i).map_or(0, |(_, v)| v.len() as u64) + 2,
         };
         PageSource::key(self, i).len() as u64 + payload
     }
@@ -691,6 +705,52 @@ mod tests {
             TreePolicy::for_tree(&default, TreeSel::Index(0)).root_budget,
             16 << 10
         );
+        for (tree, leaf) in
+            [(TreeSel::CatalogSnapshots, 256 << 10), (TreeSel::CatalogOps, 64 << 10)]
+        {
+            let p = TreePolicy::for_tree(&default, tree);
+            assert_eq!(
+                (p.leaf.stored_target, p.internal.stored_target, p.root_budget),
+                (leaf, 64 << 10, 4 << 10)
+            );
+        }
+        assert_eq!(
+            TreePolicy::for_tree(&default, TreeSel::Nodes).internal.stored_target,
+            400_000
+        );
+    }
+
+    #[tokio_test]
+    async fn record_trees_pack_under_their_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use futures::TryStreamExt as _;
+
+        use crate::storage::{Settings, Storage as _, StorageContext};
+
+        let (storage, am) = metered_manager().await;
+        let records: Vec<(Vec<u8>, Vec<u8>)> = (0..1000u32)
+            .map(|i| (i.to_be_bytes().to_vec(), format!("value {i}").into_bytes()))
+            .collect();
+        let policy = tiny_policy(512, 512, 512);
+        let tree = TreeSel::CatalogSnapshots;
+        let root =
+            build_tree(&am, tree, LeafEntries::Record(records.clone()), &policy).await?;
+        assert!(root.height >= 2, "height {}", root.height);
+        let walked = walk_tree(&am, tree, &root).await?;
+        let keys: Vec<Vec<u8>> = records.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(walked.keys, keys);
+
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let stored: Vec<String> = storage
+            .list_objects(&ctx, "")
+            .await?
+            .map_ok(|info| info.id)
+            .try_collect()
+            .await?;
+        assert_eq!(stored.len() as u64, root.object_count);
+        assert!(stored.iter().all(|k| k.starts_with("catalog/snapshots/")), "{stored:?}");
+        Ok(())
     }
 
     #[tokio_test]

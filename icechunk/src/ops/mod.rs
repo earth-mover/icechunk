@@ -64,7 +64,7 @@ pub(crate) async fn ensure_repo_writable(
         let (repo_info, _) = asset_manager.fetch_repo_info().await?;
         asset_manager
             .ensure_modifiable(
-                &repo_info,
+                &*repo_info,
                 Modification::Any,
                 Some(&format!("Cannot {op_name}")),
             )

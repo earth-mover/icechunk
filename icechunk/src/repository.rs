@@ -24,7 +24,7 @@ use futures::{
     future::try_join_all,
     stream::{self, FuturesOrdered, FuturesUnordered},
 };
-use itertools::Itertools as _;
+use itertools::{Either, Itertools as _};
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -61,6 +61,11 @@ use crate::{
     },
     ic3::{
         self,
+        catalog::{
+            RepoInfoV3, ops,
+            snapshots::{self, SnapshotTable},
+            store,
+        },
         compact::CompactionScope,
         diff::LazyDiff,
         index::ensure_indexes_supported,
@@ -74,13 +79,12 @@ use crate::{
                 moves_description,
             },
         },
-        repo_d::RepoDVersion,
         snapshot::SnapshotV3,
     },
     refs::{self, Ref, RefError, RefErrorKind, RefResult},
     session::{
         CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
-        do_commit_v2,
+        do_commit_v3,
     },
     storage::{self, Attribution, AttributionLabels, StorageContext, StorageErrorKind},
     virtual_chunks::{UndecodableVirtualChunkContainer, VirtualChunkResolver},
@@ -90,6 +94,7 @@ use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 mod builder;
 #[cfg(test)]
 mod modification_check_tests;
+mod v3;
 pub use builder::{Create, CreateMode, Mode, Open, OpenOrCreate, RepositoryBuilder};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +173,7 @@ impl Default for MergeOptions {
 
 /// Result of detecting a repository's spec version.
 ///
-/// For V2+ repos the [`RepoInfo`] that was fetched during detection is
+/// For V2+ repos the repo info that was fetched during detection is
 /// kept so callers can reuse it without an extra round-trip.
 #[derive(Debug)]
 pub enum DetectedSpecVersion {
@@ -177,8 +182,8 @@ pub enum DetectedSpecVersion {
         version: SpecVersionBin,
         repo_info: Arc<RepoInfo>,
     },
-    /// The latest `repo.d/` version, which seeds the opened repository's cache.
-    V3(RepoDVersion),
+    /// The latest repo info, which seeds the opened repository's cache.
+    V3(Arc<RepoInfoV3>),
 }
 
 impl DetectedSpecVersion {
@@ -320,7 +325,7 @@ pub enum RepositoryErrorKind {
     MergeBatchDuplicateSource { source_snapshot: SnapshotId },
     #[error("the batch merge failed at snapshot {source_snapshot}: {kind}")]
     MergeBatchSourceFailed { source_snapshot: SnapshotId, kind: Box<RepositoryErrorKind> },
-    /// The merge retries on its own; reaches the caller only from `do_commit_v2`.
+    /// The merge retries on its own; reaches the caller only from `do_commit_v3`.
     #[error(
         "the source branch {branch} moved during the merge, from {expected} to {actual}"
     )]
@@ -443,20 +448,6 @@ pub(crate) fn ic3_unsupported_error(operation: &str) -> RepositoryError {
 
 pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
     Err(ic3_unsupported_error(operation))
-}
-
-/// Whether `snapshot` is `tip` or one of its parents, transitively.
-fn in_ancestry(
-    ri: &RepoInfo,
-    tip: &SnapshotId,
-    snapshot: &SnapshotId,
-) -> RepositoryResult<bool> {
-    for info in ri.ancestry(tip).inject()? {
-        if info.inject()?.id == *snapshot {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// A session-level error of a repository operation; kinds without a repository
@@ -640,7 +631,7 @@ impl Repository {
             None => storage.default_settings().await.inject()?,
         };
 
-        // A version in `repo.d/` means spec version 3. It is looked for first;
+        // A marker in `repo.d/` means spec version 3. It is looked for first;
         // an older repository costs one extra LIST. A failed LIST (credentials
         // without list permission can still open older repositories) is
         // reported only if no older repository is found either.
@@ -654,8 +645,8 @@ impl Repository {
                 DEFAULT_MAX_CONCURRENT_REQUESTS,
             )
             .with_attribution(attribution.clone());
-            match v3_am.fetch_repo_d_latest().await {
-                Ok((latest, _)) => return Ok(Some(DetectedSpecVersion::V3(latest))),
+            match v3_am.fetch_repo_info_v3().await {
+                Ok(latest) => return Ok(Some(DetectedSpecVersion::V3(latest))),
                 Err(RepositoryError {
                     kind: RepositoryErrorKind::RepositoryDoesntExist,
                     ..
@@ -800,16 +791,21 @@ impl Repository {
         )
         .await?;
 
-        match detected {
-            Some(
-                DetectedSpecVersion::V2Plus { repo_info, .. }
-                | DetectedSpecVersion::V3(RepoDVersion { info: repo_info, .. }),
-            ) => Ok(repo_info.config_bytes_raw().inject()?.map(|config| {
+        let decoded = |config: Option<Vec<u8>>| {
+            config.map(|config| {
                 (
                     RepositoryConfig::from_stored(&config).0,
                     storage::VersionInfo::for_creation(),
                 )
-            })),
+            })
+        };
+        match detected {
+            Some(DetectedSpecVersion::V2Plus { repo_info, .. }) => {
+                Ok(decoded(repo_info.config_bytes_raw().inject()?))
+            }
+            Some(DetectedSpecVersion::V3(latest)) => {
+                Ok(decoded(latest.data.config.clone()))
+            }
             Some(DetectedSpecVersion::V1) => {
                 let am = AssetManager::new_no_cache(
                     Arc::clone(&storage),
@@ -828,6 +824,9 @@ impl Repository {
 
     #[instrument(skip_all)]
     pub async fn save_config(&self) -> RepositoryResult<storage::VersionInfo> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.save_config_v3().await;
+        }
         // For V2+ repos, write config into the repo info object atomically
         if self.spec_version >= SpecVersionBin::V2 {
             let config = self.config().clone();
@@ -880,6 +879,9 @@ impl Repository {
 
     #[instrument(skip_all)]
     pub async fn get_metadata(&self) -> RepositoryResult<SnapshotProperties> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.get_metadata_v3().await;
+        }
         // this feature is only available in IC2
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
         let (repo, _) = self.asset_manager().fetch_repo_info().await?;
@@ -892,6 +894,9 @@ impl Repository {
         metadata: &SnapshotProperties,
     ) -> RepositoryResult<SnapshotProperties> {
         self.raise_if_cant_write("Cannot set metadata").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.update_metadata_v3(metadata).await;
+        }
         let mut final_metadata = Default::default();
         let num_updates = self.config().num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -928,6 +933,9 @@ impl Repository {
         metadata: &SnapshotProperties,
     ) -> RepositoryResult<()> {
         self.raise_if_cant_write("Cannot set metadata").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.set_metadata_v3(metadata).await;
+        }
 
         let num_updates = self.config().num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -953,6 +961,9 @@ impl Repository {
 
     #[instrument(skip_all)]
     pub async fn get_status(&self) -> RepositoryResult<RepoStatus> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.get_status_v3().await;
+        }
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
         let (repo, _) = self.asset_manager().fetch_repo_info().await?;
         repo.status().inject()
@@ -963,6 +974,9 @@ impl Repository {
     pub async fn set_status(&self, status: &RepoStatus) -> RepositoryResult<()> {
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
         self.raise_if_cant_write("Cannot set status").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.set_status_v3(status).await;
+        }
 
         let num_updates = self.config().num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -991,6 +1005,9 @@ impl Repository {
     pub async fn feature_flags(
         &self,
     ) -> RepositoryResult<impl Iterator<Item = FeatureFlag>> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return Ok(Either::Left(self.feature_flags_v3().await?.into_iter()));
+        }
         let (repo_info, _) = self.get_repo_info().await?;
         let enabled_flags: HashSet<u16> =
             if let Some(iter) = repo_info.enabled_feature_flags().inject()? {
@@ -1012,7 +1029,7 @@ impl Repository {
             FeatureFlag::new(id, name, default, setting)
         });
 
-        Ok(res)
+        Ok(Either::Right(res))
     }
 
     #[instrument(skip(self))]
@@ -1043,6 +1060,9 @@ impl Repository {
         feature_flag: &str,
         set_to: Option<bool>,
     ) -> RepositoryResult<()> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.set_feature_flag_v3(feature_flag, set_to).await;
+        }
         // this feature is only available in IC2
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
 
@@ -1239,16 +1259,19 @@ impl Repository {
         impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
     > {
         match self.spec_version {
-            SpecVersionBin::V1 => Ok(self.ancestry_v1(version).await?.left_stream()),
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+            SpecVersionBin::V1 => {
+                Ok(self.ancestry_v1(version).await?.left_stream().left_stream())
+            }
+            SpecVersionBin::V2 => {
                 let ri = match repo_info {
                     Some(ri) => ri,
                     None => self.get_repo_info().await?.0,
                 };
                 let snapshot_id = self.resolve_version_v2(&ri, version).await?;
                 let iter = AncestryIteratorV2::new(ri, &snapshot_id)?;
-                Ok(stream::iter(iter).right_stream())
+                Ok(stream::iter(iter).right_stream().left_stream())
             }
+            SpecVersionBin::V3 => Ok(self.ancestry_v3(version).await?.right_stream()),
         }
     }
 
@@ -1275,9 +1298,7 @@ impl Repository {
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
 
-    /// This method uses the repo info object to obtain the ops log.
-    /// The repo info object is mutable, so it may change while this operation happens.
-    /// For reproducibility, this method returns the repo object used to calculate the log.
+    /// The ops log, newest first, and the version of the repo info it was read from.
     #[instrument(skip(self))]
     pub async fn ops_log(
         &self,
@@ -1285,11 +1306,15 @@ impl Repository {
         impl Stream<Item = RepositoryResult<(DateTime<Utc>, UpdateType, Option<String>)>>
         + MaybeSend
         + use<>,
-        Arc<RepoInfo>,
         storage::VersionInfo,
     )> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let info = self.repo_info_v3().await?;
+            let version = store::version_info(info.n);
+            let stream = ops::ops_log(Arc::clone(&self.asset_manager), info);
+            return Ok((stream.right_stream(), version));
+        }
         let (repo_info, version_root) = self.get_repo_info().await?;
-        let repo_info_root = Arc::clone(&repo_info);
         let mut repo_info = Some(repo_info);
         // When we change to a new repo file, it will have the first backup_file = None, because
         // all files have this. We need to use the previous element in the sequence to know the
@@ -1326,7 +1351,25 @@ impl Repository {
 
         };
 
-        Ok((stream, repo_info_root, version_root))
+        Ok((stream.left_stream(), version_root))
+    }
+
+    /// The lowest common ancestor of two snapshots over parents and merge sources.
+    #[instrument(skip(self))]
+    pub async fn merge_base(
+        &self,
+        target: &SnapshotId,
+        source: &SnapshotId,
+    ) -> RepositoryResult<MergeBase> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let info = self.repo_info_v3().await?;
+            let mut table =
+                SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+            return snapshots::merge_base(&mut table, target, source).await;
+        }
+        // refuses spec version 1
+        let (ri, _) = self.get_repo_info().await?;
+        ri.merge_base(target, source).inject()
     }
 
     /// Create a new branch in the repository at the given snapshot id
@@ -1339,9 +1382,8 @@ impl Repository {
         self.raise_if_cant_write("Cannot create branch").await?;
         match self.spec_version() {
             SpecVersionBin::V1 => self.create_branch_v1(branch_name, snapshot_id).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                self.create_branch_v2(branch_name, snapshot_id).await
-            }
+            SpecVersionBin::V2 => self.create_branch_v2(branch_name, snapshot_id).await,
+            SpecVersionBin::V3 => self.create_branch_v3(branch_name, snapshot_id).await,
         }
     }
 
@@ -1429,7 +1471,8 @@ impl Repository {
     pub async fn list_branches(&self) -> RepositoryResult<BTreeSet<String>> {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_branches_v1().await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => self.list_branches_v2().await,
+            SpecVersionBin::V2 => self.list_branches_v2().await,
+            SpecVersionBin::V3 => self.list_branches_v3().await,
         }
     }
 
@@ -1480,9 +1523,8 @@ impl Repository {
     pub async fn lookup_branch(&self, branch: &str) -> RepositoryResult<SnapshotId> {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_branch_v1(branch).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                self.lookup_branch_v2(branch, None).await
-            }
+            SpecVersionBin::V2 => self.lookup_branch_v2(branch, None).await,
+            SpecVersionBin::V3 => self.lookup_branch_v3(branch).await,
         }
     }
 
@@ -1510,9 +1552,8 @@ impl Repository {
     ) -> RepositoryResult<SnapshotInfo> {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_snapshot_v1(snapshot_id).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                self.lookup_snapshot_v2(snapshot_id).await
-            }
+            SpecVersionBin::V2 => self.lookup_snapshot_v2(snapshot_id).await,
+            SpecVersionBin::V3 => self.lookup_snapshot_v3(snapshot_id).await,
         }
     }
 
@@ -1541,8 +1582,11 @@ impl Repository {
             SpecVersionBin::V1 => {
                 self.reset_branch_v1(branch, to_snapshot_id, from_snapshot_id).await
             }
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+            SpecVersionBin::V2 => {
                 self.reset_branch_v2(branch, to_snapshot_id, from_snapshot_id).await
+            }
+            SpecVersionBin::V3 => {
+                self.reset_branch_v3(branch, to_snapshot_id, from_snapshot_id).await
             }
         }
     }
@@ -1639,9 +1683,8 @@ impl Repository {
         } else {
             match self.spec_version {
                 SpecVersionBin::V1 => self.delete_branch_v1(branch).await,
-                SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                    self.delete_branch_v2(branch).await
-                }
+                SpecVersionBin::V2 => self.delete_branch_v2(branch).await,
+                SpecVersionBin::V3 => self.delete_branch_v3(branch).await,
             }
         }
     }
@@ -1696,7 +1739,8 @@ impl Repository {
         self.raise_if_cant_write("Cannot delete tag").await?;
         match self.spec_version {
             SpecVersionBin::V1 => self.delete_tag_v1(tag).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => self.delete_tag_v2(tag).await,
+            SpecVersionBin::V2 => self.delete_tag_v2(tag).await,
+            SpecVersionBin::V3 => self.delete_tag_v3(tag).await,
         }
     }
 
@@ -1752,9 +1796,8 @@ impl Repository {
 
         match self.spec_version {
             SpecVersionBin::V1 => self.create_tag_v1(tag_name, snapshot_id).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                self.create_tag_v2(tag_name, snapshot_id).await
-            }
+            SpecVersionBin::V2 => self.create_tag_v2(tag_name, snapshot_id).await,
+            SpecVersionBin::V3 => self.create_tag_v3(tag_name, snapshot_id).await,
         }
     }
 
@@ -1841,7 +1884,8 @@ impl Repository {
     pub async fn list_tags(&self) -> RepositoryResult<BTreeSet<String>> {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_tags_v1().await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => self.list_tags_v2().await,
+            SpecVersionBin::V2 => self.list_tags_v2().await,
+            SpecVersionBin::V3 => self.list_tags_v3().await,
         }
     }
 
@@ -1887,9 +1931,8 @@ impl Repository {
     pub async fn lookup_tag(&self, tag: &str) -> RepositoryResult<SnapshotId> {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_tag_v1(tag).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
-                self.lookup_tag_v2(tag, None).await
-            }
+            SpecVersionBin::V2 => self.lookup_tag_v2(tag, None).await,
+            SpecVersionBin::V3 => self.lookup_tag_v3(tag).await,
         }
     }
 
@@ -1947,6 +1990,9 @@ impl Repository {
         &self,
         version: &VersionInfo,
     ) -> RepositoryResult<SnapshotId> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.resolve_version_v3(version).await;
+        }
         self.resolve_version_using(version, None).await
     }
 
@@ -1954,40 +2000,21 @@ impl Repository {
     /// snapshot id it spells. Branches and tags are looked up in one repo info.
     #[instrument(skip(self))]
     pub async fn version_named(&self, name: &str) -> RepositoryResult<VersionInfo> {
-        fn found(res: RepositoryResult<SnapshotId>) -> RepositoryResult<bool> {
-            match res {
-                Ok(_) => Ok(true),
-                Err(ICError {
-                    kind: RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(_)),
-                    ..
-                }) => Ok(false),
-                Err(err) => Err(err),
-            }
-        }
         let (is_branch, is_tag) = match self.spec_version {
             SpecVersionBin::V1 => (
-                found(self.lookup_branch_v1(name).await)?,
-                found(self.lookup_tag_v1(name).await)?,
+                ref_found(self.lookup_branch_v1(name).await)?,
+                ref_found(self.lookup_tag_v1(name).await)?,
             ),
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+            SpecVersionBin::V2 => {
                 let (ri, _) = self.get_repo_info().await?;
                 (
-                    found(self.lookup_branch_v2(name, Some(&ri)).await)?,
-                    found(self.lookup_tag_v2(name, Some(&ri)).await)?,
+                    ref_found(self.lookup_branch_v2(name, Some(&ri)).await)?,
+                    ref_found(self.lookup_tag_v2(name, Some(&ri)).await)?,
                 )
             }
+            SpecVersionBin::V3 => return self.version_named_v3(name).await,
         };
-        if is_branch {
-            Ok(VersionInfo::BranchTipRef(name.to_string()))
-        } else if is_tag {
-            Ok(VersionInfo::TagRef(name.to_string()))
-        } else {
-            SnapshotId::try_from(name).map(VersionInfo::SnapshotId).map_err(|_| {
-                RepositoryError::capture(RepositoryErrorKind::Ref(
-                    RefErrorKind::RefNotFound(name.to_string()),
-                ))
-            })
-        }
+        version_named_from(name, is_branch, is_tag)
     }
 
     async fn resolve_version_using(
@@ -1997,7 +2024,7 @@ impl Repository {
     ) -> RepositoryResult<SnapshotId> {
         match self.spec_version {
             SpecVersionBin::V1 => self.resolve_version_v1(version).await,
-            SpecVersionBin::V2 | SpecVersionBin::V3 => {
+            SpecVersionBin::V2 => {
                 let fetched;
                 let ri = match repo_info {
                     Some(ri) => ri,
@@ -2008,6 +2035,7 @@ impl Repository {
                 };
                 self.resolve_version_v2(ri, version).await
             }
+            SpecVersionBin::V3 => self.resolve_version_v3(version).await,
         }
     }
 
@@ -2220,10 +2248,10 @@ impl Repository {
             ))
             .inject();
         }
-        let (repo_info, _) = self.get_repo_info().await.inject()?;
+        let info = self.repo_info_v3().await.inject()?;
         let (from, to) = futures::try_join!(
-            self.resolve_version_using(from, Some(repo_info.as_ref())),
-            self.resolve_version_using(to, Some(repo_info.as_ref())),
+            self.resolve_in_v3(&info, from),
+            self.resolve_in_v3(&info, to),
         )
         .inject()?;
         let am = &self.asset_manager;
@@ -2238,6 +2266,13 @@ impl Repository {
         &self,
         version: &VersionInfo,
     ) -> RepositoryResult<Session> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let info = self.repo_info_v3().await?;
+            let snapshot_id = self.resolve_in_v3(&info, version).await?;
+            let session = self.snapshot_session(&snapshot_id);
+            self.preload_manifests(snapshot_id);
+            return Ok(session);
+        }
         self.readonly_session_using(version, None).await
     }
 
@@ -2265,7 +2300,7 @@ impl Repository {
         }
         let (repo_info, _) = self.asset_manager().fetch_repo_info().await?;
         self.asset_manager()
-            .ensure_modifiable(&repo_info, Modification::Any, Some(error_msg))
+            .ensure_modifiable(&*repo_info, Modification::Any, Some(error_msg))
             .await?;
         Ok(Some(repo_info))
     }
@@ -2273,6 +2308,9 @@ impl Repository {
     #[instrument(skip(self))]
     pub async fn writable_session(&self, branch: &str) -> RepositoryResult<Session> {
         self.raise_if_cant_write("Cannot create writable session").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.writable_session_v3(branch).await;
+        }
 
         let checked =
             self.fail_unless_modifiable("Cannot create writable session").await?;
@@ -2320,16 +2358,14 @@ impl Repository {
             ));
         }
         self.raise_if_cant_write("Cannot create detached session").await?;
-        if let Some(ri) =
-            self.fail_unless_modifiable("Cannot create detached session").await?
-        {
-            raise_if_feature_flag_disabled(
-                ri.as_ref(),
-                COMMIT_FLAG,
-                "create detached session",
-            )
-            .inject()?;
-        }
+        let info =
+            self.fail_unless_modifiable_v3("Cannot create detached session").await?;
+        raise_if_feature_flag_disabled(
+            &info.data,
+            COMMIT_FLAG,
+            "create detached session",
+        )
+        .inject()?;
         self.asset_manager
             .fetch_snapshot_v3(snapshot_id)
             .await
@@ -2367,13 +2403,10 @@ impl Repository {
             ));
         }
         self.raise_if_cant_write("Cannot compact indexes").await?;
-        let ri = match self.fail_unless_modifiable("Cannot compact indexes").await? {
-            Some(ri) => ri,
-            None => self.asset_manager.fetch_repo_info().await?.0,
-        };
-        raise_if_feature_flag_disabled(ri.as_ref(), COMMIT_FLAG, "compact indexes")
+        let info = self.fail_unless_modifiable_v3("Cannot compact indexes").await?;
+        raise_if_feature_flag_disabled(&info.data, COMMIT_FLAG, "compact indexes")
             .inject()?;
-        let tip_id = self.lookup_branch_v2(branch, Some(&ri)).await?;
+        let tip_id = Self::branch_tip_v3(&info, branch)?;
         let tip = self.asset_manager.fetch_snapshot_v3(&tip_id).await?;
         let Some(data) = ic3::compact::compact(
             &self.asset_manager,
@@ -2388,19 +2421,19 @@ impl Repository {
             return Ok(None);
         };
         let snapshot = self.asset_manager.write_snapshot_v3(&data).await?;
-        do_commit_v2(
+        do_commit_v3(
             Arc::clone(&self.asset_manager),
             branch,
             &tip_id,
-            snapshot.info(None),
+            &snapshot,
+            None,
             CommitMethod::NewCommit,
             &[CommitFlag { id: COMMIT_FLAG, noun: None }],
             self.config.repo_update_retries(),
-            self.config.num_updates_per_repo_info_file(),
             None,
         )
         .await?;
-        Ok(Some(data.id))
+        Ok(Some(snapshot.id().clone()))
     }
 
     /// Adds one commit to `into` with every change of `source` that `into` doesn't
@@ -2426,13 +2459,10 @@ impl Repository {
             ));
         }
         self.raise_if_cant_write("Cannot merge").await?;
-        let mut ri = match self.fail_unless_modifiable("Cannot merge").await? {
-            Some(ri) => ri,
-            None => self.asset_manager.fetch_repo_info().await?.0,
-        };
+        let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
         let required_flags = self.merge_commit_flags();
-        raise_if_commit_flags_disabled(ri.as_ref(), "merge", &required_flags).inject()?;
-        let mut source_id = self.resolve_version_using(source, Some(&ri)).await?;
+        raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
+        let mut source_id = self.resolve_in_v3(&info, source).await?;
         let message = options.message.unwrap_or_else(|| {
             let name = match source {
                 VersionInfo::BranchTipRef(name) | VersionInfo::TagRef(name) => {
@@ -2458,9 +2488,9 @@ impl Repository {
 
         for attempt in 0..options.tries.get() {
             if attempt > 0 {
-                ri = self.get_repo_info().await?.0;
+                info = self.repo_info_v3().await?;
                 if let Some(name) = source_branch {
-                    let tip = self.lookup_branch_v2(name, Some(&ri)).await?;
+                    let tip = Self::branch_tip_v3(&info, name)?;
                     if tip != source_id {
                         source_snap = self.asset_manager.fetch_snapshot_v3(&tip).await?;
                         source_session = self.snapshot_session(&tip);
@@ -2468,8 +2498,10 @@ impl Repository {
                     }
                 }
             }
-            let tip = self.lookup_branch_v2(into, Some(&ri)).await?;
-            let base = match ri.merge_base(&tip, &source_id).inject()? {
+            let tip = Self::branch_tip_v3(&info, into)?;
+            let mut table =
+                SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+            let base = match snapshots::merge_base(&mut table, &tip, &source_id).await? {
                 MergeBase::AlreadyMerged => return Ok(MergeOutcome::NothingToMerge),
                 MergeBase::Ambiguous(candidates) => {
                     return Err(RepositoryError::capture(
@@ -2514,19 +2546,15 @@ impl Repository {
                     ));
                 }
             };
-            let info = SnapshotInfo {
-                merge_source: Some(source_id.clone()),
-                ..snapshot.info(None)
-            };
-            match do_commit_v2(
+            match do_commit_v3(
                 Arc::clone(&self.asset_manager),
                 into,
                 &tip,
-                info,
+                &snapshot,
+                Some(source_id.clone()),
                 CommitMethod::NewCommit,
                 &required_flags,
                 self.config.repo_update_retries(),
-                self.config.num_updates_per_repo_info_file(),
                 source_branch,
             )
             .await
@@ -2658,12 +2686,9 @@ impl Repository {
             ));
         }
         self.raise_if_cant_write("Cannot merge").await?;
-        let mut ri = match self.fail_unless_modifiable("Cannot merge").await? {
-            Some(ri) => ri,
-            None => self.asset_manager.fetch_repo_info().await?.0,
-        };
+        let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
         let required_flags = self.merge_commit_flags();
-        raise_if_commit_flags_disabled(ri.as_ref(), "merge", &required_flags).inject()?;
+        raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
         if sources.is_empty() {
             return Ok(BatchOutcome { tip: None, merged: vec![], skipped: vec![] });
         }
@@ -2715,10 +2740,12 @@ impl Repository {
 
         for attempt in 0..options.tries.get() {
             if attempt > 0 {
-                ri = self.get_repo_info().await?.0;
+                info = self.repo_info_v3().await?;
             }
-            let tip = self.lookup_branch_v2(into, Some(&ri)).await?;
-            if !in_ancestry(&ri, &tip, base)? {
+            let tip = Self::branch_tip_v3(&info, into)?;
+            let mut table =
+                SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+            if !snapshots::is_ancestor(&mut table, base, &tip).await? {
                 return Err(RepositoryError::capture(
                     RepositoryErrorKind::MergeBatchBaseNotInBranch {
                         base: base.clone(),
@@ -2765,15 +2792,15 @@ impl Repository {
             if merged.is_empty() {
                 return Ok(BatchOutcome { tip: None, merged, skipped });
             }
-            match do_commit_v2(
+            match do_commit_v3(
                 Arc::clone(&self.asset_manager),
                 into,
                 &tip,
-                target.info(None),
+                &target,
+                None,
                 CommitMethod::NewCommit,
                 &required_flags,
                 self.config.repo_update_retries(),
-                self.config.num_updates_per_repo_info_file(),
                 None,
             )
             .await
@@ -3033,6 +3060,9 @@ impl Repository {
     #[instrument(skip(self))]
     pub async fn rearrange_session(&self, branch: &str) -> RepositoryResult<Session> {
         self.raise_if_cant_write("Cannot create rearrange session").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.rearrange_session_v3(branch).await;
+        }
 
         // Icechunk 1 can't represent moves
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
@@ -3300,6 +3330,35 @@ fn raise_if_invalid_snapshot_id_v2(
 ) -> RepositoryResult<()> {
     repo_info.find_snapshot(snapshot_id).inject()?;
     Ok(())
+}
+
+fn ref_found(res: RepositoryResult<SnapshotId>) -> RepositoryResult<bool> {
+    match res {
+        Ok(_) => Ok(true),
+        Err(ICError {
+            kind: RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(_)),
+            ..
+        }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn version_named_from(
+    name: &str,
+    is_branch: bool,
+    is_tag: bool,
+) -> RepositoryResult<VersionInfo> {
+    if is_branch {
+        Ok(VersionInfo::BranchTipRef(name.to_string()))
+    } else if is_tag {
+        Ok(VersionInfo::TagRef(name.to_string()))
+    } else {
+        SnapshotId::try_from(name).map(VersionInfo::SnapshotId).map_err(|_| {
+            RepositoryError::capture(RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(
+                name.to_string(),
+            )))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -5136,22 +5195,23 @@ mod tests {
 
         let repo = Repository::create(Arc::clone(&storage))
             .config(config.clone())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0].1, UpdateType::RepoInitializedUpdate));
 
         let snap_id = repo.lookup_branch("main").await?;
         repo.create_branch("test-branch", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 2);
 
         repo.create_tag("test-tag", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 3);
 
@@ -5167,7 +5227,7 @@ mod tests {
             Repository::open(Arc::clone(&storage)).config(config2).execute().await?;
 
         repo.create_tag("test-tag-1", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 4);
         assert!(matches!(ops.last().unwrap().1, UpdateType::RepoInitializedUpdate));
@@ -5181,13 +5241,13 @@ mod tests {
             Repository::open(Arc::clone(&storage)).config(config2).execute().await?;
 
         repo.create_tag("test-tag-2", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 5);
         assert!(matches!(ops.last().unwrap().1, UpdateType::RepoInitializedUpdate));
 
         repo.create_tag("test-tag-3", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 6);
         assert!(matches!(ops.last().unwrap().1, UpdateType::RepoInitializedUpdate));
@@ -5701,7 +5761,7 @@ mod tests {
             .await?;
         }
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
 
         assert_eq!(ops.len(), 5);
@@ -5970,7 +6030,7 @@ mod tests {
             .await?;
         }
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
 
         assert_eq!(ops.len(), 4);
@@ -6146,7 +6206,7 @@ mod tests {
             .await?;
         }
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 5);
 

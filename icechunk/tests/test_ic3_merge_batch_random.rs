@@ -96,7 +96,7 @@ async fn batch_history(seed: u64) -> TestResult<(usize, usize, usize)> {
     let mut rng = Rng(seed);
     let mut steps = Steps::new("random_batches", seed);
     let mut counter = 0;
-    let repo = tree_start(history_config(), &mut counter, true).await?;
+    let repo = tree_start(&history_config(), &mut counter, true).await?;
     let b0 = commit(&repo, "main", async |s| {
         s.create_index(n_index()).await?;
         Ok(())

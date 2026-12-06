@@ -103,19 +103,20 @@ pub mod ic_3 {
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
-    pub const ENUM_MAX_PAGE: u8 = 5;
+    pub const ENUM_MAX_PAGE: u8 = 6;
     #[deprecated(
         since = "2.0.0",
         note = "Use associated constants instead. This will no longer be generated in 2021."
     )]
     #[allow(non_camel_case_types)]
-    pub const ENUM_VALUES_PAGE: [Page; 6] = [
+    pub const ENUM_VALUES_PAGE: [Page; 7] = [
         Page::NONE,
         Page::NodeLeaf,
         Page::ChunkRefsLeaf,
         Page::BTreeLeaf,
         Page::BTreeDeltaLeaf,
         Page::InternalPage,
+        Page::RecordLeaf,
     ];
 
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -129,9 +130,10 @@ pub mod ic_3 {
         pub const BTreeLeaf: Self = Self(3);
         pub const BTreeDeltaLeaf: Self = Self(4);
         pub const InternalPage: Self = Self(5);
+        pub const RecordLeaf: Self = Self(6);
 
         pub const ENUM_MIN: u8 = 0;
-        pub const ENUM_MAX: u8 = 5;
+        pub const ENUM_MAX: u8 = 6;
         pub const ENUM_VALUES: &'static [Self] = &[
             Self::NONE,
             Self::NodeLeaf,
@@ -139,6 +141,7 @@ pub mod ic_3 {
             Self::BTreeLeaf,
             Self::BTreeDeltaLeaf,
             Self::InternalPage,
+            Self::RecordLeaf,
         ];
         /// Returns the variant's name or "" if unknown.
         pub fn variant_name(self) -> Option<&'static str> {
@@ -149,6 +152,7 @@ pub mod ic_3 {
                 Self::BTreeLeaf => Some("BTreeLeaf"),
                 Self::BTreeDeltaLeaf => Some("BTreeDeltaLeaf"),
                 Self::InternalPage => Some("InternalPage"),
+                Self::RecordLeaf => Some("RecordLeaf"),
                 _ => None,
             }
         }
@@ -2682,6 +2686,177 @@ pub mod ic_3 {
             ds.finish()
         }
     }
+    pub enum RecordLeafOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct RecordLeaf<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for RecordLeaf<'a> {
+        type Inner = RecordLeaf<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> RecordLeaf<'a> {
+        pub const VT_KEYS: ::flatbuffers::VOffsetT = 4;
+        pub const VT_VALUES: ::flatbuffers::VOffsetT = 6;
+        pub const VT_VALUE_ENDS: ::flatbuffers::VOffsetT = 8;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            RecordLeaf { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args RecordLeafArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<RecordLeaf<'bldr>> {
+            let mut builder = RecordLeafBuilder::new(_fbb);
+            if let Some(x) = args.value_ends {
+                builder.add_value_ends(x);
+            }
+            if let Some(x) = args.values {
+                builder.add_values(x);
+            }
+            if let Some(x) = args.keys {
+                builder.add_keys(x);
+            }
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn keys(&self) -> Keys<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<Keys>>(
+                        RecordLeaf::VT_KEYS,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn values(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
+                        RecordLeaf::VT_VALUES,
+                        None,
+                    )
+            }
+        }
+        #[inline]
+        pub fn value_ends(&self) -> Option<::flatbuffers::Vector<'a, u32>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u32>>>(RecordLeaf::VT_VALUE_ENDS, None)
+            }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for RecordLeaf<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<Keys>>("keys", Self::VT_KEYS, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("values", Self::VT_VALUES, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u32>>>("value_ends", Self::VT_VALUE_ENDS, false)?
+     .finish();
+            Ok(())
+        }
+    }
+    pub struct RecordLeafArgs<'a> {
+        pub keys: Option<::flatbuffers::WIPOffset<Keys<'a>>>,
+        pub values: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+        pub value_ends: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u32>>>,
+    }
+    impl<'a> Default for RecordLeafArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            RecordLeafArgs {
+                keys: None, // required field
+                values: None,
+                value_ends: None,
+            }
+        }
+    }
+
+    pub struct RecordLeafBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> RecordLeafBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_keys(&mut self, keys: ::flatbuffers::WIPOffset<Keys<'b>>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<Keys>>(
+                RecordLeaf::VT_KEYS,
+                keys,
+            );
+        }
+        #[inline]
+        pub fn add_values(
+            &mut self,
+            values: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RecordLeaf::VT_VALUES,
+                values,
+            );
+        }
+        #[inline]
+        pub fn add_value_ends(
+            &mut self,
+            value_ends: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u32>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RecordLeaf::VT_VALUE_ENDS,
+                value_ends,
+            );
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> RecordLeafBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            RecordLeafBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<RecordLeaf<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_.required(o, RecordLeaf::VT_KEYS, "keys");
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for RecordLeaf<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("RecordLeaf");
+            ds.field("keys", &self.keys());
+            ds.field("values", &self.values());
+            ds.field("value_ends", &self.value_ends());
+            ds.finish()
+        }
+    }
     pub enum TreeRootOffset {}
     #[derive(Copy, Clone, PartialEq)]
 
@@ -2851,6 +3026,20 @@ pub mod ic_3 {
                 None
             }
         }
+
+        #[inline]
+        #[allow(non_snake_case)]
+        pub fn root_as_record_leaf(&self) -> Option<RecordLeaf<'a>> {
+            if self.root_type() == Page::RecordLeaf {
+                let u = self.root();
+                // Safety:
+                // Created from a valid Table for this object
+                // Which contains a valid union in this slot
+                Some(unsafe { RecordLeaf::init_from_table(u) })
+            } else {
+                None
+            }
+        }
     }
 
     impl ::flatbuffers::Verifiable for TreeRoot<'_> {
@@ -2868,6 +3057,7 @@ pub mod ic_3 {
           Page::BTreeLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<BTreeLeaf>>("Page::BTreeLeaf", pos),
           Page::BTreeDeltaLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<BTreeDeltaLeaf>>("Page::BTreeDeltaLeaf", pos),
           Page::InternalPage => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<InternalPage>>("Page::InternalPage", pos),
+          Page::RecordLeaf => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<RecordLeaf>>("Page::RecordLeaf", pos),
           _ => Ok(()),
         }
      })?
@@ -2984,6 +3174,13 @@ pub mod ic_3 {
                 }
                 Page::InternalPage => {
                     if let Some(x) = self.root_as_internal_page() {
+                        ds.field("root", &x)
+                    } else {
+                        ds.field("root", &"InvalidFlatbuffer: Union discriminant does not match value.")
+                    }
+                }
+                Page::RecordLeaf => {
+                    if let Some(x) = self.root_as_record_leaf() {
                         ds.field("root", &x)
                     } else {
                         ds.field("root", &"InvalidFlatbuffer: Union discriminant does not match value.")
@@ -4322,6 +4519,853 @@ pub mod ic_3 {
             ds.field("chunk_refs", &self.chunk_refs());
             ds.field("indexes", &self.indexes());
             ds.field("parent_id", &self.parent_id());
+            ds.finish()
+        }
+    }
+    pub enum RefOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct Ref<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for Ref<'a> {
+        type Inner = Ref<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> Ref<'a> {
+        pub const VT_NAME: ::flatbuffers::VOffsetT = 4;
+        pub const VT_SNAPSHOT: ::flatbuffers::VOffsetT = 6;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            Ref { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args RefArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<Ref<'bldr>> {
+            let mut builder = RefBuilder::new(_fbb);
+            if let Some(x) = args.snapshot {
+                builder.add_snapshot(x);
+            }
+            if let Some(x) = args.name {
+                builder.add_name(x);
+            }
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn name(&self) -> &'a str {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<&str>>(Ref::VT_NAME, None)
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn snapshot(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<ObjectId12>(Ref::VT_SNAPSHOT, None).unwrap() }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for Ref<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+                .visit_field::<::flatbuffers::ForwardsUOffset<&str>>(
+                    "name",
+                    Self::VT_NAME,
+                    true,
+                )?
+                .visit_field::<ObjectId12>("snapshot", Self::VT_SNAPSHOT, true)?
+                .finish();
+            Ok(())
+        }
+    }
+    pub struct RefArgs<'a> {
+        pub name: Option<::flatbuffers::WIPOffset<&'a str>>,
+        pub snapshot: Option<&'a ObjectId12>,
+    }
+    impl<'a> Default for RefArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            RefArgs {
+                name: None,     // required field
+                snapshot: None, // required field
+            }
+        }
+    }
+
+    pub struct RefBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> RefBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_name(&mut self, name: ::flatbuffers::WIPOffset<&'b str>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Ref::VT_NAME, name);
+        }
+        #[inline]
+        pub fn add_snapshot(&mut self, snapshot: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(Ref::VT_SNAPSHOT, snapshot);
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> RefBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            RefBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<Ref<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_.required(o, Ref::VT_NAME, "name");
+            self.fbb_.required(o, Ref::VT_SNAPSHOT, "snapshot");
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for Ref<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("Ref");
+            ds.field("name", &self.name());
+            ds.field("snapshot", &self.snapshot());
+            ds.finish()
+        }
+    }
+    pub enum RepoStatusOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct RepoStatus<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for RepoStatus<'a> {
+        type Inner = RepoStatus<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> RepoStatus<'a> {
+        pub const VT_AVAILABILITY: ::flatbuffers::VOffsetT = 4;
+        pub const VT_SET_AT: ::flatbuffers::VOffsetT = 6;
+        pub const VT_LIMITED_AVAILABILITY_REASON: ::flatbuffers::VOffsetT = 8;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            RepoStatus { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args RepoStatusArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<RepoStatus<'bldr>> {
+            let mut builder = RepoStatusBuilder::new(_fbb);
+            builder.add_set_at(args.set_at);
+            if let Some(x) = args.limited_availability_reason {
+                builder.add_limited_availability_reason(x);
+            }
+            builder.add_availability(args.availability);
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn availability(&self) -> u8 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u8>(RepoStatus::VT_AVAILABILITY, Some(0)).unwrap() }
+        }
+        #[inline]
+        pub fn set_at(&self) -> u64 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u64>(RepoStatus::VT_SET_AT, Some(0)).unwrap() }
+        }
+        #[inline]
+        pub fn limited_availability_reason(&self) -> Option<&'a str> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(
+                    RepoStatus::VT_LIMITED_AVAILABILITY_REASON,
+                    None,
+                )
+            }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for RepoStatus<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+                .visit_field::<u8>("availability", Self::VT_AVAILABILITY, false)?
+                .visit_field::<u64>("set_at", Self::VT_SET_AT, false)?
+                .visit_field::<::flatbuffers::ForwardsUOffset<&str>>(
+                    "limited_availability_reason",
+                    Self::VT_LIMITED_AVAILABILITY_REASON,
+                    false,
+                )?
+                .finish();
+            Ok(())
+        }
+    }
+    pub struct RepoStatusArgs<'a> {
+        pub availability: u8,
+        pub set_at: u64,
+        pub limited_availability_reason: Option<::flatbuffers::WIPOffset<&'a str>>,
+    }
+    impl<'a> Default for RepoStatusArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            RepoStatusArgs {
+                availability: 0,
+                set_at: 0,
+                limited_availability_reason: None,
+            }
+        }
+    }
+
+    pub struct RepoStatusBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> RepoStatusBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_availability(&mut self, availability: u8) {
+            self.fbb_.push_slot::<u8>(RepoStatus::VT_AVAILABILITY, availability, 0);
+        }
+        #[inline]
+        pub fn add_set_at(&mut self, set_at: u64) {
+            self.fbb_.push_slot::<u64>(RepoStatus::VT_SET_AT, set_at, 0);
+        }
+        #[inline]
+        pub fn add_limited_availability_reason(
+            &mut self,
+            limited_availability_reason: ::flatbuffers::WIPOffset<&'b str>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoStatus::VT_LIMITED_AVAILABILITY_REASON,
+                limited_availability_reason,
+            );
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> RepoStatusBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            RepoStatusBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<RepoStatus<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for RepoStatus<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("RepoStatus");
+            ds.field("availability", &self.availability());
+            ds.field("set_at", &self.set_at());
+            ds.field("limited_availability_reason", &self.limited_availability_reason());
+            ds.finish()
+        }
+    }
+    pub enum RepoInfoOffset {}
+    #[derive(Copy, Clone, PartialEq)]
+
+    pub struct RepoInfo<'a> {
+        pub _tab: ::flatbuffers::Table<'a>,
+    }
+
+    impl<'a> ::flatbuffers::Follow<'a> for RepoInfo<'a> {
+        type Inner = RepoInfo<'a>;
+        #[inline]
+        unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+            Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+        }
+    }
+
+    impl<'a> RepoInfo<'a> {
+        pub const VT_SPEC_VERSION: ::flatbuffers::VOffsetT = 4;
+        pub const VT_NONCE: ::flatbuffers::VOffsetT = 6;
+        pub const VT_STATUS: ::flatbuffers::VOffsetT = 8;
+        pub const VT_WRITER_FEATURES: ::flatbuffers::VOffsetT = 10;
+        pub const VT_CONFIG: ::flatbuffers::VOffsetT = 12;
+        pub const VT_METADATA: ::flatbuffers::VOffsetT = 14;
+        pub const VT_ENABLED_FEATURE_FLAGS: ::flatbuffers::VOffsetT = 16;
+        pub const VT_DISABLED_FEATURE_FLAGS: ::flatbuffers::VOffsetT = 18;
+        pub const VT_BRANCHES: ::flatbuffers::VOffsetT = 20;
+        pub const VT_TAGS: ::flatbuffers::VOffsetT = 22;
+        pub const VT_DELETED_TAGS: ::flatbuffers::VOffsetT = 24;
+        pub const VT_SNAPSHOTS: ::flatbuffers::VOffsetT = 26;
+        pub const VT_SNAPSHOT_TREE: ::flatbuffers::VOffsetT = 28;
+        pub const VT_OPS: ::flatbuffers::VOffsetT = 30;
+        pub const VT_OPS_TREE: ::flatbuffers::VOffsetT = 32;
+
+        #[inline]
+        pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+            RepoInfo { _tab: table }
+        }
+        #[allow(unused_mut)]
+        pub fn create<
+            'bldr: 'args,
+            'args: 'mut_bldr,
+            'mut_bldr,
+            A: ::flatbuffers::Allocator + 'bldr,
+        >(
+            _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+            args: &'args RepoInfoArgs<'args>,
+        ) -> ::flatbuffers::WIPOffset<RepoInfo<'bldr>> {
+            let mut builder = RepoInfoBuilder::new(_fbb);
+            if let Some(x) = args.ops_tree {
+                builder.add_ops_tree(x);
+            }
+            if let Some(x) = args.ops {
+                builder.add_ops(x);
+            }
+            if let Some(x) = args.snapshot_tree {
+                builder.add_snapshot_tree(x);
+            }
+            if let Some(x) = args.snapshots {
+                builder.add_snapshots(x);
+            }
+            if let Some(x) = args.deleted_tags {
+                builder.add_deleted_tags(x);
+            }
+            if let Some(x) = args.tags {
+                builder.add_tags(x);
+            }
+            if let Some(x) = args.branches {
+                builder.add_branches(x);
+            }
+            if let Some(x) = args.disabled_feature_flags {
+                builder.add_disabled_feature_flags(x);
+            }
+            if let Some(x) = args.enabled_feature_flags {
+                builder.add_enabled_feature_flags(x);
+            }
+            if let Some(x) = args.metadata {
+                builder.add_metadata(x);
+            }
+            if let Some(x) = args.config {
+                builder.add_config(x);
+            }
+            if let Some(x) = args.writer_features {
+                builder.add_writer_features(x);
+            }
+            if let Some(x) = args.status {
+                builder.add_status(x);
+            }
+            if let Some(x) = args.nonce {
+                builder.add_nonce(x);
+            }
+            builder.add_spec_version(args.spec_version);
+            builder.finish()
+        }
+
+        #[inline]
+        pub fn spec_version(&self) -> u8 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<u8>(RepoInfo::VT_SPEC_VERSION, Some(0)).unwrap() }
+        }
+        #[inline]
+        pub fn nonce(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<ObjectId12>(RepoInfo::VT_NONCE, None).unwrap() }
+        }
+        #[inline]
+        pub fn status(&self) -> RepoStatus<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<RepoStatus>>(
+                        RepoInfo::VT_STATUS,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn writer_features(
+            &self,
+        ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>>
+        {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+                >>(RepoInfo::VT_WRITER_FEATURES, None)
+            }
+        }
+        #[inline]
+        pub fn config(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
+                        RepoInfo::VT_CONFIG,
+                        None,
+                    )
+            }
+        }
+        #[inline]
+        pub fn metadata(
+            &self,
+        ) -> Option<
+            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<MetadataItem<'a>>>,
+        > {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<
+                        'a,
+                        ::flatbuffers::ForwardsUOffset<MetadataItem>,
+                    >,
+                >>(RepoInfo::VT_METADATA, None)
+            }
+        }
+        #[inline]
+        pub fn enabled_feature_flags(&self) -> Option<::flatbuffers::Vector<'a, u16>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u16>>>(RepoInfo::VT_ENABLED_FEATURE_FLAGS, None)
+            }
+        }
+        #[inline]
+        pub fn disabled_feature_flags(&self) -> Option<::flatbuffers::Vector<'a, u16>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u16>>>(RepoInfo::VT_DISABLED_FEATURE_FLAGS, None)
+            }
+        }
+        #[inline]
+        pub fn branches(
+            &self,
+        ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Ref<'a>>>>
+        {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Ref>>,
+                >>(RepoInfo::VT_BRANCHES, None)
+            }
+        }
+        #[inline]
+        pub fn tags(
+            &self,
+        ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Ref<'a>>>>
+        {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Ref>>,
+                >>(RepoInfo::VT_TAGS, None)
+            }
+        }
+        #[inline]
+        pub fn deleted_tags(
+            &self,
+        ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>>
+        {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<
+                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+                >>(RepoInfo::VT_DELETED_TAGS, None)
+            }
+        }
+        #[inline]
+        pub fn snapshots(&self) -> RecordLeaf<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<RecordLeaf>>(
+                        RepoInfo::VT_SNAPSHOTS,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn snapshot_tree(&self) -> TreeRoot<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
+                        RepoInfo::VT_SNAPSHOT_TREE,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn ops(&self) -> RecordLeaf<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<RecordLeaf>>(
+                        RepoInfo::VT_OPS,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+        #[inline]
+        pub fn ops_tree(&self) -> TreeRoot<'a> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<TreeRoot>>(
+                        RepoInfo::VT_OPS_TREE,
+                        None,
+                    )
+                    .unwrap()
+            }
+        }
+    }
+
+    impl ::flatbuffers::Verifiable for RepoInfo<'_> {
+        #[inline]
+        fn run_verifier(
+            v: &mut ::flatbuffers::Verifier,
+            pos: usize,
+        ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+            v.visit_table(pos)?
+     .visit_field::<u8>("spec_version", Self::VT_SPEC_VERSION, false)?
+     .visit_field::<ObjectId12>("nonce", Self::VT_NONCE, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<RepoStatus>>("status", Self::VT_STATUS, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>>>("writer_features", Self::VT_WRITER_FEATURES, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("config", Self::VT_CONFIG, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<MetadataItem>>>>("metadata", Self::VT_METADATA, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("enabled_feature_flags", Self::VT_ENABLED_FEATURE_FLAGS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("disabled_feature_flags", Self::VT_DISABLED_FEATURE_FLAGS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Ref>>>>("branches", Self::VT_BRANCHES, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<Ref>>>>("tags", Self::VT_TAGS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>>>("deleted_tags", Self::VT_DELETED_TAGS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<RecordLeaf>>("snapshots", Self::VT_SNAPSHOTS, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<TreeRoot>>("snapshot_tree", Self::VT_SNAPSHOT_TREE, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<RecordLeaf>>("ops", Self::VT_OPS, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<TreeRoot>>("ops_tree", Self::VT_OPS_TREE, true)?
+     .finish();
+            Ok(())
+        }
+    }
+    pub struct RepoInfoArgs<'a> {
+        pub spec_version: u8,
+        pub nonce: Option<&'a ObjectId12>,
+        pub status: Option<::flatbuffers::WIPOffset<RepoStatus<'a>>>,
+        pub writer_features: Option<
+            ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+            >,
+        >,
+        pub config: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+        pub metadata: Option<
+            ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<
+                    'a,
+                    ::flatbuffers::ForwardsUOffset<MetadataItem<'a>>,
+                >,
+            >,
+        >,
+        pub enabled_feature_flags:
+            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u16>>>,
+        pub disabled_feature_flags:
+            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u16>>>,
+        pub branches: Option<
+            ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Ref<'a>>>,
+            >,
+        >,
+        pub tags: Option<
+            ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<Ref<'a>>>,
+            >,
+        >,
+        pub deleted_tags: Option<
+            ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+            >,
+        >,
+        pub snapshots: Option<::flatbuffers::WIPOffset<RecordLeaf<'a>>>,
+        pub snapshot_tree: Option<::flatbuffers::WIPOffset<TreeRoot<'a>>>,
+        pub ops: Option<::flatbuffers::WIPOffset<RecordLeaf<'a>>>,
+        pub ops_tree: Option<::flatbuffers::WIPOffset<TreeRoot<'a>>>,
+    }
+    impl<'a> Default for RepoInfoArgs<'a> {
+        #[inline]
+        fn default() -> Self {
+            RepoInfoArgs {
+                spec_version: 0,
+                nonce: None,  // required field
+                status: None, // required field
+                writer_features: None,
+                config: None,
+                metadata: None,
+                enabled_feature_flags: None,
+                disabled_feature_flags: None,
+                branches: None,
+                tags: None,
+                deleted_tags: None,
+                snapshots: None,     // required field
+                snapshot_tree: None, // required field
+                ops: None,           // required field
+                ops_tree: None,      // required field
+            }
+        }
+    }
+
+    pub struct RepoInfoBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+        fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+    }
+    impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> RepoInfoBuilder<'a, 'b, A> {
+        #[inline]
+        pub fn add_spec_version(&mut self, spec_version: u8) {
+            self.fbb_.push_slot::<u8>(RepoInfo::VT_SPEC_VERSION, spec_version, 0);
+        }
+        #[inline]
+        pub fn add_nonce(&mut self, nonce: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(RepoInfo::VT_NONCE, nonce);
+        }
+        #[inline]
+        pub fn add_status(&mut self, status: ::flatbuffers::WIPOffset<RepoStatus<'b>>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<RepoStatus>>(
+                RepoInfo::VT_STATUS,
+                status,
+            );
+        }
+        #[inline]
+        pub fn add_writer_features(
+            &mut self,
+            writer_features: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_WRITER_FEATURES,
+                writer_features,
+            );
+        }
+        #[inline]
+        pub fn add_config(
+            &mut self,
+            config: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_CONFIG,
+                config,
+            );
+        }
+        #[inline]
+        pub fn add_metadata(
+            &mut self,
+            metadata: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<
+                    'b,
+                    ::flatbuffers::ForwardsUOffset<MetadataItem<'b>>,
+                >,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_METADATA,
+                metadata,
+            );
+        }
+        #[inline]
+        pub fn add_enabled_feature_flags(
+            &mut self,
+            enabled_feature_flags: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, u16>,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_ENABLED_FEATURE_FLAGS,
+                enabled_feature_flags,
+            );
+        }
+        #[inline]
+        pub fn add_disabled_feature_flags(
+            &mut self,
+            disabled_feature_flags: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, u16>,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_DISABLED_FEATURE_FLAGS,
+                disabled_feature_flags,
+            );
+        }
+        #[inline]
+        pub fn add_branches(
+            &mut self,
+            branches: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<Ref<'b>>>,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_BRANCHES,
+                branches,
+            );
+        }
+        #[inline]
+        pub fn add_tags(
+            &mut self,
+            tags: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<Ref<'b>>>,
+            >,
+        ) {
+            self.fbb_
+                .push_slot_always::<::flatbuffers::WIPOffset<_>>(RepoInfo::VT_TAGS, tags);
+        }
+        #[inline]
+        pub fn add_deleted_tags(
+            &mut self,
+            deleted_tags: ::flatbuffers::WIPOffset<
+                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
+            >,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                RepoInfo::VT_DELETED_TAGS,
+                deleted_tags,
+            );
+        }
+        #[inline]
+        pub fn add_snapshots(
+            &mut self,
+            snapshots: ::flatbuffers::WIPOffset<RecordLeaf<'b>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<RecordLeaf>>(
+                RepoInfo::VT_SNAPSHOTS,
+                snapshots,
+            );
+        }
+        #[inline]
+        pub fn add_snapshot_tree(
+            &mut self,
+            snapshot_tree: ::flatbuffers::WIPOffset<TreeRoot<'b>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<TreeRoot>>(
+                RepoInfo::VT_SNAPSHOT_TREE,
+                snapshot_tree,
+            );
+        }
+        #[inline]
+        pub fn add_ops(&mut self, ops: ::flatbuffers::WIPOffset<RecordLeaf<'b>>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<RecordLeaf>>(
+                RepoInfo::VT_OPS,
+                ops,
+            );
+        }
+        #[inline]
+        pub fn add_ops_tree(&mut self, ops_tree: ::flatbuffers::WIPOffset<TreeRoot<'b>>) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<TreeRoot>>(
+                RepoInfo::VT_OPS_TREE,
+                ops_tree,
+            );
+        }
+        #[inline]
+        pub fn new(
+            _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+        ) -> RepoInfoBuilder<'a, 'b, A> {
+            let start = _fbb.start_table();
+            RepoInfoBuilder { fbb_: _fbb, start_: start }
+        }
+        #[inline]
+        pub fn finish(self) -> ::flatbuffers::WIPOffset<RepoInfo<'a>> {
+            let o = self.fbb_.end_table(self.start_);
+            self.fbb_.required(o, RepoInfo::VT_NONCE, "nonce");
+            self.fbb_.required(o, RepoInfo::VT_STATUS, "status");
+            self.fbb_.required(o, RepoInfo::VT_SNAPSHOTS, "snapshots");
+            self.fbb_.required(o, RepoInfo::VT_SNAPSHOT_TREE, "snapshot_tree");
+            self.fbb_.required(o, RepoInfo::VT_OPS, "ops");
+            self.fbb_.required(o, RepoInfo::VT_OPS_TREE, "ops_tree");
+            ::flatbuffers::WIPOffset::new(o.value())
+        }
+    }
+
+    impl ::core::fmt::Debug for RepoInfo<'_> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let mut ds = f.debug_struct("RepoInfo");
+            ds.field("spec_version", &self.spec_version());
+            ds.field("nonce", &self.nonce());
+            ds.field("status", &self.status());
+            ds.field("writer_features", &self.writer_features());
+            ds.field("config", &self.config());
+            ds.field("metadata", &self.metadata());
+            ds.field("enabled_feature_flags", &self.enabled_feature_flags());
+            ds.field("disabled_feature_flags", &self.disabled_feature_flags());
+            ds.field("branches", &self.branches());
+            ds.field("tags", &self.tags());
+            ds.field("deleted_tags", &self.deleted_tags());
+            ds.field("snapshots", &self.snapshots());
+            ds.field("snapshot_tree", &self.snapshot_tree());
+            ds.field("ops", &self.ops());
+            ds.field("ops_tree", &self.ops_tree());
             ds.finish()
         }
     }

@@ -553,7 +553,7 @@ async fn index_created_on_both_then_dropped_on_source() -> TestResult {
 async fn index_created_on_both_then_renamed_on_source() -> TestResult {
     let storage = new_in_memory_storage().await?;
     let config = Ic3Config { delta_fanout: Some(2), ..Ic3Config::default() };
-    let repo = create_v3_with(&storage, config).await?;
+    let repo = create_v3_with(&storage, &config).await?;
     kind_created_on_both(&repo).await?;
     commit(&repo, "dev", async |s| {
         s.rename_index("kind", "sort").await.map_err(Into::into)

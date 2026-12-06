@@ -211,7 +211,8 @@ pub fn verify_buffer(
         | FileTypeBin::V3ChunkRefsLeaf
         | FileTypeBin::V3BTreeLeaf
         | FileTypeBin::V3BTreeDeltaLeaf
-        | FileTypeBin::V3Internal => {
+        | FileTypeBin::V3Internal
+        | FileTypeBin::V3RecordLeaf => {
             Err(IcechunkFormatErrorKind::V3(crate::v3::V3Error::Invalid(format!(
                 "{file_type:?} is not an Icechunk 2 file type"
             ))))

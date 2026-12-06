@@ -8,6 +8,7 @@ use futures::future::try_join_all;
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{
+    V3ResultExt as _,
     cow::{self, Mutation},
     index::{
         btree_data,
@@ -22,11 +23,9 @@ use super::{
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
-    format::{
-        SnapshotId,
-        v3::page::{
-            BTreeIndexData, IndexData, IndexEntryData, SnapshotData, SnapshotKind,
-        },
+    format::v3::{
+        ids::new_snapshot_id,
+        page::{BTreeIndexData, IndexData, IndexEntryData, SnapshotData, SnapshotKind},
     },
     session::{SessionError, SessionErrorKind, SessionResult},
 };
@@ -149,7 +148,7 @@ pub async fn compact(
         ));
     }
     Ok(Some(SnapshotData {
-        id: SnapshotId::random(),
+        id: new_snapshot_id(flushed_at).or_repo().inject()?,
         flushed_at,
         message: COMPACTION_MESSAGE.to_string(),
         metadata: Vec::new(),

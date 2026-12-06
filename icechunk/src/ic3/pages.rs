@@ -7,7 +7,10 @@ use quick_cache::{Weighter, sync::Cache};
 
 use super::snapshot::SnapshotV3;
 use crate::format::v3::{
-    ids::{CHUNK_REFS_DIR, INDEX_BASE_DIR, INDEX_DELTA_DIR, NODES_DIR, fanout_path},
+    ids::{
+        CATALOG_OPS_DIR, CATALOG_SNAPSHOTS_DIR, CHUNK_REFS_DIR, INDEX_BASE_DIR,
+        INDEX_DELTA_DIR, NODES_DIR, fanout_path,
+    },
     page::{Page, PageId},
 };
 
@@ -17,6 +20,8 @@ pub enum PageDir {
     ChunkRefs,
     IndexBase,
     IndexDelta,
+    CatalogSnapshots,
+    CatalogOps,
 }
 
 impl PageDir {
@@ -26,6 +31,8 @@ impl PageDir {
             PageDir::ChunkRefs => CHUNK_REFS_DIR,
             PageDir::IndexBase => INDEX_BASE_DIR,
             PageDir::IndexDelta => INDEX_DELTA_DIR,
+            PageDir::CatalogSnapshots => CATALOG_SNAPSHOTS_DIR,
+            PageDir::CatalogOps => CATALOG_OPS_DIR,
         }
     }
 
@@ -122,6 +129,7 @@ impl std::fmt::Debug for PageCache {
 mod tests {
     use std::sync::Arc;
 
+    use futures::TryStreamExt as _;
     use icechunk_macros::tokio_test;
 
     use super::PageDir;
@@ -131,16 +139,18 @@ mod tests {
         format::{
             Path,
             format_constants::SpecVersionBin,
+            snapshot::Snapshot,
             v3::{
                 fields::split_doc,
+                ids::new_snapshot_id,
                 keys::node_key,
-                page::{LeafEntries, ObjectKind, build_leaf},
+                page::{LeafEntries, ObjectKind, SnapshotData, build_leaf},
                 record::{NodeRecord, RecordBody},
             },
         },
         ic3::snapshot::SnapshotV3,
         new_in_memory_storage,
-        storage::{Settings, metering::MeteringStorage},
+        storage::{Settings, StorageContext, metering::MeteringStorage},
     };
 
     fn gets(storage: &MeteringStorage) -> u64 {
@@ -258,21 +268,81 @@ mod tests {
                 .is_err()
         );
 
-        // Another write under the same id gets the stored snapshot back.
-        let mut other = data.clone();
-        other.message = "another".to_string();
-        assert_eq!(writer.write_snapshot_v3(&other).await?.data, data);
-        let fresh = manager(&storage, (0, 0));
-        assert_eq!(fresh.write_snapshot_v3(&other).await?.data, data);
-        assert_eq!(fresh.fetch_snapshot_v3(&data.id).await?.data, data);
-        let mut new_id = other.clone();
-        new_id.id = crate::format::SnapshotId::random();
-        assert_eq!(fresh.write_snapshot_v3(&new_id).await?.data, new_id);
-
         let mut bad = SnapshotV3::initial();
         bad.id = crate::format::SnapshotId::random();
         bad.metadata = vec![("x".to_string(), b"not json".to_vec())];
         assert!(writer.write_snapshot_v3(&bad).await.is_err());
+        Ok(())
+    }
+
+    async fn stored_snapshots(
+        storage: &MeteringStorage,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        Ok(storage
+            .list_objects(&ctx, "snapshots/")
+            .await?
+            .map_ok(|info| info.id)
+            .try_collect()
+            .await?)
+    }
+
+    fn time_ordered() -> Result<SnapshotData, Box<dyn std::error::Error>> {
+        let data = SnapshotV3::initial();
+        Ok(SnapshotData { id: new_snapshot_id(data.flushed_at)?, ..data })
+    }
+
+    #[tokio_test]
+    async fn writing_a_stored_snapshot_again_returns_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Arc::new(MeteringStorage::new(new_in_memory_storage().await?));
+        let data = time_ordered()?;
+        let first =
+            manager(&storage, (1 << 20, 1 << 20)).write_snapshot_v3(&data).await?;
+        let second = manager(&storage, (0, 0)).write_snapshot_v3(&data).await?;
+        assert_eq!(first.id(), &data.id);
+        assert_eq!(second.id(), &data.id);
+        assert_eq!(second.data, data);
+        assert_eq!(stored_snapshots(&storage).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_taken_id_gets_a_new_one() -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Arc::new(MeteringStorage::new(new_in_memory_storage().await?));
+        let data = time_ordered()?;
+        let other = SnapshotData { message: "another".to_string(), ..data.clone() };
+        let first =
+            manager(&storage, (1 << 20, 1 << 20)).write_snapshot_v3(&data).await?;
+        let second = manager(&storage, (0, 0)).write_snapshot_v3(&other).await?;
+        assert_eq!(first.id(), &data.id);
+        assert_ne!(second.id(), &data.id);
+        assert_eq!(&second.id().0[0..6], &data.id.0[0..6]);
+        assert_eq!(stored_snapshots(&storage).await?.len(), 2);
+
+        let reader = manager(&storage, (0, 0));
+        assert_eq!(
+            reader.fetch_snapshot_v3(first.id()).await?.data.message,
+            data.message
+        );
+        assert_eq!(
+            reader.fetch_snapshot_v3(second.id()).await?.data,
+            SnapshotData { id: second.id().clone(), ..other }
+        );
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn the_first_snapshot_is_shared() -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Arc::new(MeteringStorage::new(new_in_memory_storage().await?));
+        let first = manager(&storage, (0, 0)).write_initial_snapshot_v3().await?;
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let second = manager(&storage, (0, 0)).write_initial_snapshot_v3().await?;
+        assert_eq!(first.id(), &Snapshot::INITIAL_SNAPSHOT_ID);
+        assert_eq!(second.id(), &Snapshot::INITIAL_SNAPSHOT_ID);
+        assert_eq!(second.data.flushed_at, first.data.flushed_at);
+        assert_eq!(stored_snapshots(&storage).await?.len(), 1);
         Ok(())
     }
 }

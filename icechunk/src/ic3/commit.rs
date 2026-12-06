@@ -37,7 +37,7 @@ use crate::{
         snapshot::{ArrayShape, NodeData, NodeSnapshot, SnapshotProperties},
         v3::{
             fields::{Doc, split_doc},
-            ids::{CommitStamp, IndexId, is_handle, node_id},
+            ids::{CommitStamp, IndexId, is_handle, new_snapshot_id, node_id},
             keys::{chunk_refs_key, chunk_refs_range, node_key},
             page::{
                 BTreeDeltaData, BTreeIndexData, IndexData, IndexEntryData, SnapshotData,
@@ -143,7 +143,7 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     let flushed_at = flushed_after(&[&base])?;
     let metadata = stored_metadata(&properties).inject()?;
     let data = SnapshotData {
-        id: SnapshotId::random(),
+        id: new_snapshot_id(flushed_at).or_repo().inject()?,
         flushed_at,
         message: message.to_string(),
         metadata,

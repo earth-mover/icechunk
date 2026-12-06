@@ -37,9 +37,10 @@ fn assert_ops_log_invariants(log: &[(DateTime<Utc>, UpdateType, Option<String>)]
     });
 
     // all non-None backup paths must be unique
-    let backup_paths: HashSet<_> =
-        log[..log.len() - 1].iter().map(|(_, _, path)| path.as_ref()).collect();
-    assert_eq!(backup_paths.len(), log.len() - 1);
+    let backup_paths: Vec<_> =
+        log.iter().filter_map(|(_, _, path)| path.as_ref()).collect();
+    let unique: HashSet<_> = backup_paths.iter().collect();
+    assert_eq!(unique.len(), backup_paths.len());
 
     // last entry (earliest) should always be RepoInitializedUpdate
     if let Some((_, update_type, _backup_path)) = log.last() {
@@ -114,7 +115,7 @@ async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send 
         r?;
     }
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let log: Vec<_> = stream.try_collect().await?;
     assert_ops_log_invariants(&log);
 
@@ -365,7 +366,7 @@ async fn execute_concurrent_actions(
 
     setup_branches(repo.clone(), &actions, &branches).await?;
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let ops_count_before = stream.try_collect::<Vec<_>>().await?.len();
 
     let handles = actions
@@ -384,7 +385,7 @@ async fn execute_concurrent_actions(
     let results: Vec<_> =
         try_join_all(handles).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let log: Vec<_> = stream.try_collect().await?;
 
     let new_entries: Vec<_> = log[..log.len() - ops_count_before].to_vec();

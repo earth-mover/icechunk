@@ -44,7 +44,7 @@ use crate::{
         SnapshotId,
         snapshot::SnapshotProperties,
         v3::{
-            ids::CommitStamp,
+            ids::{CommitStamp, new_snapshot_id},
             keys::path_from_node_key,
             page::{SnapshotData, SnapshotKind, TreeRootData},
             record::NodeRecord,
@@ -113,10 +113,11 @@ fn generation_after(target: &SnapshotV3, source: &SnapshotV3) -> RepositoryResul
 /// M9: the target has nothing the source lacks, so the merge has the source's trees.
 async fn into_unmoved_target(req: MergeRequest<'_>) -> RepositoryResult<MergeResult> {
     let MergeRequest { am, target, source, parent, message, properties, .. } = req;
+    // after the parent only: the source may come from a machine whose clock is ahead
+    let flushed_at = flushed_after(&[target]).or_repository()?;
     let data = SnapshotData {
-        id: SnapshotId::random(),
-        // after the parent only: the source may come from a machine whose clock is ahead
-        flushed_at: flushed_after(&[target]).or_repository()?,
+        id: new_snapshot_id(flushed_at).or_repo()?,
+        flushed_at,
         message: message.to_string(),
         metadata: stored_metadata(&properties)?,
         kind: SnapshotKind::Commit,
@@ -320,9 +321,10 @@ async fn write_merged(f: Finish<'_>) -> RepositoryResult<Arc<SnapshotV3>> {
     )
     .or_repository()?;
 
+    let flushed_at = flushed_after(&[target]).or_repository()?;
     let data = SnapshotData {
-        id: SnapshotId::random(),
-        flushed_at: flushed_after(&[target]).or_repository()?,
+        id: new_snapshot_id(flushed_at).or_repo()?,
+        flushed_at,
         message: message.to_string(),
         metadata: stored_metadata(&properties)?,
         kind: SnapshotKind::Commit,
