@@ -3206,9 +3206,12 @@ async fn raise_if_cant_write(
 }
 
 struct AncestryIteratorV2 {
-    // we need to keep the Arc alive
-    _repo_info: Arc<RepoInfo>,
+    // SAFETY: field order matters. Struct fields are dropped in declaration
+    // order (top to bottom), and `it` borrows from the `RepoInfo` owned by
+    // `_repo_info`, so `it` must be declared (and therefore dropped) first.
     it: Box<dyn Iterator<Item = RepositoryResult<SnapshotInfo>> + Send>,
+    // keeps the RepoInfo alive while `it` borrows from it
+    _repo_info: Arc<RepoInfo>,
 }
 
 impl Iterator for AncestryIteratorV2 {
@@ -3224,13 +3227,14 @@ impl AncestryIteratorV2 {
     fn new(repo_info: Arc<RepoInfo>, snapshot_id: &SnapshotId) -> RepositoryResult<Self> {
         // SAFETY: we create a reference from the Arc's raw pointer to build an iterator
         // that borrows from repo_info. The Arc is moved into _repo_info, keeping the
-        // data alive for the lifetime of the iterator. The struct must not be reordered
-        // (drop order is declaration order, so _repo_info outlives it).
+        // data alive for the lifetime of the iterator. `it` is declared before
+        // `_repo_info` in the struct, so it is dropped first (fields drop in
+        // declaration order); do not reorder the fields.
         let it = unsafe {
             let repo_info_ref = &*Arc::as_ptr(&repo_info);
             Box::new(repo_info_ref.ancestry(snapshot_id).inject()?.map(|e| e.inject()))
         };
-        Ok(Self { _repo_info: repo_info, it })
+        Ok(Self { it, _repo_info: repo_info })
     }
 }
 
@@ -6315,5 +6319,81 @@ mod tests {
         let repo = Repository::open(storage).execute().await?;
         assert_eq!(repo.spec_version(), SpecVersionBin::V2);
         Ok(())
+    }
+
+    /// `AncestryIteratorV2::it` borrows from the `RepoInfo` behind
+    /// `_repo_info`, so the iterator must be dropped while that `RepoInfo` is
+    /// still alive. When the struct holds the last strong `Arc`, a wrong field
+    /// order frees the `RepoInfo` first and the iterator is dropped holding
+    /// dangling borrows.
+    #[test]
+    fn test_ancestry_iterator_v2_drops_iterator_before_repo_info() {
+        use std::sync::{
+            Weak,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        /// Stands in for the borrowing iterator: on drop, it records whether the
+        /// `RepoInfo` it would borrow from is still alive.
+        struct DropProbe {
+            repo_info: Weak<RepoInfo>,
+            repo_info_alive_at_drop: Arc<AtomicBool>,
+        }
+        impl Iterator for DropProbe {
+            type Item = RepositoryResult<SnapshotInfo>;
+            fn next(&mut self) -> Option<Self::Item> {
+                None
+            }
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.repo_info_alive_at_drop
+                    .store(self.repo_info.upgrade().is_some(), Ordering::SeqCst);
+            }
+        }
+
+        let snapshot = SnapshotInfo {
+            id: SnapshotId::random(),
+            parent_id: None,
+            flushed_at: Utc::now(),
+            message: "initial".to_string(),
+            metadata: Default::default(),
+            pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
+        };
+        let snapshot_id = snapshot.id.clone();
+        let repo_info = Arc::new(RepoInfo::initial(
+            SpecVersionBin::current(),
+            snapshot,
+            100,
+            None::<&()>,
+            None,
+            &[],
+        ));
+
+        // The real constructor works and yields the initial snapshot.
+        let ancestry: Vec<_> =
+            AncestryIteratorV2::new(Arc::clone(&repo_info), &snapshot_id)
+                .unwrap()
+                .map(|s| s.unwrap().id)
+                .collect();
+        assert_eq!(ancestry, vec![snapshot_id.clone()]);
+
+        // Swap in the probe so the drop order is observable, and make the
+        // iterator hold the only strong reference to the RepoInfo.
+        let alive = Arc::new(AtomicBool::new(false));
+        let mut iter =
+            AncestryIteratorV2::new(Arc::clone(&repo_info), &snapshot_id).unwrap();
+        iter.it = Box::new(DropProbe {
+            repo_info: Arc::downgrade(&repo_info),
+            repo_info_alive_at_drop: Arc::clone(&alive),
+        });
+        drop(repo_info);
+
+        drop(iter);
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "AncestryIteratorV2 freed its RepoInfo before dropping the iterator that borrows from it"
+        );
     }
 }

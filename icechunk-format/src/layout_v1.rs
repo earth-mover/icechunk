@@ -115,10 +115,10 @@ fn backup_paths_of(info: &RepoInfo) -> IcechunkResult<BackupPaths> {
 /// and a `RepoStatusChangedUpdate` at `now` whose predecessor entry names
 /// `backup_path`, the ops log paged at `num_updates_per_file`.
 ///
-/// `now` must be later than the newest entry's `updated_at`: callers raise
-/// their clock above it when it lags. Callers also check, before calling, that
-/// they implement every other listed feature and that the repo info is well
-/// formed: this function doesn't. Adding a listed feature or removing an
+/// A `now` not later than the newest entry's `updated_at` becomes one
+/// microsecond after it. Callers check, before calling, that they implement
+/// every other listed feature and that the repo info is well formed: this
+/// function doesn't. Adding a listed feature or removing an
 /// unlisted one is an error.
 pub fn convert(
     bytes: &[u8],
@@ -369,14 +369,12 @@ mod tests {
     }
 
     #[icechunk_macros::test]
-    fn convert_needs_a_time_after_the_newest_entry() -> TestResult {
-        let err = convert(&featureless()?, FeatureChange::Add, "repo.a", at(0)?, 10)
-            .err()
-            .ok_or("an update at the newest entry's time must fail")?;
-        assert!(
-            matches!(err.kind, IcechunkFormatErrorKind::InvalidUpdateTimestamp { .. }),
-            "{err}"
-        );
+    fn convert_puts_a_lagging_time_after_the_newest_entry() -> TestResult {
+        let converted =
+            decode(&convert(&featureless()?, FeatureChange::Add, "repo.a", at(0)?, 10)?)?;
+        let (_, updated_at, _) =
+            converted.latest_updates()?.next().ok_or("no ops log entry")??;
+        assert_eq!(updated_at, at(0)? + chrono::TimeDelta::microseconds(1));
         Ok(())
     }
 
