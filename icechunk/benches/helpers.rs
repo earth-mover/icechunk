@@ -101,9 +101,12 @@ use icechunk::storage::new_in_memory_storage;
 use icechunk::virtual_chunks::VirtualChunkContainer;
 use icechunk::{RepositoryConfig, Storage};
 use icechunk_arrow_object_store::object_store::ObjectStoreExt as _;
-use noxious_client::{Client, StreamDirection, Toxic, ToxicKind};
 use rand::RngExt as _;
+use serde_json::json;
 use tempfile::TempDir;
+
+#[path = "../tests/common/toxiproxy.rs"]
+mod toxiproxy;
 
 pub(crate) const RUSTFS_PORT: u16 = 4200;
 pub(crate) const TOXIPROXY_PORT: u16 = 9002;
@@ -168,20 +171,18 @@ pub(crate) fn toxiproxy_latency_ms() -> Option<u64> {
 /// `rustfs:9000`. Does NOT add any toxics — those are managed separately so that
 /// latency is only injected during the timed portion of benchmarks.
 pub(crate) async fn setup_toxiproxy() -> Result<(), Box<dyn Error>> {
-    let client = Client::new("http://localhost:8474");
-
     // Delete any proxy already bound to this port (leftover from a previous run).
     let port_suffix = format!(":{TOXIPROXY_PORT}");
-    let proxies = client.proxies().await.unwrap_or_default();
-    for (name, proxy) in proxies {
-        if proxy.config.listen.ends_with(&port_suffix) {
-            let _ = proxy.delete().await;
-            eprintln!("Deleted stale proxy on :{TOXIPROXY_PORT}: {name}");
+    let proxies = toxiproxy::proxies().await.unwrap_or_default();
+    for proxy in proxies {
+        if proxy.listen.ends_with(&port_suffix) {
+            let _ = toxiproxy::delete_proxy(&proxy.name).await;
+            eprintln!("Deleted stale proxy on :{TOXIPROXY_PORT}: {}", proxy.name);
         }
     }
 
     let listen = format!("0.0.0.0:{TOXIPROXY_PORT}");
-    client.create_proxy(TOXIPROXY_PROXY_NAME, &listen, "rustfs:9000").await?;
+    toxiproxy::create_proxy(TOXIPROXY_PROXY_NAME, &listen, "rustfs:9000").await?;
     eprintln!("Toxiproxy: {TOXIPROXY_PROXY_NAME} ({listen}) -> rustfs:9000");
 
     Ok(())
@@ -189,21 +190,20 @@ pub(crate) async fn setup_toxiproxy() -> Result<(), Box<dyn Error>> {
 
 /// Add a downstream latency toxic to the bench proxy.
 pub(crate) async fn add_latency_toxic(latency_ms: u64) -> Result<(), Box<dyn Error>> {
-    let client = Client::new("http://localhost:8474");
-    let toxic = Toxic {
-        kind: ToxicKind::Latency { latency: latency_ms, jitter: 0 },
-        name: "latency".into(),
-        toxicity: 1.0,
-        direction: StreamDirection::Downstream,
-    };
-    client.proxy(TOXIPROXY_PROXY_NAME).await?.add_toxic(&toxic).await?;
+    toxiproxy::add_toxic(
+        TOXIPROXY_PROXY_NAME,
+        "latency",
+        "latency",
+        "downstream",
+        json!({ "latency": latency_ms, "jitter": 0 }),
+    )
+    .await?;
     Ok(())
 }
 
 /// Remove the latency toxic from the bench proxy.
 pub(crate) async fn remove_latency_toxic() -> Result<(), Box<dyn Error>> {
-    let client = Client::new("http://localhost:8474");
-    client.proxy(TOXIPROXY_PROXY_NAME).await?.remove_toxic("latency").await?;
+    toxiproxy::remove_toxic(TOXIPROXY_PROXY_NAME, "latency").await?;
     Ok(())
 }
 

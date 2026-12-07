@@ -21,9 +21,9 @@ use icechunk::{
     format::{ChunkId, format_constants::SpecVersionBin},
     storage::{RetriesSettings, S3Storage, StorageContext, TimeoutSettings},
 };
-use noxious_client::{Client, StreamDirection, Toxic, ToxicKind};
+use serde_json::json;
 
-use crate::common::Permission;
+use crate::common::{Permission, toxiproxy};
 
 /// Create S3 storage pointing to toxiproxy (which proxies to rustfs)
 fn create_proxied_storage(
@@ -56,44 +56,21 @@ fn create_proxied_storage(
     Ok(Arc::new(storage))
 }
 
-/// Delete a proxy by name via the toxiproxy REST API, ignoring a 404.
-///
-/// We can't use `noxious_client` for this: its deserializer chokes on any proxy
-/// that has toxics attached (e.g. left behind by a crashed run), which is
-/// exactly the case we need to clean up. The raw REST endpoint doesn't
-/// deserialize toxics, so it always works.
-async fn delete_proxy_via_api(name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let url = format!("http://localhost:8474/proxies/{name}");
-    let resp = reqwest::Client::new().delete(&url).send().await?;
-    // 204 = deleted, 404 = wasn't there; both are fine.
-    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-        let text = resp.text().await?;
-        return Err(format!("Failed to delete proxy {name}: {text}").into());
-    }
-    Ok(())
-}
-
-/// Set up toxiproxy: create a new proxy on the given port, return (client, `proxy_name`).
+/// Set up toxiproxy: create a new proxy on the given port, return `proxy_name`.
 /// Any existing proxy with the same name (e.g. left by a crashed test run) is
 /// deleted first so `create_proxy` can't 409. Each test deletes its own proxy
 /// on cleanup.
 async fn setup_toxiproxy(
     name: &str,
     port: u16,
-) -> Result<(Client, String), Box<dyn std::error::Error>> {
-    let client = Client::new("http://localhost:8474");
-
-    // Delete by name before creating. This survives a crashed run that left a
-    // toxic-laden proxy — unlike scanning `client.proxies()`, whose deserializer
-    // fails on proxies that have toxics attached.
-    delete_proxy_via_api(name).await?;
+) -> Result<String, Box<dyn std::error::Error>> {
+    toxiproxy::delete_proxy(name).await?;
 
     let listen = format!("0.0.0.0:{port}");
-    let name = name.to_string();
-    client.create_proxy(&name, &listen, "rustfs:9000").await?;
+    toxiproxy::create_proxy(name, &listen, "rustfs:9000").await?;
     println!("Created proxy: {name} ({listen}) -> rustfs:9000");
 
-    Ok((client, name))
+    Ok(name.to_string())
 }
 
 /// Create an `AssetManager` with fast retry settings for testing
@@ -134,50 +111,6 @@ async fn write_and_verify_chunk(
     Ok((chunk_id, test_data))
 }
 
-/// Add a `reset_peer` toxic via the toxiproxy REST API.
-/// The noxious-client crate (v1.0) doesn't have a `ResetPeer` variant,
-/// so we use the HTTP API directly via reqwest.
-/// <https://github.com/oguzbilgener/noxious/issues/1>
-async fn add_reset_peer_toxic(
-    proxy_name: &str,
-    toxic_name: &str,
-    timeout_ms: u32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let url = format!("http://localhost:8474/proxies/{proxy_name}/toxics");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .json(&serde_json::json!({
-            "name": toxic_name,
-            "type": "reset_peer",
-            "stream": "downstream",
-            "toxicity": 1.0,
-            "attributes": { "timeout": timeout_ms }
-        }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let text = resp.text().await?;
-        return Err(format!("Failed to add reset_peer toxic: {text}").into());
-    }
-    Ok(())
-}
-
-/// Remove a toxic via the toxiproxy REST API.
-/// Again needed because noxious doesn't support `ResetPeer`
-/// <https://github.com/oguzbilgener/noxious/issues/1>
-async fn remove_toxic_via_api(
-    proxy_name: &str,
-    toxic_name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let url = format!("http://localhost:8474/proxies/{proxy_name}/toxics/{toxic_name}");
-    let resp = reqwest::Client::new().delete(&url).send().await?;
-    if !resp.status().is_success() {
-        let text = resp.text().await?;
-        return Err(format!("Failed to remove toxic: {text}").into());
-    }
-    Ok(())
-}
-
 // ── Stalled stream test ─────────────────────────────────────────────────────
 /// This test verifies that we retry on "stalled stream errors"
 /// (`ThroughputBelowMinimum`) that occur while streaming data, not during
@@ -186,7 +119,7 @@ async fn remove_toxic_via_api(
 
 #[icechunk_macros::tokio_test]
 async fn test_stalled_stream() -> Result<(), Box<dyn std::error::Error>> {
-    let (client, name) = setup_toxiproxy("stalled_stream", 9002).await?;
+    let name = setup_toxiproxy("stalled_stream", 9002).await?;
 
     let storage = create_proxied_storage(9002, 2, "stalled-stream-test")?;
     let manager = create_test_manager(storage);
@@ -194,21 +127,22 @@ async fn test_stalled_stream() -> Result<(), Box<dyn std::error::Error>> {
     let range = 0..test_data.len() as u64;
 
     // Poison the connection: limit data then hold connection open
-    let toxic1 = Toxic {
-        kind: ToxicKind::LimitData { bytes: 1000 },
-        name: "limit_data".into(),
-        toxicity: 1.0,
-        direction: StreamDirection::Downstream,
-    };
-    client.proxy(&name).await?.add_toxic(&toxic1).await?;
-
-    let toxic2 = Toxic {
-        kind: ToxicKind::SlowClose { delay: 30000 },
-        name: "slow_close".into(),
-        toxicity: 1.0,
-        direction: StreamDirection::Downstream,
-    };
-    client.proxy(&name).await?.add_toxic(&toxic2).await?;
+    toxiproxy::add_toxic(
+        &name,
+        "limit_data",
+        "limit_data",
+        "downstream",
+        json!({ "bytes": 1000 }),
+    )
+    .await?;
+    toxiproxy::add_toxic(
+        &name,
+        "slow_close",
+        "slow_close",
+        "downstream",
+        json!({ "delay": 30000 }),
+    )
+    .await?;
 
     println!("Reading with slowdown (expecting minimum throughput error)...");
     let result = manager.fetch_chunk("a", &[0], &chunk_id, &range).await;
@@ -226,8 +160,8 @@ async fn test_stalled_stream() -> Result<(), Box<dyn std::error::Error>> {
         // Wait for a couple of retries before removing toxics
         tokio::time::sleep(Duration::from_secs(7)).await;
         println!("Removing toxics");
-        client.proxy(&name).await.unwrap().remove_toxic("slow_close").await.unwrap();
-        client.proxy(&name).await.unwrap().remove_toxic("limit_data").await.unwrap();
+        toxiproxy::remove_toxic(&name, "slow_close").await.unwrap();
+        toxiproxy::remove_toxic(&name, "limit_data").await.unwrap();
     };
 
     let (fetch_result, _) = tokio::join!(grab_data, remove_toxics);
@@ -235,7 +169,7 @@ async fn test_stalled_stream() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(fetch_result.unwrap().len(), test_data.len());
     println!("Successfully read data after stalled stream recovery!");
 
-    client.proxy(&name).await?.delete().await?;
+    toxiproxy::delete_proxy(&name).await?;
     Ok(())
 }
 
@@ -243,7 +177,7 @@ async fn test_stalled_stream() -> Result<(), Box<dyn std::error::Error>> {
 
 #[icechunk_macros::tokio_test]
 async fn test_connection_reset() -> Result<(), Box<dyn std::error::Error>> {
-    let (client, proxy_name) = setup_toxiproxy("connection_reset", 9003).await?;
+    let proxy_name = setup_toxiproxy("connection_reset", 9003).await?;
 
     let storage = create_proxied_storage(9003, 5, "connection-reset-test")?;
     let manager = create_test_manager(storage);
@@ -251,7 +185,14 @@ async fn test_connection_reset() -> Result<(), Box<dyn std::error::Error>> {
     let range = 0..test_data.len() as u64;
 
     // Inject reset_peer toxic — toxiproxy sends TCP RST immediately (timeout=0)
-    add_reset_peer_toxic(&proxy_name, "reset", 10).await?;
+    toxiproxy::add_toxic(
+        &proxy_name,
+        "reset",
+        "reset_peer",
+        "downstream",
+        json!({ "timeout": 10 }),
+    )
+    .await?;
     println!("Added reset_peer toxic");
 
     // With the toxic active persistently, fetch must fail
@@ -276,7 +217,7 @@ async fn test_connection_reset() -> Result<(), Box<dyn std::error::Error>> {
     let remove_toxic_task = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         println!("Removing reset_peer toxic");
-        remove_toxic_via_api(&pname, "reset").await.unwrap();
+        toxiproxy::remove_toxic(&pname, "reset").await.unwrap();
     };
 
     let (fetch_result, _) = tokio::join!(grab_data, remove_toxic_task);
@@ -294,7 +235,7 @@ async fn test_connection_reset() -> Result<(), Box<dyn std::error::Error>> {
         "Should have recovered after toxic was removed (retries should handle connection reset)"
     );
 
-    client.proxy(&proxy_name).await?.delete().await?;
+    toxiproxy::delete_proxy(&proxy_name).await?;
     Ok(())
 }
 
@@ -380,30 +321,6 @@ fn default_lost_response_settings() -> icechunk::storage::Settings {
     }
 }
 
-async fn install_limit_data_toxic(
-    proxy_label: &str,
-    toxic_name: &str,
-    bytes: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let url = format!("http://localhost:8474/proxies/{proxy_label}/toxics");
-    let resp = reqwest::Client::new()
-        .post(&url)
-        .json(&serde_json::json!({
-            "name": toxic_name,
-            "type": "limit_data",
-            "stream": "downstream",
-            "toxicity": 1.0,
-            "attributes": { "bytes": bytes }
-        }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        let text = resp.text().await?;
-        return Err(format!("Failed to add limit_data toxic: {text}").into());
-    }
-    Ok(())
-}
-
 /// Serializes the lost-response tests within one process (`cargo test`) so the
 /// concurrent load doesn't starve the toxic-removal timer they race. No-op
 /// under nextest (process-per-test) — `.config/nextest.toml` serializes there.
@@ -430,7 +347,7 @@ where
     Fut: Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
     let _serial = LOST_RESPONSE_SERIAL.lock().await;
-    let (client, proxy_name) = setup_toxiproxy(proxy_label, port).await?;
+    let proxy_name = setup_toxiproxy(proxy_label, port).await?;
     let storage = build_proxied_storage(backend, proxy_label, port).await?;
     // Warm up credentials/identity-cache and the pooled connection before
     // arming the toxic, so the byte budget is spent on the trigger path
@@ -438,12 +355,19 @@ where
     let warmup_settings = storage.default_settings().await?;
     let warmup_ctx = StorageContext::unattributed(&warmup_settings);
     let _: Vec<_> = storage.list_objects(&warmup_ctx, "").await?.try_collect().await?;
-    install_limit_data_toxic(proxy_label, LOST_RESPONSE_TOXIC_NAME, toxic_bytes).await?;
+    toxiproxy::add_toxic(
+        &proxy_name,
+        LOST_RESPONSE_TOXIC_NAME,
+        "limit_data",
+        "downstream",
+        json!({ "bytes": toxic_bytes }),
+    )
+    .await?;
 
     let removal_proxy = proxy_name.clone();
     let toxic_remover = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(toxic_removal_delay_ms)).await;
-        remove_toxic_via_api(&removal_proxy, LOST_RESPONSE_TOXIC_NAME)
+        toxiproxy::remove_toxic(&removal_proxy, LOST_RESPONSE_TOXIC_NAME)
             .await
             .map_err(|e| e.to_string())
     });
@@ -452,7 +376,7 @@ where
         action(Arc::clone(&storage), default_lost_response_settings(), toxic_remover)
             .await;
 
-    client.proxy(&proxy_name).await?.delete().await?;
+    toxiproxy::delete_proxy(&proxy_name).await?;
     result
 }
 
@@ -562,7 +486,7 @@ async fn put_to_hung_server(
     Option<icechunk::storage::StorageResult<icechunk::storage::VersionedUpdateResult>>,
     Box<dyn std::error::Error>,
 > {
-    let (client, proxy_name) = setup_toxiproxy(proxy_label, port).await?;
+    let proxy_name = setup_toxiproxy(proxy_label, port).await?;
     let storage = build_proxied_storage(backend, proxy_label, port).await?;
     let settings = icechunk::storage::Settings {
         retries: Some(RetriesSettings {
@@ -581,13 +505,14 @@ async fn put_to_hung_server(
     // Clients lock in the settings of their first request.
     let _: Vec<_> = storage.list_objects(&ctx, "").await?.try_collect().await?;
 
-    let hang = Toxic {
-        kind: ToxicKind::Timeout { timeout: 0 },
-        name: "hang".into(),
-        toxicity: 1.0,
-        direction: StreamDirection::Downstream,
-    };
-    client.proxy(&proxy_name).await?.add_toxic(&hang).await?;
+    toxiproxy::add_toxic(
+        &proxy_name,
+        "hang",
+        "timeout",
+        "downstream",
+        json!({ "timeout": 0 }),
+    )
+    .await?;
 
     let result = tokio::time::timeout(
         wait,
@@ -601,7 +526,7 @@ async fn put_to_hung_server(
         ),
     )
     .await;
-    client.proxy(&proxy_name).await?.delete().await?;
+    toxiproxy::delete_proxy(&proxy_name).await?;
     Ok(result.ok())
 }
 
