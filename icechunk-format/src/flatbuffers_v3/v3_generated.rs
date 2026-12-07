@@ -1355,6 +1355,8 @@ pub mod ic_3 {
         pub const VT_LENGTHS: ::flatbuffers::VOffsetT = 18;
         pub const VT_PAYLOAD_ENDS: ::flatbuffers::VOffsetT = 20;
         pub const VT_PAYLOADS: ::flatbuffers::VOffsetT = 22;
+        pub const VT_V2_CHUNK_POS: ::flatbuffers::VOffsetT = 24;
+        pub const VT_V2_CHUNK_IDS: ::flatbuffers::VOffsetT = 26;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -1371,6 +1373,12 @@ pub mod ic_3 {
             args: &'args PackedRefsArgs<'args>,
         ) -> ::flatbuffers::WIPOffset<PackedRefs<'bldr>> {
             let mut builder = PackedRefsBuilder::new(_fbb);
+            if let Some(x) = args.v2_chunk_ids {
+                builder.add_v2_chunk_ids(x);
+            }
+            if let Some(x) = args.v2_chunk_pos {
+                builder.add_v2_chunk_pos(x);
+            }
             if let Some(x) = args.payloads {
                 builder.add_payloads(x);
             }
@@ -1518,6 +1526,28 @@ pub mod ic_3 {
                     )
             }
         }
+        #[inline]
+        pub fn v2_chunk_pos(&self) -> Option<::flatbuffers::Vector<'a, u32>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u32>>>(PackedRefs::VT_V2_CHUNK_POS, None)
+            }
+        }
+        #[inline]
+        pub fn v2_chunk_ids(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe {
+                self._tab
+                    .get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(
+                        PackedRefs::VT_V2_CHUNK_IDS,
+                        None,
+                    )
+            }
+        }
     }
 
     impl ::flatbuffers::Verifiable for PackedRefs<'_> {
@@ -1537,6 +1567,8 @@ pub mod ic_3 {
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("lengths", Self::VT_LENGTHS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u32>>>("payload_ends", Self::VT_PAYLOAD_ENDS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("payloads", Self::VT_PAYLOADS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u32>>>("v2_chunk_pos", Self::VT_V2_CHUNK_POS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("v2_chunk_ids", Self::VT_V2_CHUNK_IDS, false)?
      .finish();
             Ok(())
         }
@@ -1553,6 +1585,9 @@ pub mod ic_3 {
         pub payload_ends:
             Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u32>>>,
         pub payloads: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+        pub v2_chunk_pos:
+            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u32>>>,
+        pub v2_chunk_ids: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
     }
     impl<'a> Default for PackedRefsArgs<'a> {
         #[inline]
@@ -1568,6 +1603,8 @@ pub mod ic_3 {
                 lengths: None,
                 payload_ends: None,
                 payloads: None,
+                v2_chunk_pos: None,
+                v2_chunk_ids: None,
             }
         }
     }
@@ -1672,6 +1709,26 @@ pub mod ic_3 {
             );
         }
         #[inline]
+        pub fn add_v2_chunk_pos(
+            &mut self,
+            v2_chunk_pos: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u32>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                PackedRefs::VT_V2_CHUNK_POS,
+                v2_chunk_pos,
+            );
+        }
+        #[inline]
+        pub fn add_v2_chunk_ids(
+            &mut self,
+            v2_chunk_ids: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, u8>>,
+        ) {
+            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+                PackedRefs::VT_V2_CHUNK_IDS,
+                v2_chunk_ids,
+            );
+        }
+        #[inline]
         pub fn new(
             _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
         ) -> PackedRefsBuilder<'a, 'b, A> {
@@ -1698,6 +1755,8 @@ pub mod ic_3 {
             ds.field("lengths", &self.lengths());
             ds.field("payload_ends", &self.payload_ends());
             ds.field("payloads", &self.payloads());
+            ds.field("v2_chunk_pos", &self.v2_chunk_pos());
+            ds.field("v2_chunk_ids", &self.v2_chunk_ids());
             ds.finish()
         }
     }

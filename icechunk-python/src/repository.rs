@@ -24,7 +24,10 @@ use icechunk::{
     },
     ic3::{compact::CompactionScope, diff::LazyDiff},
     inspect::{manifest_json, repo_info_json, snapshot_json, transaction_log_json},
-    migrations,
+    migrations::{
+        self,
+        v2_to_v3::{CleanupOptions, UpgradeOptions},
+    },
     ops::{
         gc::{ExpiredRefAction, GCConfig, GCSummary, expire, garbage_collect},
         manifests::rewrite_manifests,
@@ -57,9 +60,11 @@ use crate::{
         merge_batch, merge_batch_options, merge_named, merge_options, parse_snapshot_id,
         raise_if_resolving,
     },
+    python_logs::UpgradeLogs,
     session::PySession,
     stats::PyChunkStorageStats,
     streams::PyAsyncCloseableIterator,
+    upgrade::{PyCleanupReport, Work, run_interruptible},
 };
 
 fn parse_commit_method(method: &str) -> PyResult<icechunk::session::CommitMethod> {
@@ -1443,6 +1448,109 @@ impl PyRepository {
                     .map_err(PyIcechunkStoreError::RepositoryError)?;
                 Ok(Self(Arc::new(RwLock::new(reopened))))
             })
+        })
+    }
+
+    pub(crate) fn is_spec_version_1(&self, py: Python<'_>) -> bool {
+        let version = py.detach(|| {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(async { self.0.read().await.spec_version() })
+        });
+        version == SpecVersionBin::V1
+    }
+
+    /// Upgrades an Icechunk 2 repository and opens it again: Icechunk 3 after a
+    /// switch, Icechunk 2 otherwise.
+    pub(crate) fn migrate_2_to_3(
+        &self,
+        py: Python<'_>,
+        options: UpgradeOptions,
+    ) -> PyResult<Self> {
+        let inner = Arc::clone(&self.0);
+        let _logs =
+            UpgradeLogs::during(options.progress.is_some(), options.log_file.as_deref());
+        run_interruptible(py, Work::Upgrade, async move {
+            let repo = inner.read().await;
+            let storage = Arc::clone(repo.storage());
+            let config = repo.config().clone();
+            let attribution = repo.attribution().clone();
+            drop(repo);
+
+            let opened = Repository::open(Arc::clone(&storage))
+                .config(config.clone())
+                .attribution(attribution.clone())
+                .execute()
+                .await;
+            let upgraded = match opened {
+                Ok(fresh) => migrations::v2_to_v3::migrate_2_to_3(fresh, options).await,
+                // a switch that stopped half way: no repository opens, the storage does
+                Err(err)
+                    if matches!(err.kind, RepositoryErrorKind::UpgradeUnfinished) =>
+                {
+                    migrations::v2_to_v3::finish_upgrade(
+                        Arc::clone(&storage),
+                        Some(config.clone()),
+                        options,
+                    )
+                    .await
+                }
+                Err(err) => return Err(PyIcechunkStoreError::RepositoryError(err).into()),
+            };
+            upgraded.map_err(PyIcechunkStoreError::MigrationError)?;
+
+            let reopened = Repository::open(storage)
+                .config(config)
+                .attribution(attribution)
+                .execute()
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(Self(Arc::new(RwLock::new(reopened))))
+        })
+    }
+
+    /// The upgrade from a storage: finishes a switch that stopped half way, or does
+    /// the whole upgrade of the Icechunk 2 repository the storage holds.
+    pub(crate) fn finish_upgrade(
+        py: Python<'_>,
+        storage: Arc<dyn icechunk::Storage + Send + Sync>,
+        config: Option<RepositoryConfig>,
+        options: UpgradeOptions,
+    ) -> PyResult<Self> {
+        let _logs =
+            UpgradeLogs::during(options.progress.is_some(), options.log_file.as_deref());
+        run_interruptible(py, Work::Upgrade, async move {
+            migrations::v2_to_v3::finish_upgrade(
+                Arc::clone(&storage),
+                config.clone(),
+                options,
+            )
+            .await
+            .map_err(PyIcechunkStoreError::MigrationError)?;
+            let opening = match config {
+                Some(config) => Repository::open(storage).config(config),
+                None => Repository::open(storage),
+            };
+            let reopened =
+                opening.execute().await.map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(Self(Arc::new(RwLock::new(reopened))))
+        })
+    }
+
+    pub(crate) fn delete_icechunk_2_files(
+        &self,
+        py: Python<'_>,
+        options: CleanupOptions,
+    ) -> PyResult<PyCleanupReport> {
+        let inner = Arc::clone(&self.0);
+        let _logs =
+            UpgradeLogs::during(options.progress.is_some(), options.log_file.as_deref());
+        run_interruptible(py, Work::Cleanup, async move {
+            let repo = inner.read().await;
+            let report =
+                migrations::v2_to_v3::cleanup::delete_icechunk_2_files(&repo, options)
+                    .await
+                    .map_err(PyIcechunkStoreError::MigrationError)?;
+            Ok(report.into())
         })
     }
 }

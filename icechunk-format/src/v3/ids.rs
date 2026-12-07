@@ -14,6 +14,8 @@ pub const HANDLE_GENERATION: u64 = (1 << 40) - 1;
 pub const MAX_GENERATION: u64 = HANDLE_GENERATION - 1;
 
 const SALT_MASK: u64 = (1 << 56) - 1;
+/// The three salt bytes that follow the generation in a stamp.
+const SALT_TOP_MASK: u64 = SALT_MASK & !0xFFFF_FFFF;
 
 pub const SNAPSHOTS_DIR: &str = "snapshots";
 pub const NODES_DIR: &str = "nodes";
@@ -48,8 +50,11 @@ impl CommitStamp {
         Ok(Self(buf))
     }
 
+    /// A stamp with a random salt whose top three bytes are not all zero. Stamps
+    /// with those three bytes zero belong to converted Icechunk 2 nodes
+    /// ([`converted_node_id`]).
     pub fn random(generation: u64) -> V3Result<Self> {
-        Self::new(generation, rng().random())
+        Self::new(generation, native_salt(|| rng().random()))
     }
 
     pub fn generation(&self) -> u64 {
@@ -60,6 +65,16 @@ impl CommitStamp {
         let mut buf = [0u8; 8];
         buf[1..8].copy_from_slice(&self.0[5..12]);
         u64::from_be_bytes(buf)
+    }
+}
+
+/// The first salt `draw` gives whose top three bytes are not all zero.
+fn native_salt(mut draw: impl FnMut() -> u64) -> u64 {
+    loop {
+        let salt = draw() & SALT_MASK;
+        if salt & SALT_TOP_MASK != 0 {
+            return salt;
+        }
     }
 }
 
@@ -88,6 +103,35 @@ pub fn is_handle(id: &NodeId) -> bool {
 
 pub fn node_generation(id: &NodeId) -> u64 {
     generation_of(&id.0)
+}
+
+/// The id of a node converted from Icechunk 2: `generation ‖ 00 00 00 ‖ v2`.
+pub fn converted_node_id(generation: u64, v2: [u8; 8]) -> V3Result<NodeId> {
+    let [a, b, c, d, e, f, g, h] = v2;
+    let salt = u64::from(u32::from_be_bytes([a, b, c, d]));
+    Ok(node_id(&CommitStamp::new(generation, salt)?, u32::from_be_bytes([e, f, g, h])))
+}
+
+/// The Icechunk 2 id inside a converted node id; `None` for a native id or a handle.
+pub fn v2_node_id_of(id: &NodeId) -> Option<[u8; 8]> {
+    if is_handle(id) || id.0[5..8] != [0; 3] {
+        return None;
+    }
+    let mut v2 = [0u8; 8];
+    v2.copy_from_slice(&id.0[8..16]);
+    Some(v2)
+}
+
+/// The refs stamp of an array in a converted snapshot: `generation ‖` the first 7
+/// bytes of SHA-256 of the snapshot id.
+pub fn converted_refs_stamp(
+    generation: u64,
+    snapshot: &SnapshotId,
+) -> V3Result<CommitStamp> {
+    let digest = Sha256::digest(snapshot.0);
+    let mut salt = [0u8; 8];
+    salt[1..8].copy_from_slice(&digest[0..7]);
+    CommitStamp::new(generation, u64::from_be_bytes(salt))
 }
 
 fn stamp_and_counter(stamp: &CommitStamp, counter: u32) -> [u8; 16] {
@@ -248,6 +292,80 @@ mod tests {
         assert!(!is_handle(&node_id(&CommitStamp::random(0)?, 0)));
         assert!(CommitStamp::new(HANDLE_GENERATION, 0).is_err());
         assert!(CommitStamp::random(HANDLE_GENERATION).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn converted_node_ids_hold_the_generation_and_the_v2_id() -> V3Result<()> {
+        let v2 = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8];
+        let id = converted_node_id(0x12_3456_789A, v2)?;
+        assert_eq!(
+            id.0,
+            [
+                0x12, 0x34, 0x56, 0x78, 0x9A, 0, 0, 0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+                0xA6, 0xA7, 0xA8
+            ]
+        );
+        assert_eq!(node_generation(&id), 0x12_3456_789A);
+        assert_eq!(v2_node_id_of(&id), Some(v2));
+        assert!(!is_handle(&id));
+        // generation 0: the id Icechunk 2 nodes have in memory
+        assert_eq!(converted_node_id(0, v2)?, NodeId::from_v2_bytes(v2));
+        assert_eq!(v2_node_id_of(&NodeId::from_v2_bytes(v2)), Some(v2));
+        assert_eq!(
+            node_generation(&converted_node_id(MAX_GENERATION, v2)?),
+            MAX_GENERATION
+        );
+        assert!(converted_node_id(HANDLE_GENERATION, v2).is_err());
+        // within a generation they sort as the Icechunk 2 ids do
+        let low = converted_node_id(7, [0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF])?;
+        let high = converted_node_id(7, [0, 0, 0, 2, 0, 0, 0, 0])?;
+        assert!(low < high);
+        Ok(())
+    }
+
+    #[test]
+    fn native_ids_and_handles_hold_no_v2_id() -> V3Result<()> {
+        for _ in 0..1000 {
+            assert_eq!(v2_node_id_of(&node_id(&CommitStamp::random(7)?, 3)), None);
+        }
+        // a handle, even one whose bytes 5..8 are zero
+        let mut handle = new_handle().0;
+        handle[5..8].fill(0);
+        assert_eq!(v2_node_id_of(&NodeId::new(handle)), None);
+        // the smallest salt a native stamp may have, and the largest it may not
+        assert_eq!(v2_node_id_of(&node_id(&CommitStamp::new(7, 1 << 32)?, 0)), None);
+        assert!(
+            v2_node_id_of(&node_id(&CommitStamp::new(7, (1 << 32) - 1)?, 0)).is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_salts_never_start_with_three_zero_bytes() -> V3Result<()> {
+        // drawn again: 0, the largest salt with three zero top bytes, and a value
+        // that has bits only above the salt and in its low bytes
+        let mut draws =
+            [0u64, 0xFFFF_FFFF, 0xFF00_0000_0000_0001, 1 << 32, 5].into_iter();
+        assert_eq!(native_salt(|| draws.next().unwrap_or(u64::MAX)), 1 << 32);
+        assert_eq!(draws.next(), Some(5));
+        assert_eq!(native_salt(|| u64::MAX), SALT_MASK);
+        for _ in 0..1000 {
+            assert_ne!(CommitStamp::random(3)?.0[5..8], [0; 3]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn converted_refs_stamps_come_from_the_snapshot_id() -> V3Result<()> {
+        let snapshot = SnapshotId::new([7; 12]);
+        let stamp = converted_refs_stamp(9, &snapshot)?;
+        assert_eq!(stamp.generation(), 9);
+        assert_eq!(&stamp.0[5..12], &Sha256::digest([7u8; 12])[0..7]);
+        assert_eq!(converted_refs_stamp(9, &snapshot)?, stamp);
+        assert_ne!(converted_refs_stamp(9, &SnapshotId::new([8; 12]))?, stamp);
+        assert_ne!(converted_refs_stamp(10, &snapshot)?, stamp);
+        assert!(converted_refs_stamp(HANDLE_GENERATION, &snapshot).is_err());
         Ok(())
     }
 

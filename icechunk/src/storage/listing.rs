@@ -29,8 +29,8 @@ use tracing::debug;
 use crate::{
     Storage,
     format::{
-        FileTypeTag, OBJECT_ID_ONE_CHAR_PREFIXES, OBJECT_ID_TWO_CHAR_PREFIXES, ObjectId,
-        SnapshotId,
+        ChunkId, FileTypeTag, OBJECT_ID_ONE_CHAR_PREFIXES, OBJECT_ID_TWO_CHAR_PREFIXES,
+        ObjectId, SnapshotId,
         v3::{
             ids::{
                 WriterId, chunk_name, fanout_name, parse_chunk_name, snapshot_fanout_name,
@@ -231,6 +231,34 @@ impl ListedId for ListedChunk {
     fn from_listed_name(name: &str) -> Option<Self> {
         let (writer, seq) = parse_chunk_name(last_segment(name))?;
         at_its_key(ListedChunk { writer, seq }, name)
+    }
+}
+
+/// A chunk object listed under `chunks/`: a native chunk of spec version 3, or a
+/// chunk Icechunk 2 wrote, which an upgraded repository still references.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ListedAnyChunk {
+    Native(ListedChunk),
+    V2(ChunkId),
+}
+
+impl fmt::Display for ListedAnyChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ListedAnyChunk::Native(chunk) => chunk.fmt(f),
+            ListedAnyChunk::V2(id) => id.fmt(f),
+        }
+    }
+}
+
+impl ListedId for ListedAnyChunk {
+    fn from_listed_name(name: &str) -> Option<Self> {
+        // a native chunk is below two directories, an Icechunk 2 chunk is not
+        if name.contains('/') {
+            ListedChunk::from_listed_name(name).map(ListedAnyChunk::Native)
+        } else {
+            ChunkId::from_canonical_str(name).map(ListedAnyChunk::V2)
+        }
     }
 }
 
@@ -586,6 +614,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chunks_of_both_kinds_are_listed_at_their_canonical_key() {
+        let native = ListedChunk { writer: WriterId([0xAB; 16]), seq: 7 };
+        let name = chunk_name(&native.writer, native.seq);
+        let key = format!("{}/{}/{name}", &name[0..2], &name[2..4]);
+        assert_eq!(
+            ListedAnyChunk::from_listed_name(&key),
+            Some(ListedAnyChunk::Native(native))
+        );
+        assert_eq!(ListedAnyChunk::Native(native).to_string(), key);
+
+        let id = ChunkId::new([0xCD; 12]);
+        let text = id.to_string();
+        assert_eq!(
+            ListedAnyChunk::from_listed_name(&text),
+            Some(ListedAnyChunk::V2(id.clone()))
+        );
+        assert_eq!(ListedAnyChunk::V2(id).to_string(), text);
+
+        let bad = [
+            name.clone(),            // a native name outside its directories
+            format!("00/00/{name}"), // a native name in other directories
+            format!("{}/{}/{text}", &text[0..2], &text[2..4]), // an id in directories
+            text.to_lowercase(),
+            format!("{text}0"),
+            "ZZ/ZZ/NOTACHUNK".to_string(),
+            String::new(),
+        ];
+        for name in &bad {
+            assert_eq!(ListedAnyChunk::from_listed_name(name), None, "{name}");
+        }
+    }
+
     #[cfg(not(feature = "shuttle"))]
     #[tokio_test]
     async fn ic3_objects_are_listed_through_their_fan_out()
@@ -635,6 +696,11 @@ mod tests {
         let commit = session.commit("refs").execute().await?;
         let snap = repo.asset_manager().fetch_snapshot_v3(&commit).await?;
         assert!(snap.data.chunk_refs.object_count >= 2);
+        // a chunk as Icechunk 2 wrote it, at `chunks/<id>`
+        let v2_chunk = ChunkId::random();
+        repo.asset_manager()
+            .write_chunk("/a", &[1], v2_chunk.clone(), Bytes::from_static(b"icechunk 2"))
+            .await?;
 
         // keys that are not canonical names of their directory
         let settings = Settings::default();
@@ -700,13 +766,17 @@ mod tests {
                 .await?;
             assert_eq!(nodes.len() as u64, snap.data.nodes.object_count);
 
-            let chunks: Vec<ListedChunk> = am
-                .list_ic3_chunks(concurrency)
+            let mut all: Vec<ListedAnyChunk> = am
+                .list_all_chunks(concurrency)
                 .await?
                 .map_ok(|info| info.id)
                 .try_collect()
                 .await?;
-            assert_eq!(chunks, [native]);
+            all.sort_by_key(|chunk| matches!(chunk, ListedAnyChunk::V2(_)));
+            assert_eq!(
+                all,
+                [ListedAnyChunk::Native(native), ListedAnyChunk::V2(v2_chunk.clone())]
+            );
         }
         Ok(())
     }

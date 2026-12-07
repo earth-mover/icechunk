@@ -33,6 +33,8 @@ mod test_key_layout;
 mod test_shuttle;
 mod test_stats;
 mod test_storage;
+mod test_upgrade;
+mod test_upgrade_histories;
 mod test_virtual_refs;
 
 /// `block_in_place` panics on a current-thread runtime, so this fails if

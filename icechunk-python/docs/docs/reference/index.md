@@ -40,7 +40,10 @@ The following classes, exceptions, and utilities are available directly in the `
 | [Exception subclasses](#exceptions) | exception | The full tree: `ConflictError`, `NotFoundError`, `StorageError`, ... — see the [error handling guide](../guides/error-handling.md) |
 | [`ErrorKind`](#icechunkerrorkind) | enum | Stable machine-readable codes carried by every error |
 | [`print_debug_info`](#print_debug_info) | function | Print versions of icechunk and related packages |
-| [`upgrade_icechunk_repository`](#upgrade_icechunk_repository) | function | Migrate a repository to the latest spec version |
+| [`upgrade_icechunk_repository`](#icechunk.upgrade_icechunk_repository) | function | Upgrade a repository to the next spec version: see [Migrate to 3.0](migration-3.md) |
+| [`delete_icechunk_2_files`](#icechunk.delete_icechunk_2_files) | function | Delete the Icechunk 2 files of an upgraded repository |
+| [`UpgradeProgress`](ops.md#icechunk.ops.UpgradeProgress), [`CleanupProgress`](ops.md#icechunk.ops.CleanupProgress) | class | Progress values the two functions pass to a `progress` callback |
+| [`CleanupReport`](ops.md#icechunk.ops.CleanupReport), [`CleanupDirectory`](ops.md#icechunk.ops.CleanupDirectory) | class | What `delete_icechunk_2_files` deleted |
 | [`supported_spec_versions`](#supported_spec_versions) | function | List supported spec versions |
 
 ---
@@ -98,5 +101,7 @@ usage examples.
 ::: icechunk.print_debug_info
 
 ::: icechunk.upgrade_icechunk_repository
+
+::: icechunk.delete_icechunk_2_files
 
 ::: icechunk.supported_spec_versions

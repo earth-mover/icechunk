@@ -149,6 +149,9 @@ pub fn op_version_of(key: &[u8]) -> V3Result<u64> {
 const HAS_PARENT: u8 = 1;
 const HAS_MERGE_SOURCE: u8 = 2;
 const HAS_MERGED_ANCESTORS: u8 = 4;
+const HISTORY_MAY_BE_MISSING: u8 = 8;
+const KNOWN_FLAGS: u8 =
+    HAS_PARENT | HAS_MERGE_SOURCE | HAS_MERGED_ANCESTORS | HISTORY_MAY_BE_MISSING;
 
 /// The repo info's record of a snapshot.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +161,9 @@ pub struct SnapshotEntry {
     /// Kept ancestors reached through merges that expiration released. Ascending,
     /// and neither the parent nor the merge source.
     pub merged_ancestors: Vec<SnapshotId>,
+    /// Icechunk 2 expiration may have removed history before this snapshot. Set by
+    /// the upgrade from Icechunk 2.
+    pub history_may_be_missing: bool,
     /// Stored in µs.
     pub flushed_at: DateTime<Utc>,
     pub generation: u64,
@@ -191,7 +197,8 @@ impl SnapshotEntry {
         }
         let flags = self.parent_id.as_ref().map_or(0, |_| HAS_PARENT)
             | self.merge_source.as_ref().map_or(0, |_| HAS_MERGE_SOURCE)
-            | if self.merged_ancestors.is_empty() { 0 } else { HAS_MERGED_ANCESTORS };
+            | if self.merged_ancestors.is_empty() { 0 } else { HAS_MERGED_ANCESTORS }
+            | if self.history_may_be_missing { HISTORY_MAY_BE_MISSING } else { 0 };
         let mut out = vec![flags];
         self.parent_id
             .iter()
@@ -215,7 +222,7 @@ impl SnapshotEntry {
     pub fn decode(value: &[u8]) -> V3Result<Self> {
         let mut r = ValueReader::new(value);
         let flags = r.byte()?;
-        if flags & !(HAS_PARENT | HAS_MERGE_SOURCE | HAS_MERGED_ANCESTORS) != 0 {
+        if flags & !KNOWN_FLAGS != 0 {
             return Err(malformed(format!("snapshot entry flags {flags:#04x}")));
         }
         let parent_id = (flags & HAS_PARENT != 0).then(|| r.id()).transpose()?;
@@ -249,6 +256,7 @@ impl SnapshotEntry {
             parent_id,
             merge_source,
             merged_ancestors,
+            history_may_be_missing: flags & HISTORY_MAY_BE_MISSING != 0,
             flushed_at,
             generation,
             message,
@@ -786,6 +794,7 @@ mod tests {
             parent_id,
             merge_source,
             merged_ancestors: Vec::new(),
+            history_may_be_missing: false,
             flushed_at: t(1_700_000_000_123_456),
             generation: 42,
             message: "a commit".into(),
@@ -845,8 +854,11 @@ mod tests {
         let valid = entry(Some(id(1)), Some(id(2))).encode().unwrap();
 
         let mut unknown_flag = valid.clone();
-        unknown_flag[0] |= 0b1000;
+        unknown_flag[0] |= 0b1_0000;
         assert!(is_malformed(SnapshotEntry::decode(&unknown_flag)));
+        let mut marked = valid.clone();
+        marked[0] |= 0b1000;
+        assert!(SnapshotEntry::decode(&marked).unwrap().history_may_be_missing);
 
         assert!(is_malformed(SnapshotEntry::decode(&valid[..valid.len() - 1])));
         assert!(is_malformed(SnapshotEntry::decode(&valid[..5])));
@@ -887,6 +899,33 @@ mod tests {
         // an entry without merged ancestors is stored as before
         let stored = entry(Some(id(1)), Some(id(2))).encode().unwrap();
         assert_eq!(stored[0], 0b011);
+    }
+
+    #[test]
+    fn snapshot_entries_round_trip_the_history_mark() {
+        for (parent, merge) in
+            [(None, None), (Some(id(1)), None), (Some(id(1)), Some(id(2)))]
+        {
+            let plain = entry(parent, merge);
+            let marked = SnapshotEntry { history_may_be_missing: true, ..plain.clone() };
+            let stored = marked.encode().unwrap();
+            assert_eq!(stored[0] & 0b1000, 0b1000);
+            assert_eq!(SnapshotEntry::decode(&stored).unwrap(), marked);
+            // the mark is the only difference
+            let mut unmarked = stored.clone();
+            unmarked[0] &= !0b1000;
+            assert_eq!(unmarked, plain.encode().unwrap());
+        }
+        let both = SnapshotEntry {
+            merged_ancestors: vec![id(3)],
+            history_may_be_missing: true,
+            ..entry(Some(id(1)), Some(id(2)))
+        };
+        let stored = both.encode().unwrap();
+        assert_eq!(stored[0], 0b1111);
+        assert_eq!(SnapshotEntry::decode(&stored).unwrap(), both);
+        // an entry without the mark is stored as before
+        assert_eq!(entry(Some(id(1)), Some(id(2))).encode().unwrap()[0], 0b011);
     }
 
     #[test]

@@ -98,7 +98,7 @@ use crate::{
         self, Attribution, AttributionLabels, ListInfo, PutCondition, RequestAttribution,
         StorageContext, StorageErrorKind, StorageWriterFeatures, VersionInfo,
         VersionedUpdateResult, WriteHint,
-        listing::{self, ListedChunk, ListedPage, ListedSnapshot},
+        listing::{self, ListedAnyChunk, ListedPage, ListedSnapshot},
     },
 };
 
@@ -1637,11 +1637,12 @@ impl AssetManager {
         self.list_object_ids(dir.prefix(), concurrency).await
     }
 
-    /// The native chunks of a spec version 3 repository.
-    pub(crate) async fn list_ic3_chunks(
+    /// The chunk objects of a spec version 3 repository: its native chunks, and the
+    /// chunks Icechunk 2 wrote if the repository was upgraded.
+    pub(crate) async fn list_all_chunks(
         &self,
         concurrency: NonZeroU16,
-    ) -> RepositoryResult<BoxStream<'_, RepositoryResult<ListInfo<ListedChunk>>>> {
+    ) -> RepositoryResult<BoxStream<'_, RepositoryResult<ListInfo<ListedAnyChunk>>>> {
         self.list_object_ids(CHUNKS_DIR, concurrency).await
     }
 
@@ -1770,6 +1771,15 @@ impl AssetManager {
 // FIXME(ic3): a snapshot cap derived from the root budgets and index count.
 const SNAPSHOT_V3_DECODED_CAP: usize = (1 << 31) - 1;
 
+/// What [`AssetManager::write_converted_snapshot_v3`] found under the snapshot's id.
+#[derive(Debug, Clone)]
+pub(crate) enum ConvertedWrite {
+    /// The object was created.
+    Created,
+    /// An object has the id: the stored snapshot, whatever it holds.
+    Exists(Arc<SnapshotV3>),
+}
+
 /// How many ids a new snapshot tries before giving up.
 const SNAPSHOT_ID_ATTEMPTS: usize = 4;
 
@@ -1779,6 +1789,10 @@ const IC3_MIN_READ_CAP: u64 = 16 << 20;
 /// The decode permit of a blocking task, see
 /// [`AssetManager::run_blocking_with_permit`].
 pub(crate) struct DecodePermit {
+    #[cfg_attr(
+        any(feature = "shuttle", all(target_family = "wasm", target_os = "unknown")),
+        expect(dead_code, reason = "these builds never take the permit")
+    )]
     semaphore: Arc<Semaphore>,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -2049,6 +2063,20 @@ impl AssetManager {
         match self.create_snapshot_v3(&initial).await? {
             Some(written) => Ok(written),
             None => self.fetch_snapshot_v3(&initial.id).await,
+        }
+    }
+
+    /// Creates the snapshot object under `data.id`. Never picks another id, unlike
+    /// [`Self::write_snapshot_v3`]: if the name is taken, returns the stored
+    /// snapshot, whatever it holds.
+    #[instrument(skip_all, fields(id = %data.id))]
+    pub(crate) async fn write_converted_snapshot_v3(
+        &self,
+        data: &SnapshotData,
+    ) -> RepositoryResult<ConvertedWrite> {
+        match self.create_snapshot_v3(data).await? {
+            Some(_) => Ok(ConvertedWrite::Created),
+            None => Ok(ConvertedWrite::Exists(self.fetch_snapshot_v3(&data.id).await?)),
         }
     }
 

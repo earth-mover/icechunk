@@ -13,7 +13,11 @@ use futures::TryStreamExt as _;
 use icechunk::{
     Repository, Storage,
     config::Ic3Config,
-    format::{SnapshotId, repo_info::MergeBase},
+    format::{
+        ChunkId, SnapshotId,
+        manifest::{ChunkPayload, ChunkRef},
+        repo_info::MergeBase,
+    },
     ic3::{
         index::IndexDefinition,
         merge::batch::{MergeBatchOptions, SkipConflicting},
@@ -32,7 +36,7 @@ use icechunk_macros::tokio_test;
 use pretty_assertions::assert_eq;
 
 use crate::test_ic3::{
-    add_array, chunk_bytes, create_v3, create_v3_with, group_meta, listed, path,
+    add_array, chunk_bytes, coords, create_v3, create_v3_with, group_meta, listed, path,
     write_chunk,
 };
 use crate::test_ic3_merge::{
@@ -734,5 +738,53 @@ async fn the_design_doc_repository_after_expiration_and_gc() -> TestResult {
             "{target} and {source}"
         );
     }
+    Ok(())
+}
+
+/// What an upgrade leaves: chunk objects at `chunks/<id>`, referenced by snapshots.
+/// The snapshot that expiration releases releases the chunk only it referenced.
+#[tokio_test]
+async fn gc_deletes_icechunk_2_chunks_after_expiration() -> TestResult {
+    let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let (old, new) = (ChunkId::random(), ChunkId::random());
+    for id in [&old, &new] {
+        repo.asset_manager()
+            .write_chunk("/a", &[0, 0], id.clone(), chunk_bytes(0))
+            .await?;
+    }
+    let v2_ref = |id: &ChunkId| {
+        ChunkPayload::Ref(ChunkRef { id: id.clone(), offset: 0, length: 640 })
+    };
+
+    let a = commit(&repo, "main", async |s| {
+        add_array(s, "/a", &[2, 2]).await?;
+        s.set_chunk_ref(path("/a"), coords(&[0, 0]), Some(v2_ref(&old))).await?;
+        Ok(())
+    })
+    .await?;
+    let cutoff = now_between_commits().await;
+    commit(&repo, "main", async |s| {
+        s.set_chunk_ref(path("/a"), coords(&[0, 0]), Some(v2_ref(&new))).await?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(listed(&storage, "chunks").await?.len(), 2);
+
+    // both snapshots are entries: both chunks are referenced
+    let summary = collect(&repo, now_between_commits().await, false).await?;
+    assert_eq!((summary.snapshots_deleted, summary.chunks_deleted), (0, 0));
+
+    let result = expire_before(&repo, cutoff, IGNORE, IGNORE).await?;
+    assert_eq!(result.released_snapshots, ids(&[&a]));
+    assert_eq!(listed(&storage, "chunks").await?.len(), 2);
+
+    let dry = collect(&repo, now_between_commits().await, true).await?;
+    assert_eq!((dry.snapshots_deleted, dry.chunks_deleted), (1, 1));
+    assert_eq!(listed(&storage, "chunks").await?.len(), 2);
+
+    let summary = collect(&repo, now_between_commits().await, false).await?;
+    assert_eq!((summary.snapshots_deleted, summary.chunks_deleted), (1, 1));
+    assert_eq!(listed(&storage, "chunks").await?, [new.to_string()]);
     Ok(())
 }

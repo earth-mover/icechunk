@@ -44,6 +44,10 @@ pub(crate) const MAX_REPORTED_DELETE_ERRORS: usize = 10;
 /// Batches queued between the listing collector and the deleter.
 const DELETE_QUEUE_BATCHES: usize = 100;
 
+/// Called by the deleter task with the objects and the bytes its phase has deleted
+/// so far, after every finished batch. It must not block.
+pub(crate) type DeleteObserver = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 /// The quiet period the deleter observes after a throttle: it starts at `base`
 /// and doubles up to `cap` while the store keeps asking for less traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +341,32 @@ where
     Id: std::fmt::Display,
     S: Stream<Item = RepositoryResult<ListInfo<Id>>>,
 {
+    delete_listed_observed(
+        asset_manager,
+        config,
+        prefix,
+        batch_size,
+        candidates,
+        should_delete,
+        None,
+    )
+    .await
+}
+
+/// [`delete_listed`], telling `observer` what has been deleted as the phase runs.
+pub(crate) async fn delete_listed_observed<Id, S>(
+    asset_manager: &AssetManager,
+    config: DeleteConfig,
+    prefix: &'static str,
+    batch_size: NonZeroUsize,
+    candidates: S,
+    should_delete: impl Fn(&ListInfo<Id>) -> bool,
+    observer: Option<DeleteObserver>,
+) -> DeleteResult<DeleteReport>
+where
+    Id: std::fmt::Display,
+    S: Stream<Item = RepositoryResult<ListInfo<Id>>>,
+{
     let progress = Arc::new(DeleteProgress::default());
     // each message is one delete batch: up to `batch_size` (object key, size
     // in bytes) pairs, the key relative to `prefix`, the size for the summary
@@ -349,6 +379,7 @@ where
         config,
         rx,
         Arc::clone(&progress),
+        observer,
     )));
     // held in a guard so every return path below aborts it
     let _reporter = AbortOnDrop(crate::rt::spawn(report_delete_progress(
@@ -428,7 +459,7 @@ impl DeleteProgress {
 }
 
 /// Log the delete phase's counters every [`PROGRESS_INTERVAL`], skipping ticks
-/// where nothing moved. Runs until aborted by [`delete_listed`].
+/// where nothing moved. Runs until aborted by [`delete_listed_observed`].
 async fn report_delete_progress(progress: Arc<DeleteProgress>, prefix: &'static str) {
     let started = Instant::now();
     let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
@@ -476,6 +507,7 @@ struct Deleter {
     prefix: &'static str,
     threshold: u32,
     progress: Arc<DeleteProgress>,
+    observer: Option<DeleteObserver>,
     report: DeleteReport,
     congestion: Congestion,
     retry_queue: VecDeque<Vec<(String, u64)>>,
@@ -488,11 +520,13 @@ impl Deleter {
         prefix: &'static str,
         config: DeleteConfig,
         progress: Arc<DeleteProgress>,
+        observer: Option<DeleteObserver>,
     ) -> Self {
         Deleter {
             prefix,
             threshold: config.max_consecutive_failures.get() as u32,
             progress,
+            observer,
             report: DeleteReport::default(),
             congestion: Congestion::new(
                 config.max_in_flight.get() as usize,
@@ -576,6 +610,9 @@ impl Deleter {
         progress
             .quiet_ms
             .store(self.congestion.quiet().as_millis() as u64, AtomicOrdering::Relaxed);
+        if let Some(observer) = &self.observer {
+            observer(self.report.deleted_objects, self.report.deleted_bytes);
+        }
     }
 }
 
@@ -586,6 +623,7 @@ impl Deleter {
 /// The limit is not `config.max_in_flight` but whatever rate the store
 /// sustains, discovered by [`Congestion`]: a throttled batch is re-queued rather
 /// than counted as a failure, and new requests wait out a quiet period.
+#[expect(clippy::too_many_arguments)]
 async fn run_deletes(
     storage: Arc<dyn Storage + Send + Sync>,
     settings: storage::Settings,
@@ -594,8 +632,9 @@ async fn run_deletes(
     config: DeleteConfig,
     mut rx: mpsc::Receiver<Vec<(String, u64)>>,
     progress: Arc<DeleteProgress>,
+    observer: Option<DeleteObserver>,
 ) -> DeleteResult<DeleteReport> {
-    let mut deleter = Deleter::new(prefix, config, progress);
+    let mut deleter = Deleter::new(prefix, config, progress, observer);
     let mut in_flight: JoinSet<BatchOutcome> = JoinSet::new();
     let mut queue_open = true;
 
@@ -1165,6 +1204,42 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio_test]
+    async fn the_observer_sees_what_the_phase_deleted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_loose_chunks(&backend, 4).await?;
+        let am = repo.asset_manager();
+        let candidates: Vec<ListInfo<ChunkId>> =
+            am.list_chunks().await?.try_collect().await?;
+        assert_eq!(candidates.len(), 4);
+        let bytes: u64 = candidates.iter().map(|chunk| chunk.size_bytes).sum();
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observer: DeleteObserver = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |objects, bytes| seen.lock().unwrap().push((objects, bytes)))
+        };
+        // one object per batch and one request in flight: four reports, in order
+        let report = delete_listed_observed(
+            am.as_ref(),
+            delete_config(2, 1),
+            CHUNKS_FILE_PATH,
+            NonZeroUsize::MIN,
+            stream::iter(candidates.into_iter().map(Ok)),
+            |_| true,
+            Some(observer),
+        )
+        .await?;
+        assert_eq!((report.deleted_objects, report.deleted_bytes), (4, bytes));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.is_sorted());
+        assert_eq!(seen.last(), Some(&(4, bytes)));
+        Ok(())
+    }
+
     /// Listing must finish while every delete is still blocked: the collector
     /// never waits on the deleter except when the batch queue is full.
     #[tokio_test]
@@ -1253,6 +1328,7 @@ mod tests {
             delete_config(50, 4),
             rx,
             Arc::clone(&progress),
+            None,
         ));
 
         // the store throttles this first request; the collector then goes quiet

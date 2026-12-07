@@ -3,16 +3,20 @@
 
 use std::{
     fmt::{self, Write as _},
+    path::Path,
     process,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
 
+use icechunk::migrations::v2_to_v3::progress::{
+    missing_own_log_directives, raises_logs_in_place,
+};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyTuple, wrap_pyfunction};
 use tracing::{
     Event, Level, Subscriber,
@@ -38,6 +42,8 @@ static FLUSH_AT_EXIT: AtomicBool = AtomicBool::new(false);
 static TO_PYTHON: AtomicBool = AtomicBool::new(false);
 /// The last filter directive. `None` means `ICECHUNK_LOG`, or `warn`.
 static DIRECTIVE: Mutex<Option<String>> = Mutex::new(None);
+/// Upgrade and cleanup calls running, see [`UpgradeLogs`].
+static UPGRADE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]
 struct Record {
@@ -237,8 +243,12 @@ pub(crate) fn set_filter(log_filter_directive: Option<String>) {
 fn reload_filters(log_filter_directive: Option<&str>) {
     let to_python = TO_PYTHON.load(Ordering::SeqCst);
     initialize_tracing(if to_python { Some("off") } else { log_filter_directive });
+    reload_python_filter(to_python, log_filter_directive);
+}
+
+fn reload_python_filter(to_python: bool, log_filter_directive: Option<&str>) {
     let python_filter = if to_python {
-        icechunk::log_filter(log_filter_directive)
+        python_filter(log_filter_directive)
     } else {
         EnvFilter::new("off")
     };
@@ -247,6 +257,48 @@ fn reload_filters(log_filter_directive: Option<&str>) {
     {
         eprintln!("Error reloading Python log settings: {err}");
     }
+}
+
+/// The directive, plus the upgrade's own messages at info level while an upgrade call
+/// raises them, as `missing_own_log_directives` says.
+fn python_filter(log_filter_directive: Option<&str>) -> EnvFilter {
+    let filter = icechunk::log_filter(log_filter_directive);
+    if UPGRADE_CALLS.load(Ordering::SeqCst) == 0 {
+        return filter;
+    }
+    missing_own_log_directives(&filter.to_string())
+        .into_iter()
+        .filter_map(|own| own.parse().ok())
+        .fold(filter, EnvFilter::add_directive)
+}
+
+/// While it lives, Python logging receives the upgrade's info messages: the console
+/// filter the upgrade raises is `off` when logs go to Python.
+pub(crate) struct UpgradeLogs(());
+
+impl UpgradeLogs {
+    /// Raises the filter for a call whose logs stay where the process sends them: no
+    /// callback and no log file, without a display.
+    pub(crate) fn during(has_callback: bool, log_file: Option<&Path>) -> Option<Self> {
+        raises_logs_in_place(has_callback, log_file).then(|| {
+            UPGRADE_CALLS.fetch_add(1, Ordering::SeqCst);
+            reload_python_filter_now();
+            Self(())
+        })
+    }
+}
+
+impl Drop for UpgradeLogs {
+    fn drop(&mut self) {
+        UPGRADE_CALLS.fetch_sub(1, Ordering::SeqCst);
+        reload_python_filter_now();
+    }
+}
+
+/// Leaves the console filter alone: the upgrade may have replaced it for its call.
+fn reload_python_filter_now() {
+    let directive = DIRECTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    reload_python_filter(TO_PYTHON.load(Ordering::SeqCst), directive.as_deref());
 }
 
 /// Parses a destination name. `true` means Python.

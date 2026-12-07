@@ -48,7 +48,8 @@ table Fields {
 // Refs column by column, split into blocks that decode independently.
 // `block_pos` has 7 u32 per block plus an end row: ref ordinal, then the byte
 // position in writers, seqs, locations, offsets and lengths, then the index into
-// `payload_ends`. Kinds: 0 native, 1 virtual, 2 inline.
+// `payload_ends`. Kinds: 0 native, 1 virtual, 2 inline, 3 an Icechunk 2 chunk
+// (the object `chunks/<id>`; only the upgrade from Icechunk 2 writes it).
 table PackedRefs {
   block_pos: [uint];
   kinds: [ubyte];            // absent: all refs have uniform_kind
@@ -56,10 +57,13 @@ table PackedRefs {
   writers: [ubyte];          // varint writer-table index, native refs
   seqs: [ubyte];             // zigzag varint deltas, native refs
   locations: [ubyte];        // varint location-dictionary index, virtual refs
-  offsets: [ubyte];          // native: varint; virtual: zigzag delta from the previous end
-  lengths: [ubyte];          // varint, native and virtual refs
+  offsets: [ubyte];          // native and kind 3: varint; virtual: zigzag delta from the previous end
+  lengths: [ubyte];          // varint, every kind but inline
   payload_ends: [uint];
   payloads: [ubyte];         // inline refs
+  // Both absent when no ref has kind 3.
+  v2_chunk_pos: [uint];      // per block, the number of chunk ids before it; plus an end entry
+  v2_chunk_ids: [ubyte];     // 12 bytes per ref of kind 3
 }
 
 // A location dictionary entry: at most one of etag and last_modified.
@@ -207,7 +211,8 @@ table RepoInfo {
   // The snapshot entries that are not in `snapshot_tree`.
   // Key: the snapshot id (12 bytes).
   // Value: flags byte (bit 0: parent, bit 1: merge source, bit 2: merged
-  // ancestors; other bits 0); parent id (12 bytes) if flagged; merge source id
+  // ancestors, bit 3: history before this snapshot may be missing; other bits
+  // 0); parent id (12 bytes) if flagged; merge source id
   // (12 bytes) if flagged; if flagged, varint count (at least 1) of merged
   // ancestors, then their ids (12 bytes each), ascending, none equal to the
   // parent or the merge source;

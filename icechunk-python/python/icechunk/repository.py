@@ -1526,7 +1526,10 @@ class Repository:
             With kind `merge-attempts-exhausted` when `into` or the `source`
             branch moved during every attempt.
         icechunk.IcechunkError
-            With kind `merge-base-ambiguous` for a criss-cross merge, and
+            With kind `merge-base-ambiguous` for a criss-cross merge,
+            `merge-history-missing` when the two sides share only the initial
+            snapshot and both come from Icechunk 2 history that expiration may
+            have cut, and
             `merge-index-conflict` when the index definitions of the two sides
             conflict, `merge-resolver-failed` when a method of `solver` raised
             an exception or returned an answer of the wrong type, and
@@ -1644,7 +1647,9 @@ class Repository:
             attempt.
         icechunk.IcechunkError
             As `Repository.merge` for a failure of `solver`; the message names the
-            source.
+            source. With kind `merge-history-missing` when `base` is the initial
+            snapshot and `into` and a source both come from Icechunk 2 history that
+            expiration may have cut.
         ValueError
             If `tries` is not between 1 and 65535.
         """

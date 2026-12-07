@@ -126,6 +126,29 @@ async fn read_object(
     }
 }
 
+/// Where the switch of an upgrade to Icechunk 3 is, when `repo` is the object the
+/// switch writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplacedRepo {
+    /// No marker: the switch stopped half way.
+    HalfSwitched,
+    /// A marker: the repository is Icechunk 3.
+    Switched,
+}
+
+/// For a `repo` that is the object an upgrade's switch writes: whether the switch
+/// wrote a marker after it.
+pub(crate) async fn replaced_repo(
+    storage: &dyn Storage,
+    ctx: &StorageContext<'_>,
+) -> RepositoryResult<ReplacedRepo> {
+    if list_markers(storage, ctx).await?.is_empty() {
+        Ok(ReplacedRepo::HalfSwitched)
+    } else {
+        Ok(ReplacedRepo::Switched)
+    }
+}
+
 /// LISTs `repo.d/`, takes the highest marker and GETs its version, unless `cached` is
 /// at least as new. Also returns the listing. `RepositoryDoesntExist` without a marker.
 pub(crate) async fn fetch_latest(
@@ -206,7 +229,7 @@ async fn create_or_read(
 /// The create-only PUT of version `n`, the repository's compare-and-swap; on refusal,
 /// the bytes stored at version `n`, unless they are `stored` (the reply to our own create
 /// was lost). `None` when `stored` is version `n`.
-async fn claim_version(
+pub(crate) async fn claim_version(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     n: u64,
@@ -219,7 +242,7 @@ async fn claim_version(
     Ok(current.filter(|current| *current != stored))
 }
 
-async fn write_marker(
+pub(crate) async fn write_marker(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     n: u64,
@@ -270,7 +293,7 @@ pub(crate) async fn publish(
 
 /// The repository's first version number: `proposed`, unless `catalog/created` already
 /// holds one. Every creator uses that number, so a repository has one first version.
-async fn reserve_first(
+pub(crate) async fn reserve_first(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     proposed: u64,
@@ -282,7 +305,22 @@ async fn reserve_first(
     else {
         return Ok(proposed);
     };
-    std::str::from_utf8(&stored).ok().and_then(parse_name).ok_or_else(|| {
+    first_version_in(&stored)
+}
+
+/// The first version number in `catalog/created`, if one is reserved.
+pub(crate) async fn reserved_first(
+    storage: &dyn Storage,
+    ctx: &StorageContext<'_>,
+) -> RepositoryResult<Option<u64>> {
+    read_object(storage, ctx, CATALOG_CREATED)
+        .await?
+        .map(|stored| first_version_in(&stored))
+        .transpose()
+}
+
+fn first_version_in(stored: &Bytes) -> RepositoryResult<u64> {
+    std::str::from_utf8(stored).ok().and_then(parse_name).ok_or_else(|| {
         malformed(format!("{CATALOG_CREATED} doesn't hold a version number: {stored:?}"))
     })
 }

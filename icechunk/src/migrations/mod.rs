@@ -34,6 +34,8 @@ use crate::{
     storage::StorageErrorKind,
 };
 
+pub mod v2_to_v3;
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum MigrationErrorKind {
@@ -49,9 +51,7 @@ pub enum MigrationErrorKind {
     #[error(transparent)]
     StorageError(#[from] StorageErrorKind),
 
-    #[error(
-        "invalid repository version ({actual}), this function can only migrate repositories that use version {expected} of the specification, to repositories with spec version {target}"
-    )]
+    #[error("{}", invalid_repository_migration_text(*.expected, *.target, *.actual))]
     InvalidRepositoryMigration {
         expected: SpecVersionBin,
         target: SpecVersionBin,
@@ -64,9 +64,278 @@ pub enum MigrationErrorKind {
     ReadonlyRepo,
 
     #[error(
+        "this repository can't be upgraded to Icechunk 3: its storage (a filesystem) can't hold Icechunk 3 repositories yet. Nothing was changed"
+    )]
+    UnsupportedStorage,
+
+    #[error(
+        "this repository can't be upgraded to Icechunk 3: it is already Icechunk 3. Nothing was changed. There is nothing to do: use it with Icechunk 3 clients, and run delete_icechunk_2_files (`icechunk repo delete-icechunk-2-files` on the command line) when you no longer need its Icechunk 2 files"
+    )]
+    AlreadyUpgraded,
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", upgrade_storage_read_only_text(*.repo_replaced))]
+    UpgradeStorageReadOnly { repo_replaced: bool },
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", invalid_node_metadata_text(.snapshot, .path, .reason, *.repo_replaced))]
+    InvalidNodeMetadata {
+        snapshot: SnapshotId,
+        path: String,
+        reason: String,
+        repo_replaced: bool,
+    },
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", stale_conversion_text(.snapshot, *.stale, .reason, *.repo_replaced))]
+    StaleConversion {
+        snapshot: SnapshotId,
+        stale: u64,
+        reason: String,
+        repo_replaced: bool,
+    },
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", missing_object_text(.snapshot, .object, *.listed, *.repo_replaced))]
+    MissingObject {
+        snapshot: SnapshotId,
+        object: String,
+        listed: bool,
+        repo_replaced: bool,
+    },
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", damaged_snapshot_text(.snapshot, .reason, *.repo_replaced))]
+    DamagedSnapshot { snapshot: SnapshotId, reason: String, repo_replaced: bool },
+
+    #[error(
+        "the check found a difference between the Icechunk 2 form and the converted form of snapshot {snapshot} at `{path}`: {difference}. The repository was not switched: it is still a working Icechunk 2 repository. This is a bug in the upgrade, please report it: https://github.com/earth-mover/icechunk/issues"
+    )]
+    CheckMismatch { snapshot: SnapshotId, path: String, difference: String },
+
+    #[error(
+        "discard_converted (`--discard-converted` on the command line) refused: the repository was already switched to Icechunk 3, so its converted snapshots are its history. Nothing was deleted. Run the upgrade again without it to finish the switch"
+    )]
+    AlreadySwitched,
+
+    #[error(
+        "the storage of this repository is configured without conditional writes, so the switch to Icechunk 3 can't detect another writer. The snapshots are converted and the repository is still a working Icechunk 2 repository. Make sure no other process writes to it, then run the upgrade again with no_other_writers=True (`--no-other-writers` on the command line)"
+    )]
+    ConditionalWritesDisabled,
+
+    #[error(
+        "another process keeps writing to the repository although the upgrade was run with no_other_writers=True (`--no-other-writers` on the command line). The repository is still a working Icechunk 2 repository. Stop every other writer, then run the upgrade again"
+    )]
+    OtherWriter,
+
+    #[error("{}", write_after_switch_text(.snapshots))]
+    WriteAfterSwitch { snapshots: Vec<SnapshotId> },
+
+    #[error(
+        "this repository was not upgraded from Icechunk 2 to Icechunk 3, so it has no Icechunk 2 files to delete. Nothing was changed"
+    )]
+    NotUpgraded,
+
+    #[error(
+        "the store keeps failing the deletes under `{prefix}`: {last_error}. Icechunk 2 files under `{prefix}` and in the directories after it may remain. The Icechunk 3 repository is not affected. Run delete_icechunk_2_files again (`icechunk repo delete-icechunk-2-files` on the command line)"
+    )]
+    CleanupDeletesFailing { prefix: String, last_error: String },
+
+    #[error(
+        "discard_converted (`--discard-converted` on the command line) could not delete every converted object: {reason}. The repository is still a working Icechunk 2 repository. Run the upgrade again with discard_converted=True (`--discard-converted` on the command line)"
+    )]
+    DiscardFailed { reason: String },
+
+    #[error(
+        "the storage this repository was opened with is read-only, and deleting the Icechunk 2 files needs to write. Nothing was deleted. Open the repository with writable storage, then run delete_icechunk_2_files again (`icechunk repo delete-icechunk-2-files` on the command line)"
+    )]
+    CleanupStorageReadOnly,
+
+    #[error(
+        "the upgrade keeps the earlier settings of the `garbage_collection` and `expiration` feature flags in the repository metadata, and the `update_repository_metadata` feature flag is disabled. Nothing was changed. Enable that flag (set_feature_flag(\"update_repository_metadata\", None)), then run the upgrade again; the flag can be disabled again once the upgrade has started"
+    )]
+    MetadataUpdatesDisabled,
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", invalid_upgrade_metadata_text(.reason, *.repo_replaced))]
+    InvalidUpgradeMetadata { reason: String, repo_replaced: bool },
+
+    /// `repo_replaced`: the switch stopped after replacing `repo`.
+    #[error("{}", missing_ops_log_text(.object, *.repo_replaced))]
+    MissingOpsLog { object: String, repo_replaced: bool },
+
+    #[error(
         "An unknown error prevented this repo from migrating, please contact the Icechunk maintainers by writing an issue report: https://github.com/earth-mover/icechunk/issues"
     )]
     Unknown,
+}
+
+/// What to do when the switch stopped half way on an error the upgrade can't repair.
+const FINISH_OR_REPORT: &str = "Run the upgrade again, giving it the storage instead of a repository (`upgrade_icechunk_repository(storage)` in Python, `finish_upgrade` in Rust, `icechunk repo upgrade` on the command line), or report an issue: https://github.com/earth-mover/icechunk/issues";
+
+fn half_switched(what: &str) -> String {
+    format!("{what}. {HALF_SWITCHED}. {FINISH_OR_REPORT}")
+}
+
+/// The text of an error that says the switch stopped half way, without that and the
+/// action that follows.
+pub(crate) fn before_half_switched(text: &str) -> &str {
+    text.split_once(&format!(". {HALF_SWITCHED}")).map_or(text, |(what, _)| what)
+}
+
+fn invalid_repository_migration_text(
+    expected: SpecVersionBin,
+    target: SpecVersionBin,
+    actual: SpecVersionBin,
+) -> String {
+    if target == SpecVersionBin::V3 {
+        format!(
+            "this repository can't be upgraded to Icechunk 3: it uses version {actual} of the specification, and the upgrade to Icechunk 3 needs version {expected}. Nothing was changed. Upgrade it to version {expected} first with upgrade_icechunk_repository in Python (`migrate_1_to_2` in Rust; the command line can't), then run the upgrade to Icechunk 3 again"
+        )
+    } else {
+        format!(
+            "invalid repository version ({actual}), this function can only migrate repositories that use version {expected} of the specification, to repositories with spec version {target}"
+        )
+    }
+}
+
+fn upgrade_storage_read_only_text(repo_replaced: bool) -> String {
+    const WHAT: &str = "the storage this repository was opened with is read-only, and the upgrade to Icechunk 3 needs to write";
+    if repo_replaced {
+        format!(
+            "{WHAT}. {HALF_SWITCHED}. Run the upgrade again with writable storage, giving it the storage instead of a repository (`upgrade_icechunk_repository(storage)` in Python, `finish_upgrade` in Rust, `icechunk repo upgrade` on the command line)"
+        )
+    } else {
+        format!(
+            "{WHAT}. Nothing was changed. Open the repository with writable storage, then run the upgrade again"
+        )
+    }
+}
+
+fn invalid_node_metadata_text(
+    snapshot: &SnapshotId,
+    path: &str,
+    reason: &str,
+    repo_replaced: bool,
+) -> String {
+    let what = format!(
+        "node `{path}` of snapshot {snapshot} has metadata that is not valid JSON: {reason}"
+    );
+    if repo_replaced {
+        half_switched(&what)
+    } else {
+        format!(
+            "{what}. The repository was not switched: it is still a working Icechunk 2 repository. Fix the node, then run the upgrade again"
+        )
+    }
+}
+
+fn stale_conversion_text(
+    snapshot: &SnapshotId,
+    stale: u64,
+    reason: &str,
+    repo_replaced: bool,
+) -> String {
+    let what = if stale == 1 {
+        format!(
+            "converted snapshot {snapshot} no longer matches the repository's history: {reason}"
+        )
+    } else {
+        format!(
+            "{stale} converted snapshots no longer match the repository's history; the first is {snapshot}: {reason}"
+        )
+    };
+    if repo_replaced {
+        half_switched(&what)
+    } else {
+        format!(
+            "{what}. Expiration or garbage collection ran while the upgrade was in progress (Icechunk before 2.4.0 ignores the feature flags that prevent it). The repository is still a working Icechunk 2 repository. Stop expiration and garbage collection in every process, then run the upgrade again with discard_converted=True (`--discard-converted` on the command line): it deletes the converted snapshots and converts them again"
+        )
+    }
+}
+
+fn damaged_snapshot_text(
+    snapshot: &SnapshotId,
+    reason: &str,
+    repo_replaced: bool,
+) -> String {
+    let what = format!("Icechunk 2 snapshot {snapshot} is damaged ({reason})");
+    if repo_replaced {
+        half_switched(&what)
+    } else {
+        format!(
+            "{what}; the repository was not switched and is still a working Icechunk 2 repository; remove the snapshot from the history (or report an issue), then run the upgrade again"
+        )
+    }
+}
+
+fn missing_object_text(
+    snapshot: &SnapshotId,
+    object: &str,
+    listed: bool,
+    repo_replaced: bool,
+) -> String {
+    if repo_replaced {
+        let listing = if listed {
+            "although the repository lists that snapshot"
+        } else {
+            "and the repository no longer lists that snapshot"
+        };
+        half_switched(&format!("`{object}` of snapshot {snapshot} is missing {listing}"))
+    } else if listed {
+        format!(
+            "`{object}` of snapshot {snapshot} is missing although the repository lists that snapshot: the repository was damaged before the upgrade. It was not switched and is still a working Icechunk 2 repository for everything else. Remove the snapshot from the history (reset or delete the branches and tags that reach it, then expire), then run the upgrade again"
+        )
+    } else {
+        format!(
+            "`{object}` of snapshot {snapshot} is missing and the repository no longer lists that snapshot: it was removed while the upgrade was reading it. The repository is still a working Icechunk 2 repository. Run the upgrade again"
+        )
+    }
+}
+
+const HALF_SWITCHED: &str = "The switch to Icechunk 3 stopped half way: the `repo` object was replaced, so no Icechunk version can open the repository until the upgrade finishes";
+
+fn invalid_upgrade_metadata_text(reason: &str, repo_replaced: bool) -> String {
+    let what = format!(
+        "the repository metadata key `icechunk_upgrade` is reserved for the upgrade and holds a value the upgrade didn't write: {reason}"
+    );
+    if repo_replaced {
+        format!(
+            "{what}. {HALF_SWITCHED}, and its metadata can't be changed. Please report an issue: https://github.com/earth-mover/icechunk/issues"
+        )
+    } else {
+        format!(
+            "{what}. The repository is still a working Icechunk 2 repository. Remove that key from the repository metadata, then run the upgrade again"
+        )
+    }
+}
+
+fn missing_ops_log_text(object: &str, repo_replaced: bool) -> String {
+    let what = format!(
+        "the ops log of the repository is incomplete: `{object}`, which holds its older entries, is missing"
+    );
+    if repo_replaced {
+        format!(
+            "{what}. {HALF_SWITCHED}. Restore that object, then run the upgrade again, giving it the storage instead of a repository (`upgrade_icechunk_repository(storage)` in Python, `finish_upgrade` in Rust, `icechunk repo upgrade` on the command line)"
+        )
+    } else {
+        format!(
+            "{what}. The repository was not switched: it is still a working Icechunk 2 repository. Restore that object, then run the upgrade again"
+        )
+    }
+}
+
+fn write_after_switch_text(snapshots: &[SnapshotId]) -> String {
+    let changed = if snapshots.is_empty() {
+        "It changed only branches or tags: no commits are missing on the Icechunk 3 side"
+            .to_string()
+    } else {
+        let ids = snapshots.iter().map(ToString::to_string).collect::<Vec<_>>();
+        format!("These snapshots exist only on the Icechunk 2 side: {}", ids.join(", "))
+    };
+    format!(
+        "an Icechunk 2 client changed this repository after it was switched to Icechunk 3: its `repo` object holds an Icechunk 2 repo info again. {changed}. Nothing was deleted. The Icechunk 3 repository works but doesn't include those changes. Redo the wanted changes with an Icechunk 3 client and stop every Icechunk 2 client; delete_icechunk_2_files (`icechunk repo delete-icechunk-2-files` on the command line) refuses while `repo` holds an Icechunk 2 repo info"
+    )
 }
 
 pub type MigrationError = ICError<MigrationErrorKind>;
@@ -898,6 +1167,32 @@ mod tests {
         let result = migrate_1_to_2(repo, false, true, None).await;
         assert!(result.is_err(), "migrating an already-V2 repo should return an error");
 
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_2_to_3_upgrade_refuses_v1() -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, _tmp) = prepare_v1_repo().await?;
+        let storage = Arc::clone(repo.storage());
+
+        let err = v2_to_v3::migrate_2_to_3(repo, v2_to_v3::UpgradeOptions::new(false))
+            .await
+            .err()
+            .ok_or("no error")?;
+        assert!(matches!(
+            err.kind,
+            MigrationErrorKind::InvalidRepositoryMigration {
+                actual: SpecVersionBin::V1,
+                target: SpecVersionBin::V3,
+                ..
+            }
+        ));
+        let text = err.kind.to_string();
+        assert!(text.contains("Nothing was changed"), "{text}");
+        assert!(text.contains("upgrade_icechunk_repository in Python"), "{text}");
+
+        let repo = Repository::open(storage).execute().await?;
+        assert_eq!(repo.spec_version(), SpecVersionBin::V1);
         Ok(())
     }
 

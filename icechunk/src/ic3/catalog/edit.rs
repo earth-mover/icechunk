@@ -152,6 +152,7 @@ impl NewSnapshot {
             parent_id: Some(parent),
             merge_source,
             merged_ancestors,
+            history_may_be_missing: false,
             flushed_at: self.flushed_at,
             generation: self.generation,
             message: self.message.clone(),
@@ -218,6 +219,7 @@ pub(crate) fn initial(
         parent_id: None,
         merge_source: None,
         merged_ancestors: Vec::new(),
+        history_may_be_missing: false,
         flushed_at: snapshot.data.flushed_at,
         generation: snapshot.data.generation,
         message: snapshot.data.message.clone(),
@@ -552,6 +554,8 @@ fn set_links(entry: &mut SnapshotEntry, links: &NewLinks) {
     entry.parent_id = links.parent_id.clone();
     entry.merge_source = links.merge_source.clone();
     entry.merged_ancestors = links.merged_ancestors.clone();
+    // an expiration never removes the mark
+    entry.history_may_be_missing |= links.history_may_be_missing;
 }
 
 /// Removes the entries of `removal` from `next` and gives `edited` their links, in
@@ -724,8 +728,11 @@ async fn add_on_branch(
         [Some(tip_entry.generation), source_generation].into_iter().flatten().collect();
     check_generation(snap, &generations)?;
     check_new_id(base, &snap.id)?;
-    next.snapshots
-        .insert(snap.id.clone(), snap.entry(parent, merge_source, merged_ancestors));
+    let mut entry = snap.entry(parent, merge_source, merged_ancestors);
+    // an amend stands in for the commit it amends, the mark included
+    entry.history_may_be_missing =
+        matches!(method, CommitMethod::Amend) && tip_entry.history_may_be_missing;
+    next.snapshots.insert(snap.id.clone(), entry);
     next.branches.insert(branch.to_string(), snap.id.clone());
     let branch = branch.to_string();
     let new_snap_id = snap.id.clone();
@@ -871,6 +878,7 @@ mod tests {
                     parent_id: None,
                     merge_source: None,
                     merged_ancestors: Vec::new(),
+                    history_may_be_missing: false,
                     flushed_at: repo.first.data.flushed_at,
                     generation: 0,
                     message: repo.first.data.message.clone(),
@@ -1364,6 +1372,58 @@ mod tests {
                 .merged_ancestors
                 .is_empty()
         );
+        Ok(())
+    }
+
+    /// An amend stands in for the commit it amends: it keeps the mark.
+    #[tokio_test]
+    async fn an_amend_copies_the_history_mark() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let tip = child(&repo.am, &repo.first).await?;
+        let base = repo.change(commit(&tip, "main", repo.first.id())).await?;
+
+        // as the upgrade leaves a snapshot whose parent is the initial snapshot
+        let mut data = base.data.clone();
+        data.snapshots
+            .get_mut(tip.id())
+            .ok_or("the tip's entry")?
+            .history_may_be_missing = true;
+        let base = RepoInfoV3 { n: base.n, data };
+
+        let amended = snapshot(
+            &repo.am,
+            Some(repo.first.id()),
+            tip.data.generation + 1,
+            Utc::now().trunc_subsecs(6),
+        )
+        .await?;
+        let edit = on_branch(&amended, "main", tip.id(), CommitMethod::Amend, None);
+        let next = apply(
+            &repo.am,
+            &base,
+            &edit,
+            Utc::now().trunc_subsecs(6),
+            &mut EditMemo::default(),
+        )
+        .await?;
+        let entry = next.snapshots.get(amended.id()).ok_or("the amended entry")?;
+        assert_eq!(entry.parent_id.as_ref(), Some(repo.first.id()));
+        assert!(entry.history_may_be_missing);
+
+        // a new commit and a detached snapshot don't
+        let plain = child(&repo.am, &tip).await?;
+        for edit in [commit(&plain, "main", tip.id()), detached(&plain, tip.id())] {
+            let next = apply(
+                &repo.am,
+                &base,
+                &edit,
+                Utc::now().trunc_subsecs(6),
+                &mut EditMemo::default(),
+            )
+            .await?;
+            let entry = next.snapshots.get(plain.id()).ok_or("the new entry")?;
+            assert!(!entry.history_may_be_missing);
+        }
         Ok(())
     }
 

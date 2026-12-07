@@ -376,6 +376,24 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             if "array.rectilinear_chunks" in zarr.config:
                 zarr.config.set({"array.rectilinear_chunks": True})
 
+    @rule(dry_run=st.booleans(), convert_first=st.booleans())
+    @precondition(lambda self: self.model.spec_version == 2)
+    @precondition(lambda self: not self.store.session.has_uncommitted_changes)
+    def upgrade_to_spec_version_3(self, dry_run: bool, convert_first: bool) -> None:
+        """Upgrade repository from spec version 2 to version 3."""
+        note(f"upgrading to spec version 3 {dry_run=!r} {convert_first=!r}")
+        if convert_first and not dry_run:
+            # the call stops before the switch; the next one converts nothing new
+            self.repo = self.ic.upgrade_icechunk_repository(
+                self.repo, dry_run=False, switch=False
+            )
+            assert self.repo.spec_version == 2
+        self.repo = self.ic.upgrade_icechunk_repository(self.repo, dry_run=dry_run)
+        self.store = self.repo.writable_session("main").store
+        if not dry_run:
+            assert self.repo.spec_version == 3
+            self.model.spec_version = 3
+
     @rule(data=st.data(), num_moves=st.integers(min_value=1, max_value=5))
     @precondition(lambda self: self.model.spec_version >= 2)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)

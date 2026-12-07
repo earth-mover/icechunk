@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod commit;
 pub mod compact;
+pub(crate) mod convert;
 pub mod cow;
 pub mod diff;
 pub mod index;

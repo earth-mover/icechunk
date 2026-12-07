@@ -1,4 +1,5 @@
 import datetime
+import os
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -2167,7 +2168,8 @@ class GCSummary:
     @property
     def chunks_deleted(self) -> int:
         """
-        How many chunks were deleted.
+        How many chunks were deleted. In a repository upgraded from Icechunk 2 this
+        includes the chunks Icechunk 2 wrote.
         """
     @property
     def manifests_deleted(self) -> int:
@@ -2229,6 +2231,128 @@ class GCSummary:
         abandoned writes. Their bytes are included in `bytes_deleted`. Only
         `filesystem_storage` has such leftovers.
         """
+    def _repr_html_(self) -> str: ...
+
+class UpgradeProgress:
+    """What the `progress` callback of `upgrade_icechunk_repository` receives.
+
+    The upgrade from Icechunk 2 to Icechunk 3 runs in four phases: `plan`,
+    `convert`, `check` and `switch`. The work of a phase is counted in chunk
+    refs read.
+    """
+    @property
+    def phase(self) -> str:
+        """The running phase: "plan", "convert", "check" or "switch"."""
+    @property
+    def phase_number(self) -> int:
+        """The number of the running phase, 1 to 4."""
+    @property
+    def snapshots_done(self) -> int:
+        """Snapshots the running phase has handled."""
+    @property
+    def snapshots_total(self) -> int:
+        """Snapshots the running phase must handle."""
+    @property
+    def refs_done(self) -> int:
+        """Chunk refs the running phase has read."""
+    @property
+    def refs_total(self) -> int:
+        """Chunk refs the running phase must read. An estimate in the convert phase."""
+    @property
+    def refs_per_second(self) -> float | None:
+        """The rate over the last minutes. None until one has been measured."""
+    @property
+    def phase_elapsed(self) -> datetime.timedelta:
+        """Time since the running phase started."""
+    @property
+    def phase_remaining(self) -> datetime.timedelta | None:
+        """Estimated time left in the running phase. None until a rate has been measured."""
+    @property
+    def total_elapsed(self) -> datetime.timedelta:
+        """Time since the upgrade started."""
+    @property
+    def total_remaining(self) -> datetime.timedelta | None:
+        """Estimated time left in the whole upgrade. None during the plan phase."""
+    @property
+    def total_fraction(self) -> float | None:
+        """The part of all chunk refs of the convert and check phases that is done,
+        0 to 1. None during the plan phase. It never decreases."""
+    @property
+    def switch_attempt(self) -> int:
+        """The attempt of the switch, from 1. 0 before the switch phase."""
+    @property
+    def warnings(self) -> int:
+        """How many warnings the upgrade has logged."""
+    @property
+    def latest_warning(self) -> str | None:
+        """The text of the latest warning."""
+    def _repr_html_(self) -> str: ...
+
+class CleanupProgress:
+    """What the `progress` callback of `delete_icechunk_2_files` receives."""
+    @property
+    def listing(self) -> bool:
+        """True while objects are still being listed: the totals are not final."""
+    @property
+    def objects_done(self) -> int:
+        """Objects deleted so far."""
+    @property
+    def objects_total(self) -> int:
+        """Objects to delete."""
+    @property
+    def bytes_done(self) -> int:
+        """Bytes deleted so far."""
+    @property
+    def bytes_total(self) -> int:
+        """Bytes to delete."""
+    @property
+    def elapsed(self) -> datetime.timedelta:
+        """Time since the call started."""
+    @property
+    def remaining(self) -> datetime.timedelta | None:
+        """Estimated time left. None until a rate has been measured."""
+    def _repr_html_(self) -> str: ...
+
+class CleanupDirectory:
+    """What `delete_icechunk_2_files` deleted, or would delete, in one directory."""
+    @property
+    def directory(self) -> str:
+        """The directory, for example "manifests"."""
+    @property
+    def objects(self) -> int:
+        """Objects deleted, or in a dry run the objects found."""
+    @property
+    def bytes(self) -> int:
+        """Their size in bytes."""
+    @property
+    def failed(self) -> int:
+        """Objects whose delete request failed. They are deleted by the next run."""
+    def _repr_html_(self) -> str: ...
+
+class CleanupReport:
+    """The result of `delete_icechunk_2_files`."""
+    @property
+    def dry_run(self) -> bool:
+        """True if nothing was deleted."""
+    @property
+    def directories(self) -> list[CleanupDirectory]:
+        """One entry per directory."""
+    @property
+    def objects(self) -> int:
+        """Objects deleted in all directories, or in a dry run the objects found."""
+    @property
+    def bytes(self) -> int:
+        """Their size in bytes."""
+    @property
+    def failed(self) -> int:
+        """Objects whose delete request failed."""
+    @property
+    def elapsed(self) -> datetime.timedelta:
+        """How long the call took."""
+    @property
+    def log_file(self) -> str | None:
+        """The file that received the logs: `log_file` if it was given, else the
+        default file if a progress display was shown. None if no file did."""
     def _repr_html_(self) -> str: ...
 
 @final
@@ -4449,24 +4573,37 @@ def _all_error_kinds() -> list[str]:
     """All `kind` codes raised exceptions can carry; mirrored by `icechunk.ErrorKind`."""
 
 def _upgrade_icechunk_repository(
-    repo: PyRepository,
+    repo: PyRepository | Storage,
     *,
     dry_run: bool = True,
+    switch: bool = True,
+    check: str = "tips",
+    discard_converted: bool = False,
+    no_other_writers: bool = False,
+    progress: Callable[[UpgradeProgress], None] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+    config: RepositoryConfig | None = None,
     delete_unused_v1_files: bool = True,
     prefetch_concurrency: int | None = None,
 ) -> PyRepository:
     """
-    Migrate a repository to the latest version of Icechunk.
+    Upgrade a repository to the next version of the Icechunk format: 1 → 2 or
+    2 → 3, by its spec version. See `icechunk.upgrade_icechunk_repository`.
 
-    This is an administrative operation, and must be executed in isolation from
-    other readers and writers. Other processes running concurrently on the same
-    repo may see undefined behavior.
+    Given a storage, finishes a 2 → 3 switch that stopped half way, or does the
+    whole upgrade of the Icechunk 2 repository in it.
+    """
 
-    At this time, this function supports only migration from Icechunk spec version 1
-    to Icechunk spec version 2. This means Icechunk versions 1.x to 2.x.
-
-    The operation is usually fast, but it can take several minutes if there is a very
-    large version history (thousands of snapshots).
+def _delete_icechunk_2_files(
+    repo: PyRepository,
+    *,
+    dry_run: bool = True,
+    progress: Callable[[CleanupProgress], None] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+) -> CleanupReport:
+    """
+    Delete the Icechunk 2 files of a repository upgraded to Icechunk 3.
+    See `icechunk.delete_icechunk_2_files`.
     """
 
 class ChunkStorageStats:

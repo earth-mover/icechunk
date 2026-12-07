@@ -10,6 +10,7 @@ import pytest
 import zarr
 from icechunk import (
     BasicConflictSolver,
+    CleanupProgress,
     Conflict,
     ConflictDetector,
     ConflictError,
@@ -20,11 +21,14 @@ from icechunk import (
     Repository,
     RepositoryConfig,
     S3StaticCredentials,
+    UpgradeProgress,
     VersionSelection,
     VirtualChunkSpec,
     _icechunk_python,
+    delete_icechunk_2_files,
     in_memory_storage,
     s3_storage,
+    upgrade_icechunk_repository,
 )
 from tests.conftest import Permission, fs_storage
 
@@ -208,6 +212,16 @@ def pickle_samples() -> dict[str, tuple[Any, Callable[[Any], Any]]]:
     spec = VirtualChunkSpec(
         index=[0], location="s3://bucket/key", offset=1, length=2, etag_checksum="e"
     )
+    upgrade_progress: list[UpgradeProgress] = []
+    upgraded = upgrade_icechunk_repository(
+        Repository.create(in_memory_storage(), spec_version=2),
+        dry_run=False,
+        progress=upgrade_progress.append,
+    )
+    cleanup_progress: list[CleanupProgress] = []
+    cleanup = delete_icechunk_2_files(
+        upgraded, dry_run=True, progress=cleanup_progress.append
+    )
 
     def same(x: Any) -> Any:
         return x
@@ -235,6 +249,10 @@ def pickle_samples() -> dict[str, tuple[Any, Callable[[Any], Any]]]:
         "ManifestFileInfo": (repo.list_manifest_files(snapshot)[0], same),
         "Diff": (repo.diff(from_snapshot_id=initial, to_snapshot_id=snapshot), same),
         "GCSummary": (gc, same),
+        "UpgradeProgress": (upgrade_progress[-1], same),
+        "CleanupProgress": (cleanup_progress[-1], same),
+        "CleanupReport": (cleanup, same),
+        "CleanupDirectory": (cleanup.directories[0], same),
     }
 
 

@@ -293,5 +293,6 @@ nav:
     - AI Usage Policy: reference/ai-policy.md
     - Migrate to 1.0: reference/migration.md
     - Migrate to 2.0: reference/migration-2.md
+    - Migrate to 3.0: reference/migration-3.md
     - Breaking Changes in 2.0: reference/breaking-changes-2.md
   - Arraylake: arraylake.md

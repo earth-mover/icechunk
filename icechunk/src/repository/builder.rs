@@ -25,6 +25,7 @@ use crate::{
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
+    ic3::catalog::RepoInfoV3,
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -283,6 +284,32 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
     ) -> RepositoryBuilder<OpenOrCreate> {
         RepositoryBuilder::new(storage)
+    }
+
+    /// A spec version 2 repository over `info`, the repo info inside the replaced
+    /// `repo` object, for the upgrade to finish its switch. [`Repository::open`]
+    /// refuses a repository in that state. Changes of the repo info fail on it.
+    pub(crate) async fn open_replaced(
+        config: Option<RepositoryConfig>,
+        storage: Arc<dyn Storage + Send + Sync>,
+        info: &RepoInfo,
+    ) -> RepositoryResult<Repository> {
+        let storage_defaults = storage.default_settings().await.inject()?;
+        let settings = match config.as_ref().and_then(|c| c.storage().cloned()) {
+            Some(user_storage) => storage_defaults.merge(user_storage),
+            None => storage_defaults,
+        };
+        let stored = stored_config(info.config_bytes_raw().inject()?.as_deref());
+        assemble(
+            SpecVersionBin::V2,
+            config,
+            stored,
+            storage,
+            settings,
+            Attribution::default(),
+            HashMap::new(),
+            None,
+        )
     }
 }
 
@@ -564,6 +591,32 @@ async fn open(
         }
     };
 
+    assemble(
+        spec_version,
+        config,
+        (persisted_config, undecodable_config, config_version),
+        storage,
+        settings,
+        attribution,
+        authorize_virtual_chunk_access,
+        repo_info_v3_seed,
+    )
+}
+
+/// The repository over `storage` once its spec version and its stored configuration
+/// are known. `settings` are the backend's defaults with the caller's on top.
+#[expect(clippy::too_many_arguments)]
+fn assemble(
+    spec_version: SpecVersionBin,
+    config: Option<RepositoryConfig>,
+    stored: (Option<RepositoryConfig>, UndecodableConfig, storage::VersionInfo),
+    storage: Arc<dyn Storage + Send + Sync>,
+    settings: storage::Settings,
+    attribution: Attribution,
+    authorize_virtual_chunk_access: HashMap<String, Option<Credentials>>,
+    repo_info_v3_seed: Option<Arc<RepoInfoV3>>,
+) -> RepositoryResult<Repository> {
+    let (persisted_config, undecodable_config, config_version) = stored;
     // Merge three layers of config (In order of preference):
     //   - User-provided config (passed to open())
     //   - Persisted repo config (saved alongside the data, if any)

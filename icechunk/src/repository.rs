@@ -64,7 +64,7 @@ use crate::{
         catalog::{
             RepoInfoV3, ops,
             snapshots::{self, SnapshotTable},
-            store,
+            store::{self, ReplacedRepo, replaced_repo},
         },
         compact::CompactionScope,
         diff::LazyDiff,
@@ -265,6 +265,10 @@ pub enum RepositoryErrorKind {
         "this storage backend doesn't support Icechunk 1 repositories; migrate the repository to Icechunk 2 with the local filesystem storage (`local_filesystem_storage` in Python) first"
     )]
     StorageRefusesIc1,
+    #[error(
+        "an upgrade of this repository to Icechunk 3 stopped half way: its `repo` object was replaced and the Icechunk 3 repo info was not written. No data is lost, but no Icechunk version can open the repository until the upgrade finishes. Run the upgrade again, giving it the storage instead of a repository (`upgrade_icechunk_repository(storage)` in Python, `finish_upgrade` in Rust, `icechunk repo upgrade` on the command line)"
+    )]
+    UpgradeUnfinished,
     #[error("concurrency error, lock could not be acquired")]
     PoisonLock,
     #[error("unexpected error: {0}")]
@@ -289,6 +293,10 @@ pub enum RepositoryErrorKind {
         "the merge has no single base (a criss-cross merge), candidates: {candidates:?}; reset one branch to before its merge commit and merge again"
     )]
     MergeBaseAmbiguous { candidates: Vec<SnapshotId> },
+    #[error(
+        "can't merge snapshot {source_snapshot} into snapshot {target_snapshot}: their only common ancestor is the initial snapshot, and both come from Icechunk 2 history that expiration may have cut, so what each side changed can't be told from what they shared. The repository is unchanged. To combine them, write the data of one into a session on the other"
+    )]
+    MergeHistoryMissing { target_snapshot: SnapshotId, source_snapshot: SnapshotId },
     #[error("index {index} conflicts in the merge: {reason}")]
     MergeIndexConflict { index: String, reason: String },
     #[error("invalid merge resolution for {path}: {reason}")]
@@ -391,8 +399,10 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::RepoUpdateAttemptsLimit(_)
         | K::BadRepoVersion { .. }
         | K::StorageRefusesIc1
+        | K::UpgradeUnfinished
         | K::MergeAttemptsExhausted { .. }
         | K::MergeBaseAmbiguous { .. }
+        | K::MergeHistoryMissing { .. }
         | K::MergeSourceMoved { .. }
         | K::MergeBatchAborted { .. }
         | K::MergeBatchWrongBase { .. }
@@ -478,6 +488,17 @@ pub(crate) async fn refuses_ic3(storage: &dyn Storage) -> RepositoryResult<bool>
         .await
         .inject()?
         .contains(&WriterFeature::FilesystemLayoutV1))
+}
+
+/// Whether reading `repo` as Icechunk 2 failed because its header says spec version
+/// 3: the object the switch of an upgrade writes.
+fn found_replaced_repo_object(err: &RepositoryError) -> bool {
+    matches!(
+        err.kind,
+        RepositoryErrorKind::FormatError(
+            IcechunkFormatErrorKind::UnsupportedOperationForVersion { version }
+        ) if version == SpecVersionBin::V3 as u8
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,15 +657,21 @@ impl Repository {
         // without list permission can still open older repositories) is
         // reported only if no older repository is found either.
         let mut v3_error = None;
-        if !refuses_ic3(storage.as_ref()).await? {
-            let v3_am = AssetManager::new_no_cache(
-                Arc::clone(&storage),
-                settings.clone(),
-                SpecVersionBin::V3,
-                1, // we are only reading, compression doesn't matter
-                DEFAULT_MAX_CONCURRENT_REQUESTS,
+        let v3_am = if refuses_ic3(storage.as_ref()).await? {
+            None
+        } else {
+            Some(
+                AssetManager::new_no_cache(
+                    Arc::clone(&storage),
+                    settings.clone(),
+                    SpecVersionBin::V3,
+                    1, // we are only reading, compression doesn't matter
+                    DEFAULT_MAX_CONCURRENT_REQUESTS,
+                )
+                .with_attribution(attribution.clone()),
             )
-            .with_attribution(attribution.clone());
+        };
+        if let Some(v3_am) = &v3_am {
             match v3_am.fetch_repo_info_v3().await {
                 Ok(latest) => return Ok(Some(DetectedSpecVersion::V3(latest))),
                 Err(RepositoryError {
@@ -697,7 +724,26 @@ impl Repository {
         // fail the detection of a V2+ repo. Without list permissions, S3 and GCS
         // answer a missing V1 ref with 403 instead of 404.
         let (is_v1, after_v1) = join!(is_v1, after_v1);
-        match (Self::detected_older(is_v1, after_v1), v3_error) {
+        let older = Self::detected_older(is_v1, after_v1);
+
+        // No marker, and `repo` is the object the switch of an upgrade writes. The
+        // switch writes the marker after it, so the marker is looked for once more.
+        if v3_error.is_none()
+            && older.as_ref().is_err_and(found_replaced_repo_object)
+            && let Some(v3_am) = &v3_am
+        {
+            let ctx = v3_am.storage_context();
+            return match replaced_repo(v3_am.storage().as_ref(), &ctx).await? {
+                ReplacedRepo::HalfSwitched => {
+                    Err(RepositoryErrorKind::UpgradeUnfinished).capture()
+                }
+                ReplacedRepo::Switched => {
+                    Ok(Some(DetectedSpecVersion::V3(v3_am.fetch_repo_info_v3().await?)))
+                }
+            };
+        }
+
+        match (older, v3_error) {
             (Ok(Some(older)), _) => Ok(Some(older)),
             (_, Some(err)) => Err(err),
             (older, None) => older,
@@ -2510,6 +2556,17 @@ impl Repository {
                 }
                 MergeBase::Unique(base) => base,
             };
+            if base.is_initial()
+                && snapshots::history_missing_on_both_sides(&mut table, &tip, &source_id)
+                    .await?
+            {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::MergeHistoryMissing {
+                        target_snapshot: tip,
+                        source_snapshot: source_id,
+                    },
+                ));
+            }
             let (base_snap, target_snap) = try_join!(
                 self.asset_manager.fetch_snapshot_v3(&base),
                 self.asset_manager.fetch_snapshot_v3(&tip)
@@ -2617,7 +2674,10 @@ impl Repository {
     /// the resolver and `policy` run again for the same sources, so both should be
     /// deterministic and free of side effects.
     ///
-    /// A missing `base` or source fails with `SnapshotNotFound`. An index this client
+    /// A missing `base` or source fails with `SnapshotNotFound`. A `base` that is the
+    /// initial snapshot fails with `MergeHistoryMissing` when the tip of `into` and a
+    /// source both come from Icechunk 2 history that expiration may have cut, as in
+    /// [`Repository::merge`]. An index this client
     /// doesn't understand fails the batch with `UnsupportedIndex` when `base` or the
     /// tip of `into` has it, before any source is merged. Other per-source
     /// errors are wrapped in `MergeBatchSourceFailed`, except transient ones (storage
@@ -2752,6 +2812,34 @@ impl Repository {
                         branch: into.to_string(),
                     },
                 ));
+            }
+            if base.is_initial() {
+                // the test of `history_missing_on_both_sides`, source side first: a
+                // source's history is itself and the initial snapshot, the tip's may be
+                // long and is walked at most once
+                let mut tip_reaches = None;
+                for source in sources {
+                    // a source the repo info doesn't list was not converted
+                    if table.get(source).await?.is_none()
+                        || !snapshots::reaches_missing_history(&mut table, source).await?
+                    {
+                        continue;
+                    }
+                    let reaches = match tip_reaches {
+                        Some(reaches) => reaches,
+                        None => *tip_reaches.insert(
+                            snapshots::reaches_missing_history(&mut table, &tip).await?,
+                        ),
+                    };
+                    if reaches {
+                        return Err(RepositoryError::capture(
+                            RepositoryErrorKind::MergeHistoryMissing {
+                                target_snapshot: tip,
+                                source_snapshot: source.clone(),
+                            },
+                        ));
+                    }
+                }
             }
             let mut target = self.asset_manager.fetch_snapshot_v3(&tip).await?;
             ensure_indexes_supported(&target).map_err(session_to_repository_error)?;
@@ -3413,6 +3501,21 @@ mod tests {
                 (acc + *index * stride, stride * *size)
             })
             .0
+    }
+
+    #[test]
+    fn merge_history_missing_says_what_to_do_and_blames_no_source() {
+        let (target, source) = (SnapshotId::random(), SnapshotId::random());
+        let kind = RepositoryErrorKind::MergeHistoryMissing {
+            target_snapshot: target.clone(),
+            source_snapshot: source.clone(),
+        };
+        let text = kind.to_string();
+        assert!(text.contains(&target.to_string()), "{text}");
+        assert!(text.contains(&source.to_string()), "{text}");
+        assert!(text.contains("unchanged"), "{text}");
+        assert!(text.contains("write"), "{text}");
+        assert!(!names_the_source(&kind, &source));
     }
 
     async fn assert_manifest_count(

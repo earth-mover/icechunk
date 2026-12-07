@@ -39,9 +39,13 @@ use crate::{
         GCError, GCResult,
         deleter::{self, DELETE_BATCH_SIZE},
         retry_on_repo_info_update,
+        sharded_set::ChunkIdSet,
     },
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
-    storage::{ListInfo, listing::ListedSnapshot},
+    storage::{
+        ListInfo,
+        listing::{ListedAnyChunk, ListedSnapshot},
+    },
 };
 
 const PAGE_DIRS: [PageDir; 4] =
@@ -63,7 +67,14 @@ pub(super) struct Plan {
     pub(super) pages: Option<HashSet<PageId>>,
     /// The chunks the live trees reference. `None` when chunks are kept: the leaves
     /// were not read.
-    pub(super) chunks: Option<RetainedChunks>,
+    pub(super) chunks: Option<LiveChunks>,
+}
+
+/// The chunks the live trees reference, of both kinds.
+pub(super) struct LiveChunks {
+    pub(super) native: RetainedChunks,
+    /// The chunks Icechunk 2 wrote. Empty in a repository that was never upgraded.
+    pub(super) v2: ChunkIdSet,
 }
 
 impl Plan {
@@ -157,12 +168,19 @@ async fn one_attempt(
             .collect();
         info!(snapshots = snapshots.len(), "Marking the trees of the live snapshots");
         let limits = mark_limits(asset_manager, config);
-        let Marked { pages, chunks } =
+        let Marked { pages, chunks, v2_chunks } =
             mark(asset_manager, snapshots, config.deletes_chunks(), limits).await?;
-        info!(pages = pages.len(), chunks = chunks.len(), "Live trees marked");
+        info!(
+            pages = pages.len(),
+            chunks = chunks.len(),
+            v2_chunks = v2_chunks.len(),
+            "Live trees marked"
+        );
         (
             config.deletes_manifests().then_some(pages),
-            config.deletes_chunks().then_some(chunks),
+            config
+                .deletes_chunks()
+                .then_some(LiveChunks { native: chunks, v2: v2_chunks }),
         )
     } else {
         (None, None)
@@ -323,14 +341,14 @@ async fn sweep(
         }
     }
 
-    if let Some(retained) = &plan.chunks {
+    if let Some(live) = &plan.chunks {
         if earlier_phase_failed {
             summary.skipped_phases.push("chunks".to_string());
         } else {
             debug!("Garbage collecting chunks");
             asset_manager.clear_chunk_cache();
             let candidates =
-                asset_manager.list_ic3_chunks(config.list_concurrency()).await?;
+                asset_manager.list_all_chunks(config.list_concurrency()).await?;
             let report = deleter::delete_listed(
                 asset_manager,
                 config.delete_config(),
@@ -339,7 +357,12 @@ async fn sweep(
                 candidates,
                 |chunk| {
                     config.dangling_chunks.deletes(chunk.created_at)
-                        && !retained.contains(&chunk.id.writer, chunk.id.seq)
+                        && match &chunk.id {
+                            ListedAnyChunk::Native(native) => {
+                                !live.native.contains(&native.writer, native.seq)
+                            }
+                            ListedAnyChunk::V2(id) => !live.v2.contains(id),
+                        }
                 },
             )
             .await?;
@@ -374,9 +397,9 @@ mod tests {
         Repository, Storage,
         config::Ic3Config,
         format::{
-            ChunkIndices, IcechunkFormatErrorKind, Path,
+            ChunkId, ChunkIndices, IcechunkFormatErrorKind, Path,
             format_constants::SpecVersionBin,
-            manifest::{ChunkPayload, NativeChunkRef},
+            manifest::{ChunkPayload, ChunkRef, NativeChunkRef},
             repo_info::UpdateType,
             snapshot::ArrayShape,
             v3::{
@@ -716,7 +739,7 @@ mod tests {
                 .await?;
         assert!(plan.pages.is_none());
         let chunks = plan.chunks.as_ref().expect("the leaves were read");
-        assert_eq!(chunks.len(), u64::from(ROWS - 8) + 8);
+        assert_eq!(chunks.native.len(), u64::from(ROWS - 8) + 8);
         Ok(())
     }
 
@@ -786,6 +809,113 @@ mod tests {
 
     async fn collect(g: &Garbage, config: &GCConfig) -> TestResult<GCSummary> {
         Ok(garbage_collect(Arc::clone(g.repo.asset_manager()), config, None, 100).await?)
+    }
+
+    fn v2_id(n: u8) -> ChunkId {
+        ChunkId::new([n; 12])
+    }
+
+    /// A chunk object as Icechunk 2 wrote it, at `chunks/<id>`.
+    async fn put_v2_chunk(am: &AssetManager, row: u32, id: ChunkId) -> TestResult {
+        am.write_chunk("/arr", &[row], id, Bytes::from(vec![9u8; 1024])).await?;
+        Ok(())
+    }
+
+    /// A chunk object as Icechunk 2 wrote it, and the ref an upgrade gives it.
+    async fn write_v2_chunk(
+        session: &mut Session,
+        am: &AssetManager,
+        row: u32,
+        id: ChunkId,
+    ) -> TestResult {
+        put_v2_chunk(am, row, id.clone()).await?;
+        let payload = ChunkPayload::Ref(ChunkRef { id, offset: 0, length: 1024 });
+        session.set_chunk_ref(arr(), ChunkIndices(vec![row]), Some(payload)).await?;
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn icechunk_2_chunks_are_swept_like_native_ones() -> TestResult {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = create_v3(&storage, &small_pages()).await?;
+        let am = repo.asset_manager();
+
+        // `a` references chunks 1 and 2, `b` replaces 2 with 3: 2 stays live through `a`
+        let mut session = repo.writable_session("main").await?;
+        let meta = serde_json::to_vec(&json!({
+            "zarr_format": 3, "node_type": "array", "shape": [ROWS], "data_type": "int32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0, "codecs": [{"name": "bytes"}], "attributes": {},
+        }))?;
+        let shape = ArrayShape::new([(u64::from(ROWS), ROWS)]).expect("shape");
+        session.add_array(arr(), shape, None, meta.into()).await?;
+        write_v2_chunk(&mut session, am, 0, v2_id(1)).await?;
+        write_v2_chunk(&mut session, am, 1, v2_id(2)).await?;
+        session.commit("a").execute().await?;
+        let mut session = repo.writable_session("main").await?;
+        write_v2_chunk(&mut session, am, 1, v2_id(3)).await?;
+        session.commit("b").execute().await?;
+
+        // referenced by nothing: an Icechunk 2 chunk, and a native chunk whose session
+        // never committed
+        put_v2_chunk(am, 2, v2_id(4)).await?;
+        let session = repo.writable_session("main").await?;
+        let coords = ChunkIndices(vec![3]);
+        let orphan =
+            session.get_chunk_writer(&arr(), &coords)?(Bytes::from(vec![7u8; 1024]))
+                .await?;
+        assert!(matches!(orphan, ChunkPayload::Native(_)));
+        drop(session);
+        let cutoff = now_between_commits().await;
+        // referenced by nothing, and too new to delete
+        put_v2_chunk(am, 2, v2_id(5)).await?;
+
+        let flat = |ns: &[u8]| {
+            let mut ids: Vec<String> = ns.iter().map(|n| v2_id(*n).to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let before = keys(&storage, CHUNKS_DIR).await?;
+        assert_eq!(before.len(), 6);
+        let only_chunks = |dry_run| {
+            config(
+                Action::Keep,
+                Action::Keep,
+                Action::DeleteIfCreatedBefore(cutoff),
+                &[],
+                dry_run,
+            )
+        };
+
+        // the plan knows the three referenced chunks, and none when chunks are kept
+        let plan = prepare(am, &only_chunks(true), None).await?;
+        let live = plan.chunks.as_ref().expect("the leaves were read");
+        assert_eq!(live.v2.len(), 3);
+        assert!(!live.v2.contains(&v2_id(4)));
+        let pages_only = config(
+            Action::Keep,
+            Action::DeleteIfCreatedBefore(cutoff),
+            Action::Keep,
+            &[],
+            true,
+        );
+        assert!(prepare(am, &pages_only, None).await?.chunks.is_none());
+
+        let dry = garbage_collect(Arc::clone(am), &only_chunks(true), None, 100).await?;
+        assert_eq!((dry.chunks_deleted, dry.bytes_deleted), (2, 2048));
+        assert_eq!(keys(&storage, CHUNKS_DIR).await?, before);
+
+        let summary =
+            garbage_collect(Arc::clone(am), &only_chunks(false), None, 100).await?;
+        assert_eq!((summary.chunks_deleted, summary.bytes_deleted), (2, 2048));
+        assert_eq!(keys(&storage, CHUNKS_DIR).await?, flat(&[1, 2, 3, 5]));
+
+        // nothing left to delete before the cutoff
+        let again =
+            garbage_collect(Arc::clone(am), &only_chunks(false), None, 100).await?;
+        assert_eq!(again.chunks_deleted, 0);
+        Ok(())
     }
 
     #[tokio_test]

@@ -1,5 +1,7 @@
 # module
-
+import os
+from collections.abc import Callable
+from typing import Literal
 
 from icechunk._exceptions import (
     AlreadyExistsError,
@@ -27,6 +29,7 @@ from icechunk._icechunk_python import (
     SessionMode,
     SpecVersion,
     __version__,
+    _delete_icechunk_2_files,
     _upgrade_icechunk_repository,
     spec_version,
     user_agent,
@@ -111,7 +114,15 @@ from icechunk.merge import (
     SolverContext,
     UnresolvedMergeConflict,
 )
-from icechunk.ops import GCSummary, Update, UpdateType
+from icechunk.ops import (
+    CleanupDirectory,
+    CleanupProgress,
+    CleanupReport,
+    GCSummary,
+    Update,
+    UpdateType,
+    UpgradeProgress,
+)
 from icechunk.query import (
     And,
     Eq,
@@ -193,6 +204,9 @@ __all__ = [
     "ChunkType",
     "ChunksConflict",
     "ChunksResolution",
+    "CleanupDirectory",
+    "CleanupProgress",
+    "CleanupReport",
     "CommitMethod",
     "CompressionAlgorithm",
     "CompressionConfig",
@@ -271,6 +285,7 @@ __all__ = [
     "UnsupportedIndex",
     "Update",
     "UpdateType",
+    "UpgradeProgress",
     "VersionSelection",
     "VirtualChunkContainer",
     "VirtualChunkSpec",
@@ -282,6 +297,7 @@ __all__ = [
     "azure_static_credentials",
     "azure_storage",
     "containers_credentials",
+    "delete_icechunk_2_files",
     "filesystem_storage",
     "gcs_credentials",
     "gcs_from_env_credentials",
@@ -311,6 +327,7 @@ __all__ = [
     "shutdown_telemetry",
     "spec_version",
     "tigris_storage",
+    "upgrade_icechunk_repository",
     "user_agent",
 ]
 
@@ -340,56 +357,168 @@ class _InvalidatedRepository:
 
 
 def upgrade_icechunk_repository(
-    repo: Repository,
+    repo: Repository | Storage,
     *,
     dry_run: bool,
+    switch: bool = True,
+    check: Literal["tips", "all", "none"] = "tips",
+    discard_converted: bool = False,
+    no_other_writers: bool = False,
+    progress: Callable[[UpgradeProgress], None] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+    config: RepositoryConfig | None = None,
     delete_unused_v1_files: bool = True,
     prefetch_concurrency: int | None = None,
 ) -> Repository:
     """
-    Migrate a repository to the latest version of Icechunk.
+    Upgrade a repository to the next version of the Icechunk format.
 
-    This is an administrative operation, and must be executed in isolation from
-    other readers and writers. Other processes running concurrently on the same
-    repo may see undefined behavior.
+    The function picks the upgrade from the repository's spec version:
+    1 → 2 (Icechunk 1.x to 2.x) or 2 → 3 (Icechunk 2.x to 3.x). A version 1
+    repository takes two calls.
 
-    At this time, this function supports only migration from Icechunk spec version 1
-    to Icechunk spec version 2. This means Icechunk versions 1.x to 2.x.
+    **2 → 3.** The upgrade writes the Icechunk 3 form of every snapshot next to
+    the Icechunk 2 files. The repository stays in use meanwhile, writers
+    included. Then it switches the repository to Icechunk 3. After the switch,
+    Icechunk 2.x clients can't open it. The call can be interrupted and run
+    again: it converts only what is new. The Icechunk 2 files stay until
+    `delete_icechunk_2_files` deletes them. Only repositories on object
+    stores can be upgraded, not `filesystem_storage`. See the "Migrate to 3.0"
+    page of the documentation.
 
-    The operation is usually fast, but it can take several minutes if there is a very
-    large version history (thousands of snapshots).
+    On a terminal the upgrade shows its progress and sends logs to a file.
+    Pass `progress` to receive the progress values instead, and `log_file`
+    to send logs to a file in every case.
 
-    Returns a new Repository object. The original repo object should not be used
-    after calling this function.
+    **1 → 2.** This is an administrative operation, and must be executed in
+    isolation from other readers and writers. It only reads and writes
+    repository metadata. It is usually fast, but it can take several minutes
+    for thousands of snapshots.
+
+    Returns a new Repository object. After a real run (`dry_run=False`) the
+    object passed in can't be used any more. The new object has the
+    configuration of the old one. It has no credentials for virtual chunks:
+    if you need them, open the repository again with `Repository.open`.
 
     Parameters
     ----------
-    repo : Repository
-        The repository to upgrade.
+    repo : Repository or Storage
+        The repository to upgrade. Pass the storage instead when the
+        repository can't be opened because a 2 → 3 upgrade stopped in the
+        middle of the switch: the call finishes it.
     dry_run : bool
-        If True, perform a dry run without actually upgrading. If False, perform
-        the upgrade.
+        If True, write nothing. For 2 → 3 the summary reports how many
+        snapshots would be converted and how much must be read.
+    switch : bool, optional
+        2 → 3 only. If False, convert the snapshots and stop: the repository
+        stays Icechunk 2. Garbage collection and expiration stay disabled
+        until a later call switches.
+    check : {"tips", "all", "none"}, optional
+        2 → 3 only. Which converted snapshots are compared with their
+        Icechunk 2 form before the switch: every branch and tag tip (the
+        default), every snapshot, or none.
+    discard_converted : bool, optional
+        2 → 3 only. Delete the snapshots an earlier run converted and convert
+        them again. Needed when the upgrade reports stale conversions. Never
+        use it while another upgrade of the repository runs: it can delete
+        objects of the Icechunk 3 repository the other run switched to.
+    no_other_writers : bool, optional
+        2 → 3 only. States that no other process writes to the repository.
+        Needed for the switch on a storage configured without conditional
+        writes, where the upgrade can't detect another writer.
+    progress : callable, optional
+        2 → 3 only. Called with an `UpgradeProgress` every few seconds, when
+        each phase starts and ends, and once before the call returns. With
+        a callback no progress display is shown. An exception in it is logged
+        once and doesn't stop the upgrade.
+    log_file : str or path-like, optional
+        2 → 3 only. Where logs go during the call. Given, logs go there in
+        every case. Not given, logs go to a file only while the progress
+        display is shown: `icechunk-upgrade-<time>.log` in the working
+        directory.
+    config : RepositoryConfig, optional
+        2 → 3 only, with a Storage: the configuration to open the repository
+        with, as `Repository.open` takes it. A Repository brings its own.
     delete_unused_v1_files : bool, optional
-        If True (the default), delete unused v1 files after upgrading.
+        1 → 2 only. If True (the default), delete unused v1 files after
+        upgrading.
     prefetch_concurrency : int or None, optional
-        Number of snapshots to prefetch concurrently during migration.
-        Defaults to 64 if not specified. Lower this value for repos that
-        cannot fit many snapshots in memory.
+        1 → 2 only. Number of snapshots to prefetch concurrently. Defaults
+        to 64. Lower this value for repositories that cannot fit many
+        snapshots in memory.
 
     Returns
     -------
     Repository
-        A freshly opened repository with the updated spec version.
+        A freshly opened repository: the next spec version after a completed
+        upgrade, the same version after a dry run or after `switch=False`.
     """
+    target = repo._repository if isinstance(repo, Repository) else repo
     new_repo = _upgrade_icechunk_repository(
-        repo._repository,
+        target,
         dry_run=dry_run,
+        switch=switch,
+        check=check,
+        discard_converted=discard_converted,
+        no_other_writers=no_other_writers,
+        progress=progress,
+        log_file=log_file,
+        config=config,
         delete_unused_v1_files=delete_unused_v1_files,
         prefetch_concurrency=prefetch_concurrency,
     )
-    if not dry_run:
+    if isinstance(repo, Repository) and not dry_run:
         repo._repository = _InvalidatedRepository()  # type: ignore[assignment]
     return Repository(new_repo)
+
+
+def delete_icechunk_2_files(
+    repo: Repository,
+    *,
+    dry_run: bool,
+    progress: Callable[[CleanupProgress], None] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+) -> CleanupReport:
+    """
+    Delete the Icechunk 2 files of a repository upgraded to Icechunk 3.
+
+    `upgrade_icechunk_repository` keeps the Icechunk 2 files. Run this when no
+    Icechunk 2 client uses the repository any more: sessions that 2.x clients
+    opened before the switch stop working. There is no way back afterwards.
+
+    It deletes the Icechunk 2 snapshot files, manifests, transaction logs and
+    old copies of the repository info, and the leftovers of version 1. It
+    keeps the chunks and the `repo` object. It can be interrupted and run
+    again.
+
+    If an Icechunk 2 client wrote to the repository after the switch, nothing
+    is deleted and the error lists the snapshots that exist only on the
+    Icechunk 2 side.
+
+    Parameters
+    ----------
+    repo : Repository
+        The upgraded repository.
+    dry_run : bool
+        If True, delete nothing and report the objects and bytes per
+        directory.
+    progress : callable, optional
+        Called with a `CleanupProgress` every few seconds, when the listing
+        ends, and once before the call returns. With a callback no progress
+        display is shown.
+    log_file : str or path-like, optional
+        Where logs go during the call. Given, logs go there in every case.
+        Not given, logs go to a file only while the progress display is
+        shown: `icechunk-cleanup-<time>.log` in the working directory.
+
+    Returns
+    -------
+    CleanupReport
+        What was deleted, or would be, per directory.
+    """
+    return _delete_icechunk_2_files(
+        repo._repository, dry_run=dry_run, progress=progress, log_file=log_file
+    )
 
 
 def supported_spec_versions() -> list[SpecVersion]:

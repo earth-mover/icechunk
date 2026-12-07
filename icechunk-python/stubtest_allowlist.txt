@@ -53,6 +53,9 @@ icechunk._icechunk_python.ChunksResolution.Fail
 icechunk._icechunk_python.ChunksResolution.PerChunk
 icechunk._icechunk_python.ChunksResolution.TakeSource
 icechunk._icechunk_python.ChunksResolution.TakeTarget
+icechunk._icechunk_python.CleanupDirectory
+icechunk._icechunk_python.CleanupProgress
+icechunk._icechunk_python.CleanupReport
 icechunk._icechunk_python.CompressionAlgorithm
 icechunk._icechunk_python.CompressionConfig
 icechunk._icechunk_python.Conflict
@@ -229,6 +232,7 @@ icechunk._icechunk_python.UpdateType.TagCreated.__match_args__
 icechunk._icechunk_python.UpdateType.TagCreated.__new__
 icechunk._icechunk_python.UpdateType.TagDeleted.__match_args__
 icechunk._icechunk_python.UpdateType.TagDeleted.__new__
+icechunk._icechunk_python.UpgradeProgress
 icechunk._icechunk_python.VersionSelection
 icechunk._icechunk_python.VersionSelection.Fail
 icechunk._icechunk_python.VersionSelection.UseOurs

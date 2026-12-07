@@ -1,7 +1,7 @@
 //! Snapshot lookups, ancestry and merge base over the repo info and the snapshot tree.
 
 use std::{
-    collections::{BTreeMap, BinaryHeap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -321,6 +321,48 @@ pub(crate) async fn merge_base(
     }
 }
 
+/// Whether `start` or one of its ancestors, over parents, merge sources and merged
+/// ancestors, is marked `history_may_be_missing`.
+pub(crate) async fn reaches_missing_history(
+    table: &mut SnapshotTable<'_>,
+    start: &SnapshotId,
+) -> RepositoryResult<bool> {
+    let mut seen: HashSet<SnapshotId> = HashSet::from([start.clone()]);
+    let mut pending = vec![(start.clone(), table.expect(start).await?)];
+    while let Some((id, entry)) = pending.pop() {
+        if entry.history_may_be_missing {
+            return Ok(true);
+        }
+        for to in entry.links() {
+            if seen.contains(to) {
+                continue;
+            }
+            let linked = table.get(to).await?.ok_or_else(|| {
+                malformed(format!(
+                    "snapshot {to} reached from {id} is not in the repo info"
+                ))
+            })?;
+            check_edge(&id, entry.generation, to, linked.generation)?;
+            seen.insert(to.clone());
+            pending.push((to.clone(), linked));
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `target` and `source` each have, among themselves and their ancestors over
+/// every link, a snapshot marked `history_may_be_missing`. A merge whose base is the
+/// initial snapshot is refused then: the two sides may share history that Icechunk 2
+/// expiration removed.
+pub(crate) async fn history_missing_on_both_sides(
+    table: &mut SnapshotTable<'_>,
+    target: &SnapshotId,
+    source: &SnapshotId,
+) -> RepositoryResult<bool> {
+    Ok(reaches_missing_history(table, target).await?
+        && reaches_missing_history(table, source).await?)
+}
+
 /// Whether `ancestor` is `of` or one of its ancestors over parent links.
 pub(crate) async fn is_ancestor(
     table: &mut SnapshotTable<'_>,
@@ -487,6 +529,7 @@ pub(crate) mod tests {
                 parent_id: edge(parent).map(|(id, _)| id.clone()),
                 merge_source: edge(merge_source).map(|(id, _)| id.clone()),
                 merged_ancestors: Vec::new(),
+                history_may_be_missing: false,
                 flushed_at: at(i as i64),
                 generation,
                 message: format!("snapshot {i}"),
@@ -659,6 +702,7 @@ pub(crate) mod tests {
             parent_id: Some(parent_id.clone()),
             merge_source: None,
             merged_ancestors: Vec::new(),
+            history_may_be_missing: false,
             flushed_at: at(0),
             generation,
             message: String::new(),
@@ -813,6 +857,89 @@ pub(crate) mod tests {
         ]);
         let mut table = SnapshotTable::new(am, &broken.data);
         assert!(is_malformed(merge_base(&mut table, &x, &q).await));
+        Ok(())
+    }
+
+    /// `r` is the root. `a ← b` and `c ← d` are two branches attached to it, with `a`
+    /// and `c` marked as asked. `n` is a third child of `r`, never marked. `m` is on
+    /// `n` and merges `b`. `x` is on `n` and lists `a` as a merged ancestor.
+    fn re_attached(
+        mark_a: bool,
+        mark_c: bool,
+    ) -> Result<(Arc<RepoInfoV3>, [SnapshotId; 8]), Box<dyn std::error::Error>> {
+        let ids =
+            (0..8).map(|i| new_snapshot_id(at(i))).collect::<Result<Vec<_>, _>>()?;
+        let [r, a, b, c, d, n, m, x]: [SnapshotId; 8] =
+            ids.try_into().map_err(|_| "eight ids")?;
+        let info = hand_built(vec![
+            (r.clone(), SnapshotEntry { parent_id: None, ..entry(&r, 0) }),
+            (a.clone(), SnapshotEntry { history_may_be_missing: mark_a, ..entry(&r, 1) }),
+            (b.clone(), entry(&a, 2)),
+            (c.clone(), SnapshotEntry { history_may_be_missing: mark_c, ..entry(&r, 1) }),
+            (d.clone(), entry(&c, 2)),
+            (n.clone(), entry(&r, 1)),
+            (m.clone(), SnapshotEntry { merge_source: Some(b.clone()), ..entry(&n, 3) }),
+            (
+                x.clone(),
+                SnapshotEntry { merged_ancestors: vec![a.clone()], ..entry(&n, 2) },
+            ),
+        ]);
+        Ok((info, [r, a, b, c, d, n, m, x]))
+    }
+
+    #[tokio_test]
+    async fn history_is_missing_on_both_sides_only_with_a_mark_on_each() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+
+        let (info, [r, a, b, c, d, n, m, x]) = re_attached(true, true)?;
+        let mut table = SnapshotTable::new(Arc::clone(&am), &info.data);
+        for (target, source) in [(&b, &d), (&d, &b), (&a, &c), (&a, &d)] {
+            assert!(history_missing_on_both_sides(&mut table, target, source).await?);
+        }
+        // through a merge source, and through a merged ancestor
+        assert!(history_missing_on_both_sides(&mut table, &m, &d).await?);
+        assert!(history_missing_on_both_sides(&mut table, &d, &x).await?);
+        // one side has no marked snapshot
+        for (target, source) in [(&b, &n), (&n, &d), (&r, &d), (&d, &r), (&n, &n)] {
+            assert!(!history_missing_on_both_sides(&mut table, target, source).await?);
+        }
+
+        for (mark_a, mark_c) in [(true, false), (false, true), (false, false)] {
+            let (info, [_, _, b, _, d, ..]) = re_attached(mark_a, mark_c)?;
+            let mut table = SnapshotTable::new(Arc::clone(&am), &info.data);
+            assert!(!history_missing_on_both_sides(&mut table, &b, &d).await?);
+            assert!(!history_missing_on_both_sides(&mut table, &d, &b).await?);
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn history_walks_refuse_unknown_and_broken_links() -> TestResult {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let (info, [_, _, b, _, d, ..]) = re_attached(true, true)?;
+        let mut table = SnapshotTable::new(Arc::clone(&am), &info.data);
+        let unknown = new_snapshot_id(at(40))?;
+        assert!(is_not_found(
+            history_missing_on_both_sides(&mut table, &unknown, &d).await
+        ));
+        assert!(is_not_found(
+            history_missing_on_both_sides(&mut table, &b, &unknown).await
+        ));
+
+        // a link to a snapshot that is not in the repo info
+        let (p, q) = (new_snapshot_id(at(1))?, new_snapshot_id(at(2))?);
+        let broken =
+            hand_built(vec![(p.clone(), entry(&unknown, 1)), (q.clone(), entry(&p, 2))]);
+        let mut table = SnapshotTable::new(Arc::clone(&am), &broken.data);
+        assert!(is_malformed(history_missing_on_both_sides(&mut table, &q, &q).await));
+
+        // generations that don't decrease: a cycle must not loop
+        let cycle =
+            hand_built(vec![(p.clone(), entry(&q, 2)), (q.clone(), entry(&p, 2))]);
+        let mut table = SnapshotTable::new(am, &cycle.data);
+        assert!(is_malformed(history_missing_on_both_sides(&mut table, &q, &p).await));
         Ok(())
     }
 

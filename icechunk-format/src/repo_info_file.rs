@@ -41,6 +41,36 @@ pub fn decode(bytes: &[u8]) -> IcechunkResult<RepoInfo> {
     deserialize_repo_info(header.spec_version, body)
 }
 
+/// The bytes of the `repo` object once the switch to Icechunk 3 replaced it: an
+/// Icechunk 3 header over `info`, the last Icechunk 2 repo info, unchanged.
+pub fn encode_replaced(
+    info: &RepoInfo,
+    compression_level: u8,
+) -> IcechunkResult<Vec<u8>> {
+    encode(info, SpecVersionBin::V3, compression_level)
+}
+
+/// The repo info inside a replaced `repo` object; `None` for an Icechunk 2 `repo`
+/// object.
+pub fn decode_replaced(bytes: &[u8]) -> IcechunkResult<Option<RepoInfo>> {
+    let header = parse_file_header(bytes)?;
+    if header.file_type != FileTypeBin::RepoInfo {
+        return Err(IcechunkFormatErrorKind::InvalidFileType {
+            expected: FileTypeBin::RepoInfo,
+            got: header.file_type as u8,
+        })
+        .capture();
+    }
+    if header.spec_version != SpecVersionBin::V3 {
+        return Ok(None);
+    }
+    let body = decompress_frame(&bytes[ICECHUNK_FILE_HEADER_LEN..], None).capture()?;
+    let info = RepoInfo::from_buffer(body)?;
+    // what the switch replaced is an Icechunk 2 repo info: anything else fails here
+    info.spec_version()?;
+    Ok(Some(info))
+}
+
 /// A new name, relative to `overwritten/`, for a backup of the repo info:
 /// `repo.<milliseconds from now to 3000-01-01, 14 digits>.<random id>`.
 pub fn new_backup_path() -> String {
@@ -99,6 +129,85 @@ mod tests {
             assert_eq!(decode(&bytes)?.bytes(), info.bytes());
             // decoding then encoding again reproduces the file
             assert_eq!(encode(&decode(&bytes)?, SpecVersionBin::V2, level)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
+    fn a_replaced_repo_object_keeps_the_repo_info()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let info = a_repo_info();
+        for level in [1, 3, 19] {
+            let replaced = encode_replaced(&info, level)?;
+            // an Icechunk 3 header over the payload of the Icechunk 2 object
+            assert_eq!(
+                &replaced[..ICECHUNK_FILE_HEADER_LEN],
+                binary_file_header(
+                    SpecVersionBin::V3,
+                    FileTypeBin::RepoInfo,
+                    CompressionAlgorithmBin::Zstd
+                )
+                .as_slice()
+            );
+            let v2 = encode(&info, SpecVersionBin::V2, level)?;
+            assert_eq!(
+                replaced[ICECHUNK_FILE_HEADER_LEN..],
+                v2[ICECHUNK_FILE_HEADER_LEN..]
+            );
+            let kept = decode_replaced(&replaced)?.ok_or("a replaced `repo` object")?;
+            assert_eq!(kept.bytes(), info.bytes());
+            // read as Icechunk 2 it fails on the header's version; open relies on
+            // this error
+            let err = decode(&replaced).err().ok_or("a spec version 3 header")?;
+            assert!(
+                matches!(
+                    err.kind,
+                    IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                        version: 3
+                    }
+                ),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
+    fn an_icechunk_2_repo_object_is_not_a_replaced_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = encode(&a_repo_info(), SpecVersionBin::V2, 3)?;
+        assert!(decode_replaced(&bytes)?.is_none());
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
+    fn decode_replaced_rejects_malformed_objects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let info = a_repo_info();
+        let replaced = encode_replaced(&info, 3)?;
+        let another_type = compress_with_header(
+            info.bytes(),
+            SpecVersionBin::V3,
+            FileTypeBin::Snapshot,
+            3,
+        )?;
+        let not_a_repo_info = compress_with_header(
+            b"not a flatbuffer",
+            SpecVersionBin::V3,
+            FileTypeBin::RepoInfo,
+            3,
+        )?;
+        let mut not_zstd = replaced[..ICECHUNK_FILE_HEADER_LEN].to_vec();
+        not_zstd.extend_from_slice(b"garbage");
+        for malformed in [
+            &replaced[..ICECHUNK_FILE_HEADER_LEN - 1],
+            &replaced[..replaced.len() - 4],
+            another_type.as_slice(),
+            not_a_repo_info.as_slice(),
+            not_zstd.as_slice(),
+            &[],
+        ] {
+            decode_replaced(malformed).err().ok_or("malformed bytes must not decode")?;
         }
         Ok(())
     }

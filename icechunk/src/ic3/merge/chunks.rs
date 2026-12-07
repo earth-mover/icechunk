@@ -217,7 +217,7 @@ async fn target_changes_at_most(
 /// (`nodes::check_refs_kept`). A group shares one batcher among members whose written
 /// key ranges (runs, the records' refs, the dropped refs) are pairwise disjoint
 /// (`group::apply`).
-pub(super) struct RefsBatcher {
+pub(crate) struct RefsBatcher {
     am: Arc<AssetManager>,
     policy: TreePolicy,
     /// The target with the current chunk-refs root.
@@ -230,7 +230,7 @@ pub(super) struct RefsBatcher {
 }
 
 impl RefsBatcher {
-    pub(super) fn new(
+    pub(crate) fn new(
         am: Arc<AssetManager>,
         config: &RepositoryConfig,
         target: &SnapshotV3,
@@ -248,7 +248,7 @@ impl RefsBatcher {
     }
 
     /// Flushes at `batch` mutations.
-    pub(super) async fn push(
+    pub(crate) async fn push(
         &mut self,
         m: Mutation<ChunkPayload>,
     ) -> RepositoryResult<()> {
@@ -287,7 +287,7 @@ impl RefsBatcher {
         Ok(())
     }
 
-    pub(super) async fn finish(mut self) -> RepositoryResult<TreeRootData> {
+    pub(crate) async fn finish(mut self) -> RepositoryResult<TreeRootData> {
         if self.discarded {
             return Ok(self.target_root);
         }
