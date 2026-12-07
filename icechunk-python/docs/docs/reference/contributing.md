@@ -344,12 +344,16 @@ cargo install cargo-deny
 
 ##### WASM Compiler Setup (macOS)
 
-To compile `icechunk` for `wasm32-wasip1-threads`, you need the Rust target and a C toolchain with WebAssembly support (needed by `zstd-sys`).
+This setup is needed to compile `icechunk` for `wasm32-wasip1-threads`, or the `icechunk-js` browser build
+for `wasm32-unknown-unknown`. You need the Rust target and a C toolchain with WebAssembly support,
+because `zstd-sys` compiles C code.
 
-1. Install the Rust target:
+1. Install the Rust target. Your active toolchain must be at least the workspace's
+   `rust-version` (see the root `Cargo.toml`). If it is older, run `rustup update` first:
 
     ```bash
-    rustup target add wasm32-wasip1-threads
+    rustc --version
+    rustup target add wasm32-wasip1-threads wasm32-unknown-unknown
     ```
 
 2. Install a WASM-capable C toolchain. Apple CLT `clang` does not include WASM targets by default:
@@ -365,6 +369,9 @@ To compile `icechunk` for `wasm32-wasip1-threads`, you need the Rust target and 
     export CC_wasm32_wasip1_threads=/opt/homebrew/opt/llvm/bin/clang
     export CXX_wasm32_wasip1_threads=/opt/homebrew/opt/llvm/bin/clang++
     export AR_wasm32_wasip1_threads=/opt/homebrew/opt/llvm/bin/llvm-ar
+    # browser build: Apple's clang works, but its `ar` writes archives the wasm
+    # linker cannot index, so zstd silently goes missing
+    export AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar
     ```
 
 4. `tokio` on WASM currently requires the unstable cfg. This repository sets it automatically for `wasm32-wasip1-threads` in `.cargo/config.toml`.
@@ -373,6 +380,15 @@ To compile `icechunk` for `wasm32-wasip1-threads`, you need the Rust target and 
 
     ```bash
     cargo check -p icechunk --no-default-features --target wasm32-wasip1-threads
+    ```
+
+6. To build and test the `icechunk-js` browser build, also install the `wasm-bindgen` CLI at the version
+   in `Cargo.lock` (`cargo install wasm-bindgen-cli --version <version>`), keep the variables from step 3
+   set, and run:
+
+    ```bash
+    just js-build-browser
+    just js-test-browser
     ```
 
 #### Building

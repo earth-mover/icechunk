@@ -1,6 +1,6 @@
 [package]
 name = "icechunk-storage"
-version = "2.3.1"
+version = "2.4.1"
 description = "Storage trait and shared types for icechunk"
 readme = "../README.md"
 repository = "https://github.com/earth-mover/icechunk"
@@ -14,6 +14,7 @@ publish = true
 rust-version.workspace = true
 
 [dependencies]
+icechunk-macros.workspace = true
 icechunk-types.workspace = true
 
 async-trait.workspace = true

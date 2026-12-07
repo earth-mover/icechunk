@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::{compat::MaybeSend, rt::JoinError};
 use chrono::{DateTime, Utc};
 use futures::{
     Stream, StreamExt as _, TryStreamExt as _,
@@ -25,7 +26,7 @@ use itertools::Itertools as _;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{sync::AcquireError, task::JoinError, try_join};
+use tokio::{join, sync::AcquireError};
 use tracing::{Instrument as _, debug, error, instrument, trace, warn};
 
 use crate::{
@@ -255,12 +256,31 @@ impl Repository {
 
     /// Set the HTTP transport for sessions opened after this call. The callback
     /// is runtime-only and is not persisted or serialized with the repository.
+    #[deprecated(
+        note = "register a `Storage` for the container instead, with `Repository::set_virtual_chunk_storage`"
+    )]
+    #[expect(deprecated)]
     pub fn set_http_virtual_chunk_fetcher(
         &mut self,
         fetcher: Arc<dyn crate::virtual_chunks::HttpVirtualChunkFetcher>,
     ) {
         self.virtual_resolver =
             Arc::new(self.virtual_resolver.with_http_fetcher(fetcher));
+    }
+
+    /// Read the virtual chunks of the container with `url_prefix` from `storage`
+    /// in sessions opened after this call, instead of the container's configured
+    /// backend. A chunk at `{url_prefix}{path}` is read as `path` from `storage`.
+    /// The container must still be authorized when opening the repository.
+    /// Runtime-only: not persisted or serialized with the repository.
+    pub fn set_virtual_chunk_storage(
+        &mut self,
+        url_prefix: &str,
+        storage: Arc<dyn Storage + Send + Sync>,
+    ) -> Result<(), crate::format::manifest::VirtualReferenceError> {
+        self.virtual_resolver =
+            Arc::new(self.virtual_resolver.with_container_storage(url_prefix, storage)?);
+        Ok(())
     }
 
     #[instrument(skip_all)]
@@ -323,14 +343,17 @@ impl Repository {
             );
 
             let res = temp_asset_manager.fetch_repo_info().await;
-            Ok(res.and_then(|(ri, _)| {
+            res.and_then(|(ri, _)| {
                 let version = ri.spec_version().inject()?;
                 Ok((version, ri))
-            }))
+            })
         }
         .in_current_span();
 
-        let (is_v1, after_v1) = try_join!(is_v1, after_v1).inject()?;
+        // Use join! (not try_join!) so that an error from the V1 check doesn't
+        // fail the detection of a V2+ repo. Without list permissions, S3 and GCS
+        // answer a missing V1 ref with 403 instead of 404.
+        let (is_v1, after_v1) = join!(is_v1, after_v1);
         match after_v1 {
             // if we have both configuration, this is an unfinished migration
             // but still a V2+ repo
@@ -341,7 +364,7 @@ impl Repository {
                 kind: RepositoryErrorKind::RepositoryDoesntExist,
                 ..
             }) => {
-                if is_v1 {
+                if is_v1.inject()? {
                     Ok(Some(DetectedSpecVersion::V1))
                 } else {
                     Ok(None)
@@ -755,8 +778,9 @@ impl Repository {
     pub async fn ancestry(
         &self,
         version: &VersionInfo,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         self.ancestry_using(version, None).await
     }
 
@@ -823,8 +847,9 @@ impl Repository {
         &self,
         version: &VersionInfo,
         repo_info: Option<Arc<RepoInfo>>,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         match self.spec_version {
             SpecVersionBin::V1 => Ok(self.ancestry_v1(version).await?.left_stream()),
             SpecVersionBin::V2 => {
@@ -844,8 +869,9 @@ impl Repository {
     async fn ancestry_v1(
         &self,
         version: &VersionInfo,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         let snapshot_id = self.resolve_version(version).await?;
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
@@ -854,8 +880,9 @@ impl Repository {
     async fn ancestry_ref_v1(
         &self,
         version: &RefVersionInfo,
-    ) -> RepositoryResult<impl Stream<Item = RepositoryResult<SnapshotInfo>> + Send + use<>>
-    {
+    ) -> RepositoryResult<
+        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
+    > {
         let snapshot_id = self.resolve_ref_version_v1(version).await?;
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
@@ -868,7 +895,7 @@ impl Repository {
         &self,
     ) -> RepositoryResult<(
         impl Stream<Item = RepositoryResult<(DateTime<Utc>, UpdateType, Option<String>)>>
-        + Send
+        + MaybeSend
         + use<>,
         Arc<RepoInfo>,
         storage::VersionInfo,
@@ -1860,7 +1887,7 @@ impl Repository {
         {
             return;
         }
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             let mut loaded_manifests: HashSet<ManifestId> = HashSet::new();
             let mut loaded_refs: u32 = 0;
             let futures = FuturesUnordered::new();
@@ -1948,9 +1975,12 @@ async fn raise_if_cant_write(
 }
 
 struct AncestryIteratorV2 {
-    // we need to keep the Arc alive
-    _repo_info: Arc<RepoInfo>,
+    // SAFETY: field order matters. Struct fields are dropped in declaration
+    // order (top to bottom), and `it` borrows from the `RepoInfo` owned by
+    // `_repo_info`, so `it` must be declared (and therefore dropped) first.
     it: Box<dyn Iterator<Item = RepositoryResult<SnapshotInfo>> + Send>,
+    // keeps the RepoInfo alive while `it` borrows from it
+    _repo_info: Arc<RepoInfo>,
 }
 
 impl Iterator for AncestryIteratorV2 {
@@ -1966,13 +1996,14 @@ impl AncestryIteratorV2 {
     fn new(repo_info: Arc<RepoInfo>, snapshot_id: &SnapshotId) -> RepositoryResult<Self> {
         // SAFETY: we create a reference from the Arc's raw pointer to build an iterator
         // that borrows from repo_info. The Arc is moved into _repo_info, keeping the
-        // data alive for the lifetime of the iterator. The struct must not be reordered
-        // (drop order is declaration order, so _repo_info outlives it).
+        // data alive for the lifetime of the iterator. `it` is declared before
+        // `_repo_info` in the struct, so it is dropped first (fields drop in
+        // declaration order); do not reorder the fields.
         let it = unsafe {
             let repo_info_ref = &*Arc::as_ptr(&repo_info);
             Box::new(repo_info_ref.ancestry(snapshot_id).inject()?.map(|e| e.inject()))
         };
-        Ok(Self { _repo_info: repo_info, it })
+        Ok(Self { it, _repo_info: repo_info })
     }
 }
 
@@ -4691,5 +4722,105 @@ mod tests {
         assert_eq!(diff.moved_nodes.len(), 2);
 
         Ok(())
+    }
+
+    /// Without list permission, S3 and GCS answer a read of the missing V1 ref with
+    /// 403 instead of 404. Any error from the V1 check must not fail the open of a
+    /// V2 repo whose `repo` object reads fine.
+    #[tokio_test]
+    async fn test_open_ignores_v1_check_error() -> Result<(), Box<dyn Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        Repository::create(Arc::clone(&storage)).execute().await?;
+
+        let settings = storage.default_settings().await?;
+        let labels = AttributionLabels::from(&Attribution::default());
+        storage
+            .put_object(
+                &StorageContext::without_node(&settings, &labels),
+                "refs/branch.main/ref.json",
+                Bytes::from_static(b"unreadable"),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await?;
+
+        let repo = Repository::open(storage).execute().await?;
+        assert_eq!(repo.spec_version(), SpecVersionBin::V2);
+        Ok(())
+    }
+
+    /// `AncestryIteratorV2::it` borrows from the `RepoInfo` behind
+    /// `_repo_info`, so the iterator must be dropped while that `RepoInfo` is
+    /// still alive. When the struct holds the last strong `Arc`, a wrong field
+    /// order frees the `RepoInfo` first and the iterator is dropped holding
+    /// dangling borrows.
+    #[test]
+    fn test_ancestry_iterator_v2_drops_iterator_before_repo_info() {
+        use std::sync::{
+            Weak,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        /// Stands in for the borrowing iterator: on drop, it records whether the
+        /// `RepoInfo` it would borrow from is still alive.
+        struct DropProbe {
+            repo_info: Weak<RepoInfo>,
+            repo_info_alive_at_drop: Arc<AtomicBool>,
+        }
+        impl Iterator for DropProbe {
+            type Item = RepositoryResult<SnapshotInfo>;
+            fn next(&mut self) -> Option<Self::Item> {
+                None
+            }
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.repo_info_alive_at_drop
+                    .store(self.repo_info.upgrade().is_some(), Ordering::SeqCst);
+            }
+        }
+
+        let snapshot = SnapshotInfo {
+            id: SnapshotId::random(),
+            parent_id: None,
+            flushed_at: Utc::now(),
+            message: "initial".to_string(),
+            metadata: Default::default(),
+            pruned_ancestor_tx_logs: vec![],
+        };
+        let snapshot_id = snapshot.id.clone();
+        let repo_info = Arc::new(RepoInfo::initial(
+            SpecVersionBin::current(),
+            snapshot,
+            100,
+            None::<&()>,
+            None,
+        ));
+
+        // The real constructor works and yields the initial snapshot.
+        let ancestry: Vec<_> =
+            AncestryIteratorV2::new(Arc::clone(&repo_info), &snapshot_id)
+                .unwrap()
+                .map(|s| s.unwrap().id)
+                .collect();
+        assert_eq!(ancestry, vec![snapshot_id.clone()]);
+
+        // Swap in the probe so the drop order is observable, and make the
+        // iterator hold the only strong reference to the RepoInfo.
+        let alive = Arc::new(AtomicBool::new(false));
+        let mut iter =
+            AncestryIteratorV2::new(Arc::clone(&repo_info), &snapshot_id).unwrap();
+        iter.it = Box::new(DropProbe {
+            repo_info: Arc::downgrade(&repo_info),
+            repo_info_alive_at_drop: Arc::clone(&alive),
+        });
+        drop(repo_info);
+
+        drop(iter);
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "AncestryIteratorV2 freed its RepoInfo before dropping the iterator that borrows from it"
+        );
     }
 }

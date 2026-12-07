@@ -8,6 +8,7 @@
 //! - **Writable**: Can read and write chunks/metadata
 //! - **Rearrange**: Can move/rename nodes (no chunk writes)
 
+use crate::rt::JoinError;
 use async_stream::try_stream;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -23,7 +24,6 @@ use std::{
     sync::Arc,
 };
 use thiserror::Error;
-use tokio::task::JoinError;
 use tracing::{Instrument as _, Span, debug, info, instrument, trace, warn};
 
 use crate::{
@@ -62,6 +62,7 @@ use crate::{
             NodeType, Snapshot, SnapshotInfo, SnapshotProperties,
             inject_icechunk_metadata,
         },
+        timestamp_after,
         transaction_log::TransactionLog,
     },
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
@@ -1009,7 +1010,8 @@ impl Session {
             panic!("bug in reindex")
         };
 
-        let mut original_chunks = self.chunk_coordinates(array_path).await?.boxed();
+        let mut original_chunks =
+            crate::compat::maybe_send_boxed!(self.chunk_coordinates(array_path).await?);
         let mut change_set = ChangeSet::for_edits();
         let mut destinations = HashSet::new();
 
@@ -3270,6 +3272,7 @@ async fn do_flush(
         None
     };
 
+    let old_ts = old_snapshot.flushed_at().inject()?;
     let new_snapshot = Snapshot::from_iter(
         None,
         parent_id,
@@ -3277,13 +3280,13 @@ async fn do_flush(
         message,
         Some(properties),
         flush_data.manifest_files.into_iter().collect(),
-        None,
+        // must be after the parent; see timestamp_after
+        Some(timestamp_after(Utc::now(), old_ts)),
         all_nodes.into_iter().map(Ok::<_, IcechunkFormatError>),
     )
     .inject()?;
 
     let new_ts = new_snapshot.flushed_at().inject()?;
-    let old_ts = old_snapshot.flushed_at().inject()?;
     if new_ts <= old_ts {
         tracing::error!(
             new_timestamp = %new_ts,
@@ -3301,7 +3304,7 @@ async fn do_flush(
     let new_snapshot = Arc::new(new_snapshot);
     let new_snapshot_c = Arc::clone(&new_snapshot);
     let asset_manager = Arc::clone(&flush_data.asset_manager);
-    let snapshot_timestamp = tokio::spawn(
+    let snapshot_timestamp = crate::rt::spawn(
         async move {
             asset_manager.write_snapshot(Arc::clone(&new_snapshot_c)).await?;
             asset_manager.get_snapshot_last_modified(&new_snapshot_c.id()).await
@@ -3321,7 +3324,7 @@ async fn do_flush(
             Some(previous_log) => {
                 let snapshot_id = new_snapshot_id.clone();
                 let span = Span::current();
-                tokio::task::spawn_blocking(move || {
+                crate::rt::spawn_blocking(move || {
                     let _entered = span.entered();
                     TransactionLog::merge(
                         &snapshot_id,
@@ -7465,6 +7468,52 @@ mod tests {
             }) if snapshot == 1 && nodes == 0
         ));
 
+        Ok(())
+    }
+
+    #[tokio_test]
+    #[apply(spec_version_cases)]
+    async fn commit_after_parent_from_the_same_clock_tick(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        // A coarse clock, such as `Date.now()` in the browser, can return the same
+        // time for a snapshot and its parent. Simulate that with a parent written a
+        // little in the future, so `Utc::now()` is not after it.
+        let repo = create_memory_store_repository(spec_version).await;
+        let session = repo.writable_session("main").await?;
+        let parent = Arc::new(Snapshot::from_iter(
+            None,
+            None,
+            spec_version,
+            "parent",
+            None,
+            vec![],
+            Some(Utc::now() + chrono::TimeDelta::seconds(5)),
+            Vec::<Result<NodeSnapshot, IcechunkFormatError>>::new(),
+        )?);
+        session.asset_manager.write_snapshot(Arc::clone(&parent)).await?;
+        let parent_id = parent.id();
+        let parent_ts = parent.flushed_at()?;
+
+        let manifest_config = ManifestConfig::default();
+        let flush_data = FlushProcess::new(
+            Arc::clone(&session.asset_manager),
+            &session.change_set,
+            &parent_id,
+            &manifest_config,
+        );
+        let child = do_flush(
+            flush_data,
+            "child",
+            1,
+            Default::default(),
+            false,
+            CommitMethod::NewCommit,
+            manifest_config.splitting(),
+        )
+        .await?;
+
+        assert_eq!(child.flushed_at()?, parent_ts + chrono::TimeDelta::microseconds(1));
         Ok(())
     }
 
