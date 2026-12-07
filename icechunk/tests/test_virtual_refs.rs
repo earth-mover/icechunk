@@ -56,8 +56,8 @@ fn minio_s3_config() -> (S3Options, S3Credentials) {
         .with_allow_http(true)
         .with_force_path_style(true);
     let credentials = S3Credentials::Static(S3StaticCredentials {
-        access_key_id: "test123".into(),
-        secret_access_key: "test123".into(),
+        access_key_id: "test1234".into(),
+        secret_access_key: "test1234".into(),
         session_token: None,
         expires_after: None,
     });
@@ -250,8 +250,8 @@ async fn create_minio_repository(spec_version: SpecVersionBin) -> Repository {
         (
             "s3://testbucket/".to_string(),
             Some(Credentials::S3(S3Credentials::Static(S3StaticCredentials {
-                access_key_id: "test123".to_string(),
-                secret_access_key: "test123".to_string(),
+                access_key_id: "test1234".to_string(),
+                secret_access_key: "test1234".to_string(),
                 session_token: None,
                 expires_after: None,
             }))),
@@ -259,8 +259,8 @@ async fn create_minio_repository(spec_version: SpecVersionBin) -> Repository {
         (
             "s3://testbucket/path with spaces/".to_string(),
             Some(Credentials::S3(S3Credentials::Static(S3StaticCredentials {
-                access_key_id: "test123".to_string(),
-                secret_access_key: "test123".to_string(),
+                access_key_id: "test1234".to_string(),
+                secret_access_key: "test1234".to_string(),
                 session_token: None,
                 expires_after: None,
             }))),
@@ -1212,8 +1212,8 @@ async fn test_zarr_store_with_multiple_virtual_chunk_containers(
         (
             "s3://testbucket".to_string(),
             Some(Credentials::S3(S3Credentials::Static(S3StaticCredentials {
-                access_key_id: "test123".to_string(),
-                secret_access_key: "test123".to_string(),
+                access_key_id: "test1234".to_string(),
+                secret_access_key: "test1234".to_string(),
                 session_token: None,
                 expires_after: None,
             }))),

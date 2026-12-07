@@ -25,9 +25,9 @@ export declare class Repository {
    * Not persisted or serialized.
    */
   setVirtualChunkStorage(urlPrefix: string, storage: JsStorage): Promise<void>
-  static create(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
-  static open(storage: JsStorage, config?: RepositoryConfig | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null): Promise<Repository>
-  static openOrCreate(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
+  static create(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, Credentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
+  static open(storage: JsStorage, config?: RepositoryConfig | undefined | null, authorizeVirtualChunkAccess?: Record<string, Credentials | undefined | null> | undefined | null): Promise<Repository>
+  static openOrCreate(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, Credentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
   static exists(storage: JsStorage, storageSettings?: StorageSettings | undefined | null): Promise<boolean>
   readonlySession(options?: ReadonlySessionOptions | undefined | null): Promise<JsSession>
   writableSession(branch: string): Promise<JsSession>
@@ -35,7 +35,7 @@ export declare class Repository {
   createBranch(name: string, snapshotId: string): Promise<void>
   listTags(): Promise<Array<string>>
   createTag(name: string, snapshotId: string): Promise<void>
-  lookupManifestFiles(snapshotId: string): Promise<Array<JsManifestFileInfo>>
+  lookupManifestFiles(snapshotId: string): Promise<Array<ManifestFileInfo>>
   lookupBranch(branch: string): Promise<string>
   resetBranch(branch: string, toSnapshotId: string, fromSnapshotId?: string | undefined | null): Promise<void>
   deleteBranch(branch: string): Promise<void>
@@ -204,7 +204,7 @@ export interface DiffResult {
   updatedGroups: Array<string>
   updatedArrays: Array<string>
   updatedChunks: any
-  movedNodes: Array<JsMovedNode>
+  movedNodes: Array<MovedNode>
 }
 
 export interface FeatureFlag {
@@ -510,7 +510,7 @@ export interface VersionOptions {
 export interface VirtualChunkContainer {
   name?: string
   urlPrefix: string
-  store: JsObjectStoreConfig
+  store: ObjectStoreConfig
 }
 
 /** Specification for a virtual chunk reference */
