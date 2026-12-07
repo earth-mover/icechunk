@@ -118,15 +118,14 @@ jobs:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Setup toolchain
-        # napi-cross GCC 4.8 has no C11 <stdatomic.h>, which aws-lc-sys needs.
-        # The system GCC compiles all C code; napi-cli keeps a CC_<target> that is set.
+        # The napi-cross toolchain ships GCC 4.8 which lacks C11
+        # <stdatomic.h>, breaking aws-lc-sys. Use cmake builder with
+        # system GCC override for that crate only.
         run: |
           echo "AWS_LC_SYS_CMAKE_BUILDER=1" >> $GITHUB_ENV
-          echo "CC_${TARGET//-/_}=gcc" >> $GITHUB_ENV
-          echo "CXX_${TARGET//-/_}=g++" >> $GITHUB_ENV
+          echo "AWS_LC_SYS_TARGET_CC=gcc" >> $GITHUB_ENV
+          echo "AWS_LC_SYS_TARGET_CXX=g++" >> $GITHUB_ENV
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
       - name: Install dependencies
         run: yarn install
       - name: Build
