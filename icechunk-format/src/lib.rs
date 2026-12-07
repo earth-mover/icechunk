@@ -18,7 +18,7 @@ use std::{
 
 use ::flatbuffers::InvalidFlatbuffer;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use flatbuffers::generated;
 use format_constants::FileTypeBin;
 use manifest::VirtualReferenceErrorKind;
@@ -538,9 +538,10 @@ pub mod format_constants {
         // 7 was FilesystemStub on the fs-storage branch; it stays retired.
         V3NodeLeaf = 8,
         V3ChunkRefsLeaf = 9,
-        V3IndexLeaf = 10,
-        V3DeltaLeaf = 11,
+        V3BTreeLeaf = 10,
+        V3BTreeDeltaLeaf = 11,
         V3Internal = 12,
+        V3RecordLeaf = 13,
     }
 
     impl TryFrom<u8> for FileTypeBin {
@@ -560,9 +561,14 @@ pub mod format_constants {
                 n if n == FileTypeBin::V3ChunkRefsLeaf as u8 => {
                     Ok(FileTypeBin::V3ChunkRefsLeaf)
                 }
-                n if n == FileTypeBin::V3IndexLeaf as u8 => Ok(FileTypeBin::V3IndexLeaf),
-                n if n == FileTypeBin::V3DeltaLeaf as u8 => Ok(FileTypeBin::V3DeltaLeaf),
+                n if n == FileTypeBin::V3BTreeLeaf as u8 => Ok(FileTypeBin::V3BTreeLeaf),
+                n if n == FileTypeBin::V3BTreeDeltaLeaf as u8 => {
+                    Ok(FileTypeBin::V3BTreeDeltaLeaf)
+                }
                 n if n == FileTypeBin::V3Internal as u8 => Ok(FileTypeBin::V3Internal),
+                n if n == FileTypeBin::V3RecordLeaf as u8 => {
+                    Ok(FileTypeBin::V3RecordLeaf)
+                }
                 n => Err(format!("Bad file type code: {n}")),
             }
         }
@@ -753,6 +759,22 @@ pub mod format_constants {
     }
 }
 
+/// A timestamp for a new snapshot or repo update: `now`, but strictly after
+/// `previous`, the timestamp it must follow (the parent snapshot, or the latest
+/// update in the ops log).
+///
+/// Icechunk stores these timestamps in microseconds and requires each to be
+/// strictly after the one before. The clock may not have moved past `previous`:
+/// in the browser `Utc::now()` is `Date.now()`, which has millisecond
+/// resolution, and `previous` may come from another machine whose clock is a
+/// little ahead. Then the result is `previous` plus one microsecond.
+pub fn timestamp_after(now: DateTime<Utc>, previous: DateTime<Utc>) -> DateTime<Utc> {
+    // The bound is a whole microsecond, and storage truncates to microseconds,
+    // so whichever wins is stored strictly after `previous`. A `now` in the same
+    // microsecond as `previous` loses to the bound.
+    now.max(previous.trunc_subsecs(6) + TimeDelta::microseconds(1))
+}
+
 #[inline(always)]
 #[expect(clippy::needless_pass_by_value)]
 pub fn lookup_index_by_key<'a, T: ::flatbuffers::Follow<'a> + 'a, K: Ord>(
@@ -823,6 +845,27 @@ mod tests {
         serialize_and_deserialize_attribute_ids - attributes_id,
         serialize_and_deserialize_spec_version_bin - spec_version
     );
+
+    #[icechunk_macros::test]
+    fn test_timestamp_after() {
+        let previous = DateTime::from_timestamp_micros(1_700_000_000_000_000).unwrap();
+        let us = TimeDelta::microseconds;
+        // the clock moved on: keep it as is
+        assert_eq!(
+            timestamp_after(previous + TimeDelta::nanoseconds(2_500), previous),
+            previous + TimeDelta::nanoseconds(2_500)
+        );
+        // the same tick, the same microsecond, or behind: one microsecond after
+        assert_eq!(timestamp_after(previous, previous), previous + us(1));
+        assert_eq!(
+            timestamp_after(previous + TimeDelta::nanoseconds(500), previous),
+            previous + us(1)
+        );
+        assert_eq!(
+            timestamp_after(previous - TimeDelta::seconds(1), previous),
+            previous + us(1)
+        );
+    }
 
     #[icechunk_macros::test]
     fn test_object_id_serialization() {
@@ -1079,13 +1122,13 @@ mod tests {
         let buf = make_header(
             "ic-1.0.0",
             SpecVersionBin::V2 as u8,
-            13,
+            14,
             CompressionAlgorithmBin::Zstd as u8,
         );
         let err = parse_file_header(&buf).unwrap_err();
         assert!(matches!(
             err.kind(),
-            IcechunkFormatErrorKind::UnknownFileType { got: 13 }
+            IcechunkFormatErrorKind::UnknownFileType { got: 14 }
         ));
     }
 

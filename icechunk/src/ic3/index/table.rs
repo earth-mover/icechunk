@@ -52,10 +52,11 @@ fn value_type(vt: ValueType) -> DataType {
     }
 }
 
-/// The schema of an index with values of type `vt`: `value` and `path`, both not null.
-fn index_schema(vt: ValueType) -> SchemaRef {
+/// The schema of an index with values of type `vt`: `value` and `path`. `value` is null
+/// in the row of a missing entry, which only an index with `index_missing` has.
+fn index_schema(vt: ValueType, index_missing: bool) -> SchemaRef {
     Arc::new(Schema::new(vec![
-        Field::new("value", value_type(vt), false),
+        Field::new("value", value_type(vt), index_missing),
         Field::new("path", DataType::Utf8View, false),
     ]))
 }
@@ -113,7 +114,26 @@ impl ValueColumn {
         }
     }
 
-    fn push(&mut self, value: IndexValue, index: &str, path: &str) -> SessionResult<()> {
+    /// Appends `value`; `None` is the null of a missing entry.
+    fn push(
+        &mut self,
+        value: Option<IndexValue>,
+        index: &str,
+        path: &str,
+    ) -> SessionResult<()> {
+        let Some(value) = value else {
+            match self {
+                Self::Int64(b) => b.append_null(),
+                Self::Float64(b) => b.append_null(),
+                Self::Timestamp(b) => b.append_null(),
+                Self::Bool(b) => b.append_null(),
+                Self::String(b) => {
+                    b.flush()?;
+                    b.builder.append_null();
+                }
+            }
+            return Ok(());
+        };
         match (self, value) {
             (Self::Int64(b), IndexValue::Int64(v)) => b.append_value(v),
             (Self::Float64(b), IndexValue::Float64(v)) => b.append_value(v),
@@ -160,9 +180,10 @@ struct RowBuilder {
 }
 
 impl RowBuilder {
-    fn new(vt: ValueType, batch_rows: usize) -> Self {
+    fn new(range: &IndexRange, batch_rows: usize) -> Self {
+        let vt = range.vt;
         Self {
-            schema: index_schema(vt),
+            schema: index_schema(vt, range.index_missing),
             values: ValueColumn::new(vt, batch_rows),
             paths: StringViewBuilder::with_capacity(batch_rows),
         }
@@ -194,7 +215,7 @@ impl IndexTableSource {
 
     /// The schema of each batch.
     pub fn schema(&self) -> SchemaRef {
-        index_schema(self.range.vt)
+        index_schema(self.range.vt, self.range.index_missing)
     }
 
     /// A new scan on each call, in batches of `batch_rows` rows; only the last can
@@ -212,7 +233,7 @@ impl IndexTableSource {
                 let (value, node_key) =
                     split_index_key(range.vt, &key).or_repo().inject()?;
                 let path = path_from_node_key(node_key).or_repo().inject()?.to_string();
-                let b = rows.get_or_insert_with(|| RowBuilder::new(range.vt, batch_rows));
+                let b = rows.get_or_insert_with(|| RowBuilder::new(&range, batch_rows));
                 b.values.push(value, &range.name, &path)?;
                 b.paths.append_value(path);
                 if b.paths.len() >= batch_rows

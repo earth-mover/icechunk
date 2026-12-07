@@ -8,6 +8,7 @@ pub mod keys;
 pub mod page;
 pub mod record;
 pub mod refs;
+pub mod repo_info;
 pub mod values;
 pub mod varint;
 

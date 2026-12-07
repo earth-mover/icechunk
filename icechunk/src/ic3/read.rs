@@ -3,16 +3,21 @@
 //! (§9.3) by the array's placement: dense or sparse in its record, or in the
 //! chunk-refs tree.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    mem,
+    sync::Arc,
+};
 
 use async_stream::try_stream;
 use bytes::Bytes;
-use futures::{Stream, TryStreamExt as _, try_join};
+use futures::{Stream, TryStreamExt as _, future::try_join_all, try_join};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{V3ResultExt as _, invalid, snapshot::SnapshotV3, tree::TreeReader};
 use crate::{
     asset_manager::AssetManager,
+    change_set::{MoveTracker, MovedFrom, MovedTo},
     format::{
         ChunkIndices, NodeId, Path,
         manifest::ChunkPayload,
@@ -339,6 +344,139 @@ pub async fn existing_children(
     group: &Path,
 ) -> SessionResult<Vec<NodeRecord>> {
     scan_records(am, snap, children_prefix(group)).await
+}
+
+/// What a rearrange session sees at `path`: the snapshot's record that `moves` put
+/// there, under its final key.
+pub async fn moved_record(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    moves: &MoveTracker,
+    path: &Path,
+) -> SessionResult<Option<NodeRecord>> {
+    match moves.moved_from(path) {
+        MovedFrom::Deleted => Ok(None),
+        MovedFrom::NotMoved(_) => existing_record(am, snap, path).await,
+        MovedFrom::From(orig) => {
+            Ok(existing_record(am, snap, &orig).await?.map(|rec| rekeyed(rec, path)))
+        }
+    }
+}
+
+/// [`existing_descendants`] as a rearrange session sees them: the group itself (if
+/// present) and every node under it, in final-key order.
+pub async fn moved_descendants(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    moves: &MoveTracker,
+    group: &Path,
+) -> SessionResult<Vec<NodeRecord>> {
+    if moves.is_empty() {
+        return existing_descendants(am, snap, group).await;
+    }
+    let under = |p: &Path| p == group || p.starts_with(group);
+    let (first, others) = candidates(moves, group, under);
+    let roots = first.into_iter().chain(others).collect();
+    place(moves, subtrees(am, snap, roots).await?, under)
+}
+
+/// [`existing_descendants`] of every root, each record once: duplicate roots and
+/// roots under another root are not scanned.
+pub async fn subtrees(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    mut roots: Vec<Path>,
+) -> SessionResult<Vec<NodeRecord>> {
+    roots.sort();
+    roots.dedup();
+    let outermost =
+        roots.iter().filter(|r| !roots.iter().any(|o| o != *r && r.starts_with(o)));
+    let scans =
+        try_join_all(outermost.map(|r| existing_descendants(am, snap, r))).await?;
+    Ok(scans.into_iter().flatten().collect())
+}
+
+/// [`existing_children`] as a rearrange session sees them, in final-key order.
+pub async fn moved_children(
+    am: &Arc<AssetManager>,
+    snap: &SnapshotV3,
+    moves: &MoveTracker,
+    group: &Path,
+) -> SessionResult<Vec<NodeRecord>> {
+    if moves.is_empty() {
+        return existing_children(am, snap, group).await;
+    }
+    let child = |p: &Path| p.parent().as_ref() == Some(group);
+    let (first, others) = candidates(moves, group, child);
+    let first = async {
+        match &first {
+            Some(p) => existing_children(am, snap, p).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let (children, others) = try_join!(first, existing_records(am, snap, &others))?;
+    place(moves, children.into_iter().chain(others.into_iter().flatten()), child)
+}
+
+/// Where the base snapshot has what a session sees at `group` or below: the path
+/// `group` is moved from, if it isn't a vacated one, and the original paths of the
+/// moved nodes whose final path is `wanted`.
+fn candidates(
+    moves: &MoveTracker,
+    group: &Path,
+    wanted: impl Fn(&Path) -> bool,
+) -> (Option<Path>, Vec<Path>) {
+    let first = match moves.moved_from(group) {
+        MovedFrom::From(p) | MovedFrom::NotMoved(p) => Some(p.into_owned()),
+        MovedFrom::Deleted => None,
+    };
+    let others = moves
+        .original_roots()
+        .into_iter()
+        .filter(|r| matches!(moves.moved_to(r), MovedTo::To(f) if wanted(&f)))
+        .collect();
+    (first, others)
+}
+
+/// The base records `recs` at their final keys, those whose final path is `wanted`,
+/// in key order. A record read twice is kept once.
+fn place(
+    moves: &MoveTracker,
+    recs: impl IntoIterator<Item = NodeRecord>,
+    wanted: impl Fn(&Path) -> bool,
+) -> SessionResult<Vec<NodeRecord>> {
+    let mut out: BTreeMap<Vec<u8>, (Vec<u8>, NodeRecord)> = BTreeMap::new();
+    for mut rec in recs {
+        let base = rec.path().or_repo().inject()?;
+        let fin = match moves.moved_to(&base) {
+            MovedTo::To(p) | MovedTo::NotMoved(p) => p,
+            MovedTo::Overwritten => {
+                return Err(invalid(format!(
+                    "{base}: a node of the snapshot under the destination of a move"
+                )))
+                .inject();
+            }
+        };
+        if !wanted(&fin) {
+            continue;
+        }
+        match out.entry(node_key(&fin)) {
+            Entry::Vacant(e) => {
+                let base_key = mem::replace(&mut rec.key, e.key().clone());
+                e.insert((base_key, rec));
+            }
+            Entry::Occupied(e) if e.get().0 == rec.key => {}
+            Entry::Occupied(_) => {
+                return Err(invalid(format!("two nodes of the snapshot moved to {fin}")))
+                    .inject();
+            }
+        }
+    }
+    Ok(out.into_values().map(|(_, rec)| rec).collect())
+}
+
+fn rekeyed(rec: NodeRecord, path: &Path) -> NodeRecord {
+    NodeRecord { key: node_key(path), ..rec }
 }
 
 // FIXME(ic3): stream the records instead of collecting them (P5).

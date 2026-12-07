@@ -14,7 +14,6 @@ use std::{
     time::Instant,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt as _, stream::BoxStream};
@@ -22,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 
 use super::{
-    DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
-    RepositoryCreation, Settings, Storage, StorageContext, StorageError, StorageInfo,
-    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    VersionedUpdateResult, WriteHint,
 };
 use icechunk_storage::sealed;
 
@@ -73,11 +73,12 @@ pub enum ObjectKind {
     Manifests,
     Transactions,
     RepoD,
+    Catalog,
     Other,
 }
 
 impl ObjectKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Repo,
         Self::Config,
         Self::Snapshots,
@@ -89,6 +90,7 @@ impl ObjectKind {
         Self::Manifests,
         Self::Transactions,
         Self::RepoD,
+        Self::Catalog,
         Self::Other,
     ];
 
@@ -106,6 +108,7 @@ impl ObjectKind {
             (Some("manifests"), _) => Self::Manifests,
             (Some("transactions"), _) => Self::Transactions,
             (Some("repo.d"), _) => Self::RepoD,
+            (Some("catalog"), _) => Self::Catalog,
             _ => Self::Other,
         }
     }
@@ -123,6 +126,7 @@ impl ObjectKind {
             Self::Manifests => "manifests",
             Self::Transactions => "transactions",
             Self::RepoD => "repo.d",
+            Self::Catalog => "catalog",
             Self::Other => "other",
         }
     }
@@ -339,7 +343,7 @@ impl fmt::Display for MeteringStorage {
 
 impl sealed::Sealed for MeteringStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for MeteringStorage {
     fn storage_info(&self) -> StorageInfo {
@@ -356,14 +360,6 @@ impl Storage for MeteringStorage {
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
         self.backend.writer_features().await
-    }
-
-    async fn gc_hook(
-        &self,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        self.backend.gc_hook(ctx, phase).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -563,6 +559,28 @@ impl Storage for MeteringStorage {
         });
         Ok(Box::pin(stream))
     }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.meter.request("get_object_range_if_match");
+        match self.backend.get_object_range_if_match(ctx, path, range, etag).await? {
+            GetIfMatchResult::Matched(stream) => {
+                let meter = Arc::clone(&self.meter);
+                let stream = stream.inspect(move |item| {
+                    if let Ok(bytes) = item {
+                        meter.read("get_object_range_if_match", bytes.len() as u64);
+                    }
+                });
+                Ok(GetIfMatchResult::Matched(Box::pin(stream)))
+            }
+            GetIfMatchResult::Modified => Ok(GetIfMatchResult::Modified),
+        }
+    }
 }
 
 /// Counts the bytes of a conditional get's body as they are read.
@@ -706,7 +724,8 @@ mod tests {
             CHUNKS_FILE_PATH, CONFIG_FILE_PATH, MANIFESTS_FILE_PATH, REPO_INFO_FILE_PATH,
             SNAPSHOTS_FILE_PATH, TRANSACTION_LOGS_FILE_PATH,
             v3::ids::{
-                CHUNK_REFS_DIR, INDEX_BASE_DIR, INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR,
+                CATALOG_OPS_DIR, CATALOG_SNAPSHOTS_DIR, CHUNK_REFS_DIR, INDEX_BASE_DIR,
+                INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR, catalog_root_path,
             },
         };
         let cases = [
@@ -721,6 +740,9 @@ mod tests {
             (format!("{MANIFESTS_FILE_PATH}/x"), ObjectKind::Manifests),
             (format!("{TRANSACTION_LOGS_FILE_PATH}/x"), ObjectKind::Transactions),
             (format!("{REPO_D_DIR}/stage.1"), ObjectKind::RepoD),
+            (catalog_root_path(7), ObjectKind::Catalog),
+            (format!("{CATALOG_SNAPSHOTS_DIR}/ab/cd/x"), ObjectKind::Catalog),
+            (format!("{CATALOG_OPS_DIR}/ab/cd/x"), ObjectKind::Catalog),
             // list prefixes, with or without the trailing slash
             (format!("{NODES_DIR}/"), ObjectKind::Nodes),
             ("/snapshots".to_string(), ObjectKind::Snapshots),

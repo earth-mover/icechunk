@@ -1,13 +1,13 @@
 import test from 'ava'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { cp, mkdtemp, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as zarr from 'zarrita'
 
-import { Storage, Repository, RepositoryConfig } from '../index'
+import { Storage, Repository, RepositoryConfig, wasmBindgen } from './binding'
 
 const decoder = new TextDecoder()
 function decodeBytes(data: Uint8Array): string {
@@ -115,16 +115,39 @@ test('commit, branches, and tags', async (t) => {
   assert.equal(readSession.readOnly, true)
   const result = await readSession.store.get('zarr.json')
   assert(result)
-  assert.equal(decodeBytes(result!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(result!), '{"node_type":"group","zarr_format":3}')
 
   // readonly session from tag
   const tagSession = await repo2.readonlySession({ tag: 'v1.0' })
   assert.equal(tagSession.readOnly, true)
   const tagResult = await tagSession.store.get('zarr.json')
   assert(tagResult)
-  assert.equal(decodeBytes(tagResult!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(tagResult!), '{"node_type":"group","zarr_format":3}')
 
   t.pass()
+})
+
+test('back-to-back commits and ref updates', async (t) => {
+  // the browser build's clock (Date.now()) has millisecond resolution, so these
+  // often share a timestamp with the snapshot or repo update before them
+  const repo = await Repository.create(await Storage.newInMemory())
+  let snapshotId = ''
+  for (let i = 0; i < 10; i++) {
+    const session = await repo.writableSession('main')
+    await session.store.set('zarr.json', Buffer.from(`{"zarr_format":3,"node_type":"group","attributes":{"i":${i}}}`))
+    snapshotId = await session.commit(`commit ${i}`)
+  }
+  for (let i = 0; i < 5; i++) {
+    await repo.createBranch(`branch-${i}`, snapshotId)
+    await repo.createTag(`tag-${i}`, snapshotId)
+  }
+
+  const ancestry = await repo.ancestry({ branch: 'main' })
+  t.deepEqual(
+    ancestry.map((s) => s.message),
+    [...Array.from({ length: 10 }, (_, i) => `commit ${9 - i}`), 'Repository initialized'],
+  )
+  t.is((await repo.listTags()).length, 5)
 })
 
 test('create with repository config', async (t) => {
@@ -140,6 +163,8 @@ test('create with repository config', async (t) => {
       numTransactionChanges: 50,
       numBytesAttributes: 10000,
       numBytesChunks: 100000,
+      numBytesMetadataPages: 1 << 20,
+      numBytesDecodedMetadataPages: 1 << 20,
     },
     storage: {
       retries: { maxTries: 5, initialBackoffMs: 100, maxBackoffMs: 5000 },
@@ -204,7 +229,8 @@ test('create with manifest splitting config', async (t) => {
     },
   }
 
-  const repo = await Repository.create(storage, config)
+  // FIXME(ic3): pinned to spec version 2: manifests are not supported in ic3
+  const repo = await Repository.create(storage, config, 2)
   assert(repo)
 
   const session = await repo.writableSession('main')
@@ -293,7 +319,7 @@ test('create with full manifest config', async (t) => {
   const readSession = await repo2.readonlySession({ branch: 'main' })
   const result = await readSession.store.get('zarr.json')
   assert(result)
-  assert.equal(decodeBytes(result!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(result!), '{"node_type":"group","zarr_format":3}')
 
   t.pass()
 })
@@ -397,14 +423,17 @@ test('zarrita read and write', async (t) => {
   t.pass()
 })
 
-// js-test-wasi always sets NAPI_RS_FORCE_WASI; filesystem constructors are native-only
-const nativeOnly = process.env.NAPI_RS_FORCE_WASI ? test.skip : test
+// filesystem constructors are native-only: not in js-test-wasi (NAPI_RS_FORCE_WASI) or the browser build
+const nativeOnly = process.env.NAPI_RS_FORCE_WASI || wasmBindgen ? test.skip : test
 const nativeUnixOnly = process.platform === 'win32' ? test.skip : nativeOnly
+// FIXME(ic3): the filesystem storage tests are pinned to spec version 2: filesystem
+// storage is not supported in ic3
+const v2 = 2
 
 nativeUnixOnly('filesystem storage lifecycle', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
-    const repo = await Repository.create(await Storage.newFilesystem(dir))
+    const repo = await Repository.create(await Storage.newFilesystem(dir), undefined, v2)
     const session = await repo.writableSession('main')
     const store = session.store
     const enc = new TextEncoder()
@@ -446,7 +475,7 @@ nativeUnixOnly('filesystem storage conversion changes nothing on its own reposit
       async () => { await storage.convertToFilesystemLayout() },
       { message: /object not found/ },
     )
-    await Repository.create(storage)
+    await Repository.create(storage, undefined, v2)
     assert.equal(await storage.convertToFilesystemLayout(), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -458,7 +487,7 @@ nativeUnixOnly('filesystem storage conversion changes nothing on its own reposit
 nativeUnixOnly('filesystem storage converts between the object store and filesystem layouts', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
-    const legacy = await Repository.create(await Storage.newLocalFilesystem(dir))
+    const legacy = await Repository.create(await Storage.newLocalFilesystem(dir), undefined, v2)
     const main = await legacy.lookupBranch('main')
 
     const storage = await Storage.newFilesystem(dir)
@@ -482,74 +511,13 @@ nativeUnixOnly('filesystem storage converts between the object store and filesys
   }
 })
 
-// The version file the marker of repo.d names.
-async function currentVersion(dir: string): Promise<string> {
-  const [marker] = (await readdir(join(dir, 'repo.d'))).filter((name) => name.startsWith('latest.'))
-  const [, , n, h] = marker.split('.')
-  return join(dir, 'repo.d', `${n}.${h}`)
-}
-
-nativeUnixOnly('filesystem storage publishes a missing mirror', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
-  try {
-    const storage = await Storage.newFilesystem(dir)
-    await Repository.create(storage)
-    await unlink(join(dir, 'repo'))
-    const outcome = await storage.publishMirror()
-    assert.equal(outcome.current, true)
-    assert.equal(outcome.left ?? null, null)
-    assert.deepEqual(await readFile(join(dir, 'repo')), await readFile(await currentVersion(dir)))
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-
-  t.pass()
-})
-
-nativeUnixOnly('filesystem storage reports forks, unreadable mirrors and durable commits', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
-  try {
-    const root = join(dir, 'root')
-    const other = join(dir, 'other')
-    const storage = await Storage.newFilesystem(root)
-    const repo = await Repository.create(storage)
-
-    await writeFile(join(root, 'repo'), 'not a repo info')
-    await t.throwsAsync(
-      async () => { await storage.publishMirror() },
-      { message: /couldn't be read or decoded/ },
-    )
-
-    await Repository.create(await Storage.newLocalFilesystem(other))
-    await writeFile(join(root, 'repo'), await readFile(join(other, 'repo')))
-    await t.throwsAsync(
-      async () => { await storage.publishMirror() },
-      { message: /repository forked/ },
-    )
-
-    const session = await repo.writableSession('main')
-    await session.store.set('zarr.json', new TextEncoder().encode(JSON.stringify({
-      zarr_format: 3,
-      node_type: 'group',
-    })))
-    const err = await t.throwsAsync(async () => { await session.commit('lands, then finds the fork') })
-    assert(err)
-    const snapshot = await repo.lookupBranch('main')
-    assert.match(err.message, new RegExp(`snapshot ${snapshot} is durable`))
-    assert.match(err.message, /must not be retried/)
-    assert.match(err.message, /repository is forked/)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
 nativeUnixOnly('filesystem storage refuses writes during an interrupted conversion to the object store layout', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
     const root = join(dir, 'root')
     const copy = join(dir, 'copy')
     const storage = await Storage.newFilesystem(root)
-    await Repository.create(storage)
+    await Repository.create(storage, undefined, v2)
     await cp(root, copy, { recursive: true })
     assert.equal(await (await Storage.newFilesystem(copy)).convertToObjectStoreLayout(), true)
 
@@ -567,10 +535,6 @@ nativeUnixOnly('filesystem storage refuses writes during an interrupted conversi
       async () => { await repo.createBranch('dev', await repo.lookupBranch('main')) },
       { message: /conversion to the object store layout was interrupted, rerun convert_to_object_store_layout/ },
     )
-    await t.throwsAsync(
-      async () => { await storage.publishMirror() },
-      { message: /rerun convert_to_object_store_layout/ },
-    )
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -578,7 +542,7 @@ nativeUnixOnly('filesystem storage refuses writes during an interrupted conversi
 
 nativeOnly('repository operations of filesystem storage fail on other storage', async (t) => {
   const storage = await Storage.newInMemory()
-  for (const method of ['convertToFilesystemLayout', 'convertToObjectStoreLayout', 'publishMirror'] as const) {
+  for (const method of ['convertToFilesystemLayout', 'convertToObjectStoreLayout'] as const) {
     await t.throwsAsync(
       async () => { await storage[method]() },
       { message: `${method} is only available on storage created with Storage.newFilesystem` },

@@ -1,13 +1,21 @@
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from typing import Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
-from icechunk._icechunk_python import ChunkType, IndexTable, PySession, SessionMode
+from icechunk._icechunk_python import (
+    ChunkType,
+    IndexTable,
+    PySession,
+    SessionMode,
+    Side,
+)
 from icechunk.config import RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.query import (
     IndexDefinition,
+    IndexKind,
     Query,
+    UnsupportedIndex,
     ValueType,
     definition_from_json,
     definition_json,
@@ -15,6 +23,9 @@ from icechunk.query import (
 )
 from icechunk.snapshots import Diff
 from icechunk.store import IcechunkStore
+
+if TYPE_CHECKING:
+    from icechunk.merge import MergeConflictResolver
 
 __all__ = [
     "ForkSession",
@@ -30,6 +41,24 @@ def query_output(
         records = cast(list[tuple[str, bytes]], res)
         return [(path, json.loads(doc)) for path, doc in records]
     return cast(int | list[str], res)
+
+
+def rebase_args(
+    rebase_with: "ConflictSolver | MergeConflictResolver | None",
+) -> tuple[
+    ConflictSolver | None,
+    tuple[bool, Side | None] | None,
+    "tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]] | None",
+]:
+    """The `rebase_with`, `basic_resolver` and `custom_resolver` of
+    `PySession.commit`."""
+    # icechunk.merge imports this module
+    from icechunk.merge import MergeConflictResolver, resolver_args
+
+    if isinstance(rebase_with, MergeConflictResolver):
+        basic_resolver, custom_resolver = resolver_args(rebase_with)
+        return None, basic_resolver, custom_resolver
+    return rebase_with, None, None
 
 
 class Session:
@@ -431,7 +460,7 @@ class Session:
         message: str,
         metadata: dict[str, Any] | None = None,
         *,
-        rebase_with: ConflictSolver | None = None,
+        rebase_with: "ConflictSolver | MergeConflictResolver | None" = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str:
@@ -440,7 +469,7 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. Commit again with `rebase_with` to rebase onto the branch tip (in Icechunk 2 you can also call `Session.rebase`).
 
         Parameters
         ----------
@@ -448,10 +477,14 @@ class Session:
             The message to write with the commit.
         metadata : dict[str, Any] | None, optional
             Additional metadata to store with the commit snapshot.
-        rebase_with : ConflictSolver | None, optional
-            If other session committed while the current session was writing, use Session.rebase with this solver.
+        rebase_with : ConflictSolver | MergeConflictResolver | None, optional
+            If the branch moved since the session started, rebase onto its tip.
+            Icechunk 3 repositories take a `MergeConflictResolver` (`Side.Target`
+            is the branch, `Side.Source` this session; `MergeConflictResolver()`
+            fails on any conflict); Icechunk 2 repositories take a `ConflictSolver`.
         rebase_tries : int, optional
-            If other session committed while the current session was writing, use Session.rebase up to this many times in a loop.
+            Rebase at most this many times while other sessions keep moving the branch
+            (in Icechunk 3, each rebase merges onto the new tip).
         allow_empty : bool, optional
             If True, allow creating a commit even if there are no changes. Default is False.
 
@@ -464,17 +497,17 @@ class Session:
         ------
         icechunk.ConflictError
             If the session is out of date and a conflict occurs.
-        icechunk.CommitDurableButRepositoryForkedError
-            If the commit landed but the repository is forked. The commit is
-            durable and must not be retried; the error carries its snapshot ID.
         icechunk.SessionStateError
             With kind `no-changes-to-commit` if there are no changes to commit
             and allow_empty is False.
         """
+        solver, basic_resolver, custom_resolver = rebase_args(rebase_with)
         return self._session.commit(
             message,
             metadata,
-            rebase_with=rebase_with,
+            rebase_with=solver,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
             rebase_tries=rebase_tries,
             allow_empty=allow_empty,
         )
@@ -484,7 +517,7 @@ class Session:
         message: str,
         metadata: dict[str, Any] | None = None,
         *,
-        rebase_with: ConflictSolver | None = None,
+        rebase_with: "ConflictSolver | MergeConflictResolver | None" = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str:
@@ -493,7 +526,7 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. Commit again with `rebase_with` to rebase onto the branch tip (in Icechunk 2 you can also call `Session.rebase`).
 
         Parameters
         ----------
@@ -501,10 +534,14 @@ class Session:
             The message to write with the commit.
         metadata : dict[str, Any] | None, optional
             Additional metadata to store with the commit snapshot.
-        rebase_with : ConflictSolver | None, optional
-            If other session committed while the current session was writing, use Session.rebase with this solver.
+        rebase_with : ConflictSolver | MergeConflictResolver | None, optional
+            If the branch moved since the session started, rebase onto its tip.
+            Icechunk 3 repositories take a `MergeConflictResolver` (`Side.Target`
+            is the branch, `Side.Source` this session; `MergeConflictResolver()`
+            fails on any conflict); Icechunk 2 repositories take a `ConflictSolver`.
         rebase_tries : int, optional
-            If other session committed while the current session was writing, use Session.rebase up to this many times in a loop.
+            Rebase at most this many times while other sessions keep moving the branch
+            (in Icechunk 3, each rebase merges onto the new tip).
         allow_empty : bool, optional
             If True, allow creating a commit even if there are no changes. Default is False.
 
@@ -517,20 +554,61 @@ class Session:
         ------
         icechunk.ConflictError
             If the session is out of date and a conflict occurs.
-        icechunk.CommitDurableButRepositoryForkedError
-            If the commit landed but the repository is forked. The commit is
-            durable and must not be retried; the error carries its snapshot ID.
         icechunk.SessionStateError
             With kind `no-changes-to-commit` if there are no changes to commit
             and allow_empty is False.
         """
+        solver, basic_resolver, custom_resolver = rebase_args(rebase_with)
         return await self._session.commit_async(
             message,
             metadata,
-            rebase_with=rebase_with,
+            rebase_with=solver,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
             rebase_tries=rebase_tries,
             allow_empty=allow_empty,
         )
+
+    def write_detached(self, message: str, metadata: dict[str, Any] | None = None) -> str:
+        """
+        Write the changes of a session from `Repository.detached_session` as a
+        detached snapshot (spec version 3 repositories only).
+
+        The snapshot is in no branch's history; its parent is the session's base.
+        Merge it into a branch with `Repository.merge_batch`; until then, garbage
+        collection deletes it. Afterwards the session is read-only.
+
+        Parameters
+        ----------
+        message : str
+            The message to write with the snapshot.
+        metadata : dict[str, Any] | None, optional
+            Additional metadata to store with the snapshot.
+
+        Returns
+        -------
+        str
+            The id of the detached snapshot.
+
+        Raises
+        ------
+        icechunk.SessionStateError
+            With kind `not-a-detached-session` if the session doesn't come from
+            `Repository.detached_session`.
+        icechunk.ReadOnlyError
+            If the session is read-only, for example because it already wrote its
+            snapshot.
+        """
+        return self._session.write_detached(message, metadata)
+
+    async def write_detached_async(
+        self, message: str, metadata: dict[str, Any] | None = None
+    ) -> str:
+        """
+        Write the changes of a detached session as a detached snapshot (async
+        version of `write_detached`).
+        """
+        return await self._session.write_detached_async(message, metadata)
 
     def amend(
         self,
@@ -544,11 +622,15 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. In Icechunk 2, call `Session.rebase` and amend again; Icechunk 3 sessions can't be rebased for an amend.
 
         This operation doesn't create a new commit in the repo ancestry. It replaces the previous commit.
 
         The first commit to the repo cannot be amended.
+
+        An amended merge commit stays a merge commit. Don't amend a merge commit that another
+        branch has merged since: every later merge between the two branches fails as a
+        criss-cross (`merge-base-ambiguous`).
 
         Parameters
         ----------
@@ -569,9 +651,6 @@ class Session:
         ------
         icechunk.ConflictError
             If the session is out of date and a conflict occurs.
-        icechunk.CommitDurableButRepositoryForkedError
-            If the commit landed but the repository is forked. The commit is
-            durable and must not be retried; the error carries its snapshot ID.
         """
         return self._session.amend(message, metadata, allow_empty=allow_empty)
 
@@ -587,11 +666,15 @@ class Session:
 
         When successful, the writable session is completed and the session is now read-only and based on the new commit. The snapshot ID of the new commit is returned.
 
-        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. The session will need to be rebased before committing.
+        If the session is out of date, this will raise a ConflictError exception depicting the conflict that occurred. In Icechunk 2, call `Session.rebase` and amend again; Icechunk 3 sessions can't be rebased for an amend.
 
         This operation doesn't create a new commit in the repo ancestry. It replaces the previous commit.
 
         The first commit to the repo cannot be amended.
+
+        An amended merge commit stays a merge commit. Don't amend a merge commit that another
+        branch has merged since: every later merge between the two branches fails as a
+        criss-cross (`merge-base-ambiguous`).
 
         Parameters
         ----------
@@ -612,9 +695,6 @@ class Session:
         ------
         icechunk.ConflictError
             If the session is out of date and a conflict occurs.
-        icechunk.CommitDurableButRepositoryForkedError
-            If the commit landed but the repository is forked. The commit is
-            durable and must not be retried; the error carries its snapshot ID.
         """
         return await self._session.amend_async(message, metadata, allow_empty=allow_empty)
 
@@ -640,12 +720,6 @@ class Session:
         -------
         str
             The ID of the new snapshot.
-
-        Raises
-        ------
-        icechunk.CommitDurableButRepositoryForkedError
-            If the flush landed but the repository is forked. The snapshot is
-            durable and must not be retried; the error carries its snapshot ID.
         """
         return self._session.flush(message, metadata)
 
@@ -671,15 +745,10 @@ class Session:
         -------
         str
             The ID of the new snapshot.
-
-        Raises
-        ------
-        icechunk.CommitDurableButRepositoryForkedError
-            If the flush landed but the repository is forked. The snapshot is
-            durable and must not be retried; the error carries its snapshot ID.
         """
         return await self._session.flush_async(message, metadata)
 
+    # FIXME(ic3): API break: Session.rebase raises in IC3; rebase inside the commit
     def rebase(self, solver: ConflictSolver) -> None:
         """
         Rebase the session to the latest ancestry of the branch.
@@ -687,6 +756,9 @@ class Session:
         This method will iteratively crawl the ancestry of the branch and apply the changes from the branch to the session. If a conflict is detected, the conflict solver will be used to optionally resolve the conflict. When complete, the session will be based on the latest commit of the branch and the session will be ready to attempt another commit.
 
         When a conflict is detected and a resolution is not possible with the provided solver, a RebaseFailed exception will be raised. This exception will contain the snapshot ID that the rebase failed on and a list of conflicts that occurred.
+
+        Not available in Icechunk 3 repositories: commit with `rebase_with=` a
+        `MergeConflictResolver` instead.
 
         Parameters
         ----------
@@ -700,6 +772,7 @@ class Session:
         """
         self._session.rebase(solver)
 
+    # FIXME(ic3): API break: Session.rebase_async raises in IC3; rebase inside the commit
     async def rebase_async(self, solver: ConflictSolver) -> None:
         """
         Rebase the session to the latest ancestry of the branch (async version).
@@ -707,6 +780,9 @@ class Session:
         This method will iteratively crawl the ancestry of the branch and apply the changes from the branch to the session. If a conflict is detected, the conflict solver will be used to optionally resolve the conflict. When complete, the session will be based on the latest commit of the branch and the session will be ready to attempt another commit.
 
         When a conflict is detected and a resolution is not possible with the provided solver, a RebaseFailed exception will be raised. This exception will contain the snapshot ID that the rebase failed on and a list of conflicts that occurred.
+
+        Not available in Icechunk 3 repositories: commit with `rebase_with=` a
+        `MergeConflictResolver` instead.
 
         Parameters
         ----------
@@ -726,9 +802,11 @@ class Session:
         value_type: ValueType,
         selector: str | dict[str, str],
         *,
+        kind: IndexKind = "btree",
         where: dict[str, Any] | None = None,
         transforms: list[dict[str, Any]] | None = None,
         strict: bool = False,
+        index_missing: bool = False,
     ) -> None:
         """
         Create an index (spec version 3 repositories only), built by the next commit.
@@ -742,6 +820,8 @@ class Session:
         selector : str | dict
             An attribute JSON Pointer such as ``"/proj/epsg"``, or ``{"meta": "dtype"}``,
             ``{"meta": "shape"}``, ``{"meta": "dimension_names"}`` for array metadata.
+        kind : "btree"
+            The kind of index.
         where : dict, optional
             A predicate selecting the indexed nodes, for example
             ``{"and": [{"node_type": "group"}, {"path_glob": "/*/*"}]}``.
@@ -750,9 +830,12 @@ class Session:
             ``[{"parse_timestamp": "%Y%jT%H%M%S"}, {"assume_tz": "UTC"}]``.
         strict : bool
             Fail the commit on values that don't convert, instead of skipping them.
+        index_missing : bool
+            Also index the nodes `where` selects that have no value, so that
+            ``Missing`` finds them. Needs `where`.
         """
         definition = definition_json(
-            name, value_type, selector, where, transforms, strict
+            name, kind, value_type, selector, where, transforms, strict, index_missing
         )
         self._session.create_index(json.dumps(definition))
 
@@ -762,13 +845,15 @@ class Session:
         value_type: ValueType,
         selector: str | dict[str, str],
         *,
+        kind: IndexKind = "btree",
         where: dict[str, Any] | None = None,
         transforms: list[dict[str, Any]] | None = None,
         strict: bool = False,
+        index_missing: bool = False,
     ) -> None:
         """Create an index (async version of `create_index`)."""
         definition = definition_json(
-            name, value_type, selector, where, transforms, strict
+            name, kind, value_type, selector, where, transforms, strict, index_missing
         )
         await self._session.create_index_async(json.dumps(definition))
 
@@ -788,14 +873,20 @@ class Session:
         """Rename an index (async version of `rename_index`)."""
         await self._session.rename_index_async(old, new)
 
-    def list_indexes(self) -> list[IndexDefinition]:
-        """The index definitions of the session's base snapshot (spec version 3)."""
+    def list_indexes(self) -> list[IndexDefinition | UnsupportedIndex]:
+        """
+        The indexes of the session's base snapshot (spec version 3 repositories only).
+
+        An index this version of Icechunk doesn't understand comes back as an
+        ``UnsupportedIndex``: it can't be queried, and no commit can be made on the
+        branch.
+        """
         return [
             definition_from_json(index_id, json.loads(d))
             for index_id, d in self._session.list_indexes()
         ]
 
-    async def list_indexes_async(self) -> list[IndexDefinition]:
+    async def list_indexes_async(self) -> list[IndexDefinition | UnsupportedIndex]:
         """The index definitions (async version of `list_indexes`)."""
         return [
             definition_from_json(index_id, json.loads(d))
@@ -829,8 +920,8 @@ class Session:
         Parameters
         ----------
         q : Query
-            ``Eq``, ``Range``, ``And`` or ``Or`` over index names; combine them with
-            ``&`` and ``|``.
+            ``Eq``, ``Range``, ``Missing``, ``And`` or ``Or`` over index names; combine
+            them with ``&`` and ``|``.
         output : "paths" | "count" | "records"
             Node paths, the number of matching nodes, or ``(path, zarr.json)`` pairs.
         limit : int, optional
@@ -898,7 +989,9 @@ class Session:
             Arrow PyCapsule interface. For a table ``t``, ``polars.DataFrame(t)`` and
             ``duckdb.sql("SELECT * FROM t")`` read it without ``pyarrow``. A timestamp
             index has nanosecond values. A read fails at a timestamp outside the
-            nanosecond range (years 1677 to 2262).
+            nanosecond range (years 1677 to 2262). An index with ``index_missing``
+            has one row with a null ``value`` for each node without a value. These
+            rows come first. `Missing` keeps them. `Eq` and `Range` never keep them.
         """
         return self._session.index_table(index, *table_filter(where))
 
@@ -909,11 +1002,14 @@ class Session:
         Returns
         -------
         dict
-            ``{"indexes": [...], "deltas": [...]}``. Each index has ``name``, ``id``,
-            ``value_type`` and its index tree's ``entries``, ``height``, ``objects``,
-            ``stored_bytes``. Deltas are oldest first; each has ``id``, ``tier`` and
-            ``parts``, one per index with ``index`` (name, ``None`` if dropped),
-            ``index_id``, ``puts``, ``tombstones`` and the part tree's statistics.
+            ``{"indexes": [...]}``. Each index has ``name``, ``id``, ``kind``,
+            ``kind_version`` and ``unsupported``, true exactly when `list_indexes`
+            returns the index as an ``UnsupportedIndex``. ``value_type`` is there
+            when ``unsupported`` is false. Unless this version of Icechunk doesn't
+            know the index's kind or kind version, it also has its index tree's
+            ``entries``, ``height``, ``objects``, ``stored_bytes``, and its
+            ``deltas``, oldest first; each delta has ``id``, ``tier``, ``puts``,
+            ``tombstones`` and its tree's statistics.
         """
         return self._session.index_stats()
 
@@ -941,8 +1037,10 @@ class Session:
             ``kind`` and its fields: ``"native"`` with ``writer`` (hex), ``seq``,
             ``chunk_name``, ``offset``, ``length`` (Icechunk 2 native refs have
             ``chunk_id`` instead of ``writer``, ``seq`` and ``chunk_name``);
-            ``"virtual"`` with ``url``, ``offset``, ``length``; ``"inline"`` with
-            ``length``.
+            ``"virtual"`` with ``url``, ``offset``, ``length`` and, when the ref
+            has one, ``etag_checksum`` (str) or ``last_updated_at_checksum``
+            (datetime); ``"inline"`` with ``length`` and ``data`` (the stored
+            chunk's bytes). Two different refs never compare equal.
         """
         return self._session.resolve_chunk_refs(array_path, [list(c) for c in coords])
 

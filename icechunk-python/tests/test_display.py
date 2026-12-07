@@ -59,6 +59,11 @@ class TestReprRoundtrip:
     def test_caching_config(self) -> None:
         assert_repr_roundtrips(CachingConfig())
         assert_repr_roundtrips(CachingConfig(num_snapshot_nodes=100, num_chunk_refs=200))
+        assert_repr_roundtrips(
+            CachingConfig(
+                num_bytes_metadata_pages=1_000_000, num_bytes_decoded_metadata_pages=0
+            )
+        )
 
     def test_compression_config(self) -> None:
         assert_repr_roundtrips(CompressionConfig())
@@ -545,14 +550,15 @@ class TestReprStructural:
         html = info._repr_html_()
         assert "icechunk.snapshots.SnapshotInfo" in html
 
-    # FIXME(ic3): pinned to spec version 2: diff is not supported in ic3
-    @pytest.mark.parametrize("repo", [2], indirect=True)
     def test_diff(self, repo: Repository) -> None:
         session = repo.writable_session("main")
         zarr.open_array(session.store, path="arr", mode="w", shape=(10,), dtype="f8")
         snap1 = session.commit("add array")
         session2 = repo.writable_session("main")
-        zarr.open_array(session2.store, path="arr2", mode="w", shape=(5,), dtype="i4")
+        arr2 = zarr.open_array(
+            session2.store, path="arr2", mode="w", shape=(5,), chunks=(1,), dtype="i4"
+        )
+        arr2[:] = 1
         snap2 = session2.commit("add array2")
         diff = repo.diff(from_snapshot_id=snap1, to_snapshot_id=snap2)
         repr_str = repr(diff)
@@ -560,9 +566,19 @@ class TestReprStructural:
         assert "arr2" in repr_str
         html = diff._repr_html_()
         assert "icechunk.snapshots.Diff" in html
+        assert "Arrays created" in html
+        assert "/arr2" in html
+        # only the sections that hold changes
+        assert "Groups deleted" not in html
+        assert "new_groups" not in html
+        assert "Chunks updated" in html and "1 array" in html
+        # chunks per array once read, collapsed
+        with pytest.warns(DeprecationWarning):
+            assert diff.updated_chunks == {"/arr2": [[i] for i in range(5)]}
+        html = diff._repr_html_()
+        assert "<summary" in html and "Chunks updated" in html
+        assert "5 chunks in 1 array" in html
 
-    # FIXME(ic3): pinned to spec version 2: GC is not supported in ic3
-    @pytest.mark.parametrize("repo", [2], indirect=True)
     def test_gc_summary(self, repo: Repository) -> None:
         session = repo.writable_session("main")
         zarr.group(session.store)
@@ -572,6 +588,8 @@ class TestReprStructural:
         assert "<icechunk.ops.GCSummary>" in repr_str
         assert "bytes_deleted:" in repr_str
         assert "chunks_deleted:" in repr_str
+        assert "pages_deleted:" in repr_str
+        assert gc.pages_deleted == 0
         html = gc._repr_html_()
         assert "icechunk.ops.GCSummary" in html
 

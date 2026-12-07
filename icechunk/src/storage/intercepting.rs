@@ -12,9 +12,10 @@ use futures::{Stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
-    RepositoryCreation, Settings, Storage, StorageContext, StorageError, StorageInfo,
-    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    VersionedUpdateResult, WriteHint,
 };
 
 type Backend<'a> = &'a (dyn Storage + Send + Sync);
@@ -22,20 +23,15 @@ type Backend<'a> = &'a (dyn Storage + Send + Sync);
 /// The calls tests intercept. Each one defaults to forwarding to `backend`.
 #[async_trait]
 pub(crate) trait Intercept: fmt::Debug + Send + Sync {
+    async fn can_write(&self, backend: Backend<'_>) -> StorageResult<bool> {
+        backend.can_write().await
+    }
+
     async fn writer_features(
         &self,
         backend: Backend<'_>,
     ) -> StorageResult<StorageWriterFeatures> {
         backend.writer_features().await
-    }
-
-    async fn gc_hook(
-        &self,
-        backend: Backend<'_>,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        backend.gc_hook(ctx, phase).await
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -167,7 +163,7 @@ impl fmt::Display for InterceptingStorage {
 
 impl icechunk_storage::sealed::Sealed for InterceptingStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for InterceptingStorage {
     fn storage_info(&self) -> StorageInfo {
@@ -179,19 +175,11 @@ impl Storage for InterceptingStorage {
     }
 
     async fn can_write(&self) -> StorageResult<bool> {
-        self.backend.can_write().await
+        self.intercept.can_write(self.backend.as_ref()).await
     }
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
         self.intercept.writer_features(self.backend.as_ref()).await
-    }
-
-    async fn gc_hook(
-        &self,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        self.intercept.gc_hook(self.backend.as_ref(), ctx, phase).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
@@ -210,6 +198,16 @@ impl Storage for InterceptingStorage {
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
         self.intercept.get_object_range(self.backend.as_ref(), ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.backend.get_object_range_if_match(ctx, path, range, etag).await
     }
 
     async fn put_object(

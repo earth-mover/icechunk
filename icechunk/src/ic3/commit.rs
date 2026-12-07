@@ -1,13 +1,14 @@
 //! A commit (format design §11.1, §11.2): the session's changes become copy-on-write
 //! mutations of the base snapshot's node tree and chunk-refs tree, index trees for
-//! the indexes it creates, and one index delta (N§8.4), then a new snapshot.
+//! the indexes it creates, and one delta per index it has entries for (N§8.4), then
+//! a new snapshot.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
-use chrono::{SubsecRound as _, Utc};
+use chrono::{DateTime, SubsecRound as _, Utc};
 use futures::{future::try_join_all, try_join};
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -15,9 +16,10 @@ use super::{
     V3ResultExt as _,
     cow::{self, Mutation, UpdateFn},
     index::{
-        IndexDefinition,
-        delta::{DeltaEntry, merge_newest_wins, part_entries, tier_plan, write_delta},
-        maintain::{IndexOrigin, build_index_except, def_entries, plan_index_ops},
+        IndexDefinition, IndexOp, btree_data,
+        delta::{DeltaEntry, delta_entries, merge_newest_wins, tier_plan, write_delta},
+        ensure_indexes_supported, invalid_def,
+        maintain::{IndexOrigin, build_indexes_except, def_entries, plan_index_ops},
     },
     invalid,
     pack::TreePolicy,
@@ -28,21 +30,26 @@ use super::{
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
-    change_set::{ArrayData, ChangeSet, ChunkTable},
+    change_set::{ArrayData, ChangeSet, ChunkTable, MoveTracker, MovedTo},
     format::{
         NodeId, Path, SnapshotId,
         manifest::ChunkPayload,
         snapshot::{ArrayShape, NodeData, NodeSnapshot, SnapshotProperties},
+        timestamp_after,
         v3::{
             fields::{Doc, split_doc},
-            ids::{CommitStamp, IndexId, is_handle, node_id},
+            ids::{CommitStamp, IndexId, is_handle, new_snapshot_id, node_id},
             keys::{chunk_refs_key, chunk_refs_range, node_key},
-            page::{DeltaData, IndexDefData, SnapshotData, SnapshotKind, TreeRootData},
+            page::{
+                BTreeDeltaData, BTreeIndexData, IndexData, IndexEntryData, SnapshotData,
+                SnapshotKind,
+            },
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
             refs::packed_block_size,
         },
     },
-    session::{SessionError, SessionErrorKind, SessionResult},
+    repository::RepositoryResult,
+    session::{CommitMethod, SessionError, SessionResult},
 };
 
 #[derive(Debug)]
@@ -50,6 +57,8 @@ pub struct CommitRequest<'a> {
     pub am: &'a Arc<AssetManager>,
     pub config: &'a RepositoryConfig,
     pub base: &'a SnapshotId,
+    /// An amend replaces `base`: the new snapshot gets `base`'s parent.
+    pub method: CommitMethod,
     pub change_set: &'a ChangeSet,
     pub message: &'a str,
     pub properties: SnapshotProperties,
@@ -64,19 +73,14 @@ pub struct CommitResult {
     pub assigned: HashMap<NodeId, NodeId>,
 }
 
-fn unsupported<T>(operation: &str) -> SessionResult<T> {
-    Err(SessionError::capture(SessionErrorKind::Unsupported(operation.to_string())))
-}
-
 /// Writes the pages and the snapshot of a commit on `req.base`; the repo info is
 /// left to the caller.
 pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResult> {
-    let CommitRequest { am, config, base, change_set, message, properties, kind } = req;
-    if matches!(change_set, ChangeSet::Rearrange(_)) {
-        return unsupported("moving nodes");
-    }
+    let CommitRequest { am, config, base, method, change_set, message, properties, kind } =
+        req;
 
     let base = am.fetch_snapshot_v3(base).await.inject()?;
+    ensure_indexes_supported(&base)?;
     let stamp = CommitStamp::random(base.data.generation).or_repo().inject()?;
     let generation = base
         .data
@@ -87,8 +91,14 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
 
     let max_bytes = config.ic3().in_record_refs_max_bytes();
     let mut refs_muts = Vec::new();
-    let (mut muts, assigned) =
-        node_mutations(change_set, &stamp, max_bytes, &mut refs_muts)?;
+    let (mut muts, assigned) = match change_set {
+        ChangeSet::Rearrange(moves) => {
+            (move_mutations(am, &base, moves).await?, HashMap::new())
+        }
+        ChangeSet::Edit(_) => {
+            node_mutations(change_set, &stamp, max_bytes, &mut refs_muts)?
+        }
+    };
     existing_array_mutations(
         am,
         &base,
@@ -100,9 +110,9 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     )
     .await?;
     let reader = TreeReader::new(Arc::clone(am), &base);
-    let indexes = IndexPlan::new(&base, change_set, &stamp)?;
+    let indexes = IndexPlan::new(&base, change_set.index_ops(), &[], &[], &stamp)?;
     let muts = muts.into_values().collect();
-    let captured = if indexes.defs.is_empty() {
+    let captured = if !indexes.has_defs() {
         cow::capture(&reader, TreeSel::Nodes, muts).await?
     } else {
         cow::capture_with_new(&reader, TreeSel::Nodes, muts).await?
@@ -125,110 +135,144 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
             .await
             .map(|outcome| outcome.root)
     };
-    let (nodes, chunk_refs, (indexes, deltas)) = try_join!(
+    let (nodes, chunk_refs, indexes) = try_join!(
         cow::finish(am, captured, &node_policy),
         chunk_refs,
         indexes.write(&reader, am, config, index_entries, &replaced)
     )?;
 
+    let flushed_at = flushed_after(&[&base]);
+    let metadata = stored_metadata(&properties).inject()?;
+    let data = SnapshotData {
+        id: new_snapshot_id(flushed_at).or_repo().inject()?,
+        flushed_at,
+        message: message.to_string(),
+        metadata,
+        kind,
+        generation,
+        parent_id: match method {
+            CommitMethod::NewCommit => Some(base.id().clone()),
+            CommitMethod::Amend => base.data.parent_id.clone(),
+        },
+        nodes: nodes.root,
+        chunk_refs,
+        indexes,
+    };
+    let snapshot = am.write_snapshot_v3(&data).await.inject()?;
+    Ok(CommitResult { snapshot, assigned })
+}
+
+/// Now, truncated to µs, but strictly after every snapshot of `after`: see
+/// [`timestamp_after`].
+pub(super) fn flushed_after(after: &[&SnapshotV3]) -> DateTime<Utc> {
     // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
     // store's clock) not implemented.
-    let flushed_at = Utc::now().trunc_subsecs(6);
-    if flushed_at <= base.data.flushed_at {
-        return Err(SessionError::capture(
-            SessionErrorKind::InvalidSnapshotTimestampOrdering {
-                parent: base.data.flushed_at,
-                child: flushed_at,
-            },
-        ));
-    }
-    let metadata = properties
+    let now = Utc::now().trunc_subsecs(6);
+    after
+        .iter()
+        .map(|s| s.data.flushed_at)
+        .max()
+        .map_or(now, |parent| timestamp_after(now, parent))
+}
+
+/// Property names and their JSON-encoded values, as a snapshot stores them.
+pub(super) fn stored_metadata(
+    properties: &SnapshotProperties,
+) -> RepositoryResult<Vec<(String, Vec<u8>)>> {
+    properties
         .iter()
         .map(|(name, value)| {
             serde_json::to_vec(value)
                 .map(|json| (name.clone(), json))
                 .map_err(|e| invalid(format!("metadata {name}: {e}")))
         })
-        .collect::<Result<_, _>>()
-        .inject()?;
-    let data = SnapshotData {
-        id: SnapshotId::random(),
-        flushed_at,
-        message: message.to_string(),
-        metadata,
-        kind,
-        generation,
-        nodes: nodes.root,
-        chunk_refs,
-        indexes,
-        deltas,
-    };
-    let snapshot = am.write_snapshot_v3(&data).await.inject()?;
-    Ok(CommitResult { snapshot, assigned })
+        .collect()
 }
 
 /// The base's indexes after the commit's index operations (N§8.7).
-struct IndexPlan {
-    /// By id: each definition and its tree, `None` for one this commit creates.
-    defs: Vec<(IndexId, IndexDefinition, Option<TreeRootData>)>,
-    /// The base's deltas, oldest first, without the parts of dropped indexes; a
-    /// delta left without parts is gone.
-    deltas: Vec<DeltaData>,
-    /// The position of each of `deltas` in the base's list.
-    base_positions: Vec<usize>,
+pub(super) struct IndexPlan {
+    /// By id: each definition and, for one kept from the base, its data there.
+    defs: Vec<(IndexId, IndexDefinition, Option<Kept>)>,
+}
+
+/// A base index kept by the commit, possibly under another id.
+struct Kept {
+    /// Its position in the base's `indexes`.
+    base_pos: usize,
+    data: BTreeIndexData,
 }
 
 /// One commit's delta entries per index, sorted by key.
-type IndexEntries = BTreeMap<IndexId, Vec<DeltaEntry>>;
+pub(super) type IndexEntries = BTreeMap<IndexId, Vec<DeltaEntry>>;
 
 impl IndexPlan {
     /// Creates get the id `stamp ‖ n`, `n` counting the commit's creates.
-    fn new(
+    /// `adopted`: indexes created with a given id (a merge carrying a source index).
+    /// `aliases`: `(base id, new id)`, a base index and its deltas kept under a new id.
+    pub(super) fn new(
         base: &SnapshotV3,
-        change_set: &ChangeSet,
+        ops: &[IndexOp],
+        adopted: &[(IndexId, IndexDefinition)],
+        aliases: &[(IndexId, IndexId)],
         stamp: &CommitStamp,
     ) -> SessionResult<Self> {
+        let alias: HashMap<IndexId, IndexId> = aliases.iter().copied().collect();
+        let new_id = |id: IndexId| alias.get(&id).copied().unwrap_or(id);
         let base_defs = base
             .data
             .indexes
             .iter()
-            .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+            .map(|i| Ok((i.def.id, IndexDefinition::from_data(&i.def)?)))
             .collect::<SessionResult<Vec<_>>>()?;
-        let roots: HashMap<IndexId, &TreeRootData> =
-            base.data.indexes.iter().map(|(d, t)| (d.id, t)).collect();
-        let mut defs = plan_index_ops(&base_defs, change_set.index_ops())?
+        let base_pos: HashMap<IndexId, usize> = base
+            .data
+            .indexes
+            .iter()
+            .enumerate()
+            .map(|(pos, i)| (i.def.id, pos))
+            .collect();
+        let kept = |id: IndexId| {
+            let pos = *base_pos
+                .get(&id)
+                .ok_or_else(|| invalid(format!("no base index {id:?}")))
+                .inject()?;
+            let data = btree_data(base, pos)?.clone();
+            Ok::<_, SessionError>(Kept { base_pos: pos, data })
+        };
+        let mut defs = plan_index_ops(&base_defs, ops)?
             .into_iter()
             .map(|(origin, def)| match origin {
-                IndexOrigin::Existing(id) => {
-                    let root = roots.get(&id).map(|&r| r.clone());
-                    (id, def, root)
-                }
-                IndexOrigin::Created(n) => (IndexId::new(stamp, n), def, None),
+                IndexOrigin::Existing(id) => Ok((new_id(id), def, Some(kept(id)?))),
+                IndexOrigin::Created(n) => Ok((IndexId::new(stamp, n), def, None)),
             })
-            .collect::<Vec<_>>();
-        defs.sort_by_key(|(id, _, _)| *id);
-        let live: HashSet<IndexId> = defs.iter().map(|(id, _, _)| *id).collect();
-        let (mut deltas, mut base_positions) = (Vec::new(), Vec::new());
-        for (i, d) in base.data.deltas.iter().enumerate() {
-            let parts: Vec<_> =
-                d.parts.iter().filter(|p| live.contains(&p.index)).cloned().collect();
-            if !parts.is_empty() {
-                deltas.push(DeltaData { id: d.id.clone(), tier: d.tier, parts });
-                base_positions.push(i);
+            .collect::<SessionResult<Vec<_>>>()?;
+        for (id, def) in adopted {
+            def.validate()?;
+            if defs.iter().any(|(i, d, _)| i == id || d.name == def.name) {
+                return invalid_def(format!(
+                    "the adopted index {:?} ({id:?}) collides with an existing one",
+                    def.name
+                ));
             }
+            defs.push((*id, def.clone(), None));
         }
-        Ok(Self { defs, deltas, base_positions })
+        defs.sort_by_key(|(id, _, _)| *id);
+        Ok(Self { defs })
     }
 
-    fn creates(&self) -> bool {
-        self.defs.iter().any(|(_, _, root)| root.is_none())
+    pub(super) fn creates(&self) -> bool {
+        self.defs.iter().any(|(_, _, kept)| kept.is_none())
+    }
+
+    pub(super) fn has_defs(&self) -> bool {
+        !self.defs.is_empty()
     }
 
     /// The delta entries of the node records the commit replaced (`old`) and put
     /// (`new`), both in key order: per index, a tombstone for each old key the new
     /// record lacks and a put for each new key the old record lacks. Strict
     /// definitions are enforced on the new records.
-    fn entries(
+    pub(super) fn entries(
         &self,
         old: &[(Vec<u8>, NodeRecord)],
         new: &[(Vec<u8>, NodeRecord)],
@@ -275,90 +319,89 @@ impl IndexPlan {
         Ok(out)
     }
 
-    /// The snapshot's indexes (building the created ones from the base's node tree)
-    /// and its delta list: the commit's entries become a delta at the tier of the
-    /// base list's tier plan, merged with the deltas the plan consumes (N§8.4).
-    /// `replaced`: the sorted keys of the records the commit replaces or deletes,
-    /// which a build doesn't check against `strict`.
-    async fn write(
+    /// The snapshot's indexes, building the created ones from the base's node tree.
+    /// Per index with entries, they become a delta at the tier of the plan over that
+    /// index's deltas, merged with the deltas the plan consumes (N§8.4); the other
+    /// indexes keep their deltas. `replaced`: the sorted keys of the records the
+    /// commit replaces or deletes, which a build doesn't check against `strict`.
+    pub(super) async fn write(
         self,
         reader: &TreeReader<'_>,
         am: &AssetManager,
         config: &RepositoryConfig,
-        entries: IndexEntries,
+        mut entries: IndexEntries,
         replaced: &[Vec<u8>],
-    ) -> SessionResult<(Vec<(IndexDefData, TreeRootData)>, Vec<DeltaData>)> {
+    ) -> SessionResult<Vec<IndexEntryData>> {
         let cfg = config.ic3();
         let index_policy = TreePolicy::for_tree(cfg, TreeSel::Index(0));
-        let indexes = try_join_all(self.defs.into_iter().map(|(id, def, root)| {
-            let index_policy = &index_policy;
+        let delta_policy =
+            TreePolicy::for_tree(cfg, TreeSel::Delta { index: 0, delta: 0 });
+        let defs = self.defs;
+        let built = async {
+            let created: Vec<(IndexId, &IndexDefinition)> = defs
+                .iter()
+                .filter(|(_, _, kept)| kept.is_none())
+                .map(|(id, def, _)| (*id, def))
+                .collect();
+            build_indexes_except(reader, am, &created, &index_policy, replaced).await
+        };
+        let deltas = try_join_all(defs.iter().map(|(id, _, kept)| {
+            let mine = entries.remove(id).filter(|e| !e.is_empty());
+            let (base_pos, old) = match kept {
+                Some(k) => (Some(k.base_pos), k.data.deltas.as_slice()),
+                None => (None, &[][..]),
+            };
+            let delta_policy = &delta_policy;
             async move {
-                let root = match root {
-                    Some(root) => root,
-                    None => {
-                        build_index_except(reader, am, id, &def, index_policy, replaced)
-                            .await?
-                    }
-                };
-                Ok::<_, SessionError>((def.to_data(id), root))
+                let Some(mine) = mine else { return Ok(old.to_vec()) };
+                let plan = tier_plan(old, cfg.delta_fanout(), cfg.delta_tiers());
+                let reads = plan.consumed.iter().map(|&delta| async move {
+                    let index = base_pos
+                        .ok_or_else(|| invalid("a created index consumes a delta"))
+                        .inject()?;
+                    let tree = TreeSel::Delta { index, delta };
+                    delta_entries(reader, tree, Vec::new(), None).await
+                });
+                // oldest first, then the commit's own entries
+                let mut inputs = try_join_all(reads).await?;
+                inputs.push(mine);
+                let new = write_delta(
+                    am,
+                    merge_newest_wins(inputs)?,
+                    plan.tier,
+                    delta_policy,
+                    cfg.delta_root_budget_bytes(),
+                )
+                .await?;
+                let consumed: HashSet<usize> = plan.consumed.into_iter().collect();
+                Ok::<_, SessionError>(
+                    old.iter()
+                        .enumerate()
+                        .filter(|(i, _)| !consumed.contains(i))
+                        .map(|(_, d)| d.clone())
+                        .chain(new)
+                        .collect::<Vec<BTreeDeltaData>>(),
+                )
             }
         }));
-
-        let deltas = async {
-            let mut deltas = self.deltas;
-            if entries.is_empty() {
-                return Ok(deltas);
-            }
-            let plan = tier_plan(&deltas, cfg.delta_fanout(), cfg.delta_tiers());
-            let reads = plan.consumed.iter().flat_map(|&c| {
-                let delta = self.base_positions[c];
-                deltas[c].parts.iter().map(move |p| (delta, p.index))
-            });
-            let parts = &reader.snap.data.deltas;
-            let consumed = try_join_all(reads.map(|(delta, index)| async move {
-                let part = parts[delta]
-                    .parts
-                    .iter()
-                    .position(|p| p.index == index)
-                    .ok_or_else(|| invalid(format!("delta {delta} lost a part")))
-                    .inject()?;
-                let tree = TreeSel::DeltaPart { delta, part };
-                Ok::<_, SessionError>((
-                    index,
-                    part_entries(reader, tree, Vec::new(), None).await?,
-                ))
-            }))
-            .await?;
-            // oldest first, then the commit's own entries
-            let mut inputs: BTreeMap<IndexId, Vec<Vec<DeltaEntry>>> = BTreeMap::new();
-            for (index, part) in consumed.into_iter().chain(entries) {
-                inputs.entry(index).or_default().push(part);
-            }
-            let merged = inputs
-                .into_iter()
-                .map(|(index, inputs)| Ok((index, merge_newest_wins(inputs)?)))
-                .collect::<SessionResult<IndexEntries>>()?;
-            let delta_policy =
-                TreePolicy::for_tree(cfg, TreeSel::DeltaPart { delta: 0, part: 0 });
-            let new = write_delta(
-                am,
-                merged,
-                plan.tier,
-                &delta_policy,
-                cfg.delta_root_budget_bytes(),
-            )
-            .await?;
-            let consumed: HashSet<usize> = plan.consumed.into_iter().collect();
-            deltas = deltas
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !consumed.contains(i))
-                .map(|(_, d)| d)
-                .chain(new)
-                .collect();
-            Ok::<_, SessionError>(deltas)
-        };
-        try_join!(indexes, deltas)
+        let (built, deltas) = try_join!(built, deltas)?;
+        let mut built = built.into_iter();
+        defs.into_iter()
+            .zip(deltas)
+            .map(|((id, def, kept), deltas)| {
+                let tree = match kept {
+                    Some(k) => k.data.tree,
+                    None => built
+                        .next()
+                        .ok_or_else(|| invalid("an index build returned no tree"))
+                        .inject()?,
+                };
+                Ok(IndexEntryData {
+                    def: def.to_data(id),
+                    data: IndexData::BTree(BTreeIndexData { tree, deltas }),
+                })
+            })
+            .collect()
     }
 }
 
@@ -447,6 +490,64 @@ fn node_mutations(
     Ok((muts, assigned))
 }
 
+/// Node-tree mutations of a rearrange session: each moved record deleted at its old
+/// key and put, as it is, at its new one. Fails instead of replacing a node that isn't
+/// moving away, or of putting two moved records at one key.
+// FIXME(ic3): holds the records of the moved subtrees in memory
+async fn move_mutations(
+    am: &Arc<AssetManager>,
+    base: &SnapshotV3,
+    moves: &MoveTracker,
+) -> SessionResult<NodeMuts> {
+    let mut moved = Vec::new();
+    for rec in read::subtrees(am, base, moves.original_roots()).await? {
+        let path = rec.path().or_repo().inject()?;
+        match moves.moved_to(&path) {
+            MovedTo::To(p) if *p != path => {
+                let p = p.into_owned();
+                moved.push((rec.key.clone(), NodeRecord { key: node_key(&p), ..rec }, p));
+            }
+            MovedTo::To(_) | MovedTo::NotMoved(_) => {}
+            MovedTo::Overwritten => {
+                return Err(invalid(format!(
+                    "{path}: a node of the snapshot under the destination of a move"
+                )))
+                .inject();
+            }
+        }
+    }
+    let vacated: HashSet<Vec<u8>> = moved.iter().map(|(old, _, _)| old.clone()).collect();
+    let mut muts: NodeMuts =
+        vacated.iter().map(|old| (old.clone(), Mutation::Delete(old.clone()))).collect();
+    let mut filled = HashSet::new();
+    for (_, rec, path) in moved {
+        let key = rec.key.clone();
+        if !filled.insert(key.clone()) {
+            return Err(invalid(format!("two nodes of the snapshot moved to {path}")))
+                .inject();
+        }
+        // a key both vacated and filled keeps the put
+        let mutation = match vacated.contains(&key) {
+            true => Mutation::Put(key.clone(), rec),
+            false => Mutation::Update(key.clone(), insert_absent(path, rec)),
+        };
+        muts.insert(key, mutation);
+    }
+    Ok(muts)
+}
+
+/// An update that puts `rec`, moved to `path`, where the tree has no record.
+fn insert_absent(path: Path, rec: NodeRecord) -> UpdateFn<NodeRecord> {
+    Box::new(move |old| match old {
+        None => Ok(Some(rec)),
+        Some(old) => Err(invalid(format!(
+            "a move to {path} would replace node {} of the snapshot",
+            old.id
+        )))
+        .inject(),
+    })
+}
+
 /// An existing array with new metadata, chunk changes or both.
 struct ArrayChange<'a> {
     id: &'a NodeId,
@@ -531,7 +632,7 @@ async fn existing_array_mutations(
 }
 
 /// Whether some chunk coordinates of `old` are outside `new`'s grid.
-fn shrinks(old: &ArrayShape, new: &ArrayShape) -> bool {
+pub(super) fn shrinks(old: &ArrayShape, new: &ArrayShape) -> bool {
     old.len() != new.len() || old.num_chunks().zip(new.num_chunks()).any(|(o, n)| n < o)
 }
 
@@ -624,7 +725,7 @@ impl ArrayChange<'_> {
     }
 }
 
-enum Placed {
+pub(super) enum Placed {
     InRecord(RecordRefs),
     /// In key order.
     InTree(Vec<(Vec<u32>, ChunkPayload)>),
@@ -632,7 +733,7 @@ enum Placed {
 
 /// Where an array's refs go (P6, P18): its record when their packed block fits
 /// `max_bytes`, dense when every chunk of the grid has a ref; else the tree.
-fn place(
+pub(super) fn place(
     refs: BTreeMap<Vec<u32>, ChunkPayload>,
     shape: &ArrayShape,
     key_order: Option<&[u8]>,
@@ -703,7 +804,7 @@ fn deleted_array_ranges(
 }
 
 /// Sorted by key, sorted in place; two mutations of one key are an error.
-fn in_key_order(
+pub(super) fn in_key_order(
     mut muts: Vec<Mutation<ChunkPayload>>,
 ) -> SessionResult<Vec<Mutation<ChunkPayload>>> {
     muts.sort_unstable_by(|a, b| a.key().cmp(b.key()));
@@ -750,4 +851,101 @@ fn insert_new_key(
     }
     muts.insert(key, mutation);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        Repository,
+        format::{
+            IcechunkFormatErrorKind, format_constants::SpecVersionBin,
+            snapshot::NodeType, v3::V3Error,
+        },
+        new_in_memory_storage,
+        repository::{RepositoryErrorKind, VersionInfo},
+        session::SessionErrorKind,
+    };
+
+    /// A coarse clock, such as `Date.now()` in the browser, or a parent from a machine
+    /// whose clock is ahead, can leave now not after the parent: the new snapshot goes
+    /// one microsecond after the newest of them.
+    #[tokio::test]
+    async fn flushed_after_a_parent_ahead_of_the_clock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = new_in_memory_storage().await?;
+        let repo = Repository::create(storage)
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let am = repo.asset_manager();
+        let tip = am.fetch_snapshot_v3(&repo.lookup_branch("main").await?).await?;
+        let ahead = |secs| -> Result<_, Box<dyn std::error::Error>> {
+            let mut data = tip.data.clone();
+            data.id = SnapshotId::random();
+            data.flushed_at =
+                Utc::now().trunc_subsecs(6) + chrono::TimeDelta::seconds(secs);
+            Ok(data)
+        };
+        let near = am.write_snapshot_v3(&ahead(5)?).await?;
+        let far = am.write_snapshot_v3(&ahead(10)?).await?;
+        let one_us = chrono::TimeDelta::microseconds(1);
+        assert_eq!(flushed_after(&[&near]), near.data.flushed_at + one_us);
+        assert_eq!(flushed_after(&[&far, &near]), far.data.flushed_at + one_us);
+
+        let now = Utc::now();
+        let after_tip = flushed_after(&[&tip]);
+        assert!(after_tip > tip.data.flushed_at && after_tip >= now.trunc_subsecs(6));
+        Ok(())
+    }
+
+    /// A move onto a node of the base, which `Session::move_node` refuses, fails the
+    /// commit instead of replacing the node.
+    #[tokio::test]
+    async fn a_move_never_replaces_a_node() -> Result<(), Box<dyn std::error::Error>> {
+        let storage = new_in_memory_storage().await?;
+        let repo = Repository::create(storage)
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let mut session = repo.writable_session("main").await?;
+        for p in ["/", "/a", "/b"] {
+            session.add_group(Path::new(p)?, Bytes::from_static(b"{}")).await?;
+        }
+        let base = session.commit("tree").execute().await?;
+        let a = repo
+            .readonly_session(&VersionInfo::SnapshotId(base.clone()))
+            .await?
+            .get_node(&Path::new("/a")?)
+            .await?;
+        let mut moves = MoveTracker::default();
+        moves.record(
+            Path::new("/a")?,
+            Path::new("/b")?,
+            std::iter::empty(),
+            &a.id,
+            NodeType::Group,
+        );
+        let err = write_snapshot(CommitRequest {
+            am: repo.asset_manager(),
+            config: repo.config(),
+            base: &base,
+            method: CommitMethod::NewCommit,
+            change_set: &ChangeSet::Rearrange(moves),
+            message: "overwrite",
+            properties: SnapshotProperties::default(),
+            kind: SnapshotKind::Commit,
+        })
+        .await
+        .expect_err("a move onto /b");
+        match err.kind {
+            SessionErrorKind::RepositoryError(RepositoryErrorKind::FormatError(
+                IcechunkFormatErrorKind::V3(V3Error::Invalid(m)),
+            )) => assert!(m.contains("a move to /b would replace node"), "{m}"),
+            other => panic!("invalid data expected, got {other:?}"),
+        }
+        Ok(())
+    }
 }

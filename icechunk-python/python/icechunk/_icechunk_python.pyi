@@ -12,6 +12,7 @@ from typing import Any, Literal, Self, TypeVar, final
 
 import numpy as np
 
+from icechunk.merge import MergeConflictResolver, UnresolvedMergeConflict
 from icechunk.types import CommitMethod
 from zarr.core.common import BytesLike
 
@@ -24,11 +25,13 @@ class AsyncCloseableIterator(AsyncIterator[_T_co]):
     Supports ``async for`` iteration and ``aclose()`` for deterministic
     cleanup (e.g. via :func:`contextlib.aclosing`) when iteration exits early.
     It is an async *iterator*, not an async generator: it does not implement
-    ``asend``/``athrow``.
+    ``asend``/``athrow``. Plain ``for`` iteration works too, blocking on each item.
     """
 
     def __aiter__(self) -> AsyncCloseableIterator[_T_co]: ...
     async def __anext__(self) -> _T_co: ...
+    def __iter__(self) -> AsyncCloseableIterator[_T_co]: ...
+    def __next__(self) -> _T_co: ...
     async def aclose(self) -> None: ...
     def __class_getitem__(cls, item: Any) -> Any: ...
 
@@ -572,20 +575,25 @@ class CachingConfig:
         num_transaction_changes: int | None = None,
         num_bytes_attributes: int | None = None,
         num_bytes_chunks: int | None = None,
+        num_bytes_metadata_pages: int | None = None,
+        num_bytes_decoded_metadata_pages: int | None = None,
     ) -> Self:
         """
         Create a new `CachingConfig` object
 
+        Each setting applies to the repositories of some spec versions and is ignored
+        by the others, so one configuration works for repositories of any version.
+
         Parameters
         ----------
         num_snapshot_nodes: int | None
-            The number of snapshot nodes to cache.
+            The number of snapshot nodes to cache. Spec versions 1 and 2 only.
             Default: 500,000
         num_chunk_refs: int | None
-            The number of chunk references to cache.
+            The number of chunk references to cache. Spec versions 1 and 2 only.
             Default: 15,000,000
         num_transaction_changes: int | None
-            The number of transaction changes to cache.
+            The number of transaction changes to cache. Spec versions 1 and 2 only.
             Default: 0
         num_bytes_attributes: int | None
             The number of bytes of attributes to cache.
@@ -593,6 +601,14 @@ class CachingConfig:
         num_bytes_chunks: int | None
             The number of bytes of chunks to cache.
             Default: 0
+        num_bytes_metadata_pages: int | None
+            The number of bytes of stored (compressed) metadata pages to cache.
+            Spec version 3 only.
+            Default: 536,870,912 (512 MiB)
+        num_bytes_decoded_metadata_pages: int | None
+            The number of bytes of decoded metadata pages and snapshots to cache.
+            Spec version 3 only.
+            Default: 268,435,456 (256 MiB)
         """
     def _repr_html_(self, /) -> str: ...
     @property
@@ -704,6 +720,50 @@ class CachingConfig:
         ----------
         value: int | None
             The number of bytes of chunks to cache.
+        """
+    @property
+    def num_bytes_metadata_pages(self) -> int | None:
+        """
+        The number of bytes of stored (compressed) metadata pages to cache.
+
+        Spec version 3 only. Default: 536,870,912 (512 MiB)
+
+        Returns
+        -------
+        int | None
+            The number of bytes of stored metadata pages to cache.
+        """
+    @num_bytes_metadata_pages.setter
+    def num_bytes_metadata_pages(self, value: int | None) -> None:
+        """
+        Set the number of bytes of stored (compressed) metadata pages to cache.
+
+        Parameters
+        ----------
+        value: int | None
+            The number of bytes of stored metadata pages to cache.
+        """
+    @property
+    def num_bytes_decoded_metadata_pages(self) -> int | None:
+        """
+        The number of bytes of decoded metadata pages and snapshots to cache.
+
+        Spec version 3 only. Default: 268,435,456 (256 MiB)
+
+        Returns
+        -------
+        int | None
+            The number of bytes of decoded metadata pages to cache.
+        """
+    @num_bytes_decoded_metadata_pages.setter
+    def num_bytes_decoded_metadata_pages(self, value: int | None) -> None:
+        """
+        Set the number of bytes of decoded metadata pages and snapshots to cache.
+
+        Parameters
+        ----------
+        value: int | None
+            The number of bytes of decoded metadata pages to cache.
         """
 
 class ManifestPreloadCondition:
@@ -2019,7 +2079,13 @@ class RepositoryConfig:
         """
 
 class Diff:
-    """The result of comparing two snapshots"""
+    """
+    The result of comparing two snapshots.
+
+    For spec version 3 repositories, chunk coordinates are read only when asked
+    for: `arrays_with_updated_chunks` needs no chunk reads, `updated_chunks_of`
+    reads one array's coordinates.
+    """
     def is_empty(self) -> bool:
         """
         Returns True if the diff contains no changes.
@@ -2050,19 +2116,44 @@ class Diff:
         The groups that were updated via zarr metadata in the target ref.
         """
     @property
+    def arrays_with_updated_metadata(self) -> set[str]:
+        """
+        The arrays whose zarr metadata was updated in the target ref.
+        """
+    @property
+    def arrays_with_updated_chunks(self) -> set[str]:
+        """
+        The arrays whose chunks may have been updated in the target ref, independent of
+        `arrays_with_updated_metadata`. In spec version 3 repositories, an array can
+        be listed with no updated chunks after writes that changed nothing, such as a
+        delete of a chunk that doesn't exist.
+        """
+    def updated_chunks_of(self, path: str) -> AsyncCloseableIterator[list[int]]:
+        """
+        The indices of the chunks of the array at `path` that had data updated in the
+        target ref, read as the iterator is consumed, with `for` or `async for`.
+        Empty for an array not in `arrays_with_updated_chunks`.
+        """
+    @property
     def updated_arrays(self) -> set[str]:
         """
-        The arrays that were updated via zarr metadata in the target ref.
+        Deprecated: use `arrays_with_updated_metadata`.
         """
     @property
     def updated_chunks(self) -> dict[str, list[list[int]]]:
         """
-        The chunks indices that had data updated in the target ref, keyed by the path to the array.
+        Deprecated: use `arrays_with_updated_chunks` and `updated_chunks_of`, which
+        don't read every array's chunks.
+
+        The chunks indices that had data updated in the target ref, keyed by the path
+        to the array.
         """
     @property
     def moved_nodes(self) -> list[tuple[str, str]]:
         """
-        The list of node moves, in order of application, as tuples (from_path, to_path).
+        The list of node moves, as tuples (from_path, to_path): in order of
+        application in spec version 2 repositories; in spec version 3, the net
+        moves, one per moved root, sorted by from_path.
         """
     def _repr_html_(self) -> str: ...
 
@@ -2081,7 +2172,8 @@ class GCSummary:
     @property
     def manifests_deleted(self) -> int:
         """
-        How many manifests were deleted.
+        How many manifests were deleted. Always 0 in spec version 3 repositories,
+        which have pages instead.
         """
     @property
     def snapshots_deleted(self) -> int:
@@ -2091,12 +2183,19 @@ class GCSummary:
     @property
     def attributes_deleted(self) -> int:
         """
-        How many attributes were deleted.
+        How many attributes were deleted. Always 0 in spec version 3 repositories.
         """
     @property
     def transaction_logs_deleted(self) -> int:
         """
-        How many transaction logs were deleted.
+        How many transaction logs were deleted. Always 0 in spec version 3
+        repositories, which have none.
+        """
+    @property
+    def pages_deleted(self) -> int:
+        """
+        How many node, chunk-refs and index pages were deleted. Always 0 in
+        repositories of spec version 1 or 2, which have manifests instead.
         """
     @property
     def objects_failed_to_delete(self) -> int:
@@ -2119,7 +2218,8 @@ class GCSummary:
     def skipped_phases(self) -> list[str]:
         """
         Delete phases skipped because an earlier phase had failures, in order.
-        Possible values: "transaction_logs", "manifests", "chunks".
+        Possible values: "transaction_logs", "manifests", "chunks"; in spec
+        version 3 repositories, "pages", "chunks".
         """
     @property
     def storage_leftovers_deleted(self) -> int:
@@ -2217,6 +2317,16 @@ class UpdateType:
         def name(self) -> str: ...
         @property
         def previous_snap_id(self) -> str: ...
+
+    @final
+    class BranchMerged(UpdateType):
+        """A merge commit was made on a branch."""
+        @property
+        def branch(self) -> str: ...
+        @property
+        def new_snap_id(self) -> str: ...
+        @property
+        def source_snap_id(self) -> str: ...
 
     @final
     class BranchReset(UpdateType):
@@ -2515,8 +2625,76 @@ class PyRepository:
     async def reset_branch_async(
         self, branch_name: str, to_snapshot_id: str, from_snapshot_id: str | None
     ) -> None: ...
-    def compact_indexes(self, branch: str) -> str | None: ...
-    async def compact_indexes_async(self, branch: str) -> str | None: ...
+    def compact_indexes(
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
+    ) -> str | None: ...
+    async def compact_indexes_async(
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
+    ) -> str | None: ...
+    def merge(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> str | None: ...
+    async def merge_async(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> str | None: ...
+    def merge_batch(
+        self,
+        into: str,
+        base: str,
+        sources: list[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> tuple[
+        str | None, list[str], list[tuple[str, list[UnresolvedMergeConflict]]]
+    ]: ...
+    async def merge_batch_async(
+        self,
+        into: str,
+        base: str,
+        sources: list[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> tuple[
+        str | None, list[str], list[tuple[str, list[UnresolvedMergeConflict]]]
+    ]: ...
     def delete_branch(self, branch: str) -> None: ...
     async def delete_branch_async(self, branch: str) -> None: ...
     def delete_tag(self, tag: str) -> None: ...
@@ -2565,6 +2743,8 @@ class PyRepository:
     ) -> PySession: ...
     def writable_session(self, branch: str) -> PySession: ...
     async def writable_session_async(self, branch: str) -> PySession: ...
+    def detached_session(self, snapshot_id: str) -> PySession: ...
+    async def detached_session_async(self, snapshot_id: str) -> PySession: ...
     def rearrange_session(self, branch: str) -> PySession: ...
     async def rearrange_session_async(self, branch: str) -> PySession: ...
     def expire_snapshots(
@@ -2771,6 +2951,9 @@ class PySession:
         message: str,
         metadata: dict[str, Any] | None = None,
         rebase_with: ConflictSolver | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str: ...
@@ -2779,6 +2962,9 @@ class PySession:
         message: str,
         metadata: dict[str, Any] | None = None,
         rebase_with: ConflictSolver | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str: ...
@@ -2791,6 +2977,12 @@ class PySession:
         self,
         message: str,
         metadata: dict[str, Any] | None,
+    ) -> str: ...
+    def write_detached(
+        self, message: str, metadata: dict[str, Any] | None = None
+    ) -> str: ...
+    async def write_detached_async(
+        self, message: str, metadata: dict[str, Any] | None = None
     ) -> str: ...
     def amend(
         self,
@@ -2996,6 +3188,11 @@ class SnapshotInfo:
     def metadata(self) -> dict[str, Any]:
         """
         The metadata of the snapshot
+        """
+    @property
+    def merge_source(self) -> str | None:
+        """
+        The snapshot ID this merge commit merged, None if it is not a merge commit
         """
     def _repr_html_(self) -> str: ...
 
@@ -3423,37 +3620,34 @@ class FilesystemStorage(Storage):
         filesystem layout of `filesystem_storage`.
 
         `filesystem_storage` refuses to open such a repository until it is
-        converted.
+        converted. The conversion backs `repo` up to `overwritten/`, builds
+        `repo.d/` from it and deletes `repo`. Only the writer features and the
+        ops log change; the status is kept, except that a stored offline or
+        undefined status is written as `RepoAvailability.read_only`.
 
         This is an administrative operation: run it with nothing else using
-        the repository, no writer in any process, no process still publishing
-        the mirror and no other administrative operation. Anything else is
-        undefined behavior. If it is interrupted, run it again under the same
-        condition: the rerun completes the conversion.
+        the repository, no writer in any process and no other administrative
+        operation. Anything else is undefined behavior. If it is interrupted,
+        run it again under the same condition: the rerun completes the
+        conversion.
 
         Returns
         -------
         bool
             True if this call converted the repository, including when it
             completed an interrupted conversion. False if it was in the
-            filesystem layout already, including when this call only
-            published a missing mirror.
+            filesystem layout already.
 
         Raises
         ------
         StorageError
-            With kind `object-not-found` if there is no repository, kind
-            `mirror-unreadable` if `repo` can't be read or decoded, or kind
-            `storage-other` if a rerun finds `repo.d/` next to a `repo` it
-            can't attribute to its earlier run; that message names the manual
-            recovery.
+            With kind `object-not-found` if there is no repository, or kind
+            `storage-other` if `repo` can't be read or decoded, or if a rerun
+            finds `repo.d/` next to a `repo` it can't attribute to its earlier
+            run; that message names the manual recovery.
         ReadOnlyError
             With kind `missing-writer-features` if the repository lists writer
             features this library doesn't implement.
-        RepositoryForkedError
-            If publishing the mirror finds the repository forked. The
-            conversion's change has already landed then: after recovering the
-            fork, run `convert_to_filesystem_layout` again.
         SessionStateError
             With kind `layout-conversion-in-progress` if a conversion to the
             object store layout was interrupted: rerun `convert_to_object_store_layout`.
@@ -3475,20 +3669,27 @@ class FilesystemStorage(Storage):
         back to the object store layout that `local_filesystem_storage`, other
         storage backends and Icechunk before 2.4.0 write.
 
-        This is an administrative operation: run it with nothing else using
-        the repository, no writer in any process, no process still publishing
-        the mirror and no other administrative operation. Anything else is
-        undefined behavior. If it is interrupted, run it again under the same
-        condition: the rerun completes the conversion. Until then, every write
-        and garbage collection through `filesystem_storage` fails with a
-        `SessionStateError` of kind `layout-conversion-in-progress` saying
-        that a conversion to the object store layout is in progress and to rerun
-        it.
+        The conversion backs the current version up to `overwritten/`, writes
+        it without the writer feature `filesystem-layout-v1` as `repo`, then
+        deletes `repo.d/`. It creates `repo` only if it doesn't exist, never
+        replacing one. Only the writer features and the ops log change; the
+        status is kept, except that a stored offline or undefined status is
+        written as `RepoAvailability.read_only`.
 
-        A copy of a repository in the filesystem layout on other storage is
-        read-only. To get a copy that can be written elsewhere: set the
-        status of the source to `RepoAvailability.read_only`, convert it to the
-        object store layout, copy it, convert the source back with
+        This is an administrative operation: run it with nothing else using
+        the repository, no writer in any process and no other administrative
+        operation. Anything else is undefined behavior. If it is interrupted,
+        run it again under the same condition: the rerun completes the
+        conversion, keeping a `repo` in the object store layout that it finds.
+        Until then, every write and garbage collection through
+        `filesystem_storage` fails with a `SessionStateError` of kind
+        `layout-conversion-in-progress` saying that a conversion to the object
+        store layout is in progress and to rerun it.
+
+        Other storage backends and Icechunk before 2.4.0 can't open a repository
+        in the filesystem layout. To get a copy that they can use: set the status
+        of the source to `RepoAvailability.read_only`, convert it to the object
+        store layout, copy it, convert the source back with
         `convert_to_filesystem_layout` if it should stay in this layout, and
         set the statuses to `RepoAvailability.online`.
 
@@ -3502,18 +3703,20 @@ class FilesystemStorage(Storage):
         Raises
         ------
         StorageError
-            With kind `object-not-found` if there is no repository, kind
-            `mirror-unreadable` if `repo` can't be read or decoded, or kind
-            `storage-other` if directory listings are stale: nothing was
-            changed, run it again once they refresh.
+            With kind `object-not-found` if there is no repository, or kind
+            `storage-other` if `repo` can't be read or decoded, if directory
+            listings are stale (nothing was changed: run it again once they
+            refresh), if `repo` exists next to `repo.d/`, which an interrupted
+            `convert_to_filesystem_layout` leaves (nothing was changed: rerun
+            `convert_to_filesystem_layout` to finish it), if something else
+            wrote `repo` while this conversion ran (its change landed and
+            `repo.d/` was kept: check `repo`, then rerun, which keeps `repo`),
+            or if a rerun finds a `repo` that isn't a repo info in the object
+            store layout (`repo.d/` was kept; that message names the manual
+            recovery).
         ReadOnlyError
             With kind `missing-writer-features` if the repository lists writer
             features this library doesn't implement.
-        RepositoryForkedError
-            If a conversion from the object store layout was interrupted: rerun
-            `convert_to_filesystem_layout`. If the repository is forked, this
-            conversion's change may already have landed: after recovering the
-            fork, run `convert_to_object_store_layout` again.
         """
     async def convert_to_object_store_layout_async(self) -> bool:
         """Convert a repository in the filesystem layout of `filesystem_storage`
@@ -3527,65 +3730,6 @@ class FilesystemStorage(Storage):
             True if this call converted the repository, False if it was in the
             object store layout already.
         """
-    def publish_mirror(self) -> PublishOutcome:
-        """Publish the current version of the repository as the mirror `repo`.
-
-        Every change publishes the mirror before returning, but a process that
-        dies between its change and its publication, or a publication that
-        gives up under contention, leaves it behind. This repairs it without
-        changing the repository, and is safe while writers run.
-
-        It is best effort: it publishes the version it finds, which a change
-        landing meanwhile or a lagging listing can make older than the current
-        one. A change, such as `Repository.set_status` with
-        `RepoAvailability.read_only`, makes the mirror current once every process
-        that changed the repository earlier has finished. Do that before
-        serving a finished repository read-only or copying it.
-
-        Returns
-        -------
-        PublishOutcome
-            Whether `repo` holds the version current in the last listing, and
-            if the publication gave up, the version it left `repo` holding.
-
-        Raises
-        ------
-        StorageError
-            With kind `object-not-found` if there is no repository, or kind
-            `mirror-unreadable` if `repo` can't be read or decoded.
-        RepositoryForkedError
-            If `repo` holds a repo info that is no version of the repository.
-        SessionStateError
-            With kind `layout-conversion-in-progress` if a conversion to the
-            object store layout was interrupted: rerun `convert_to_object_store_layout`.
-        """
-    async def publish_mirror_async(self) -> PublishOutcome:
-        """Publish the current version of the repository as the mirror `repo`
-        (async version).
-
-        See `publish_mirror`.
-
-        Returns
-        -------
-        PublishOutcome
-            Whether `repo` holds the version current in the last listing, and
-            if the publication gave up, the version it left `repo` holding.
-        """
-
-@final
-class PublishOutcome:
-    """What `FilesystemStorage.publish_mirror` did."""
-
-    @property
-    def current(self) -> bool:
-        """True if `repo` holds the version current in the last listing of
-        `repo.d/`, or a newer one. False if the marker kept moving and the
-        publication gave up."""
-    @property
-    def left(self) -> str | None:
-        """When the publication gave up, the version it left `repo` holding,
-        as its file name in `repo.d/` (`<N>.<hash>`); None if it installed
-        none, and when `current` is True."""
 
 @final
 class StorageObjectInfo:
@@ -3794,6 +3938,170 @@ class VersionSelection(Enum):
     UseOurs = 1
     UseTheirs = 2
 
+@final
+class Side(Enum):
+    """A side of a merge.
+
+    Attributes
+    ----------
+    Target: int
+        The branch being merged into, or rebased onto.
+    Source: int
+        The branch, tag or snapshot being merged, or the session being rebased.
+    """
+
+    Target = 0
+    Source = 1
+
+@final
+class BatchConflictPolicy(Enum):
+    """What `Repository.merge_batch` does with a source that still has conflicts
+    after the resolver.
+
+    Attributes
+    ----------
+    Skip: int
+        Leave the source out of the batch commit; it is reported in
+        `MergeBatchResult.skipped`.
+    Abort: int
+        Fail the whole batch with `MergeFailedError` (kind
+        `merge-batch-aborted`); the target branch is not changed.
+    """
+
+    Skip = 0
+    Abort = 1
+
+@final
+class Cause(Enum):
+    """Why the two sides of a merge conflict.
+
+    Attributes
+    ----------
+    MetadataChangedOnBoth: int
+        Both sides changed the node's metadata, with different results.
+    CreatedOnBoth: int
+        Both sides created a node at this path. An array deleted and created
+        again counts as created, so the base can have a node at this path.
+    DeletedVsChanged: int
+        One side deleted the node; the other changed it or something under it.
+        Reported once, at the topmost deleted node. An array deleted and created
+        again at the same path counts as deleted, so all three sides can have a
+        node at this path.
+    MetadataVsChunks: int
+        One side changed the array's metadata; the other wrote chunks to it.
+    SameChunks: int
+        Both sides wrote the same chunk.
+    MovedVsChanged: int
+        One side moved the node; the other changed or deleted it, or changed
+        something under it. The conflict's `side` is the side that moved it.
+        Always fails the merge: a resolver is never asked about it.
+    MovedOnBoth: int
+        Both sides moved the node, to different paths. Always fails the merge:
+        a resolver is never asked about it.
+    """
+
+    MetadataChangedOnBoth = 0
+    CreatedOnBoth = 1
+    DeletedVsChanged = 2
+    MetadataVsChunks = 3
+    SameChunks = 4
+    MovedVsChanged = 5
+    MovedOnBoth = 6
+
+@final
+class NodeResolution(Enum):
+    """A merge conflict resolver's answer about a conflicting node.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The node exactly as on the target: its metadata and all its chunks.
+    TakeSource: int
+        The node exactly as on the source.
+    Inspect: int
+        Decide in more detail: the resolver is asked about the node's metadata
+        and about its conflicting chunks, separately. A conflict whose metadata
+        can't be decided apart from its chunks stays unresolved (see
+        `MergeConflictResolver.resolve_metadata`).
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    Inspect = 2
+    Fail = 3
+
+@final
+class ChunksResolution(Enum):
+    """A merge conflict resolver's answer about the conflicting chunks of an array.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The target's version of every conflicting chunk of the array. Chunks
+        without a conflict are not affected.
+    TakeSource: int
+        The source's version of every conflicting chunk of the array.
+    PerChunk: int
+        Decide chunk by chunk: the resolver is asked once for each conflicting
+        chunk of the array.
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    PerChunk = 2
+    Fail = 3
+
+@final
+class ChunkResolution(Enum):
+    """A merge conflict resolver's answer about one conflicting chunk.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The target's version of the chunk.
+    TakeSource: int
+        The source's version of the chunk.
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    Fail = 2
+
+@final
+class MetadataResolution:
+    """A merge conflict resolver's answer about a node's metadata.
+
+    `TakeTarget`, `TakeSource` and `Fail` are values; `replace` builds a
+    replacement.
+    """
+
+    TakeTarget: MetadataResolution
+    """The target's metadata."""
+    TakeSource: MetadataResolution
+    """The source's metadata."""
+    Fail: MetadataResolution
+    """Leave the conflict unresolved."""
+
+    @staticmethod
+    def replace(zarr_json: dict[str, Any]) -> MetadataResolution:
+        """New metadata for the node; a shallow copy of `zarr_json` is kept.
+
+        Parameters
+        ----------
+        zarr_json: dict[str, Any]
+            The node's `zarr.json` document.
+        """
+
+    @property
+    def document(self) -> dict[str, Any] | None:
+        """The replacement `zarr.json` document, None for the other answers."""
+
 class ConflictSolver:
     """An abstract conflict solver that can be used to detect or resolve conflicts between two stores
 
@@ -3980,7 +4288,12 @@ class Conflict:
 class RebaseFailedError(ConflictError):
     """An error that occurs when a rebase operation fails"""
 
-    def __new__(cls, snapshot: str, conflicts: list[Conflict]) -> Self:
+    def __new__(
+        cls,
+        snapshot: str,
+        conflicts: list[Conflict] | list[UnresolvedMergeConflict],
+        message: str | None = None,
+    ) -> Self:
         """
         Create a new RebaseFailedError.
 
@@ -3988,56 +4301,68 @@ class RebaseFailedError(ConflictError):
         ----------
         snapshot: str
             The snapshot ID that the session was rebased to.
-        conflicts: list[Conflict]
+        conflicts: list[Conflict] | list[UnresolvedMergeConflict]
             The conflicts that occurred during the rebase operation.
+        message: str | None
+            Error message; a default is synthesized from the snapshot and the
+            number of conflicts.
         """
 
     @property
     def snapshot(self) -> str:
         """The snapshot ID that the session was rebased to"""
 
+    # FIXME(ic3): API break: UnresolvedMergeConflict instead of Conflict in IC3
     @property
-    def conflicts(self) -> list[Conflict]:
+    def conflicts(self) -> list[Conflict] | list[UnresolvedMergeConflict]:
         """The conflicts that occurred during the rebase operation
 
         Returns:
-            list[Conflict]: The conflicts that occurred during the rebase operation
+            list[Conflict] | list[UnresolvedMergeConflict]: The conflicts that
+            occurred during the rebase operation: `Conflict` in Icechunk 2
+            repositories, `UnresolvedMergeConflict` in Icechunk 3
         """
 
-class RepositoryForkedError(IcechunkError):
-    """The repository is forked: something that doesn't implement the
-    filesystem layout, such as Icechunk 2.3 or older, overwrote its `repo`
-    file, so `repo` and `repo.d/` hold diverging histories.
-
-    Nothing was published or deleted. Recovery is manual: see the filesystem
-    storage guide.
-    """
-
-    def __new__(cls, message: str, kind: str | None = None) -> Self: ...
-
-class UpdateDurableButRepositoryForkedError(RepositoryForkedError):
-    """A change to the repository landed and is durable, but the repository
-    is forked.
-
-    The change, such as a branch, tag, configuration or status change, must
-    not be retried: a retry would make it twice.
-    """
-
-    def __new__(cls, message: str, kind: str | None = None) -> Self: ...
-
 @final
-class CommitDurableButRepositoryForkedError(UpdateDurableButRepositoryForkedError):
-    """A commit or flush landed and is durable, but the repository is forked.
+class MergeFailedError(IcechunkError):
+    """A branch merge left conflicts unresolved; the target branch was not changed."""
 
-    The commit or flush must not be retried: a retry would write the same
-    changes twice. The session is read-only afterwards, like after any commit
-    or flush.
-    """
+    def __new__(
+        cls,
+        source_snapshot: str,
+        target_snapshot: str,
+        conflicts: list[UnresolvedMergeConflict],
+        message: str | None = None,
+        kind: str | None = None,
+    ) -> Self:
+        """
+        Create a new MergeFailedError.
 
-    def __new__(cls, message: str, snapshot_id: str, kind: str | None = None) -> Self: ...
+        Parameters
+        ----------
+        source_snapshot: str
+            The snapshot being merged.
+        target_snapshot: str
+            The tip of the target branch the merge started from.
+        conflicts: list[UnresolvedMergeConflict]
+            The conflicts left unresolved.
+        message: str | None
+            Error message; a default is synthesized from the conflicts.
+        kind: str | None
+            Error code; defaults to `merge-conflicts-unresolved`.
+        """
+
     @property
-    def snapshot_id(self) -> str:
-        """The ID of the snapshot the durable commit or flush made"""
+    def source_snapshot(self) -> str:
+        """The snapshot being merged."""
+
+    @property
+    def target_snapshot(self) -> str:
+        """The tip of the target branch the merge started from."""
+
+    @property
+    def conflicts(self) -> list[UnresolvedMergeConflict]:
+        """The conflicts left unresolved."""
 
 def initialize_logs() -> None:
     """

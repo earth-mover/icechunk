@@ -37,9 +37,10 @@ fn assert_ops_log_invariants(log: &[(DateTime<Utc>, UpdateType, Option<String>)]
     });
 
     // all non-None backup paths must be unique
-    let backup_paths: HashSet<_> =
-        log[..log.len() - 1].iter().map(|(_, _, path)| path.as_ref()).collect();
-    assert_eq!(backup_paths.len(), log.len() - 1);
+    let backup_paths: Vec<_> =
+        log.iter().filter_map(|(_, _, path)| path.as_ref()).collect();
+    let unique: HashSet<_> = backup_paths.iter().collect();
+    assert_eq!(unique.len(), backup_paths.len());
 
     // last entry (earliest) should always be RepoInitializedUpdate
     if let Some((_, update_type, _backup_path)) = log.last() {
@@ -79,10 +80,13 @@ async fn mk_commit(
         .await?;
     Ok(session
         .commit("write chunk")
-        .rebase(&icechunk::conflicts::detector::ConflictDetector, 3)
+        .rebase_with_resolver(&icechunk::ic3::merge::resolver::Strict, 3)
         .execute()
         .await?)
 }
+
+/// The zarr.json of the `[10]` array with one chunk the tests create.
+const ARRAY_META: &[u8] = br#"{"zarr_format":3,"node_type":"array","shape":[10],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[10]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes"}]}"#;
 
 async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send + Sync>> {
     let storage = new_in_memory_storage().await?;
@@ -92,7 +96,7 @@ async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send 
     let mut session = repo.writable_session("main").await?;
     let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
     let path: Path = "/array".try_into()?;
-    session.add_array(path.clone(), shape, None, Bytes::new()).await?;
+    session.add_array(path.clone(), shape, None, Bytes::from_static(ARRAY_META)).await?;
 
     let mut snaps = vec![];
     snaps.push(session.commit("init array").execute().await?);
@@ -111,7 +115,7 @@ async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send 
         r?;
     }
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let log: Vec<_> = stream.try_collect().await?;
     assert_ops_log_invariants(&log);
 
@@ -357,12 +361,12 @@ async fn execute_concurrent_actions(
     let mut session = repo.writable_session("main").await?;
     let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
     let path: Path = "/array".try_into()?;
-    session.add_array(path.clone(), shape, None, Bytes::new()).await?;
+    session.add_array(path.clone(), shape, None, Bytes::from_static(ARRAY_META)).await?;
     session.commit("foo").execute().await?;
 
     setup_branches(repo.clone(), &actions, &branches).await?;
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let ops_count_before = stream.try_collect::<Vec<_>>().await?.len();
 
     let handles = actions
@@ -381,7 +385,7 @@ async fn execute_concurrent_actions(
     let results: Vec<_> =
         try_join_all(handles).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let log: Vec<_> = stream.try_collect().await?;
 
     let new_entries: Vec<_> = log[..log.len() - ops_count_before].to_vec();

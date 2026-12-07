@@ -45,26 +45,41 @@ pub struct TreePolicy {
 }
 
 impl TreePolicy {
-    /// Delta parts use the index leaf target.
+    /// Deltas use the index leaf target.
     pub fn for_tree(cfg: &Ic3Config, tree: TreeSel) -> Self {
         let close = |stored_target| ClosePolicy {
             stored_target,
             decoded_cap: cfg.decoded_cap_bytes(),
             zstd_level: cfg.zstd_level(),
         };
-        let (leaf_target, root_budget) = match tree {
-            TreeSel::Nodes => (cfg.node_leaf_target_bytes(), cfg.root_budget_bytes()),
+        let internal = cfg.internal_target_bytes();
+        let (leaf_target, internal_target, root_budget) = match tree {
+            TreeSel::Nodes => {
+                (cfg.node_leaf_target_bytes(), internal, cfg.root_budget_bytes())
+            }
             TreeSel::ChunkRefs => {
-                (cfg.chunk_refs_leaf_target_bytes(), cfg.root_budget_bytes())
+                (cfg.chunk_refs_leaf_target_bytes(), internal, cfg.root_budget_bytes())
             }
-            TreeSel::Index(_) => (cfg.index_leaf_target_bytes(), cfg.root_budget_bytes()),
-            TreeSel::DeltaPart { .. } => {
-                (cfg.index_leaf_target_bytes(), cfg.delta_root_budget_bytes())
+            TreeSel::Index(_) => {
+                (cfg.index_leaf_target_bytes(), internal, cfg.index_root_budget_bytes())
             }
+            TreeSel::Delta { .. } => {
+                (cfg.index_leaf_target_bytes(), internal, cfg.delta_root_budget_bytes())
+            }
+            TreeSel::CatalogSnapshots => (
+                cfg.catalog_snapshot_leaf_target_bytes(),
+                cfg.catalog_internal_target_bytes(),
+                cfg.catalog_root_budget_bytes(),
+            ),
+            TreeSel::CatalogOps => (
+                cfg.catalog_ops_leaf_target_bytes(),
+                cfg.catalog_internal_target_bytes(),
+                cfg.catalog_root_budget_bytes(),
+            ),
         };
         TreePolicy {
             leaf: close(leaf_target),
-            internal: close(cfg.internal_target_bytes()),
+            internal: close(internal_target),
             root_budget,
         }
     }
@@ -156,6 +171,10 @@ pub(crate) trait PageSource {
     fn estimate(&self, i: usize) -> u64;
     /// Entries under entries `range`.
     fn entries(&self, range: Range<usize>) -> V3Result<u64>;
+    /// Stored pages and bytes under entries `range`; zero for leaf entries.
+    fn below(&self, _range: Range<usize>) -> V3Result<(u64, u64)> {
+        Ok((0, 0))
+    }
     fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>>;
 }
 
@@ -176,7 +195,8 @@ impl PageSource for LeafEntries {
         let payload = match self {
             LeafEntries::Node(v) => v.get(i).map_or(0, node_estimate),
             LeafEntries::ChunkRefs(v) => v.get(i).map_or(0, |(_, p)| payload_estimate(p)),
-            LeafEntries::Index(_) | LeafEntries::Delta(_) => 2,
+            LeafEntries::BTree(_) | LeafEntries::BTreeDelta(_) => 2,
+            LeafEntries::Record(v) => v.get(i).map_or(0, |(_, v)| v.len() as u64) + 2,
         };
         PageSource::key(self, i).len() as u64 + payload
     }
@@ -257,6 +277,20 @@ impl PageSource for InternalSource<'_> {
             .ok_or_else(|| V3Error::Invalid("entry count overflow".into()))
     }
 
+    fn below(&self, range: Range<usize>) -> V3Result<(u64, u64)> {
+        self.children
+            .get(range)
+            .unwrap_or_default()
+            .iter()
+            .try_fold((0u64, 0u64), |(objects, bytes), c| {
+                Some((
+                    objects.checked_add(c.objects)?,
+                    bytes.checked_add(c.stored_bytes)?,
+                ))
+            })
+            .ok_or_else(|| V3Error::Invalid("stored size overflow".into()))
+    }
+
     fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>> {
         let children = self.children.get(range.clone()).ok_or_else(|| {
             V3Error::Invalid(format!("children {range:?} of {}", self.children.len()))
@@ -274,6 +308,8 @@ pub(crate) struct PackedPage {
     pub(crate) entries: u64,
     pub(crate) decoded_len: u64,
     pub(crate) stored: Vec<u8>,
+    /// Stored pages and bytes under it.
+    pub(crate) below: (u64, u64),
 }
 
 fn packed<S: PageSource>(
@@ -285,6 +321,7 @@ fn packed<S: PageSource>(
     Ok(PackedPage {
         first_key: src.key(range.start).to_vec(),
         entries: src.entries(range.clone())?,
+        below: src.below(range.clone())?,
         range,
         decoded_len: decoded_len as u64,
         stored,
@@ -407,9 +444,19 @@ async fn upload(
     dir: PageDir,
     page: PackedPage,
 ) -> RepositoryResult<(ChildRef, u64)> {
+    let (objects_below, bytes_below) = page.below;
     let stored = am.write_ic3_encoded_page(dir, page.stored).await?;
+    let overflow = || invalid("stored size overflow");
     Ok((
-        ChildRef { first_key: page.first_key, id: stored.id, entries: page.entries },
+        ChildRef {
+            first_key: page.first_key,
+            id: stored.id,
+            entries: page.entries,
+            stored_bytes: bytes_below
+                .checked_add(stored.stored_len)
+                .ok_or_else(overflow)?,
+            objects: objects_below.checked_add(1).ok_or_else(overflow)?,
+        },
         stored.stored_len,
     ))
 }
@@ -613,7 +660,7 @@ mod tests {
         },
         ic3::{
             snapshot::TreeSel,
-            test_utils::{metered_manager, tiny_policy},
+            test_utils::{metered_manager, tiny_policy, walk_tree},
         },
     };
 
@@ -628,50 +675,82 @@ mod tests {
             .collect()
     }
 
-    /// Walks the tree from its root, checking levels, first keys, entry counts and
-    /// that no page exceeds the cap; returns the keys in order and the stored pages.
+    /// [`walk_tree`], also checking that no page exceeds the cap; returns the keys in
+    /// order and the stored pages.
     async fn walk(
         am: &AssetManager,
         tree: TreeSel,
         root: &TreeRootData,
         policy: &TreePolicy,
     ) -> Result<(Vec<Vec<u8>>, Vec<Arc<Page>>), Box<dyn std::error::Error>> {
-        let mut keys = Vec::new();
-        let mut pages = Vec::new();
-        let children = match &root.root {
-            LeafOrInternal::Leaf(e) => {
-                assert_eq!(root.height, 0);
-                keys.extend((0..e.len()).map(|i| e.key(i).unwrap_or_default().to_vec()));
-                return Ok((keys, pages));
-            }
-            LeafOrInternal::Internal { level, children } => {
-                assert_eq!(*level, root.height);
-                children.clone()
-            }
+        let w = walk_tree(am, tree, root).await?;
+        assert!(
+            w.pages.iter().all(|p| p.decoded_len() as u64 <= policy.leaf.decoded_cap)
+        );
+        Ok((w.keys, w.pages))
+    }
+
+    #[icechunk_macros::test]
+    fn index_trees_have_their_own_root_budget() {
+        let cfg = Ic3Config {
+            root_budget_bytes: Some(1 << 20),
+            index_root_budget_bytes: Some(4096),
+            ..Ic3Config::default()
         };
-        // Depth first, in key order.
-        let mut stack: Vec<(ChildRef, u8)> =
-            children.into_iter().rev().map(|c| (c, root.height - 1)).collect();
-        while let Some((child, level)) = stack.pop() {
-            let kind = if level == 0 { tree.leaf_kind() } else { ObjectKind::Internal };
-            let page = am.fetch_ic3_page(tree.dir(), kind, &child.id).await?;
-            assert!(page.decoded_len() as u64 <= policy.leaf.decoded_cap);
-            assert_eq!(page.level(), level);
-            let first: Vec<u8> = page.keys()?.get(0)?;
-            assert_eq!(first, child.first_key);
-            if level == 0 {
-                assert_eq!(page.len() as u64, child.entries);
-                keys.extend(page.keys()?.iter_from(0).collect::<Result<Vec<_>, _>>()?);
-            } else {
-                let counts = page.child_entries()?;
-                assert_eq!(counts.iter().sum::<u64>(), child.entries);
-                let grandchildren: Vec<ChildRef> =
-                    (0..page.len()).map(|i| page.child(i)).collect::<Result<_, _>>()?;
-                stack.extend(grandchildren.into_iter().rev().map(|c| (c, level - 1)));
-            }
-            pages.push(page);
+        assert_eq!(TreePolicy::for_tree(&cfg, TreeSel::Index(0)).root_budget, 4096);
+        assert_eq!(TreePolicy::for_tree(&cfg, TreeSel::Nodes).root_budget, 1 << 20);
+        assert_eq!(TreePolicy::for_tree(&cfg, TreeSel::ChunkRefs).root_budget, 1 << 20);
+        let default = Ic3Config::default();
+        assert_eq!(
+            TreePolicy::for_tree(&default, TreeSel::Index(0)).root_budget,
+            16 << 10
+        );
+        for (tree, leaf) in
+            [(TreeSel::CatalogSnapshots, 256 << 10), (TreeSel::CatalogOps, 64 << 10)]
+        {
+            let p = TreePolicy::for_tree(&default, tree);
+            assert_eq!(
+                (p.leaf.stored_target, p.internal.stored_target, p.root_budget),
+                (leaf, 64 << 10, 4 << 10)
+            );
         }
-        Ok((keys, pages))
+        assert_eq!(
+            TreePolicy::for_tree(&default, TreeSel::Nodes).internal.stored_target,
+            400_000
+        );
+    }
+
+    #[tokio_test]
+    async fn record_trees_pack_under_their_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use futures::TryStreamExt as _;
+
+        use crate::storage::{Settings, Storage as _, StorageContext};
+
+        let (storage, am) = metered_manager().await;
+        let records: Vec<(Vec<u8>, Vec<u8>)> = (0..1000u32)
+            .map(|i| (i.to_be_bytes().to_vec(), format!("value {i}").into_bytes()))
+            .collect();
+        let policy = tiny_policy(512, 512, 512);
+        let tree = TreeSel::CatalogSnapshots;
+        let root =
+            build_tree(&am, tree, LeafEntries::Record(records.clone()), &policy).await?;
+        assert!(root.height >= 2, "height {}", root.height);
+        let walked = walk_tree(&am, tree, &root).await?;
+        let keys: Vec<Vec<u8>> = records.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(walked.keys, keys);
+
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let stored: Vec<String> = storage
+            .list_objects(&ctx, "")
+            .await?
+            .map_ok(|info| info.id)
+            .try_collect()
+            .await?;
+        assert_eq!(stored.len() as u64, root.object_count);
+        assert!(stored.iter().all(|k| k.starts_with("catalog/snapshots/")), "{stored:?}");
+        Ok(())
     }
 
     #[tokio_test]
@@ -684,7 +763,7 @@ mod tests {
             let (storage, am) = metered_manager().await;
             let keys = index_keys(n);
             let root =
-                build_tree(&am, tree, LeafEntries::Index(keys.clone()), &policy).await?;
+                build_tree(&am, tree, LeafEntries::BTree(keys.clone()), &policy).await?;
             assert!(
                 (min_height..=max_height).contains(&root.height),
                 "{n} keys: height {}",
@@ -707,7 +786,7 @@ mod tests {
     async fn trees_within_the_root_budget_are_embedded()
     -> Result<(), Box<dyn std::error::Error>> {
         let keys = index_keys(2_000);
-        let entries = LeafEntries::Index(keys.clone());
+        let entries = LeafEntries::BTree(keys.clone());
         let whole = build_leaf_range(&entries, 0..keys.len())?.len() as u64;
         // The stored-size policy alone would close many leaves.
         let leaf_target = 256;
@@ -744,7 +823,7 @@ mod tests {
     async fn leaves_close_on_stored_size() -> Result<(), Box<dyn std::error::Error>> {
         const TARGET: u64 = 8 << 10;
         let keys = index_keys(50_000);
-        let entries = LeafEntries::Index(keys.clone());
+        let entries = LeafEntries::BTree(keys.clone());
         let mut closer = Closer::new(ClosePolicy {
             stored_target: TARGET,
             decoded_cap: 1 << 30,
@@ -816,6 +895,9 @@ mod tests {
         }
         fn entries(&self, range: Range<usize>) -> V3Result<u64> {
             self.src.entries(range)
+        }
+        fn below(&self, range: Range<usize>) -> V3Result<(u64, u64)> {
+            self.src.below(range)
         }
         fn build(&self, range: Range<usize>) -> V3Result<Vec<u8>> {
             self.builds.set(self.builds.get() + 1);
@@ -898,16 +980,16 @@ mod tests {
     async fn build_rejects_bad_input() -> Result<(), Box<dyn std::error::Error>> {
         let (_, am) = metered_manager().await;
         let policy = tiny_policy(1024, 1024, 1024);
-        let unsorted = LeafEntries::Index(vec![b"b".to_vec(), b"a".to_vec()]);
+        let unsorted = LeafEntries::BTree(vec![b"b".to_vec(), b"a".to_vec()]);
         assert!(build_tree(&am, TreeSel::Index(0), unsorted, &policy).await.is_err());
-        let dup = LeafEntries::Index(vec![b"a".to_vec(), b"a".to_vec()]);
+        let dup = LeafEntries::BTree(vec![b"a".to_vec(), b"a".to_vec()]);
         assert!(build_tree(&am, TreeSel::Index(0), dup, &policy).await.is_err());
-        let wrong_kind = LeafEntries::Index(vec![b"a".to_vec()]);
+        let wrong_kind = LeafEntries::BTree(vec![b"a".to_vec()]);
         assert!(build_tree(&am, TreeSel::Nodes, wrong_kind, &policy).await.is_err());
         // An entry larger than the cap.
         let mut policy = policy;
         policy.leaf.decoded_cap = 64;
-        let huge = LeafEntries::Index(vec![vec![7; 1000]]);
+        let huge = LeafEntries::BTree(vec![vec![7; 1000]]);
         assert!(build_tree(&am, TreeSel::Index(0), huge, &policy).await.is_err());
         Ok(())
     }

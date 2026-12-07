@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, TryStreamExt as _, stream::BoxStream};
@@ -23,10 +22,10 @@ use icechunk::{
     },
     repository::VersionInfo as RepoVersionInfo,
     storage::{
-        DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
-        RepositoryCreation, Settings, StorageContext, StorageError, StorageInfo,
-        StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult,
-        WriteHint,
+        DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+        PutCondition, RepositoryCreation, Settings, StorageContext, StorageError,
+        StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+        VersionedUpdateResult, WriteHint,
     },
 };
 use icechunk_storage::sealed;
@@ -83,7 +82,7 @@ impl fmt::Display for CreatorStorage {
 
 impl sealed::Sealed for CreatorStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for CreatorStorage {
     fn storage_info(&self) -> StorageInfo {
@@ -100,14 +99,6 @@ impl Storage for CreatorStorage {
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
         self.backend.writer_features().await
-    }
-
-    async fn gc_hook(
-        &self,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        self.backend.gc_hook(ctx, phase).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -253,6 +244,16 @@ impl Storage for CreatorStorage {
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
         self.backend.get_object_range(ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.backend.get_object_range_if_match(ctx, path, range, etag).await
     }
 }
 

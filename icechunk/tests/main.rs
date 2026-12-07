@@ -16,9 +16,19 @@ mod test_filesystem_storage;
 mod test_flaky_connections;
 mod test_gc;
 mod test_ic3;
+mod test_ic3_detached;
+mod test_ic3_diff;
+mod test_ic3_gc;
+mod test_ic3_merge;
+mod test_ic3_merge_batch;
+mod test_ic3_merge_batch_random;
+mod test_ic3_merge_histories;
+mod test_ic3_merge_indexes;
+mod test_ic3_merge_model;
+mod test_ic3_merge_moves;
+mod test_ic3_moves;
+mod test_ic3_rebase;
 mod test_key_layout;
-#[cfg(feature = "object-store-fs")]
-mod test_local_filesystem_guard;
 #[cfg(feature = "shuttle")]
 mod test_shuttle;
 mod test_stats;

@@ -9,7 +9,7 @@ use std::{
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use itertools::Itertools as _;
-use tracing::{debug, info, instrument, trace, warn};
+use tracing::{debug, info, instrument, trace};
 
 use crate::{
     asset_manager::AssetManager,
@@ -22,7 +22,6 @@ use crate::{
         manifest::{ChunkPayload, Manifest},
         repo_info::{RepoInfo, UpdateInfo, UpdateType},
         snapshot::{Snapshot, SnapshotInfo},
-        writer_features::{FeatureName, WriterFeature},
     },
     ops::{
         deleter::{
@@ -36,10 +35,8 @@ use crate::{
         walker::{ManifestConsumer, WalkLimits, walk_manifests},
         warn_on_low_fd_limit,
     },
-    repository::{
-        RepositoryError, RepositoryErrorKind, RepositoryResult, ic3_unsupported_error,
-    },
-    storage::{self, DeleteObjectsResult, GcPhase, ListInfo, VersionInfo},
+    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    storage::{self, DeleteObjectsResult, ListInfo},
 };
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -48,6 +45,8 @@ pub use crate::ops::{
     deleter::DeleteReport,
     expiration::{ExpireResult, ExpiredRefAction, expire, expire_v2},
 };
+
+mod v3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -271,10 +270,15 @@ fn created_entirely_before(created_at: DateTime<Utc>, cutoff: DateTime<Utc>) -> 
 pub struct GCSummary {
     pub bytes_deleted: u64,
     pub chunks_deleted: u64,
+    /// Always 0 on spec version 3.
     pub manifests_deleted: u64,
     pub snapshots_deleted: u64,
+    /// Always 0 on spec version 3.
     pub attributes_deleted: u64,
+    /// Always 0 on spec version 3.
     pub transaction_logs_deleted: u64,
+    /// Node, chunk-refs and index pages. Always 0 on spec versions 1 and 2.
+    pub pages_deleted: u64,
     /// Objects whose delete request failed; they stay garbage for the next run.
     pub objects_failed_to_delete: u64,
     /// Delete requests the store throttled; each was retried, none failed.
@@ -282,9 +286,11 @@ pub struct GCSummary {
     /// First distinct delete error messages, at most 10.
     pub delete_errors: Vec<String>,
     /// Delete phases not run because an earlier phase had failed deletes, in
-    /// order. GC deletes one kind of object per phase: snapshots, then
-    /// transaction logs, manifests and chunks, each kind only after the kind
-    /// that references it. Values: `transaction_logs`, `manifests`, `chunks`.
+    /// order. GC deletes one kind of object per phase, each kind only after the
+    /// kind that references it. Spec versions 1 and 2: snapshots, then transaction
+    /// logs, manifests and chunks; values `transaction_logs`, `manifests`,
+    /// `chunks`. Spec version 3: snapshots, then pages and chunks; values `pages`,
+    /// `chunks`.
     pub skipped_phases: Vec<String>,
     /// Leftovers of crashed or abandoned writes the storage backend swept
     /// (see `Storage::sweep_leftovers`); their bytes are in `bytes_deleted`.
@@ -390,23 +396,24 @@ pub async fn find_retained(
 /// 1. Checks that the repository can be modified, and returns early if
 ///    `config` selects nothing.
 /// 2. Finds what to keep: roots, reachability and retention.
-/// 3. Writes GC's change to the repo info, which drops the snapshots it
-///    doesn't keep.
-/// 4. Calls the storage's hook before the deletes.
-/// 5. Sweeps the storage's leftovers.
-/// 6. Deletes the garbage.
-/// 7. Calls the storage's hook after the deletes, even when they failed.
+/// 3. If `config` deletes snapshots, writes GC's change to the repo info,
+///    which drops the snapshots it doesn't keep, even if that is none.
+/// 4. Sweeps the storage's leftovers.
+/// 5. Deletes the garbage.
 ///
-/// A dry run only reports what steps 5 and 6 would delete.
+/// A dry run only reports what steps 4 and 5 would delete.
+///
+/// On spec version 3 the garbage is: the snapshots no ref, extra root or too-new
+/// unreachable snapshot reaches over parents, merge sources and merged ancestors;
+/// the pages their trees alone reach; and the chunks those pages alone reference.
+/// `dangling_manifests` and the manifest limits apply to pages.
+/// `dangling_attributes` and `dangling_transaction_logs` are ignored.
 pub async fn garbage_collect(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<GCSummary> {
-    if asset_manager.spec_version() >= SpecVersionBin::V3 {
-        return Err(GCError::Repository(ic3_unsupported_error("garbage collection")));
-    }
     ensure_repo_writable(
         asset_manager.as_ref(),
         "garbage collect",
@@ -419,6 +426,9 @@ pub async fn garbage_collect(
         return Ok(GCSummary::default());
     }
     warn_on_low_fd_limit(config.peak_concurrent_requests(), "Garbage collection");
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return v3::garbage_collect(&asset_manager, config, repo_update_retries).await;
+    }
     let plan = retry_on_repo_info_update(repo_update_retries, "GC", async || {
         garbage_collect_one_attempt(
             Arc::clone(&asset_manager),
@@ -428,27 +438,7 @@ pub async fn garbage_collect(
         .await
     })
     .await?;
-    if config.dry_run {
-        return sweep_and_delete(asset_manager.as_ref(), config, plan).await;
-    }
-
-    let changed = plan.changed.clone();
-    let storage = asset_manager.storage();
-    let ctx = asset_manager.storage_context();
-    storage.gc_hook(&ctx, GcPhase::BeforeDeletes { changed: changed.as_ref() }).await?;
-    let deleted = sweep_and_delete(asset_manager.as_ref(), config, plan).await;
-    // after a failed delete too: some deletes may have happened
-    let after =
-        storage.gc_hook(&ctx, GcPhase::AfterDeletes { changed: changed.as_ref() }).await;
-    match (deleted, after) {
-        (Ok(summary), Ok(())) => Ok(summary),
-        (Ok(_), Err(err)) => Err(err.into()),
-        (Err(err), Ok(())) => Err(err),
-        (Err(err), Err(hook_err)) => {
-            warn!(error = %hook_err, "Storage hook after GC's deletes failed");
-            Err(err)
-        }
-    }
+    sweep_and_delete(asset_manager.as_ref(), config, plan).await
 }
 
 async fn sweep_and_delete(
@@ -505,9 +495,6 @@ struct GcPlan {
     listed_snaps: Option<HashMap<SnapshotId, (DateTime<Utc>, u64)>>,
     /// The repo info GC's change wrote, or else the one it read; `None` on V1.
     repo_info: Option<Arc<RepoInfo>>,
-    /// The version GC's change wrote, on a repository that lists
-    /// `filesystem-layout-v1`.
-    changed: Option<VersionInfo>,
 }
 
 /// Finds what to keep and makes GC's change: the only step that conflicts
@@ -529,18 +516,8 @@ async fn garbage_collect_one_attempt(
         (GcPlan { repo_info, ..Default::default() }, HashSet::new())
     };
 
-    let layout = FeatureName::from(WriterFeature::FilesystemLayoutV1);
-    let lists_layout = match &plan.repo_info {
-        Some(info) => info.writer_features()?.contains(&layout),
-        None => false,
-    };
-    // A repository in the filesystem layout gets the change even when it
-    // drops nothing, so the storage's hooks get a version.
-    if !config.dry_run
-        && plan.repo_info.is_some()
-        && (config.deletes_snapshots() || lists_layout)
-    {
-        let (written, version) = delete_snapshots_from_repo_info(
+    if !config.dry_run && plan.repo_info.is_some() && config.deletes_snapshots() {
+        let written = delete_snapshots_from_repo_info(
             asset_manager.as_ref(),
             &mut plan.keep_snapshots,
             &drop_snapshots,
@@ -548,7 +525,6 @@ async fn garbage_collect_one_attempt(
         )
         .await?;
         plan.repo_info = Some(written);
-        plan.changed = lists_layout.then_some(version);
     }
     Ok(plan)
 }
@@ -642,14 +618,8 @@ async fn find_garbage(
     );
 
     let drop_snapshots = all_snaps.difference(&keep_snapshots).cloned().collect();
-    let plan = GcPlan {
-        keep_chunks,
-        keep_manifests,
-        keep_snapshots,
-        listed_snaps,
-        repo_info,
-        changed: None,
-    };
+    let plan =
+        GcPlan { keep_chunks, keep_manifests, keep_snapshots, listed_snaps, repo_info };
     Ok((plan, drop_snapshots))
 }
 
@@ -664,7 +634,6 @@ async fn delete_garbage(
         keep_snapshots,
         mut listed_snaps,
         repo_info,
-        changed: _,
     } = plan;
     let mut summary = GCSummary::default();
     let mut earlier_phase_failed = false;
@@ -781,7 +750,7 @@ async fn delete_snapshots_from_repo_info(
     keep_snapshots: &mut HashSet<SnapshotId>,
     drop_snapshots: &HashSet<SnapshotId>,
     num_updates_per_repo_info_file: u16,
-) -> GCResult<(Arc<RepoInfo>, VersionInfo)> {
+) -> GCResult<Arc<RepoInfo>> {
     trace!("deleting snapshots from repo info");
     let mut written_repo_info: Option<Arc<RepoInfo>> = None;
     let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -899,15 +868,14 @@ async fn delete_snapshots_from_repo_info(
             ..Default::default()
         }),
     };
-    let version = asset_manager.update_repo_info(&single_attempt, do_update).await?;
-    let written = written_repo_info
+    asset_manager.update_repo_info(&single_attempt, do_update).await?;
+    written_repo_info
         .ok_or_else(|| {
             RepositoryError::capture(RepositoryErrorKind::Other(
                 "GC's repo info update wrote no repo info".to_string(),
             ))
         })
-        .map_err(GCError::Repository)?;
-    Ok((written, version))
+        .map_err(GCError::Repository)
 }
 
 #[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]

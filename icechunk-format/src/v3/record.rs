@@ -35,6 +35,11 @@ pub struct ArrayMeta {
     pub dimension_names: Option<Vec<DimensionName>>,
     /// `None` is C order. FIXME(ic3): no API sets it yet.
     pub key_order: Option<Vec<u8>>,
+    /// A change marker: a commit that writes the array's refs, or a merge that
+    /// changes them, gives it a new stamp, so the record changes whenever its
+    /// in-tree refs do and a node-tree diff finds the array. Records of one array
+    /// with equal stamps have equal refs; different stamps say nothing (merges
+    /// compare refs logically).
     /// `None` until the first commit that writes refs.
     pub refs_stamp: Option<CommitStamp>,
     pub refs: RecordRefs,

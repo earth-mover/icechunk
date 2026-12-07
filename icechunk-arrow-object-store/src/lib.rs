@@ -20,12 +20,12 @@ use icechunk_storage::Timeout;
 #[cfg(feature = "s3")]
 use icechunk_storage::s3_config::{S3Credentials, S3Options};
 use icechunk_storage::{
-    ConcurrencySettings, DeleteObjectsResult, ETag, GcPhase, Generation,
+    ConcurrencySettings, DeleteObjectsResult, ETag, Generation, GetIfMatchResult,
     GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, RetriesSettings,
     Settings, Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo,
     StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
-    filter_ids_by_id_prefix, obj_not_found_res, obj_store_error, obj_store_error_res,
-    other_error,
+    etag_matches, filter_ids_by_id_prefix, obj_not_found_res, obj_store_error,
+    obj_store_error_res, other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -531,14 +531,6 @@ impl ObjectStorage {
         ObjectPath::from(path)
     }
 
-    fn check_write_of(&self, path: &str) -> StorageResult<()> {
-        if self.prefixed_path(path) == self.prefixed_path(REPO_FILE) {
-            self.backend.check_not_filesystem_layout()
-        } else {
-            Ok(())
-        }
-    }
-
     fn metadata_to_attributes(
         &self,
         settings: &Settings,
@@ -600,7 +592,6 @@ impl ObjectStorage {
         metadata: Vec<(String, String)>,
         condition: Option<PutCondition<'_>>,
     ) -> StorageResult<VersionedUpdateResult> {
-        self.check_write_of(path)?;
         let path = self.prefixed_path(path);
         let mut attributes = Attributes::new();
         if ctx.settings.unsafe_use_metadata() {
@@ -687,7 +678,7 @@ impl Display for ObjectStorage {
 
 impl sealed::Sealed for ObjectStorage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for ObjectStorage {
     fn storage_info(&self) -> StorageInfo {
@@ -700,14 +691,6 @@ impl Storage for ObjectStorage {
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
         Ok(StorageWriterFeatures::new())
-    }
-
-    async fn gc_hook(
-        &self,
-        _ctx: &StorageContext<'_>,
-        _phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        self.backend.check_not_filesystem_layout()
     }
 
     async fn sweep_leftovers(
@@ -779,7 +762,6 @@ impl Storage for ObjectStorage {
         _content_type: Option<&str>,
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
-        self.check_write_of(to)?;
         let from = self.prefixed_path(from);
         let to = self.prefixed_path(to);
 
@@ -928,16 +910,21 @@ impl Storage for ObjectStorage {
         // because `delete_stream` yields untyped errors per key.
         let res = results
             .fold(DeleteObjectsResult::default(), |mut res, delete_result| {
-                if let Ok(deleted_path) = delete_result {
-                    if let Some(size) = sizes.get(&deleted_path) {
-                        res.deleted_objects += 1;
-                        res.deleted_bytes += *size;
+                match delete_result {
+                    Ok(deleted_path) => {
+                        if let Some(size) = sizes.get(&deleted_path) {
+                            res.deleted_objects += 1;
+                            res.deleted_bytes += *size;
+                        }
                     }
-                } else {
-                    tracing::error!(
-                        error = ?delete_result,
-                        "Error deleting object",
-                    );
+                    // Already gone, as wanted (S3 doesn't report a missing key at
+                    // all; the local store does): not counted, not an error.
+                    Err(object_store::Error::NotFound { path, .. }) => {
+                        tracing::debug!(path, "Object to delete was already gone");
+                    }
+                    Err(err) => {
+                        tracing::error!(error = ?err, "Error deleting object");
+                    }
                 }
                 ready(res)
             })
@@ -999,6 +986,28 @@ impl Storage for ObjectStorage {
             #[expect(clippy::expect_used)]
             v.expect("Logic bug in get_object_range_conditional, should not get None").0
         })
+    }
+
+    #[instrument(skip(self, ctx))]
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        // No If-Match: `object_store` compares it verbatim, and its backends
+        // disagree on quoting ETags. The response's ETag is that of its bytes.
+        match self.get_object_range_conditional(ctx, path, range, None).await? {
+            Some((stream, version)) => {
+                if etag_matches(etag, version.etag().map(String::as_str))? {
+                    Ok(GetIfMatchResult::Matched(stream))
+                } else {
+                    Ok(GetIfMatchResult::Modified)
+                }
+            }
+            None => Err(other_error("an unconditional read returned no object")),
+        }
     }
 }
 
@@ -1155,12 +1164,6 @@ pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
     fn create_location_if_needed(&self) -> Result<(), StorageError> {
         Ok(())
     }
-
-    /// Fails while the repository uses the filesystem layout, which this
-    /// backend must neither write `repo` of nor collect garbage in.
-    fn check_not_filesystem_layout(&self) -> Result<(), StorageError> {
-        Ok(())
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1211,11 +1214,6 @@ impl ObjectStoreBackend for InMemoryObjectStoreBackend {
         }
     }
 }
-
-const REPO_FILE: &str = "repo";
-
-#[cfg(feature = "fs")]
-const FILESYSTEM_LAYOUT_DIR: &str = "repo.d";
 
 #[cfg(feature = "fs")]
 #[derive(Debug, Serialize, Deserialize)]
@@ -1292,20 +1290,6 @@ impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
     fn create_location_if_needed(&self) -> Result<(), StorageError> {
         std::fs::create_dir_all(&self.path).capture()?;
         Ok(())
-    }
-
-    /// One `stat` of `repo.d` per call, never cached: the layout can appear
-    /// while this storage is in use.
-    fn check_not_filesystem_layout(&self) -> Result<(), StorageError> {
-        let repo_d = self.path.join(FILESYSTEM_LAYOUT_DIR);
-        match std::fs::symlink_metadata(&repo_d) {
-            Ok(_) => Err(other_error(format!(
-                "{} exists, so this repository uses the filesystem layout: local_filesystem_storage refuses to write its repo file and to collect its garbage. Use filesystem_storage instead. If the repo file holds a fork, recover as described under Forks in https://icechunk.io/en/stable/guides/storage/#filesystem-storage",
-                repo_d.display()
-            ))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(StorageError::capture(StorageErrorKind::IOError(err))),
-        }
     }
 }
 
@@ -1984,10 +1968,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Attribute, Attributes, Bytes, GcPhase, GetOptions, ObjectPath, ObjectStorage,
+        Attribute, Attributes, Bytes, GetOptions, ObjectPath, ObjectStorage,
         PutCondition, PutMode, ReadbackOutcome, Role, Settings, Storage as _,
-        StorageContext, StorageError, StorageErrorKind, UpdateVersion, VersionInfo,
-        VersionedUpdateResult, WriteHint, is_update_of_missing_object,
+        StorageContext, UpdateVersion, VersionInfo, VersionedUpdateResult, WriteHint,
+        is_update_of_missing_object,
     };
     #[cfg(feature = "http")]
     use super::{NonZeroU16, RetriesSettings, Url};
@@ -2027,52 +2011,6 @@ mod tests {
             source: "changed".into(),
         };
         assert!(!is_update_of_missing_object(&update, &precondition));
-    }
-
-    /// The guard stats `repo.d` on every call: it applies as soon as `repo.d`
-    /// appears and lifts when it goes, to every spelling of `repo`, and leaves
-    /// other paths and other backends alone.
-    #[tokio_test]
-    async fn local_filesystem_guard_checks_repo_d_on_every_call() {
-        let tmp_dir = TempDir::new().unwrap();
-        let storage = ObjectStorage::new_local_filesystem(tmp_dir.path()).await.unwrap();
-        let settings = storage.default_settings().await.unwrap();
-        let ctx = StorageContext::unattributed(&settings);
-        let put = |path: &'static str| {
-            storage.put_object(
-                &ctx,
-                path,
-                Bytes::from_static(b"x"),
-                None,
-                Vec::new(),
-                WriteHint::Atomic,
-            )
-        };
-        let gc = || storage.gc_hook(&ctx, GcPhase::BeforeDeletes { changed: None });
-        let is_guard = |err: StorageError| match &err.kind {
-            StorageErrorKind::Other(msg) => msg.contains("filesystem layout"),
-            _ => false,
-        };
-
-        put("repo").await.unwrap();
-        gc().await.unwrap();
-        std::fs::create_dir_all(tmp_dir.path().join("repo.d")).unwrap();
-        for path in ["repo", "/repo", "repo/"] {
-            assert!(is_guard(put(path).await.unwrap_err()), "{path}");
-        }
-        let version = VersionInfo::for_creation();
-        let copy = storage.copy_object(&ctx, "other", "repo", None, &version);
-        assert!(is_guard(copy.await.unwrap_err()));
-        assert!(is_guard(gc().await.unwrap_err()));
-        put("other").await.unwrap();
-        storage.copy_object(&ctx, "repo", "copied", None, &version).await.unwrap();
-
-        std::fs::remove_dir(tmp_dir.path().join("repo.d")).unwrap();
-        put("repo").await.unwrap();
-        gc().await.unwrap();
-
-        let memory = ObjectStorage::new_in_memory().await.unwrap();
-        memory.gc_hook(&ctx, GcPhase::AfterDeletes { changed: None }).await.unwrap();
     }
 
     /// GC fans listings out per id prefix only where the store lists a prefix
@@ -2370,6 +2308,56 @@ mod tests {
             .await
             .expect_err("HEAD against an unreachable endpoint must fail");
     }
+
+    /// Counts the ERROR events of the thread it's the default subscriber of.
+    struct ErrorEvents(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for ErrorEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Deleting a key that is already gone is what was wanted: no error, not counted.
+    #[tokio_test]
+    async fn deleting_a_missing_key_is_not_an_error() {
+        let tmp_dir = TempDir::new().unwrap();
+        let storage = ObjectStorage::new_local_filesystem(tmp_dir.path()).await.unwrap();
+        let settings = storage.default_settings().await.unwrap();
+        let ctx = StorageContext::unattributed(&settings);
+        storage
+            .put_object(
+                &ctx,
+                "d/1",
+                Bytes::from_static(b"x"),
+                None,
+                Vec::new(),
+                WriteHint::Atomic,
+            )
+            .await
+            .unwrap();
+        let errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _default =
+            tracing::subscriber::set_default(ErrorEvents(std::sync::Arc::clone(&errors)));
+        let res = storage
+            .delete_batch(&ctx, "d", vec![("1".to_string(), 1), ("2".to_string(), 1)])
+            .await
+            .unwrap();
+        assert_eq!((res.deleted_objects, res.deleted_bytes), (1, 1));
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
 }
 
 // Factory functions
@@ -2384,12 +2372,6 @@ pub async fn new_in_memory_storage() -> StorageResult<Arc<dyn Storage + Send + S
 /// Not safe for concurrent writers: when several writers commit at once, a
 /// commit can be lost. Use `new_filesystem_storage` (`icechunk-fs`) when
 /// several writers may commit at the same time.
-///
-/// While `path/repo.d` exists, the repository uses the filesystem layout of
-/// `new_filesystem_storage`: this storage then refuses garbage collection and
-/// every write of `repo`, whatever `repo` holds, so it can neither fork such a
-/// repository nor make a fork diverge further. It checks with one `stat` per
-/// call, without caching. Reads and deletes are unaffected.
 #[cfg(feature = "fs")]
 pub async fn new_local_filesystem_storage(
     path: &StdPath,

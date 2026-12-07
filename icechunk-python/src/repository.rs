@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     num::{NonZeroU16, NonZeroUsize},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use crate::display::{PyAncestryGraph, PyRepr, ReprMode, py_bool, py_option};
@@ -17,11 +17,12 @@ use icechunk::{
     diff::Diff,
     feature_flags::FeatureFlag,
     format::{
-        ManifestId, SnapshotId,
+        ChunkIndices, ManifestId, Move, Path, SnapshotId,
         format_constants::SpecVersionBin,
         repo_info::{RepoAvailability, RepoStatus, UpdateType},
         snapshot::{ManifestFileInfo, SnapshotInfo, SnapshotProperties},
     },
+    ic3::{compact::CompactionScope, diff::LazyDiff},
     inspect::{manifest_json, repo_info_json, snapshot_json, transaction_log_json},
     migrations,
     ops::{
@@ -37,9 +38,9 @@ use icechunk::{
 };
 use pyo3::{
     Borrowed, IntoPyObjectExt as _,
-    exceptions::PyValueError,
+    exceptions::{PyDeprecationWarning, PyValueError},
     prelude::*,
-    types::{PyDict, PyNone, PySet, PyType},
+    types::{PyBytes, PyDict, PyNone, PySet, PyType},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
@@ -51,6 +52,11 @@ use crate::{
     },
     errors::PyIcechunkStoreError,
     impl_pickle,
+    merge::{
+        CustomResolver, PyBatchConflictPolicy, PySide, RepositoryId, batch_outcome_to_py,
+        merge_batch, merge_batch_options, merge_named, merge_options, parse_snapshot_id,
+        raise_if_resolving,
+    },
     session::PySession,
     stats::PyChunkStorageStats,
     streams::PyAsyncCloseableIterator,
@@ -74,7 +80,7 @@ pub struct JsonValue(pub serde_json::Value);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PySnapshotProperties(pub HashMap<String, JsonValue>);
 
-#[pyclass(name = "SnapshotInfo", eq)]
+#[pyclass(name = "SnapshotInfo", module = "icechunk", eq)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PySnapshotInfo {
     #[pyo3(get)]
@@ -87,12 +93,14 @@ pub(crate) struct PySnapshotInfo {
     message: String,
     #[pyo3(get)]
     metadata: PySnapshotProperties,
+    #[pyo3(get)]
+    merge_source: Option<String>,
     // FIXME: breaking api by removing manifests
 }
 
 impl_pickle!(PySnapshotInfo);
 
-#[pyclass(name = "ManifestFileInfo", eq)]
+#[pyclass(name = "ManifestFileInfo", module = "icechunk", eq)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PyManifestFileInfo {
     #[pyo3(get)]
@@ -225,6 +233,7 @@ impl From<SnapshotInfo> for PySnapshotInfo {
             written_at: val.flushed_at,
             message: val.message,
             metadata: val.metadata.into(),
+            merge_source: val.merge_source.map(|id| id.to_string()),
         }
     }
 }
@@ -272,6 +281,7 @@ impl PyRepr for PySnapshotInfo {
             ("written_at", datetime_repr(&self.written_at)),
             ("message", self.message.clone()),
             ("metadata", format!("{:?}", self.metadata)),
+            ("merge_source", py_option(&self.merge_source)),
         ]
     }
 }
@@ -291,8 +301,23 @@ impl PySnapshotInfo {
     }
 }
 
-#[pyclass(name = "Diff", eq)]
+/// A diff as pickled: the field order is the format.
 #[derive(Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct DiffState {
+    new_groups: BTreeSet<String>,
+    new_arrays: BTreeSet<String>,
+    deleted_groups: BTreeSet<String>,
+    deleted_arrays: BTreeSet<String>,
+    updated_groups: BTreeSet<String>,
+    updated_arrays: BTreeSet<String>,
+    updated_chunks: BTreeMap<String, Vec<Vec<u32>>>,
+    moved_nodes: Vec<(String, String)>,
+}
+
+type ChunksByArray = BTreeMap<String, Vec<Vec<u32>>>;
+
+#[pyclass(name = "Diff", module = "icechunk")]
+#[derive(Debug, Default)]
 pub struct PyDiff {
     #[pyo3(get)]
     pub new_groups: BTreeSet<String>,
@@ -305,54 +330,127 @@ pub struct PyDiff {
     #[pyo3(get)]
     pub updated_groups: BTreeSet<String>,
     #[pyo3(get)]
-    pub updated_arrays: BTreeSet<String>,
+    pub arrays_with_updated_metadata: BTreeSet<String>,
     #[pyo3(get)]
-    // A Vec instead of a set to avoid issues with list not being hashable in python
-    pub updated_chunks: BTreeMap<String, Vec<Vec<u32>>>,
+    pub arrays_with_updated_chunks: BTreeSet<String>,
     #[pyo3(get)]
     pub moved_nodes: Vec<(String, String)>,
+    /// Every changed chunk coordinate, once known; a Vec instead of a set to avoid
+    /// issues with list not being hashable in python.
+    updated_chunks: OnceLock<ChunksByArray>,
+    /// Reads chunk coordinates on demand (spec version 3).
+    lazy: Option<Arc<LazyDiff>>,
+}
+
+fn path_strings(paths: BTreeSet<Path>) -> BTreeSet<String> {
+    paths.into_iter().map(|path| path.to_string()).collect()
+}
+
+fn move_strings(moves: Vec<Move>) -> Vec<(String, String)> {
+    moves.into_iter().map(|m| (m.from.to_string(), m.to.to_string())).collect()
+}
+
+fn chunk_strings(chunks: BTreeMap<Path, BTreeSet<ChunkIndices>>) -> ChunksByArray {
+    chunks
+        .into_iter()
+        .map(|(path, coords)| {
+            (path.to_string(), coords.into_iter().map(|c| c.0).collect())
+        })
+        .collect()
 }
 
 impl From<Diff> for PyDiff {
     fn from(value: Diff) -> Self {
-        let new_groups =
-            value.new_groups.into_iter().map(|path| path.to_string()).collect();
-        let new_arrays =
-            value.new_arrays.into_iter().map(|path| path.to_string()).collect();
-        let deleted_groups =
-            value.deleted_groups.into_iter().map(|path| path.to_string()).collect();
-        let deleted_arrays =
-            value.deleted_arrays.into_iter().map(|path| path.to_string()).collect();
-        let updated_groups =
-            value.updated_groups.into_iter().map(|path| path.to_string()).collect();
-        let updated_arrays =
-            value.updated_arrays.into_iter().map(|path| path.to_string()).collect();
-        let updated_chunks = value
-            .updated_chunks
-            .into_iter()
-            .map(|(k, v)| {
-                let path = k.to_string();
-                let map = v.into_iter().map(|idx| idx.0).collect();
-                (path, map)
-            })
-            .collect();
-        let moved_nodes = value
-            .moved_nodes
-            .into_iter()
-            .map(|m| (m.from.to_string(), m.to.to_string()))
-            .collect();
-
+        let updated_chunks = chunk_strings(value.updated_chunks);
         PyDiff {
-            new_groups,
-            new_arrays,
-            deleted_groups,
-            deleted_arrays,
-            updated_groups,
-            updated_arrays,
-            updated_chunks,
-            moved_nodes,
+            new_groups: path_strings(value.new_groups),
+            new_arrays: path_strings(value.new_arrays),
+            deleted_groups: path_strings(value.deleted_groups),
+            deleted_arrays: path_strings(value.deleted_arrays),
+            updated_groups: path_strings(value.updated_groups),
+            arrays_with_updated_metadata: path_strings(value.updated_arrays),
+            arrays_with_updated_chunks: updated_chunks.keys().cloned().collect(),
+            moved_nodes: move_strings(value.moved_nodes),
+            updated_chunks: OnceLock::from(updated_chunks),
+            lazy: None,
         }
     }
+}
+
+impl From<LazyDiff> for PyDiff {
+    fn from(mut value: LazyDiff) -> Self {
+        let arrays_with_updated_chunks =
+            value.arrays_with_updated_chunks().map(|p| p.to_string()).collect();
+        PyDiff {
+            new_groups: path_strings(std::mem::take(&mut value.new_groups)),
+            new_arrays: path_strings(std::mem::take(&mut value.new_arrays)),
+            deleted_groups: path_strings(std::mem::take(&mut value.deleted_groups)),
+            deleted_arrays: path_strings(std::mem::take(&mut value.deleted_arrays)),
+            updated_groups: path_strings(std::mem::take(&mut value.updated_groups)),
+            arrays_with_updated_metadata: path_strings(std::mem::take(
+                &mut value.updated_arrays,
+            )),
+            arrays_with_updated_chunks,
+            moved_nodes: move_strings(std::mem::take(&mut value.moved_nodes)),
+            updated_chunks: OnceLock::new(),
+            lazy: Some(Arc::new(value)),
+        }
+    }
+}
+
+impl From<DiffState> for PyDiff {
+    fn from(state: DiffState) -> Self {
+        PyDiff {
+            new_groups: state.new_groups,
+            new_arrays: state.new_arrays,
+            deleted_groups: state.deleted_groups,
+            deleted_arrays: state.deleted_arrays,
+            updated_groups: state.updated_groups,
+            arrays_with_updated_metadata: state.updated_arrays,
+            arrays_with_updated_chunks: state.updated_chunks.keys().cloned().collect(),
+            moved_nodes: state.moved_nodes,
+            updated_chunks: OnceLock::from(state.updated_chunks),
+            lazy: None,
+        }
+    }
+}
+
+impl PyDiff {
+    /// Every changed chunk coordinate, read on the first call for a lazy diff.
+    fn chunks(&self, py: Python<'_>) -> PyResult<&ChunksByArray> {
+        if let Some(chunks) = self.updated_chunks.get() {
+            return Ok(chunks);
+        }
+        let chunks = match &self.lazy {
+            Some(lazy) => {
+                let lazy = Arc::clone(lazy);
+                let chunks = py.detach(move || {
+                    pyo3_async_runtimes::tokio::get_runtime()
+                        .block_on(async move { lazy.updated_chunks().await })
+                });
+                chunk_strings(chunks.map_err(PyIcechunkStoreError::RepositoryError)?)
+            }
+            None => ChunksByArray::new(),
+        };
+        Ok(self.updated_chunks.get_or_init(|| chunks))
+    }
+
+    fn state(&self, py: Python<'_>) -> PyResult<DiffState> {
+        Ok(DiffState {
+            new_groups: self.new_groups.clone(),
+            new_arrays: self.new_arrays.clone(),
+            deleted_groups: self.deleted_groups.clone(),
+            deleted_arrays: self.deleted_arrays.clone(),
+            updated_groups: self.updated_groups.clone(),
+            updated_arrays: self.arrays_with_updated_metadata.clone(),
+            updated_chunks: self.chunks(py)?.clone(),
+            moved_nodes: self.moved_nodes.clone(),
+        })
+    }
+}
+
+fn warn_deprecated(py: Python<'_>, message: &std::ffi::CStr) -> PyResult<()> {
+    PyErr::warn(py, &py.get_type::<PyDeprecationWarning>(), message, 1)
 }
 
 impl PyRepr for PyDiff {
@@ -360,17 +458,107 @@ impl PyRepr for PyDiff {
     fn cls_name() -> &'static str {
         "icechunk.snapshots.Diff"
     }
-    fn fields(&self, _mode: ReprMode) -> Vec<(&str, String)> {
-        vec![
-            ("new_groups", format!("{:?}", self.new_groups)),
-            ("new_arrays", format!("{:?}", self.new_arrays)),
-            ("deleted_groups", format!("{:?}", self.deleted_groups)),
-            ("deleted_arrays", format!("{:?}", self.deleted_arrays)),
-            ("updated_groups", format!("{:?}", self.updated_groups)),
-            ("updated_arrays", format!("{:?}", self.updated_arrays)),
-            ("updated_chunks", format!("{:?}", self.updated_chunks)),
-            ("moved_nodes", format!("{:?}", self.moved_nodes)),
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+        match mode {
+            ReprMode::Html => self.html_fields(),
+            ReprMode::Str | ReprMode::Repr => vec![
+                ("new_groups", format!("{:?}", self.new_groups)),
+                ("new_arrays", format!("{:?}", self.new_arrays)),
+                ("deleted_groups", format!("{:?}", self.deleted_groups)),
+                ("deleted_arrays", format!("{:?}", self.deleted_arrays)),
+                ("updated_groups", format!("{:?}", self.updated_groups)),
+                (
+                    "arrays_with_updated_metadata",
+                    format!("{:?}", self.arrays_with_updated_metadata),
+                ),
+                match self.updated_chunks.get() {
+                    Some(chunks) => ("updated_chunks", format!("{chunks:?}")),
+                    None => (
+                        "arrays_with_updated_chunks",
+                        format!("{:?}", self.arrays_with_updated_chunks),
+                    ),
+                },
+                ("moved_nodes", format!("{:?}", self.moved_nodes)),
+            ],
+        }
+    }
+}
+
+/// Chunk coordinates shown per array, as in `PyDiff::__str__`.
+const DIFF_CHUNKS_SHOWN: usize = 10;
+
+/// Escapes a node path for HTML. The result holds no `<div`, so
+/// `dataclass_html_repr` shows it as a plain value.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
+impl PyDiff {
+    /// The sections of `__str__` that hold changes; the changed chunks of each array
+    /// in a nested block.
+    fn html_fields(&self) -> Vec<(&'static str, String)> {
+        let mut fields: Vec<(&'static str, String)> = [
+            ("Groups created", &self.new_groups),
+            ("Arrays created", &self.new_arrays),
+            ("Group definitions updated", &self.updated_groups),
+            ("Array definitions updated", &self.arrays_with_updated_metadata),
+            ("Groups deleted", &self.deleted_groups),
+            ("Arrays deleted", &self.deleted_arrays),
         ]
+        .into_iter()
+        .filter(|(_, paths)| !paths.is_empty())
+        .map(|(label, paths)| (label, paths.iter().map(|p| html_escape(p)).join(", ")))
+        .collect();
+        if let Some(chunks) = self.updated_chunks.get().filter(|c| !c.is_empty()) {
+            let arrays: Vec<(String, String)> = chunks
+                .iter()
+                .map(|(path, chunks)| {
+                    let shown = chunks
+                        .iter()
+                        .take(DIFF_CHUNKS_SHOWN)
+                        .map(|c| format!("[{}]", c.iter().join(", ")))
+                        .join(" ");
+                    let more = chunks.len().saturating_sub(DIFF_CHUNKS_SHOWN);
+                    let coords =
+                        if more > 0 { format!("{shown} ... {more} more") } else { shown };
+                    (html_escape(path), coords)
+                })
+                .collect();
+            let refs: Vec<(&str, &str)> =
+                arrays.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let total = chunks.values().map(Vec::len).sum();
+            let header = format!(
+                "{} in {}",
+                plural(total, "chunk"),
+                plural(chunks.len(), "array")
+            );
+            fields.push((
+                "Chunks updated",
+                crate::display::dataclass_html_repr(&header, &refs),
+            ));
+        } else if self.updated_chunks.get().is_none()
+            && !self.arrays_with_updated_chunks.is_empty()
+        {
+            let arrays = &self.arrays_with_updated_chunks;
+            let paths = arrays.iter().map(|p| html_escape(p)).join(", ");
+            fields.push((
+                "Chunks updated",
+                format!("in {}: {paths}", plural(arrays.len(), "array")),
+            ));
+        }
+        if !self.moved_nodes.is_empty() {
+            let moves = self
+                .moved_nodes
+                .iter()
+                .map(|(from, to)| format!("{} -> {}", html_escape(from), html_escape(to)))
+                .join(", ");
+            fields.push(("Nodes moved/renamed", moves));
+        }
+        fields
     }
 }
 
@@ -383,9 +571,78 @@ impl PyDiff {
             && self.deleted_groups.is_empty()
             && self.deleted_arrays.is_empty()
             && self.updated_groups.is_empty()
-            && self.updated_arrays.is_empty()
-            && self.updated_chunks.is_empty()
+            && self.arrays_with_updated_metadata.is_empty()
+            && self.arrays_with_updated_chunks.is_empty()
             && self.moved_nodes.is_empty()
+    }
+
+    #[getter]
+    fn updated_arrays(&self, py: Python<'_>) -> PyResult<BTreeSet<String>> {
+        warn_deprecated(
+            py,
+            c"Diff.updated_arrays is deprecated, use Diff.arrays_with_updated_metadata",
+        )?;
+        Ok(self.arrays_with_updated_metadata.clone())
+    }
+
+    #[getter]
+    fn updated_chunks(&self, py: Python<'_>) -> PyResult<ChunksByArray> {
+        warn_deprecated(
+            py,
+            c"Diff.updated_chunks is deprecated, use Diff.arrays_with_updated_chunks and \
+              Diff.updated_chunks_of",
+        )?;
+        Ok(self.chunks(py)?.clone())
+    }
+
+    /// The changed chunk coordinates of the array at `path`, read on iteration.
+    fn updated_chunks_of(&self, path: &str) -> PyResult<PyAsyncCloseableIterator> {
+        let path = Path::new(path).map_err(|e| {
+            PyIcechunkStoreError::PyValueError(format!("invalid path {path:?}: {e}"))
+        })?;
+        let coords = match (self.updated_chunks.get(), &self.lazy) {
+            (Some(chunks), _) => {
+                let coords = chunks.get(&path.to_string()).cloned().unwrap_or_default();
+                futures::stream::iter(coords.into_iter().map(Ok)).boxed()
+            }
+            (None, Some(lazy)) => lazy
+                .updated_chunks_of(&path)
+                .map_ok(|c| c.0)
+                .map_err(PyIcechunkStoreError::RepositoryError)
+                .boxed(),
+            (None, None) => futures::stream::empty().boxed(),
+        };
+        let coords = coords
+            .and_then(|c| async move { Python::attach(|py| Ok(c.into_py_any(py)?)) });
+        Ok(PyAsyncCloseableIterator::new(Arc::new(Mutex::new(coords.err_into().boxed()))))
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: PyRef<'_, Self>) -> PyResult<bool> {
+        Ok(self.state(py)? == other.state(py)?)
+    }
+
+    /// Rebuilds the diff from the state `__reduce__` pickles. Like `impl_pickle!`,
+    /// with [`DiffState`] as the state: a lazy diff reads its chunks to pickle.
+    #[classmethod]
+    fn _from_pickle(
+        cls: &Bound<'_, PyType>,
+        state: &Bound<'_, PyBytes>,
+    ) -> PyResult<Py<Self>> {
+        let state: DiffState = rmp_serde::from_slice(state.as_bytes()).map_err(|e| {
+            PyIcechunkStoreError::PickleError(format!("Failed to unpickle Diff: {e}"))
+        })?;
+        Py::new(cls.py(), Self::from(state))
+    }
+
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let py = slf.py();
+        let state = rmp_serde::to_vec(&slf.borrow().state(py)?).map_err(|e| {
+            PyIcechunkStoreError::PickleError(format!("Failed to pickle Diff: {e}"))
+        })?;
+        let rebuild = py.get_type::<Self>().getattr(pyo3::intern!(py, "_from_pickle"))?;
+        Ok((rebuild, (PyBytes::new(py, &state),)))
     }
 
     pub fn __repr__(&self) -> String {
@@ -420,9 +677,9 @@ impl PyDiff {
             }
             res.push('\n');
         }
-        if !self.updated_arrays.is_empty() {
+        if !self.arrays_with_updated_metadata.is_empty() {
             res.push_str("Array definitions updated:\n");
-            for g in self.updated_arrays.iter() {
+            for g in self.arrays_with_updated_metadata.iter() {
                 writeln!(res, "    {g}").unwrap();
             }
             res.push('\n');
@@ -441,9 +698,18 @@ impl PyDiff {
             }
             res.push('\n');
         }
-        if !self.updated_chunks.is_empty() {
+        if self.updated_chunks.get().is_none()
+            && !self.arrays_with_updated_chunks.is_empty()
+        {
             res.push_str("Chunks updated:\n");
-            for (path, chunks) in self.updated_chunks.iter() {
+            for path in self.arrays_with_updated_chunks.iter() {
+                writeln!(res, "    {path}").unwrap();
+            }
+            res.push('\n');
+        }
+        if let Some(updated) = self.updated_chunks.get().filter(|c| !c.is_empty()) {
+            res.push_str("Chunks updated:\n");
+            for (path, chunks) in updated.iter() {
                 writeln!(res, "    {path}:").unwrap();
                 let coords = chunks
                     .iter()
@@ -472,9 +738,7 @@ impl PyDiff {
     }
 }
 
-impl_pickle!(PyDiff);
-
-#[pyclass(name = "GCSummary", eq)]
+#[pyclass(name = "GCSummary", module = "icechunk", eq)]
 #[derive(Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct PyGCSummary {
     #[pyo3(get)]
@@ -489,6 +753,8 @@ pub(crate) struct PyGCSummary {
     pub attributes_deleted: u64,
     #[pyo3(get)]
     pub transaction_logs_deleted: u64,
+    #[pyo3(get)]
+    pub pages_deleted: u64,
     #[pyo3(get)]
     pub objects_failed_to_delete: u64,
     #[pyo3(get)]
@@ -510,6 +776,7 @@ impl From<GCSummary> for PyGCSummary {
             snapshots_deleted: value.snapshots_deleted,
             attributes_deleted: value.attributes_deleted,
             transaction_logs_deleted: value.transaction_logs_deleted,
+            pages_deleted: value.pages_deleted,
             objects_failed_to_delete: value.objects_failed_to_delete,
             throttled_batches: value.throttled_batches,
             delete_errors: value.delete_errors,
@@ -532,6 +799,7 @@ impl PyRepr for PyGCSummary {
             ("snapshots_deleted", self.snapshots_deleted.to_string()),
             ("attributes_deleted", self.attributes_deleted.to_string()),
             ("transaction_logs_deleted", self.transaction_logs_deleted.to_string()),
+            ("pages_deleted", self.pages_deleted.to_string()),
             ("objects_failed_to_delete", self.objects_failed_to_delete.to_string()),
             ("throttled_batches", self.throttled_batches.to_string()),
             ("delete_errors", format!("{:?}", self.delete_errors)),
@@ -672,6 +940,7 @@ impl PyRepoStatus {
 pub(crate) enum PyUpdateType {
     BranchCreated { name: String },
     BranchDeleted { name: String, previous_snap_id: String },
+    BranchMerged { branch: String, new_snap_id: String, source_snap_id: String },
     BranchReset { name: String, previous_snap_id: String },
     CommitAmended { branch: String, previous_snap_id: String, new_snap_id: String },
     ConfigChanged {},
@@ -710,6 +979,9 @@ impl PyUpdateType {
             }
             Self::BranchDeleted { name, previous_snap_id } => format!(
                 "icechunk.ops.UpdateType.BranchDeleted(name=\"{name}\", previous_snap_id=\"{previous_snap_id}\")"
+            ),
+            Self::BranchMerged { branch, new_snap_id, source_snap_id } => format!(
+                "icechunk.ops.UpdateType.BranchMerged(branch=\"{branch}\", new_snap_id=\"{new_snap_id}\", source_snap_id=\"{source_snap_id}\")",
             ),
             Self::BranchReset { name, previous_snap_id } => format!(
                 "icechunk.ops.UpdateType.BranchReset(name=\"{name}\", previous_snap_id=\"{previous_snap_id}\")"
@@ -994,6 +1266,22 @@ fn mk_update(
                             branch: branch.clone(),
                             previous_snap_id: previous_snap_id.to_string(),
                             new_snap_id: new_snap_id.to_string(),
+                        },
+                        updated_at,
+                        backup_path,
+                    },
+                )?
+                .into_any()
+                .unbind()
+            }
+            UpdateType::BranchMergedUpdate { branch, new_snap_id, source_snap_id } => {
+                Bound::new(
+                    py,
+                    PyUpdate {
+                        kind: PyUpdateType::BranchMerged {
+                            branch: branch.clone(),
+                            new_snap_id: new_snap_id.to_string(),
+                            source_snap_id: source_snap_id.to_string(),
                         },
                         updated_at,
                         backup_path,
@@ -1674,11 +1962,13 @@ impl PyRepository {
         &self,
         py: Python<'_>,
         metadata: PySnapshotProperties,
-    ) {
+    ) -> PyResult<()> {
+        raise_if_resolving(py, RepositoryId::of(&self.0), "set_default_commit_metadata")?;
         py.detach(move || {
             let metadata = metadata.into();
             self.0.blocking_write().set_default_commit_metadata(metadata);
         });
+        Ok(())
     }
 
     pub(crate) fn default_commit_metadata(&self, py: Python<'_>) -> PySnapshotProperties {
@@ -2082,7 +2372,7 @@ impl PyRepository {
         // A blocking call here stalls the caller's asyncio event loop.
         let ops = futures::stream::once(async move {
             let repo = repo.read().await;
-            repo.ops_log().await.map(|(stream, _, _)| stream)
+            repo.ops_log().await.map(|(stream, _)| stream)
         })
         .try_flatten()
         .map_err(PyIcechunkStoreError::RepositoryError)
@@ -2414,18 +2704,24 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (branch, *, scope = "all", indexes = None))]
     pub(crate) fn compact_indexes(
         &self,
         py: Python<'_>,
         branch: &str,
+        scope: &str,
+        indexes: Option<Vec<String>>,
     ) -> PyResult<Option<String>> {
+        let scope = parse_compaction_scope(scope)?;
         py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let names: Option<Vec<&str>> =
+                    indexes.as_ref().map(|v| v.iter().map(String::as_str).collect());
                 let id = self
                     .0
                     .read()
                     .await
-                    .compact_indexes(branch)
+                    .compact_indexes(branch, scope, names.as_deref())
                     .await
                     .map_err(PyIcechunkStoreError::RepositoryError)?;
                 Ok(id.map(|id| id.to_string()))
@@ -2433,21 +2729,152 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (branch, *, scope = "all", indexes = None))]
     fn compact_indexes_async<'py>(
         &'py self,
         py: Python<'py>,
         branch: &str,
+        scope: &str,
+        indexes: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let scope = parse_compaction_scope(scope)?;
         let repository = Arc::clone(&self.0);
         let branch = branch.to_owned();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let names: Option<Vec<&str>> =
+                indexes.as_ref().map(|v| v.iter().map(String::as_str).collect());
             let id = repository
                 .read()
                 .await
-                .compact_indexes(&branch)
+                .compact_indexes(&branch, scope, names.as_deref())
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(id.map(|id| id.to_string()))
+        })
+    }
+
+    #[pyo3(signature = (source, into, *, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    // FIXME(ic3): a Python resolver that uses this Repository can deadlock (the merge holds its lock); don't hold the lock while Python resolver code runs
+    fn merge(
+        &self,
+        py: Python<'_>,
+        source: String,
+        into: String,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Option<String>> {
+        let options = merge_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        // the GIL is released: Python resolvers run during the merge
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let repository = self.0.read().await;
+                Ok(merge_named(&repository, &source, &into, options).await?)
+            })
+        })
+    }
+
+    #[pyo3(signature = (source, into, *, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    fn merge_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        source: String,
+        into: String,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = merge_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let repository = repository.read().await;
+            Ok(merge_named(&repository, &source, &into, options).await?)
+        })
+    }
+
+    #[pyo3(signature = (into, base, sources, *, policy, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    fn merge_batch(
+        &self,
+        py: Python<'_>,
+        into: String,
+        base: String,
+        sources: Vec<String>,
+        policy: PyBatchConflictPolicy,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Py<PyAny>> {
+        let options = merge_batch_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        // the GIL is released: Python resolvers run during the merge
+        let outcome = py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let repository = self.0.read().await;
+                merge_batch(&repository, &into, &base, &sources, policy, options).await
+            })
+        })?;
+        batch_outcome_to_py(py, outcome)
+    }
+
+    #[pyo3(signature = (into, base, sources, *, policy, message = None, metadata = None, basic_resolver = None, custom_resolver = None, tries = 10))]
+    #[expect(clippy::too_many_arguments)]
+    fn merge_batch_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        into: String,
+        base: String,
+        sources: Vec<String>,
+        policy: PyBatchConflictPolicy,
+        message: Option<String>,
+        metadata: Option<PySnapshotProperties>,
+        basic_resolver: Option<(bool, Option<PySide>)>,
+        custom_resolver: Option<CustomResolver>,
+        tries: u16,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = merge_batch_options(
+            message,
+            metadata,
+            basic_resolver,
+            custom_resolver,
+            tries,
+            RepositoryId::of(&self.0),
+        )?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let outcome = {
+                let repository = repository.read().await;
+                merge_batch(&repository, &into, &base, &sources, policy, options).await?
+            };
+            Python::attach(|py| batch_outcome_to_py(py, outcome))
         })
     }
 
@@ -2615,14 +3042,8 @@ impl PyRepository {
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {
             pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                let diff = self
-                    .0
-                    .read()
-                    .await
-                    .diff(&from, &to)
-                    .await
-                    .map_err(PyIcechunkStoreError::SessionError)?;
-                Ok(diff.into())
+                let repository = self.0.read().await;
+                Ok(py_diff(&repository, &from, &to).await?)
             })
         })
     }
@@ -2645,11 +3066,7 @@ impl PyRepository {
 
         pyo3_async_runtimes::tokio::future_into_py::<_, PyDiff>(py, async move {
             let repository = repository.read().await;
-            let diff = repository
-                .diff(&from, &to)
-                .await
-                .map_err(PyIcechunkStoreError::SessionError)?;
-            Ok(diff.into())
+            Ok(py_diff(&repository, &from, &to).await?)
         })
     }
 
@@ -2733,6 +3150,44 @@ impl PyRepository {
             let repository = repository.read().await;
             let session = repository
                 .writable_session(&branch)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(PySession(Arc::new(RwLock::new(session))))
+        })
+    }
+
+    pub(crate) fn detached_session(
+        &self,
+        py: Python<'_>,
+        snapshot_id: &str,
+    ) -> PyResult<PySession> {
+        // This function calls block_on, so we need to allow other thread python to make progress
+        py.detach(move || {
+            let snapshot_id = parse_snapshot_id(snapshot_id)?;
+            let session =
+                pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                    self.0
+                        .read()
+                        .await
+                        .detached_session(&snapshot_id)
+                        .await
+                        .map_err(PyIcechunkStoreError::RepositoryError)
+                })?;
+            Ok(PySession(Arc::new(RwLock::new(session))))
+        })
+    }
+
+    fn detached_session_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        snapshot_id: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let snapshot_id = parse_snapshot_id(snapshot_id)?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py::<_, PySession>(py, async move {
+            let repository = repository.read().await;
+            let session = repository
+                .detached_session(&snapshot_id)
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(PySession(Arc::new(RwLock::new(session))))
@@ -3317,5 +3772,37 @@ fn args_to_version_info(
         Ok(VersionInfo::SnapshotId(snapshot_id))
     } else {
         Err(PyValueError::new_err("Must provide one of branch, tag, or snapshot_id"))
+    }
+}
+
+fn parse_compaction_scope(scope: &str) -> PyResult<CompactionScope> {
+    match scope {
+        "all" => Ok(CompactionScope::All),
+        "top_tier" => Ok(CompactionScope::TopTier),
+        other => Err(PyIcechunkStoreError::PyValueError(format!(
+            "scope must be \"all\" or \"top_tier\", not {other:?}"
+        ))
+        .into()),
+    }
+}
+
+/// Spec version 3 diffs read chunk coordinates when asked; earlier ones have them.
+async fn py_diff(
+    repository: &Repository,
+    from: &VersionInfo,
+    to: &VersionInfo,
+) -> Result<PyDiff, PyIcechunkStoreError> {
+    if repository.spec_version() >= SpecVersionBin::V3 {
+        let diff = repository
+            .diff_lazy(from, to)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Ok(diff.into())
+    } else {
+        let diff = repository
+            .diff(from, to)
+            .await
+            .map_err(PyIcechunkStoreError::SessionError)?;
+        Ok(diff.into())
     }
 }

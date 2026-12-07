@@ -1414,6 +1414,25 @@ impl ArrayMetadata {
     }
 }
 
+/// An array's shape and dimension names, as a `zarr.json` document declares them.
+pub(crate) type DeclaredArray = (ArrayShape, Option<Vec<DimensionName>>);
+
+/// The node type a `zarr.json` document declares and, for an array, its shape and
+/// dimension names.
+pub(crate) fn parse_zarr_json(
+    zarr_json: &[u8],
+) -> Result<(NodeType, Option<DeclaredArray>), String> {
+    let node: NodeMetadata =
+        serde_json::from_slice(zarr_json).map_err(|e| e.to_string())?;
+    if node.node_type == "group" {
+        return Ok((NodeType::Group, None));
+    }
+    let array: ArrayMetadata =
+        serde_json::from_slice(zarr_json).map_err(|e| e.to_string())?;
+    let shape = array.shape().map_err(|e| e.to_string())?;
+    Ok((NodeType::Array, Some((shape, array.dimension_names()))))
+}
+
 fn validate_array_node_type<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: de::Deserializer<'de>,

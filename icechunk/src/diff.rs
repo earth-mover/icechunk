@@ -63,6 +63,7 @@ impl DiffBuilder {
         for (node, chunks) in cs.changed_chunks() {
             self.updated_chunks.entry(node.clone()).or_default().extend(chunks.cloned());
         }
+        self.moved_nodes.extend(cs.moves().cloned());
     }
 
     pub async fn to_diff(self, from: &Session, to: &Session) -> SessionResult<Diff> {
@@ -76,7 +77,7 @@ impl DiffBuilder {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Diff {
     pub new_groups: BTreeSet<Path>,
     pub new_arrays: BTreeSet<Path>,

@@ -17,7 +17,10 @@ use crate::{
     format::{
         manifest::ChunkPayload,
         v3::{
-            page::{ChildRef, LeafEntries, LeafOrInternal, ObjectKind, Page, PageId},
+            page::{
+                ChildRef, LeafEntries, LeafOrInternal, ObjectKind, Page, PageId,
+                TreeRootData,
+            },
             record::NodeRecord,
         },
     },
@@ -36,11 +39,22 @@ pub fn one_range(lo: Vec<u8>, hi: Option<Vec<u8>>) -> Arc<[KeyRange]> {
     }
 }
 
+/// Where a reader's trees are rooted.
+#[derive(Clone, Copy, Debug)]
+pub enum TreeRoots<'a> {
+    Snapshot(&'a SnapshotV3),
+    /// The two trees of a repo info.
+    RepoInfo {
+        snapshots: &'a TreeRootData,
+        ops: &'a TreeRootData,
+    },
+}
+
 /// Holds the asset manager by `Arc`, so that scans can fetch ahead in tasks.
 #[derive(Clone, Debug)]
 pub struct TreeReader<'a> {
     pub am: Arc<AssetManager>,
-    pub snap: &'a SnapshotV3,
+    roots: TreeRoots<'a>,
 }
 
 /// A leaf: the tree's embedded root (height 0) or a fetched page.
@@ -122,11 +136,21 @@ impl LeafRef<'_> {
 
     pub fn delta_put(&self, i: usize) -> RepositoryResult<bool> {
         match self {
-            LeafRef::Embedded(LeafEntries::Delta(v)) => {
+            LeafRef::Embedded(LeafEntries::BTreeDelta(v)) => {
                 v.get(i).map(|(_, put)| *put).ok_or_else(|| out_of_range(i, v.len()))
             }
             LeafRef::Embedded(e) => Err(wrong_leaf(e.kind(), "delta put")),
             LeafRef::Page(p) => p.delta_put(i).or_repo(),
+        }
+    }
+
+    pub fn record_value(&self, i: usize) -> RepositoryResult<Vec<u8>> {
+        match self {
+            LeafRef::Embedded(LeafEntries::Record(v)) => {
+                v.get(i).map(|(_, v)| v.clone()).ok_or_else(|| out_of_range(i, v.len()))
+            }
+            LeafRef::Embedded(e) => Err(wrong_leaf(e.kind(), "record value")),
+            LeafRef::Page(p) => p.record_value(i).map(<[u8]>::to_vec).or_repo(),
         }
     }
 
@@ -187,6 +211,44 @@ impl LeafRef<'_> {
         }
     }
 
+    /// The entries in `range`. Pages of chunk refs and node records decode only those
+    /// entries, other pages decode the whole leaf.
+    pub fn entries_in(&self, range: Range<usize>) -> RepositoryResult<LeafEntries> {
+        fn slice<T: Clone>(v: &[T], range: Range<usize>) -> RepositoryResult<Vec<T>> {
+            let len = v.len();
+            v.get(range.clone())
+                .map(<[T]>::to_vec)
+                .ok_or_else(|| invalid(format!("entries {range:?} of {len}")))
+        }
+        let whole;
+        let leaf = match self {
+            LeafRef::Page(p) if p.kind() == ObjectKind::ChunkRefsLeaf => {
+                count_decoded(range.len());
+                return Ok(LeafEntries::ChunkRefs(p.chunk_refs_in(range).or_repo()?));
+            }
+            LeafRef::Page(p) if p.kind() == ObjectKind::NodeLeaf => {
+                count_decoded(range.len());
+                return Ok(LeafEntries::Node(p.node_records_in(range).or_repo()?));
+            }
+            LeafRef::Page(p) => {
+                whole = p.entries().or_repo()?;
+                count_decoded(whole.len());
+                &whole
+            }
+            LeafRef::Embedded(e) => {
+                count_decoded(range.len());
+                *e
+            }
+        };
+        Ok(match leaf {
+            LeafEntries::Node(v) => LeafEntries::Node(slice(v, range)?),
+            LeafEntries::ChunkRefs(v) => LeafEntries::ChunkRefs(slice(v, range)?),
+            LeafEntries::BTree(v) => LeafEntries::BTree(slice(v, range)?),
+            LeafEntries::BTreeDelta(v) => LeafEntries::BTreeDelta(slice(v, range)?),
+            LeafEntries::Record(v) => LeafEntries::Record(slice(v, range)?),
+        })
+    }
+
     /// The whole leaf.
     pub fn entries(&self) -> RepositoryResult<LeafEntries> {
         match self {
@@ -195,6 +257,20 @@ impl LeafRef<'_> {
         }
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Entries [`LeafRef::entries_in`] decoded or copied on this thread.
+    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_decoded(n: usize) {
+    DECODED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+fn count_decoded(_: usize) {}
 
 /// An internal page: the tree's embedded root or a fetched page.
 #[derive(Clone, Debug)]
@@ -273,7 +349,7 @@ impl Inner<'_> {
     }
 
     /// The children whose intervals meet `[lo, hi)`, for `lo < hi`.
-    fn overlapping(
+    pub(crate) fn overlapping(
         &self,
         lo: &[u8],
         hi: Option<&[u8]>,
@@ -315,8 +391,19 @@ pub(crate) enum Visit<'a> {
     Inner(Inner<'a>),
 }
 
+/// The leaf a descending read ends at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LeafAt<'k> {
+    /// The tree's last leaf.
+    Last,
+    /// The leaf whose key interval holds the key.
+    Holding(&'k [u8]),
+    /// The last leaf whose first key is below the key.
+    Before(&'k [u8]),
+}
+
 /// A task aborted when its handle is dropped, e.g. with the scan that started it.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) crate::rt::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -367,7 +454,7 @@ async fn drive_scan(
                     .await
                     .map_err(|_| invalid("a closed scan window"))?;
                 let am = Arc::clone(&am);
-                let fetch = AbortOnDrop(tokio::spawn(async move {
+                let fetch = AbortOnDrop(crate::rt::spawn(async move {
                     am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), &id).await
                 }));
                 if leaves.send(Ok((permit, fetch))).is_err() {
@@ -386,16 +473,16 @@ async fn drive_scan(
     }
 }
 
-/// The entries of `leaf` in each range of `ranges[*next..]` that meets it. Moves `next`
-/// past the ranges that end in `leaf`.
-fn entries_in_ranges(
+/// The positions of the entries of `leaf` in each range of `ranges[*next..]` that meets
+/// it. Moves `next` past the ranges that end in `leaf`.
+fn key_ranges(
     leaf: &LeafRef<'_>,
     ranges: &[KeyRange],
     next: &mut usize,
 ) -> RepositoryResult<Vec<Range<usize>>> {
     let mut out = Vec::new();
     while let Some((lo, hi)) = ranges.get(*next) {
-        let entries = entries_in(leaf, lo, hi.as_deref())?;
+        let entries = key_range(leaf, lo, hi.as_deref())?;
         // a range that reaches the end of the leaf can continue in the next leaf
         let ends_here = entries.end < leaf.len();
         if !entries.is_empty() {
@@ -409,8 +496,8 @@ fn entries_in_ranges(
     Ok(out)
 }
 
-/// The entries of `leaf` in `[lo, hi)`.
-fn entries_in(
+/// The positions of the entries of `leaf` in `[lo, hi)`.
+pub(crate) fn key_range(
     leaf: &LeafRef<'_>,
     lo: &[u8],
     hi: Option<&[u8]>,
@@ -425,12 +512,43 @@ fn entries_in(
 
 impl<'a> TreeReader<'a> {
     pub fn new(am: Arc<AssetManager>, snap: &'a SnapshotV3) -> Self {
-        TreeReader { am, snap }
+        TreeReader { am, roots: TreeRoots::Snapshot(snap) }
+    }
+
+    pub fn for_repo_info(
+        am: Arc<AssetManager>,
+        snapshots: &'a TreeRootData,
+        ops: &'a TreeRootData,
+    ) -> Self {
+        TreeReader { am, roots: TreeRoots::RepoInfo { snapshots, ops } }
+    }
+
+    /// The reader's snapshot; an error for a repo info reader.
+    pub fn snapshot(&self) -> RepositoryResult<&'a SnapshotV3> {
+        match self.roots {
+            TreeRoots::Snapshot(snap) => Ok(snap),
+            TreeRoots::RepoInfo { .. } => {
+                Err(invalid("no snapshot in a repo info reader"))
+            }
+        }
+    }
+
+    pub(crate) fn tree_root(&self, tree: TreeSel) -> RepositoryResult<&'a TreeRootData> {
+        match (self.roots, tree) {
+            // the snapshot has no catalog trees
+            (TreeRoots::Snapshot(snap), _) => snap.existing_root(tree),
+            (TreeRoots::RepoInfo { snapshots, .. }, TreeSel::CatalogSnapshots) => {
+                Ok(snapshots)
+            }
+            (TreeRoots::RepoInfo { ops, .. }, TreeSel::CatalogOps) => Ok(ops),
+            (TreeRoots::RepoInfo { .. }, _) => {
+                Err(invalid(format!("no tree {tree:?} in the repo info")))
+            }
+        }
     }
 
     pub(crate) fn root(&self, tree: TreeSel) -> RepositoryResult<Visit<'a>> {
-        let snap: &'a SnapshotV3 = self.snap;
-        let root = snap.existing_root(tree)?;
+        let root = self.tree_root(tree)?;
         match &root.root {
             LeafOrInternal::Leaf(e)
                 if root.height == 0 && e.kind() == tree.leaf_kind() =>
@@ -555,7 +673,7 @@ impl<'a> TreeReader<'a> {
                 match self.root(tree)? {
                     Visit::Leaf(LeafRef::Embedded(e)) => {
                         let leaf = LeafRef::Embedded(e);
-                        for entries in entries_in_ranges(&leaf, &ranges, &mut next)? {
+                        for entries in key_ranges(&leaf, &ranges, &mut next)? {
                             yield (leaf.clone(), entries);
                         }
                     }
@@ -567,7 +685,7 @@ impl<'a> TreeReader<'a> {
                         let window =
                             Arc::new(Semaphore::new(self.am.ic3_config().scan_read_ahead()));
                         let (tx, mut leaves) = mpsc::unbounded_channel();
-                        let mut driver = AbortOnDrop(tokio::spawn(drive_scan(
+                        let mut driver = AbortOnDrop(crate::rt::spawn(drive_scan(
                             Arc::clone(&self.am),
                             tree,
                             Arc::clone(&ranges),
@@ -581,7 +699,7 @@ impl<'a> TreeReader<'a> {
                             let page = (&mut fetch.0).await.capture()??;
                             drop(permit);
                             let leaf = LeafRef::Page(page);
-                            for entries in entries_in_ranges(&leaf, &ranges, &mut next)? {
+                            for entries in key_ranges(&leaf, &ranges, &mut next)? {
                                 yield (leaf.clone(), entries);
                             }
                         }
@@ -590,6 +708,100 @@ impl<'a> TreeReader<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// Up to `n` adjacent leaves ending at `at`, in descending key order. Leaves without
+    /// entries are left out. The leaves are fetched concurrently.
+    pub(crate) async fn leaves_back(
+        &self,
+        tree: TreeSel,
+        at: LeafAt<'_>,
+        n: usize,
+    ) -> RepositoryResult<Vec<LeafRef<'a>>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut node = match self.root(tree)? {
+            Visit::Leaf(leaf) => {
+                let keep = !leaf.is_empty()
+                    && match at {
+                        LeafAt::Last | LeafAt::Holding(_) => true,
+                        LeafAt::Before(key) => leaf.key(0)?.as_slice() < key,
+                    };
+                return Ok(if keep { vec![leaf] } else { Vec::new() });
+            }
+            Visit::Inner(root) => root,
+        };
+        // The internal pages from the root down to level 1, each with the child taken.
+        let mut path: Vec<(Inner<'a>, usize)> = Vec::new();
+        loop {
+            let child = match at {
+                LeafAt::Last => node.len().checked_sub(1),
+                LeafAt::Holding(key) => Some(node.child_index(key)?),
+                LeafAt::Before(key) => {
+                    node.partition_point(|first| first < key)?.checked_sub(1)
+                }
+            };
+            let child = match child {
+                Some(child) => child,
+                None if path.is_empty() => return Ok(Vec::new()),
+                None => {
+                    return Err(malformed(format!(
+                        "{tree:?} page at level {} without the children its parent \
+                         lists",
+                        node.level()
+                    )));
+                }
+            };
+            if node.level() == 1 {
+                path.push((node, child));
+                break;
+            }
+            let sub = self.fetch_inner(tree, &node, child).await?;
+            path.push((node, child));
+            node = sub;
+        }
+
+        let mut ids = Vec::new();
+        while let Some((node, child)) = path.last() {
+            ids.push(node.child(*child)?.id);
+            if ids.len() == n {
+                break;
+            }
+            while path.last().is_some_and(|(_, child)| *child == 0) {
+                path.pop();
+            }
+            let Some((_, child)) = path.last_mut() else { break };
+            *child -= 1;
+            while let Some((node, child)) = path.last()
+                && node.level() > 1
+            {
+                let sub = self.fetch_inner(tree, node, *child).await?;
+                let last = sub.len().checked_sub(1).ok_or_else(|| {
+                    malformed(format!("{tree:?} internal page without children"))
+                })?;
+                path.push((sub, last));
+            }
+        }
+        let pages = try_join_all(
+            ids.iter().map(|id| self.am.fetch_ic3_page(tree.dir(), tree.leaf_kind(), id)),
+        )
+        .await?;
+        Ok(pages.into_iter().filter(|p| !p.is_empty()).map(LeafRef::Page).collect())
+    }
+
+    /// Fetches child `child` of `node`, an internal page above level 1.
+    async fn fetch_inner(
+        &self,
+        tree: TreeSel,
+        node: &Inner<'_>,
+        child: usize,
+    ) -> RepositoryResult<Inner<'a>> {
+        let id = node.child(child)?.id;
+        match self.fetch_child(tree, node.level() - 1, &id).await? {
+            Visit::Inner(sub) => Ok(sub),
+            Visit::Leaf(_) => Err(malformed(format!("{tree:?} leaf above level 0"))),
         }
     }
 
@@ -683,22 +895,34 @@ mod tests {
         ic3::{
             pack::build_tree,
             snapshot::SnapshotV3,
-            test_utils::{metered_manager, tiny_policy},
+            test_utils::{metered_manager, tiny_policy, walk_tree},
         },
     };
 
-    fn snapshot_with_index(root: crate::format::v3::page::TreeRootData) -> SnapshotV3 {
-        use crate::format::v3::{ids::IndexId, page::IndexDefData, values::ValueType};
+    fn snapshot_with_index(root: TreeRootData) -> SnapshotV3 {
+        use crate::format::v3::{
+            ids::IndexId,
+            page::{BTREE_KIND, BTREE_KIND_VERSION, IndexDefData},
+        };
         let mut data: SnapshotData = SnapshotV3::initial();
         let def = IndexDefData {
             id: IndexId([1; 16]),
             name: "i".to_string(),
-            value_type: ValueType::Int64,
-            where_json: b"null".to_vec(),
-            pipeline_json: b"[]".to_vec(),
-            strict: false,
+            kind: BTREE_KIND.to_string(),
+            kind_version: BTREE_KIND_VERSION,
+            definition:
+                br#"{"value_type":"int64","pipeline":{"selector":{"attr":"/i"}}}"#
+                    .to_vec(),
         };
-        data.indexes.push((def, root));
+        data.indexes.push(crate::format::v3::page::IndexEntryData {
+            def,
+            data: crate::format::v3::page::IndexData::BTree(
+                crate::format::v3::page::BTreeIndexData {
+                    tree: root,
+                    deltas: Vec::new(),
+                },
+            ),
+        });
         SnapshotV3::new(data).unwrap()
     }
 
@@ -731,7 +955,7 @@ mod tests {
         let am = Arc::new(am);
         let tree = TreeSel::Index(0);
         let policy = tiny_policy(policy.0, policy.1, policy.2);
-        let entries = LeafEntries::Index(keys.iter().cloned().collect());
+        let entries = LeafEntries::BTree(keys.iter().cloned().collect());
         let root = build_tree(&am, tree, entries, &policy)
             .await
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -980,7 +1204,7 @@ mod tests {
         keys.sort();
         let policy = tiny_policy(2048, 2048, 4096);
         let root =
-            build_tree(&am, tree, LeafEntries::Index(keys.clone()), &policy).await?;
+            build_tree(&am, tree, LeafEntries::BTree(keys.clone()), &policy).await?;
         let height = root.height;
         assert!(height >= 2, "height {height}");
         let snap = snapshot_with_index(root);
@@ -1005,6 +1229,151 @@ mod tests {
         storage.reset();
         assert_eq!(reader.count(tree, b"", None).await?, 100_000);
         assert!(gets() <= u64::from(height));
+        Ok(())
+    }
+
+    fn leaf_keys(leaf: &LeafRef<'_>) -> RepositoryResult<Vec<Key>> {
+        leaf.keys_in(0..leaf.len())
+    }
+
+    fn all_keys(leaves: &[LeafRef<'_>]) -> RepositoryResult<Vec<Vec<Key>>> {
+        leaves.iter().map(leaf_keys).collect()
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn leaves_back_of_an_embedded_leaf() -> Result<(), Box<dyn std::error::Error>> {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let tree = TreeSel::Index(0);
+        let policy = tiny_policy(2048, 2048, 4096);
+        let keys: Vec<Key> = (3..8).map(|i| format!("k{i}").into_bytes()).collect();
+        let root =
+            build_tree(&am, tree, LeafEntries::BTree(keys.clone()), &policy).await?;
+        assert_eq!(root.height, 0);
+        let snap = snapshot_with_index(root);
+        let reader = TreeReader::new(Arc::clone(&am), &snap);
+
+        let last = reader.leaves_back(tree, LeafAt::Last, 3).await?;
+        assert!(matches!(last.as_slice(), [LeafRef::Embedded(_)]));
+        assert_eq!(all_keys(&last)?, vec![keys.clone()]);
+        let holding = reader.leaves_back(tree, LeafAt::Holding(b"k5"), 2).await?;
+        assert_eq!(all_keys(&holding)?, vec![keys.clone()]);
+        assert!(reader.leaves_back(tree, LeafAt::Before(b"k3"), 1).await?.is_empty());
+        let before = reader.leaves_back(tree, LeafAt::Before(b"k4"), 1).await?;
+        assert_eq!(all_keys(&before)?, vec![keys.clone()]);
+        assert!(reader.leaves_back(tree, LeafAt::Last, 0).await?.is_empty());
+
+        let root = build_tree(&am, tree, LeafEntries::BTree(Vec::new()), &policy).await?;
+        assert_eq!(root.height, 0);
+        let snap = snapshot_with_index(root);
+        let reader = TreeReader::new(Arc::clone(&am), &snap);
+        assert!(reader.leaves_back(tree, LeafAt::Last, 1).await?.is_empty());
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn leaves_back_of_a_stored_tree() -> Result<(), Box<dyn std::error::Error>> {
+        let (storage, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let tree = TreeSel::Index(0);
+        // Hashed, so that leaves compress poorly.
+        let mut keys: Vec<Key> = (0u64..20_000)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes().to_vec())
+            .collect();
+        keys.sort();
+        let policy = tiny_policy(1024, 256, 256);
+        let root = build_tree(&am, tree, LeafEntries::BTree(keys), &policy).await?;
+        assert!(root.height >= 3, "height {}", root.height);
+        let walked = walk_tree(&am, tree, &root).await?;
+        // Per leaf in key order: its keys, and its stored internal pages from the top,
+        // as positions in `walked.pages`.
+        let mut leaves: Vec<Vec<Key>> = Vec::new();
+        let mut ancestors: Vec<Vec<usize>> = Vec::new();
+        let mut path: Vec<usize> = Vec::new();
+        for (i, page) in walked.pages.iter().enumerate() {
+            path.retain(|&p| walked.pages[p].level() > page.level());
+            match page.level() {
+                0 => {
+                    leaves.push(page.keys()?.iter_from(0).collect::<Result<_, _>>()?);
+                    ancestors.push(path.clone());
+                }
+                _ => path.push(i),
+            }
+        }
+        let n = leaves.len();
+        assert!(n >= 30, "{n} leaves");
+        let snap = snapshot_with_index(root);
+        let reader = TreeReader::new(Arc::clone(&am), &snap);
+        let back = |from: usize, len: usize| -> Vec<Vec<Key>> {
+            leaves[from + 1 - len..=from].iter().rev().cloned().collect()
+        };
+
+        let got = reader.leaves_back(tree, LeafAt::Last, 1).await?;
+        assert_eq!(all_keys(&got)?, back(n - 1, 1));
+        let got = reader.leaves_back(tree, LeafAt::Last, n + 5).await?;
+        assert_eq!(all_keys(&got)?, back(n - 1, n));
+        assert!(reader.leaves_back(tree, LeafAt::Last, 0).await?.is_empty());
+
+        // The run leaves the subtree of a top stored page, and so a level 1 page.
+        let j = (3..n)
+            .find(|&j| ancestors[j][0] != ancestors[j - 3][0])
+            .ok_or("no leaf after a top page boundary")?;
+        let inside = &leaves[j][leaves[j].len() / 2];
+        let got = reader.leaves_back(tree, LeafAt::Holding(inside), 4).await?;
+        assert_eq!(all_keys(&got)?, back(j, 4));
+        let got = reader.leaves_back(tree, LeafAt::Holding(b""), 2).await?;
+        assert_eq!(all_keys(&got)?, back(0, 1));
+        let got = reader.leaves_back(tree, LeafAt::Holding(&[0xff; 9]), 1).await?;
+        assert_eq!(all_keys(&got)?, back(n - 1, 1));
+        let got = reader.leaves_back(tree, LeafAt::Before(&leaves[j][0]), 2).await?;
+        assert_eq!(all_keys(&got)?, back(j - 1, 2));
+        assert!(
+            reader.leaves_back(tree, LeafAt::Before(&leaves[0][0]), 1).await?.is_empty()
+        );
+
+        am.clear_ic3_page_cache();
+        storage.reset();
+        let got = reader.leaves_back(tree, LeafAt::Last, 8).await?;
+        assert_eq!(all_keys(&got)?, back(n - 1, 8));
+        let internal: BTreeSet<usize> =
+            ancestors[n - 8..].iter().flatten().copied().collect();
+        let gets =
+            storage.snapshot().per_op.get("get_object_range").map_or(0, |s| s.requests);
+        assert_eq!(gets, 8 + internal.len() as u64);
+        Ok(())
+    }
+
+    fn is_invalid<T>(r: RepositoryResult<T>) -> bool {
+        use crate::{
+            format::{IcechunkFormatErrorKind, v3::V3Error},
+            repository::RepositoryErrorKind,
+        };
+        matches!(
+            r.err().map(|e| e.kind),
+            Some(RepositoryErrorKind::FormatError(IcechunkFormatErrorKind::V3(
+                V3Error::Invalid(_)
+            )))
+        )
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn readers_only_serve_their_own_trees() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_, am) = metered_manager().await;
+        let am = Arc::new(am);
+        let (snapshots, ops) =
+            (TreeSel::CatalogSnapshots.empty_root(), TreeSel::CatalogOps.empty_root());
+        let catalog = TreeReader::for_repo_info(Arc::clone(&am), &snapshots, &ops);
+        assert_eq!(catalog.tree_root(TreeSel::CatalogSnapshots)?, &snapshots);
+        assert_eq!(catalog.tree_root(TreeSel::CatalogOps)?, &ops);
+        assert!(is_invalid(catalog.tree_root(TreeSel::Nodes)));
+        assert!(is_invalid(catalog.snapshot()));
+
+        let snap = SnapshotV3::new(SnapshotV3::initial())?;
+        let reader = TreeReader::new(am, &snap);
+        assert_eq!(reader.tree_root(TreeSel::Nodes)?, &snap.data.nodes);
+        assert!(std::ptr::eq(reader.snapshot()?, &snap));
+        assert!(is_invalid(reader.tree_root(TreeSel::CatalogOps)));
         Ok(())
     }
 }

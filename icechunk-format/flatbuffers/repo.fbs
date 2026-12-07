@@ -46,6 +46,9 @@ table SnapshotInfo {
     // Null when no ancestor was ever removed; an empty vector is never
     // written.
     pruned_ancestor_tx_logs: [ObjectId12];
+
+    // Always -1: spec 2.x has no merge commits; readers refuse any other value.
+    merge_source_offset: int32 = -1;
 }
 // --8<-- [end:snapshot_info]
 
@@ -59,12 +62,6 @@ table RepoStatus {
     // Non-leap microseconds since Jan 1, 1970 UTC.
     set_at: uint64;
     limited_availability_reason: string;
-
-    // Spec 2.2. The repository's own status, present exactly when
-    // Repo.writer_features is non-empty, and never with an underlying
-    // of its own. The enclosing status is then the read-only gate shown
-    // to implementations that predate writer features.
-    underlying: RepoStatus;
 }
 // --8<-- [end:repo_status]
 
@@ -118,6 +115,13 @@ table GCRanUpdate {
 table ExpirationRanUpdate {
 }
 
+// Never written in spec 2.x; readers refuse it.
+table BranchMergedUpdate {
+  branch: string (required);
+  new_snap_id: ObjectId12 (required);
+  source_snap_id: ObjectId12 (required);
+}
+
 table FeatureFlagChangedUpdate {
     // The feature flag id.
     id: uint16;
@@ -147,6 +151,8 @@ union UpdateType {
   ExpirationRanUpdate,
   FeatureFlagChangedUpdate,
   RepoStatusChangedUpdate,
+  // Never written in spec 2.x; readers refuse it.
+  BranchMergedUpdate,
 }
 // --8<-- [end:update_type_union]
 
@@ -189,8 +195,7 @@ table Repo {
   // MUST be sorted in ascending byte order of SnapshotInfo.id.
   snapshots: [SnapshotInfo] (required);
 
-  // The repository status, or the status gate when writer_features is
-  // non-empty.
+  // The repository status.
   status: RepoStatus (required);
 
   // Repository-level metadata (user attributes).

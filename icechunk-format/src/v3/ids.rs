@@ -1,12 +1,13 @@
-//! Icechunk 3 identifiers: commit stamps, node ids, index ids, writer ids and
-//! the computed names of native chunks.
+//! Icechunk 3 identifiers: snapshot ids, commit stamps, node ids, index ids, writer
+//! ids and the computed names of native chunks.
 
+use chrono::{DateTime, Utc};
 use rand::{RngExt as _, rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::{V3Error, V3Result};
-use crate::NodeId;
+use crate::{NodeId, SnapshotId};
 
 /// The generation field of a session-local handle. No committed id carries it.
 pub const HANDLE_GENERATION: u64 = (1 << 40) - 1;
@@ -21,6 +22,11 @@ pub const INDEX_BASE_DIR: &str = "indexes/base";
 pub const INDEX_DELTA_DIR: &str = "indexes/delta";
 pub const CHUNKS_DIR: &str = "chunks";
 pub const REPO_D_DIR: &str = "repo.d";
+pub const CATALOG_ROOTS_DIR: &str = "catalog/roots";
+/// Holds the repository's first version number, in canonical decimal.
+pub const CATALOG_CREATED: &str = "catalog/created";
+pub const CATALOG_SNAPSHOTS_DIR: &str = "catalog/snapshots";
+pub const CATALOG_OPS_DIR: &str = "catalog/ops";
 
 /// One commit attempt: generation (40 bits) ‖ salt (56 bits), big-endian.
 #[derive(
@@ -128,11 +134,74 @@ pub fn chunk_name(writer: &WriterId, seq: u64) -> String {
     base32::encode(base32::Alphabet::Crockford, &key)
 }
 
-/// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`. `name` is base32, so ASCII.
-pub fn fanout_path(dir: &str, name: &str) -> String {
+/// The writer and sequence number of a native chunk's name. `None` unless `name` is
+/// exactly the name [`chunk_name`] computes for them: GC deletes a listed chunk by
+/// the name it computes, so a lenient parse could delete another object.
+pub fn parse_chunk_name(name: &str) -> Option<(WriterId, u64)> {
+    let key: [u8; 27] =
+        base32::decode(base32::Alphabet::Crockford, name)?.try_into().ok()?;
+    let mut writer = [0u8; 16];
+    writer.copy_from_slice(&key[3..19]);
+    let mut seq = [0u8; 8];
+    seq.copy_from_slice(&key[19..27]);
+    let (writer, seq) = (WriterId(writer), u64::from_be_bytes(seq));
+    (chunk_name(&writer, seq) == name).then_some((writer, seq))
+}
+
+/// A snapshot id that sorts by creation time: `at` in milliseconds since the epoch
+/// (6 bytes, big-endian), then 6 random bytes.
+pub fn new_snapshot_id(at: DateTime<Utc>) -> V3Result<SnapshotId> {
+    let millis = u64::try_from(at.timestamp_millis())
+        .ok()
+        .filter(|millis| *millis < 1 << 48)
+        .ok_or_else(|| {
+            V3Error::Invalid(format!("snapshot time {at} is out of the id's range"))
+        })?;
+    Ok(snapshot_id_from(millis, rng().random()))
+}
+
+fn snapshot_id_from(millis: u64, random: [u8; 6]) -> SnapshotId {
+    let mut buf = [0u8; 12];
+    buf[0..6].copy_from_slice(&millis.to_be_bytes()[2..8]);
+    buf[6..12].copy_from_slice(&random);
+    SnapshotId::new(buf)
+}
+
+/// `<xx>/<yy>/<id>`, the key of a snapshot under `snapshots/`: `xx` and `yy` are
+/// `text[10..12]` and `text[12..14]` of the id's text, which come from its random half.
+pub fn snapshot_fanout_name(id: &SnapshotId) -> String {
+    let name = id.to_string();
+    let xx = name.get(10..12).unwrap_or_default();
+    let yy = name.get(12..14).unwrap_or_default();
+    format!("{xx}/{yy}/{name}")
+}
+
+/// `snapshots/<xx>/<yy>/<id>`, see [`snapshot_fanout_name`].
+pub fn snapshot_path(id: &SnapshotId) -> String {
+    format!("{SNAPSHOTS_DIR}/{}", snapshot_fanout_name(id))
+}
+
+/// `catalog/roots/<xx>/<yy>/<n>`, `n` in canonical decimal: `xx` and `yy` are the first
+/// four characters of the Crockford base32 of SHA-256(`n` as u64 big-endian).
+pub fn catalog_root_path(n: u64) -> String {
+    let digest = Sha256::digest(n.to_be_bytes());
+    let hash = base32::encode(base32::Alphabet::Crockford, &digest[0..3]);
+    let xx = hash.get(0..2).unwrap_or_default();
+    let yy = hash.get(2..4).unwrap_or_default();
+    format!("{CATALOG_ROOTS_DIR}/{xx}/{yy}/{n}")
+}
+
+/// `<name[0..2]>/<name[2..4]>/<name>`, the key of `name` under its directory. `name`
+/// is base32, so ASCII.
+pub fn fanout_name(name: &str) -> String {
     let xx = name.get(0..2).unwrap_or_default();
     let yy = name.get(2..4).unwrap_or_default();
-    format!("{dir}/{xx}/{yy}/{name}")
+    format!("{xx}/{yy}/{name}")
+}
+
+/// `"{dir}/{name[0..2]}/{name[2..4]}/{name}"`.
+pub fn fanout_path(dir: &str, name: &str) -> String {
+    format!("{dir}/{}", fanout_name(name))
 }
 
 #[cfg(test)]
@@ -217,11 +286,126 @@ mod tests {
         assert_eq!(&decoded[19..27], &0x0102_0304_0506_0708u64.to_be_bytes());
     }
 
+    fn at_millis(millis: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(millis).unwrap()
+    }
+
+    #[test]
+    fn snapshot_ids_sort_by_time() -> V3Result<()> {
+        let start = 1_765_000_000_000;
+        let ids: Vec<SnapshotId> = (0..64)
+            .map(|i| new_snapshot_id(at_millis(start + i)))
+            .collect::<V3Result<_>>()?;
+        assert!(ids.is_sorted());
+        assert!(ids.iter().map(|id| id.to_string()).is_sorted());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_ids_hold_their_time() -> V3Result<()> {
+        for millis in [0, 1, 1_765_000_000_123, (1 << 48) - 1] {
+            let id = new_snapshot_id(at_millis(millis))?;
+            let mut buf = [0u8; 8];
+            buf[2..8].copy_from_slice(&id.0[0..6]);
+            assert_eq!(u64::from_be_bytes(buf), millis as u64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_ids_need_a_time_in_range() {
+        for millis in [-1, 1 << 48] {
+            assert!(matches!(
+                new_snapshot_id(at_millis(millis)),
+                Err(V3Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn snapshot_paths_use_the_random_half() {
+        assert_eq!(
+            snapshot_path(&crate::snapshot::Snapshot::INITIAL_SNAPSHOT_ID),
+            "snapshots/0F/1R/1CECHNKREP0F1RSTCMT0"
+        );
+        let millis = 1_765_000_000_000;
+        let a = snapshot_id_from(millis, [0x00; 6]);
+        let b = snapshot_id_from(millis, [0xFF; 6]);
+        assert_eq!(&a.0[0..6], &b.0[0..6]);
+        for id in [&a, &b] {
+            let text = id.to_string();
+            assert_eq!(
+                snapshot_path(id),
+                format!("snapshots/{}/{}/{text}", &text[10..12], &text[12..14])
+            );
+        }
+        assert_ne!(snapshot_path(&a)[10..15], snapshot_path(&b)[10..15]);
+    }
+
+    #[test]
+    fn catalog_root_paths() {
+        assert_eq!(catalog_root_path(7), "catalog/roots/MF/NR/7");
+        assert_eq!(
+            catalog_root_path(1_765_000_000_000),
+            "catalog/roots/16/1Q/1765000000000"
+        );
+        // consecutive versions spread over the fan-out directories
+        let start = 1_765_000_000_000;
+        let prefixes: std::collections::HashSet<String> = (start..start + 64)
+            .map(|n| catalog_root_path(n)[14..19].to_string())
+            .collect();
+        assert!(prefixes.len() > 60);
+    }
+
     #[test]
     fn fanout() {
         assert_eq!(
             fanout_path("nodes", "XP44D64XGR6Y157T7B7G"),
             "nodes/XP/44/XP44D64XGR6Y157T7B7G"
         );
+    }
+
+    #[test]
+    fn fanout_names() {
+        assert_eq!(fanout_name("XP44D64XGR6Y157T7B7G"), "XP/44/XP44D64XGR6Y157T7B7G");
+        assert_eq!(
+            snapshot_fanout_name(&crate::snapshot::Snapshot::INITIAL_SNAPSHOT_ID),
+            "0F/1R/1CECHNKREP0F1RSTCMT0"
+        );
+    }
+
+    #[test]
+    fn chunk_names_parse_back() {
+        let writer = WriterId([0xAB; 16]);
+        for seq in [0, 1, 0x0102_0304_0506_0708, u64::MAX] {
+            assert_eq!(parse_chunk_name(&chunk_name(&writer, seq)), Some((writer, seq)));
+        }
+    }
+
+    #[test]
+    fn only_canonical_chunk_names_parse() {
+        let name = chunk_name(&WriterId([0xAB; 16]), 7);
+        // another hash prefix
+        let first = if name.starts_with('0') { '1' } else { '0' };
+        assert_eq!(parse_chunk_name(&format!("{first}{}", &name[1..])), None);
+        assert_ne!(name, name.to_lowercase());
+        assert_eq!(parse_chunk_name(&name.to_lowercase()), None);
+        assert_eq!(parse_chunk_name(&name[..43]), None);
+        assert_eq!(parse_chunk_name(&format!("{name}0")), None);
+        assert_eq!(parse_chunk_name(""), None);
+        assert_eq!(parse_chunk_name("not base32 !"), None);
+        // an Icechunk 2 chunk id is not a chunk name
+        assert_eq!(parse_chunk_name(&crate::ChunkId::random().to_string()), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn chunk_names_round_trip(writer: [u8; 16], seq: u64) {
+            let writer = WriterId(writer);
+            proptest::prop_assert_eq!(
+                parse_chunk_name(&chunk_name(&writer, seq)),
+                Some((writer, seq))
+            );
+        }
     }
 }

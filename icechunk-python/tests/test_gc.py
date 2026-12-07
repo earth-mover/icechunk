@@ -43,11 +43,17 @@ def cutoff_past_second_boundary() -> datetime:
     return datetime.now(UTC)
 
 
+def listed(client: Any, prefix: str, kind: str) -> list[dict[str, Any]]:
+    """The objects under `kind/` of the repository at `prefix`."""
+    response = client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/{kind}/")
+    return cast("list[dict[str, Any]]", response.get("Contents", []))
+
+
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 @pytest.mark.parametrize("use_async", [True, False])
 async def test_expire_and_gc(use_async: bool, any_spec_version: int | None) -> None:
-    if any_spec_version is None:
-        pytest.skip("FIXME(ic3): GC and expiration are not supported in ic3")
+    # the default spec version is 3: no manifests, no transaction logs
+    ic3 = any_spec_version is None
     prefix, repo = mk_repo(any_spec_version)
 
     session = repo.writable_session("main")
@@ -81,44 +87,32 @@ async def test_expire_and_gc(use_async: bool, any_spec_version: int | None) -> N
     session.commit("written coord 999")
 
     client = get_minio_client()
+    metadata_kinds = (
+        ("nodes", "chunk-refs", "indexes") if ic3 else ("manifests", "transactions")
+    )
+
+    def count(*kinds: str) -> int:
+        return sum(len(listed(client, prefix, kind)) for kind in kinds)
+
+    def space_used() -> int:
+        kinds = ("snapshots", "chunks", *metadata_kinds)
+        return sum(obj["Size"] for kind in kinds for obj in listed(client, prefix, kind))
 
     # repo initial snap + array creation + 20 old version + 1 new version
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/snapshots")[
-                "Contents"
-            ]
-        )
-        == 23
-    )
+    assert count("snapshots") == 23
     # 20 old chunks + 1 new
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/chunks")[
-                "Contents"
-            ]
-        )
-        == 21
-    )
-    # 21 commits that modify chunks
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/manifests")[
-                "Contents"
-            ]
-        )
-        == 21
-    )
-    # V2 repos have a transaction log for the initial snapshot
-    expected_tx_logs = 23 if any_spec_version != 1 else 22
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/transactions")[
-                "Contents"
-            ]
-        )
-        == expected_tx_logs
-    )
+    assert count("chunks") == 21
+    if ic3:
+        # This repository's trees are embedded in its snapshots, so it has no
+        # pages. Page sweeping is tested in Rust (tests/test_ic3_gc.rs), because
+        # Ic3Config isn't exposed to Python.
+        pages_before = count(*metadata_kinds)
+        assert pages_before == 0
+    else:
+        # 21 commits that modify chunks
+        assert count("manifests") == 21
+        # V2 repos have a transaction log for the initial snapshot
+        assert count("transactions") == (23 if any_spec_version != 1 else 22)
 
     if use_async:
         expired_snapshots = await repo.expire_snapshots_async(old)
@@ -127,54 +121,40 @@ async def test_expire_and_gc(use_async: bool, any_spec_version: int | None) -> N
     # empty array + 20 old versions
     assert len(expired_snapshots) == 21
 
-    def space_used() -> int:
-        space = 0
-        for obj in client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/snapshots")[
-            "Contents"
-        ]:
-            space += obj["Size"]
-        for obj in client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/chunks")[
-            "Contents"
-        ]:
-            space += obj["Size"]
-        for obj in client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/manifests")[
-            "Contents"
-        ]:
-            space += obj["Size"]
-        for obj in client.list_objects(
-            Bucket="testbucket", Prefix=f"{prefix}/transactions"
-        )["Contents"]:
-            space += obj["Size"]
-        return space
-
     space_before = space_used()
 
     # On V2 repos the surviving tip carries their tx-log ids in pruned_ancestor_tx_logs,
     # so GC retains those logs. V1 has no such mechanism and deletes them
     expected_tx_logs_deleted = 21 if any_spec_version == 1 else 0
 
+    def check(gc_result: ic.GCSummary) -> None:
+        # there were 21 chunks, and we need 3 alive (for indexes 0..20 and 999)
+        assert gc_result.chunks_deleted == 18
+        # there were 23 snapshots, we need the initial one and the latest version only
+        assert gc_result.snapshots_deleted == 21
+        if ic3:
+            assert gc_result.manifests_deleted == 0
+            assert gc_result.transaction_logs_deleted == 0
+        else:
+            # there were 21 manifests, we need only 1
+            assert gc_result.manifests_deleted == 20
+            assert gc_result.transaction_logs_deleted == expected_tx_logs_deleted
+            assert gc_result.pages_deleted == 0
+        # not implemented yet
+        assert gc_result.attributes_deleted == 0
+        assert gc_result.objects_failed_to_delete == 0
+        assert gc_result.throttled_batches == 0
+        assert gc_result.delete_errors == []
+        assert gc_result.skipped_phases == []
+
     # let's run GC using dry_run = True
     if use_async:
-        gc_result = await repo.garbage_collect_async(old, dry_run=True)
+        dry_result = await repo.garbage_collect_async(old, dry_run=True)
     else:
-        gc_result = repo.garbage_collect(old, dry_run=True)
-    space_after = space_used()
-
-    assert space_before == space_after
-    # there were 21 chunks, and we need 3 alive (for indexes 0..20 and 999)
-    assert gc_result.chunks_deleted == 18
-    # there were 23 snapshots, we need the initial one and the latest version only
-    assert gc_result.snapshots_deleted == 21
-    # there were 21 manifests, we need only 1
-    assert gc_result.manifests_deleted == 20
-    # not implemented yet
-    assert gc_result.attributes_deleted == 0
-    assert gc_result.transaction_logs_deleted == expected_tx_logs_deleted
-    # a dry run issues no deletes, so nothing can fail or be skipped
-    assert gc_result.objects_failed_to_delete == 0
-    assert gc_result.throttled_batches == 0
-    assert gc_result.delete_errors == []
-    assert gc_result.skipped_phases == []
+        dry_result = repo.garbage_collect(old, dry_run=True)
+    # a dry run issues no deletes
+    assert space_before == space_used()
+    check(dry_result)
 
     # now let's run real GC, no dry_run, with the delete and listing knobs set
     # explicitly: few requests in flight and a low failure threshold must not
@@ -196,67 +176,29 @@ async def test_expire_and_gc(use_async: bool, any_spec_version: int | None) -> N
             max_decoded_manifest_mem_bytes=64 * 1024 * 1024,
         )
 
-    space_after = space_used()
-
-    assert space_before - gc_result.bytes_deleted == space_after
-    # there were 21 chunks, and we need 3 alive (for indexes 0..20 and 999)
-    assert gc_result.chunks_deleted == 18
-    # there were 23 snapshots, we need the initial one and the latest version only
-    assert gc_result.snapshots_deleted == 21
-    # there were 21 manifests, we need only 1
-    assert gc_result.manifests_deleted == 20
-    # not implemented yet
-    assert gc_result.attributes_deleted == 0
-    assert gc_result.transaction_logs_deleted == expected_tx_logs_deleted
-    assert gc_result.objects_failed_to_delete == 0
-    assert gc_result.throttled_batches == 0
-    assert gc_result.delete_errors == []
-    assert gc_result.skipped_phases == []
+    assert space_before - gc_result.bytes_deleted == space_used()
+    check(gc_result)
+    assert gc_result.pages_deleted == dry_result.pages_deleted
     for field in (
         "objects_failed_to_delete",
         "throttled_batches",
         "delete_errors",
         "skipped_phases",
+        "pages_deleted",
     ):
         assert field in repr(gc_result)
         assert field in gc_result._repr_html_()
 
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/snapshots")[
-                "Contents"
-            ]
-        )
-        == 2
-    )
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/chunks")[
-                "Contents"
-            ]
-        )
-        == 3
-    )
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/manifests")[
-                "Contents"
-            ]
-        )
-        == 1
-    )
-    # On V2 repos the surviving tip carries their tx-log ids in pruned_ancestor_tx_logs:
-    # initial + tip + 21 expired ancestors = 23.
-    # V1 has no such mechanism and deletes them
-    expected_remaining_tx_logs = 1 if any_spec_version == 1 else 23
-    assert (
-        len(
-            client.list_objects(Bucket="testbucket", Prefix=f"{prefix}/transactions")[
-                "Contents"
-            ]
-        )
-        == expected_remaining_tx_logs
-    )
+    assert count("snapshots") == 2
+    assert count("chunks") == 3
+    if ic3:
+        assert gc_result.pages_deleted == pages_before - count(*metadata_kinds)
+    else:
+        assert count("manifests") == 1
+        # On V2 repos the surviving tip carries their tx-log ids in
+        # pruned_ancestor_tx_logs: initial + tip + 21 expired ancestors = 23.
+        # V1 has no such mechanism and deletes them
+        assert count("transactions") == (1 if any_spec_version == 1 else 23)
 
     # we can still read the array
     session = repo.readonly_session(branch="main")

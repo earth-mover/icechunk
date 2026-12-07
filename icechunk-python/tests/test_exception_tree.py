@@ -35,9 +35,6 @@ def test_tree_shape() -> None:
         ic.InvalidInputError,
         ic.SessionStateError,
         ic.StorageError,
-        ic.RepositoryForkedError,
-        ic.UpdateDurableButRepositoryForkedError,
-        ic.CommitDurableButRepositoryForkedError,
         ic.FormatError,
         ic.InternalError,
     ):
@@ -45,11 +42,6 @@ def test_tree_shape() -> None:
 
     # a rebase failure is a kind of conflict
     assert issubclass(ic.RebaseFailedError, ic.ConflictError)
-    assert issubclass(ic.UpdateDurableButRepositoryForkedError, ic.RepositoryForkedError)
-    assert issubclass(
-        ic.CommitDurableButRepositoryForkedError,
-        ic.UpdateDurableButRepositoryForkedError,
-    )
 
     # builtin compatibility contracts
     assert issubclass(ic.NotFoundError, KeyError)
@@ -99,16 +91,19 @@ def test_commit_conflict(conflicted_session: ic.Session) -> None:
     assert err.actual_parent is not None
 
 
-# FIXME(ic3): pinned to spec version 2: rebase is not supported in ic3
-@pytest.mark.parametrize("repo", [2], indirect=True)
-def test_rebase_failed(conflicted_session: ic.Session) -> None:
+@pytest.mark.parametrize("repo", [2, 3], indirect=True)
+def test_rebase_failed(repo: ic.Repository, conflicted_session: ic.Session) -> None:
+    ic3 = repo.spec_version == ic.SpecVersion.v3
+    solver = ic.MergeConflictResolver() if ic3 else ic.ConflictDetector()
     with pytest.raises(ic.ConflictError) as excinfo:
-        conflicted_session.commit("b", rebase_with=ic.ConflictDetector())
+        conflicted_session.commit("b", rebase_with=solver)
     err = excinfo.value
     assert isinstance(err, ic.RebaseFailedError)
     assert err.kind == ic.ErrorKind.REBASE_FAILED
     assert err.snapshot
     assert len(err.conflicts) > 0
+    if ic3:
+        assert isinstance(err.conflicts[0], ic.UnresolvedMergeConflict)
 
 
 def test_branch_update_conflict(repo: ic.Repository) -> None:
@@ -120,8 +115,7 @@ def test_branch_update_conflict(repo: ic.Repository) -> None:
     assert "branch update conflict" in str(err)
 
 
-# FIXME(ic3): pinned to spec version 2: rearrange sessions are not supported in ic3
-@pytest.mark.parametrize("repo", [2], indirect=True)
+@pytest.mark.parametrize("repo", [2, 3], indirect=True)
 def test_node_not_found(repo: ic.Repository) -> None:
     session = repo.rearrange_session("main")
     with pytest.raises(KeyError) as excinfo:
@@ -294,9 +288,8 @@ def test_malformed_repo_info_is_a_format_error(tmp_path: Path) -> None:
     ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=2)
     # the only snapshot's parent is out of range
     edit_repo_info(tmp_path / "repo", lambda buf: set_first_parent_offset(buf, 7))
-    repo = ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))
     with pytest.raises(ic.FormatError, match="malformed repo info") as excinfo:
-        list(repo.ancestry(branch="main"))
+        ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))
     assert excinfo.value.kind == ic.ErrorKind.INVALID_FILE_FORMAT
 
 
@@ -318,9 +311,6 @@ def test_malformed_repo_info_is_a_format_error(tmp_path: Path) -> None:
         ic.InvalidInputError("bad input", "invalid-key"),
         ic.SessionStateError("bad state", "no-changes-to-commit"),
         ic.StorageError("storage failed", "object-store"),
-        ic.RepositoryForkedError("forked"),
-        ic.UpdateDurableButRepositoryForkedError("durable, forked"),
-        ic.CommitDurableButRepositoryForkedError("durable, forked", "SNAP1"),
         ic.FormatError("bad bytes", "deserialization"),
         ic.InternalError("bug", "unknown"),
     ],
@@ -339,9 +329,6 @@ def test_pickle_roundtrip(err: ic.IcechunkError) -> None:
         assert isinstance(unpickled, ic.RebaseFailedError)
         assert unpickled.snapshot == err.snapshot
         assert len(unpickled.conflicts) == len(err.conflicts)
-    if isinstance(err, ic.CommitDurableButRepositoryForkedError):
-        assert isinstance(unpickled, ic.CommitDurableButRepositoryForkedError)
-        assert unpickled.snapshot_id == err.snapshot_id
 
 
 def test_pickle_roundtrip_of_raised_error(conflicted_session: ic.Session) -> None:

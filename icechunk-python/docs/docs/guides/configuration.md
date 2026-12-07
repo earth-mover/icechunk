@@ -57,6 +57,17 @@ config.compression = ic.config.CompressionConfig(
 
 Icechunk caches files (metadata and chunks) to speed up common operations. [`CachingConfig`](../reference/config.md#icechunk.config.CachingConfig) allows you to configure the caching behavior for the repository.
 
+Some settings apply only to repositories of some spec versions; the others ignore them, so the same configuration works for repositories of any version.
+
+| Setting | Spec versions | Default |
+| --- | --- | --- |
+| `num_snapshot_nodes` | 1, 2 | 500,000 nodes |
+| `num_chunk_refs` | 1, 2 | 15,000,000 references |
+| `num_transaction_changes` | 1, 2 | 0 |
+| `num_bytes_chunks` | all | 0 bytes |
+| `num_bytes_metadata_pages` | 3 | 512 MiB of stored (compressed) pages |
+| `num_bytes_decoded_metadata_pages` | 3 | 256 MiB of decoded pages and snapshots |
+
 ```python exec="on" session="config" source="material-block"
 config.caching = ic.config.CachingConfig(
     num_snapshot_nodes=100,
@@ -64,6 +75,8 @@ config.caching = ic.config.CachingConfig(
     num_transaction_changes=100,
     num_bytes_attributes=10_000,
     num_bytes_chunks=1_000_000,
+    num_bytes_metadata_pages=128 * 1024 * 1024,
+    num_bytes_decoded_metadata_pages=64 * 1024 * 1024,
 )
 ```
 

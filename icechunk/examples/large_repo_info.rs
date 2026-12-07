@@ -187,6 +187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             message: random_message(&mut rng),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         });
     }
     // Sorted IDs matching the sorted snapshots order — used for refs and ops

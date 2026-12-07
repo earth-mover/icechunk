@@ -107,6 +107,7 @@ Every repository mutation creates exactly one log entry. The `kind` field tells 
 |------|--------|-------------|
 | `UpdateType.NewCommit` | `branch`, `new_snap_id` | Committing a session |
 | `UpdateType.CommitAmended` | `branch`, `previous_snap_id`, `new_snap_id` | Committing with amend |
+| `UpdateType.BranchMerged` | `branch`, `new_snap_id`, `source_snap_id` | Merging a branch into another |
 | `UpdateType.NewDetachedSnapshot` | `new_snap_id` | Flushing a session (anonymous snapshot) |
 
 #### Branches and Tags
@@ -181,6 +182,7 @@ All flags are enabled by default on a new repository. The current set of flags i
 | `update_group_metadata`       | Commits that change the metadata of existing groups.                      |
 | `set_default_commit_metadata` | Commits from a repository that has default commit metadata.               |
 | `rewrite_manifests`           | `Repository.rewrite_manifests`.                                           |
+| `merge`                       | `Repository.merge`. Spec version 3 only.                                  |
 | `create_branch`               | Creating new branches.                                                    |
 | `delete_branch`               | Deleting branches.                                                        |
 | `reset_branch`                | `Repository.reset_branch`.                                                |

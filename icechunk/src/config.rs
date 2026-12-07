@@ -137,6 +137,14 @@ pub struct CachingConfig {
 
     #[serde(default)]
     pub num_bytes_chunks: Option<u64>,
+
+    /// Spec version 3 only: bytes of stored (compressed) metadata pages to cache.
+    #[serde(default)]
+    pub num_bytes_metadata_pages: Option<u64>,
+
+    /// Spec version 3 only: bytes of decoded metadata pages and snapshots to cache.
+    #[serde(default)]
+    pub num_bytes_decoded_metadata_pages: Option<u64>,
 }
 
 impl CachingConfig {
@@ -155,6 +163,12 @@ impl CachingConfig {
     pub fn num_bytes_chunks(&self) -> u64 {
         self.num_bytes_chunks.unwrap_or(0)
     }
+    pub fn num_bytes_metadata_pages(&self) -> u64 {
+        self.num_bytes_metadata_pages.unwrap_or(512 << 20)
+    }
+    pub fn num_bytes_decoded_metadata_pages(&self) -> u64 {
+        self.num_bytes_decoded_metadata_pages.unwrap_or(256 << 20)
+    }
 
     pub fn merge(&self, other: Self) -> Self {
         Self {
@@ -167,12 +181,18 @@ impl CachingConfig {
                 .num_bytes_attributes
                 .or(self.num_bytes_attributes),
             num_bytes_chunks: other.num_bytes_chunks.or(self.num_bytes_chunks),
+            num_bytes_metadata_pages: other
+                .num_bytes_metadata_pages
+                .or(self.num_bytes_metadata_pages),
+            num_bytes_decoded_metadata_pages: other
+                .num_bytes_decoded_metadata_pages
+                .or(self.num_bytes_decoded_metadata_pages),
         }
     }
 }
 
-/// Icechunk 3 writer parameters and page cache sizes (format design §15). Readers
-/// accept pages of any size up to the decoded cap.
+/// Icechunk 3 writer and operation parameters (format design §15). Readers accept
+/// pages of any size up to the decoded cap. [`CachingConfig`] sizes the page cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Ic3Config {
     #[serde(default)]
@@ -190,6 +210,8 @@ pub struct Ic3Config {
     #[serde(default)]
     pub delta_root_budget_bytes: Option<u64>,
     #[serde(default)]
+    pub index_root_budget_bytes: Option<u64>,
+    #[serde(default)]
     pub in_record_refs_max_bytes: Option<u64>,
     #[serde(default)]
     pub delta_fanout: Option<u8>,
@@ -198,11 +220,27 @@ pub struct Ic3Config {
     #[serde(default)]
     pub zstd_level: Option<i32>,
     #[serde(default)]
-    pub page_cache_compressed_bytes: Option<u64>,
-    #[serde(default)]
-    pub page_cache_decoded_bytes: Option<u64>,
-    #[serde(default)]
     pub scan_read_ahead: Option<u16>,
+    #[serde(default)]
+    pub merge_refs_batch: Option<u64>,
+    #[serde(default)]
+    pub merge_lookup_batch: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshots_low_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshots_high_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_low_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_high_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshot_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_internal_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_root_budget_bytes: Option<u64>,
 }
 
 impl Ic3Config {
@@ -230,6 +268,10 @@ impl Ic3Config {
     pub fn delta_root_budget_bytes(&self) -> u64 {
         self.delta_root_budget_bytes.unwrap_or(16 << 10)
     }
+    /// Decoded size up to which an index tree's top level is embedded in the snapshot.
+    pub fn index_root_budget_bytes(&self) -> u64 {
+        self.index_root_budget_bytes.unwrap_or(16 << 10)
+    }
     /// Packed size of an array's refs up to which they stay in its node record.
     pub fn in_record_refs_max_bytes(&self) -> u64 {
         self.in_record_refs_max_bytes.unwrap_or(1024)
@@ -243,15 +285,74 @@ impl Ic3Config {
     pub fn zstd_level(&self) -> i32 {
         self.zstd_level.unwrap_or(3)
     }
-    pub fn page_cache_compressed_bytes(&self) -> u64 {
-        self.page_cache_compressed_bytes.unwrap_or(512 << 20)
-    }
-    pub fn page_cache_decoded_bytes(&self) -> u64 {
-        self.page_cache_decoded_bytes.unwrap_or(256 << 20)
-    }
     /// Leaf fetches a scan keeps in flight ahead of its reader (at least 1).
     pub fn scan_read_ahead(&self) -> usize {
         usize::from(self.scan_read_ahead.unwrap_or(16).max(1))
+    }
+    /// How many chunk-ref changes a merge buffers before writing them into the
+    /// target's chunk-refs tree (default 1,000,000, at least 1).
+    ///
+    /// A merge doesn't write the merged chunk refs one by one. It collects the puts
+    /// and deletes of all the arrays it merges and applies each batch of
+    /// `merge_refs_batch` changes to the target's tree in one copy-on-write pass,
+    /// which rewrites and uploads every leaf the batch touches once. Larger batches
+    /// rewrite each leaf fewer times (fewer uploads, fewer unreferenced pages left
+    /// behind); smaller batches bound the merge's memory, which grows with the batch
+    /// (each buffered change holds one chunk ref, e.g. a virtual ref's location).
+    /// Tuning only: the merge result doesn't depend on it.
+    pub fn merge_refs_batch(&self) -> usize {
+        usize::try_from(self.merge_refs_batch.unwrap_or(1_000_000).max(1))
+            .unwrap_or(usize::MAX)
+    }
+    /// How many chunk coordinates a merge looks up in the target at once (default
+    /// 4096, at least 1).
+    ///
+    /// When both sides changed an array's chunks, the merge walks the chunks the
+    /// source changed and needs the target's ref at each of those coordinates. It
+    /// reads them in groups of `merge_lookup_batch` sorted coordinates, with one
+    /// descent of the target's chunk-refs tree per group, so coordinates in the same
+    /// leaf share its read (refs kept in the node record need no reads). Larger
+    /// groups mean fewer descents; memory grows with the group. Tuning only: the
+    /// merge result doesn't depend on it.
+    pub fn merge_lookup_batch(&self) -> usize {
+        usize::try_from(self.merge_lookup_batch.unwrap_or(4096).max(1))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Uncompressed size of the snapshot entries a flush leaves in the repo info.
+    pub fn catalog_snapshots_low_bytes(&self) -> u64 {
+        self.catalog_snapshots_low_bytes.unwrap_or(32 << 10)
+    }
+    /// Uncompressed size of the snapshot entries in the repo info above which a
+    /// change moves those with the smallest keys into the snapshot tree, down to
+    /// the low mark.
+    pub fn catalog_snapshots_high_bytes(&self) -> u64 {
+        self.catalog_snapshots_high_bytes.unwrap_or(64 << 10)
+    }
+    /// As [`Self::catalog_snapshots_low_bytes`], for the ops in the repo info.
+    pub fn catalog_ops_low_bytes(&self) -> u64 {
+        self.catalog_ops_low_bytes.unwrap_or(8 << 10)
+    }
+    /// As [`Self::catalog_snapshots_high_bytes`], for the ops in the repo info.
+    pub fn catalog_ops_high_bytes(&self) -> u64 {
+        self.catalog_ops_high_bytes.unwrap_or(16 << 10)
+    }
+    /// Stored size at which a leaf of the repo info's snapshot tree closes.
+    pub fn catalog_snapshot_leaf_target_bytes(&self) -> u64 {
+        self.catalog_snapshot_leaf_target_bytes.unwrap_or(256 << 10)
+    }
+    /// Stored size at which a leaf of the repo info's ops tree closes.
+    pub fn catalog_ops_leaf_target_bytes(&self) -> u64 {
+        self.catalog_ops_leaf_target_bytes.unwrap_or(64 << 10)
+    }
+    /// Stored size at which an internal page of the repo info's trees closes.
+    pub fn catalog_internal_target_bytes(&self) -> u64 {
+        self.catalog_internal_target_bytes.unwrap_or(64 << 10)
+    }
+    /// Decoded size up to which a repo info tree's top level is embedded in the
+    /// repo info.
+    pub fn catalog_root_budget_bytes(&self) -> u64 {
+        self.catalog_root_budget_bytes.unwrap_or(4 << 10)
     }
 
     pub fn merge(&self, other: Self) -> Self {
@@ -273,19 +374,42 @@ impl Ic3Config {
             delta_root_budget_bytes: other
                 .delta_root_budget_bytes
                 .or(self.delta_root_budget_bytes),
+            index_root_budget_bytes: other
+                .index_root_budget_bytes
+                .or(self.index_root_budget_bytes),
             in_record_refs_max_bytes: other
                 .in_record_refs_max_bytes
                 .or(self.in_record_refs_max_bytes),
             delta_fanout: other.delta_fanout.or(self.delta_fanout),
             delta_tiers: other.delta_tiers.or(self.delta_tiers),
             zstd_level: other.zstd_level.or(self.zstd_level),
-            page_cache_compressed_bytes: other
-                .page_cache_compressed_bytes
-                .or(self.page_cache_compressed_bytes),
-            page_cache_decoded_bytes: other
-                .page_cache_decoded_bytes
-                .or(self.page_cache_decoded_bytes),
             scan_read_ahead: other.scan_read_ahead.or(self.scan_read_ahead),
+            merge_refs_batch: other.merge_refs_batch.or(self.merge_refs_batch),
+            merge_lookup_batch: other.merge_lookup_batch.or(self.merge_lookup_batch),
+            catalog_snapshots_low_bytes: other
+                .catalog_snapshots_low_bytes
+                .or(self.catalog_snapshots_low_bytes),
+            catalog_snapshots_high_bytes: other
+                .catalog_snapshots_high_bytes
+                .or(self.catalog_snapshots_high_bytes),
+            catalog_ops_low_bytes: other
+                .catalog_ops_low_bytes
+                .or(self.catalog_ops_low_bytes),
+            catalog_ops_high_bytes: other
+                .catalog_ops_high_bytes
+                .or(self.catalog_ops_high_bytes),
+            catalog_snapshot_leaf_target_bytes: other
+                .catalog_snapshot_leaf_target_bytes
+                .or(self.catalog_snapshot_leaf_target_bytes),
+            catalog_ops_leaf_target_bytes: other
+                .catalog_ops_leaf_target_bytes
+                .or(self.catalog_ops_leaf_target_bytes),
+            catalog_internal_target_bytes: other
+                .catalog_internal_target_bytes
+                .or(self.catalog_internal_target_bytes),
+            catalog_root_budget_bytes: other
+                .catalog_root_budget_bytes
+                .or(self.catalog_root_budget_bytes),
         }
     }
 }
@@ -692,7 +816,7 @@ pub struct RepositoryConfig {
     #[serde(default)]
     pub num_updates_per_repo_info_file: Option<u16>,
 
-    /// Icechunk 3 writer parameters and page cache sizes.
+    /// Icechunk 3 writer and operation parameters.
     #[serde(default)]
     pub ic3: Option<Ic3Config>,
 }
@@ -1296,6 +1420,31 @@ mod tests {
     use crate::strategies::azure_static_credentials;
 
     #[icechunk_macros::test]
+    fn metadata_page_cache_sizes_default_and_merge() {
+        let d = CachingConfig::default();
+        assert_eq!(d.num_bytes_metadata_pages(), 512 << 20);
+        assert_eq!(d.num_bytes_decoded_metadata_pages(), 256 << 20);
+
+        let set = CachingConfig {
+            num_bytes_metadata_pages: Some(1 << 20),
+            ..CachingConfig::default()
+        };
+        let other = CachingConfig {
+            num_bytes_decoded_metadata_pages: Some(0),
+            ..CachingConfig::default()
+        };
+        let merged = set.merge(other);
+        assert_eq!(merged.num_bytes_metadata_pages(), 1 << 20);
+        assert_eq!(merged.num_bytes_decoded_metadata_pages(), 0);
+        assert_eq!(merged.merge(d), merged);
+
+        // stored configs from before these fields still decode
+        let old: CachingConfig =
+            serde_json::from_str(r#"{"num_chunk_refs": 3}"#).unwrap();
+        assert_eq!(old.num_bytes_metadata_pages, None);
+    }
+
+    #[icechunk_macros::test]
     fn ic3_config_defaults_round_trip_and_merge() {
         use crate::config::Ic3Config;
 
@@ -1309,23 +1458,37 @@ mod tests {
         assert_eq!(c.decoded_cap_bytes(), 16 << 20);
         assert_eq!(c.root_budget_bytes(), 1 << 20);
         assert_eq!(c.delta_root_budget_bytes(), 16 << 10);
+        assert_eq!(c.index_root_budget_bytes(), 16 << 10);
         assert_eq!(c.in_record_refs_max_bytes(), 1024);
         assert_eq!(c.delta_fanout(), 10);
         assert_eq!(c.delta_tiers(), 3);
         assert_eq!(c.zstd_level(), 3);
-        assert_eq!(c.page_cache_compressed_bytes(), 512 << 20);
-        assert_eq!(c.page_cache_decoded_bytes(), 256 << 20);
+        assert_eq!(c.merge_refs_batch(), 1_000_000);
+        assert_eq!(c.merge_lookup_batch(), 4096);
+        assert_eq!(c.catalog_snapshots_low_bytes(), 32 << 10);
+        assert_eq!(c.catalog_snapshots_high_bytes(), 64 << 10);
+        assert_eq!(c.catalog_ops_low_bytes(), 8 << 10);
+        assert_eq!(c.catalog_ops_high_bytes(), 16 << 10);
+        assert_eq!(c.catalog_snapshot_leaf_target_bytes(), 256 << 10);
+        assert_eq!(c.catalog_ops_leaf_target_bytes(), 64 << 10);
+        assert_eq!(c.catalog_internal_target_bytes(), 64 << 10);
+        assert_eq!(c.catalog_root_budget_bytes(), 4 << 10);
 
         let set = Ic3Config {
             node_leaf_target_bytes: Some(2048),
             zstd_level: Some(-1),
             delta_fanout: Some(4),
+            catalog_snapshots_low_bytes: Some(300),
+            catalog_ops_leaf_target_bytes: Some(1000),
             ..Ic3Config::default()
         };
         let with = RepositoryConfig { ic3: Some(set), ..RepositoryConfig::default() };
         assert_eq!(with.ic3().node_leaf_target_bytes(), 2048);
         assert_eq!(with.ic3().zstd_level(), -1);
         assert_eq!(with.ic3().internal_target_bytes(), 400_000);
+        assert_eq!(with.ic3().catalog_snapshots_low_bytes(), 300);
+        assert_eq!(with.ic3().catalog_ops_leaf_target_bytes(), 1000);
+        assert_eq!(with.ic3().catalog_snapshots_high_bytes(), 64 << 10);
 
         for config in [d.clone(), with.clone()] {
             let json = serde_json::to_string(&config).unwrap();
@@ -1354,6 +1517,14 @@ mod tests {
         let other = Ic3Config {
             zstd_level: Some(5),
             root_budget_bytes: Some(4096),
+            index_root_budget_bytes: Some(2048),
+            catalog_snapshots_low_bytes: Some(500),
+            catalog_snapshots_high_bytes: Some(1),
+            catalog_ops_low_bytes: Some(2),
+            catalog_ops_high_bytes: Some(3),
+            catalog_snapshot_leaf_target_bytes: Some(4),
+            catalog_internal_target_bytes: Some(6),
+            catalog_root_budget_bytes: Some(7),
             ..Ic3Config::default()
         };
         let merged = with
@@ -1363,6 +1534,15 @@ mod tests {
             zstd_level: Some(5),
             delta_fanout: Some(4),
             root_budget_bytes: Some(4096),
+            index_root_budget_bytes: Some(2048),
+            catalog_snapshots_low_bytes: Some(500),
+            catalog_snapshots_high_bytes: Some(1),
+            catalog_ops_low_bytes: Some(2),
+            catalog_ops_high_bytes: Some(3),
+            catalog_snapshot_leaf_target_bytes: Some(4),
+            catalog_ops_leaf_target_bytes: Some(1000),
+            catalog_internal_target_bytes: Some(6),
+            catalog_root_budget_bytes: Some(7),
             ..Ic3Config::default()
         };
         assert_eq!(merged.ic3, Some(expected));

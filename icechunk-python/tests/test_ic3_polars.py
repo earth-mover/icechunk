@@ -181,6 +181,29 @@ def test_scan_index_float() -> None:
     assert_scan_matches(session, "x", preds)
 
 
+def test_scan_index_missing_values() -> None:
+    repo = ic.Repository.create(ic.in_memory_storage(), spec_version=3)
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="a")
+    for i, x in enumerate([3, None, 1, None, 2]):
+        group = root.create_group(f"g{i}")
+        if x is not None:
+            group.attrs["x"] = x
+    session.create_index(
+        "x", "int64", "/x", where={"path_glob": "/*"}, index_missing=True
+    )
+    session.commit("values")
+    session = repo.readonly_session("main")
+    full = pl.DataFrame(session.index_table("x"))
+    assert full["value"].to_list() == [None, None, 1, 2, 3]
+    assert full["path"].to_list() == ["/g1", "/g3", "/g2", "/g4", "/g0"]
+    missing = pl.DataFrame(session.index_table("x", where=ic.Missing("x")))
+    assert missing.rows() == [(None, "/g1"), (None, "/g3")]
+    preds = [v >= 2, v < 3, v.is_null(), v.is_not_null(), v.is_in([1, None]), v == 1]
+    expected = assert_scan_matches(session, "x", preds)
+    assert [e.height for e in expected] == [2, 2, 2, 3, 1, 1]
+
+
 def test_scan_index_enum_literal() -> None:
     repo = ic.Repository.create(ic.in_memory_storage(), spec_version=3)
     session = repo.writable_session("main")

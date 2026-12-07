@@ -8,7 +8,6 @@ use std::{
     sync::Arc, time::Duration,
 };
 
-use async_trait::async_trait;
 use aws_config::{
     BehaviorVersion,
     meta::region::RegionProviderChain,
@@ -46,11 +45,11 @@ pub use icechunk_storage::s3_config::{
     S3StaticCredentials,
 };
 use icechunk_storage::{
-    DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
-    RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
     StorageErrorKind, StorageInfo, StorageResult, StorageWriterFeatures, Timeout,
-    VersionInfo, VersionedUpdateResult, WriteHint, obj_not_found_res, obj_store_error,
-    obj_store_error_res, other_error,
+    VersionInfo, VersionedUpdateResult, WriteHint, etag_matches, filter_ids_by_id_prefix,
+    obj_not_found_res, obj_store_error, obj_store_error_res, other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -65,6 +64,9 @@ use tokio_util::io::StreamReader;
 use tracing::{error, instrument, trace, warn};
 use typed_path::Utf8UnixPath;
 use uuid::Uuid;
+
+mod happy_eyeballs;
+use happy_eyeballs::HappyEyeballsResolver;
 
 /// How object keys are laid out inside the bucket for a given repository.
 ///
@@ -283,7 +285,10 @@ fn with_timeout(
 }
 
 /// The SDK default HTTPS client, with `pem` as the only trust roots. `None` trusts nothing.
-fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHttpClient {
+fn https_client_with_roots(
+    pem: Option<Vec<u8>>,
+    resolver: HappyEyeballsResolver,
+) -> aws_sdk_s3::config::SharedHttpClient {
     use aws_smithy_http_client::tls;
     let mut trust_store = tls::TrustStore::empty();
     if let Some(pem) = pem {
@@ -294,13 +299,15 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
         .with_trust_store(trust_store)
         .build()
         .expect("TlsContextBuilder::build is infallible");
-    https_client(Some(ctx))
+    https_client(Some(ctx), resolver)
 }
 
 /// The SDK default HTTPS client. Set explicitly so that clients derived with
 /// `Config::to_builder` share its connection pool instead of building their own.
+/// `resolver` puts a reachable address first, see [`happy_eyeballs`].
 fn https_client(
     tls_context: Option<aws_smithy_http_client::tls::TlsContext>,
+    resolver: HappyEyeballsResolver,
 ) -> aws_sdk_s3::config::SharedHttpClient {
     use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
     Builder::new().build_with_connector_fn(move |settings, components| {
@@ -314,7 +321,7 @@ fn https_client(
             conn.set_sleep_impl(components.sleep_impl());
         }
         conn.set_proxy_config(Some(ProxyConfig::from_env()));
-        conn.build()
+        conn.build_with_resolver(resolver.clone())
     })
 }
 
@@ -344,7 +351,7 @@ pub async fn mk_client(
     };
 
     let mut aws_config =
-        aws_config::defaults(BehaviorVersion::v2026_01_12()).region(region);
+        aws_config::defaults(BehaviorVersion::v2026_11_17()).region(region);
 
     if let Some(endpoint) = endpoint {
         aws_config = aws_config.endpoint_url(endpoint);
@@ -361,18 +368,20 @@ pub async fn mk_client(
     };
     aws_config = aws_config.stalled_stream_protection(stalled_stream);
 
+    let resolver = HappyEyeballsResolver::for_endpoint(config.endpoint_url.as_deref());
     match icechunk_storage::tls::tls_ca_bundle() {
         Ok(None) => {
-            aws_config = aws_config.http_client(https_client(None));
+            aws_config = aws_config.http_client(https_client(None, resolver));
         }
         Ok(Some(pem)) => {
-            aws_config = aws_config.http_client(https_client_with_roots(Some(pem)));
+            aws_config =
+                aws_config.http_client(https_client_with_roots(Some(pem), resolver));
         }
         // S3Storage::new rejects a bad file, so only a deserialized storage gets here.
         // An empty trust store fails every request instead of a silent fallback to system roots.
         Err(err) => {
             tracing::error!("{err}");
-            aws_config = aws_config.http_client(https_client_with_roots(None));
+            aws_config = aws_config.http_client(https_client_with_roots(None, resolver));
         }
     }
 
@@ -713,6 +722,13 @@ impl S3Storage {
     /// An interior `//` is left intact.
     fn list_prefix(&self, layout: KeyLayout, relpath: &str) -> String {
         self.key_for(layout, relpath.strip_prefix('/').unwrap_or(relpath))
+    }
+
+    /// S3 Express One Zone directory bucket. AWS reserves this name suffix for directory
+    /// buckets, and the SDK uses the same check to select the S3 Express endpoint.
+    /// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-bucket-naming-rules.html>
+    fn is_directory_bucket(&self) -> bool {
+        self.bucket.ends_with("--x-s3")
     }
 
     /// Lists the keys that start with `key_prefix`. Ids are relative to `id_root`.
@@ -1204,7 +1220,7 @@ pub fn range_to_header(range: &Range<u64>) -> String {
 
 impl sealed::Sealed for S3Storage {}
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for S3Storage {
     fn storage_info(&self) -> StorageInfo {
@@ -1226,14 +1242,6 @@ impl Storage for S3Storage {
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
         Ok(StorageWriterFeatures::new())
-    }
-
-    async fn gc_hook(
-        &self,
-        _ctx: &StorageContext<'_>,
-        _phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        Ok(())
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -1370,7 +1378,11 @@ impl Storage for S3Storage {
         prefix: &str,
     ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
         let layout = self.layout(ctx).await?;
-        let prefix = self.list_prefix(layout, prefix);
+        let mut prefix = self.list_prefix(layout, prefix);
+        // Directory buckets reject a list prefix that does not end in `/`.
+        if self.is_directory_bucket() && !prefix.is_empty() && !prefix.ends_with('/') {
+            prefix.push('/');
+        }
         Ok(self.list_keys(ctx, prefix.clone(), prefix).await)
     }
 
@@ -1381,6 +1393,11 @@ impl Storage for S3Storage {
         prefix: &str,
         id_prefixes: &[String],
     ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+        if self.is_directory_bucket() {
+            // An id prefix is never a valid directory bucket list prefix.
+            let listing = self.list_objects(ctx, prefix).await?;
+            return Ok(filter_ids_by_id_prefix(listing, id_prefixes));
+        }
         let layout = self.layout(ctx).await?;
         let prefix = self.list_prefix(layout, prefix);
         let mut listings = Vec::with_capacity(id_prefixes.len());
@@ -1396,7 +1413,7 @@ impl Storage for S3Storage {
     }
 
     fn lists_id_prefixes_natively(&self) -> bool {
-        true
+        !self.is_directory_bucket()
     }
 
     #[instrument(skip(self, ctx, batch))]
@@ -1555,7 +1572,10 @@ impl Storage for S3Storage {
         path: &str,
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<GetModifiedResult> {
-        match self.get_object_range_conditional(ctx, path, None, previous_version).await {
+        match self
+            .get_object_range_conditional(ctx, path, None, previous_version, None)
+            .await
+        {
             Ok(Some((stream, new_version))) => {
                 let reader = StreamReader::new(stream.map_err(std::io::Error::other));
                 Ok(GetModifiedResult::Modified { data: Box::pin(reader), new_version })
@@ -1572,13 +1592,34 @@ impl Storage for S3Storage {
         range: Option<&Range<u64>>,
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
-        self.get_object_range_conditional(ctx, path, range, None).await.map(|v| {
+        self.get_object_range_conditional(ctx, path, range, None, None).await.map(|v| {
             // If we got a result, then we can unwrap safely here:
             // Errors would be in the other branch, and None is only expected
-            // if previous_version was passed in function call, but we set it to None
+            // if a condition was passed in function call, but we set none
             #[expect(clippy::expect_used)]
             v.expect("Logic bug in get_object_range_conditional, should not get None").0
         })
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        match self
+            .get_object_range_conditional(ctx, path, range, None, Some(etag))
+            .await?
+        {
+            // a server that ignores If-Match still returns the object's ETag
+            Some((stream, version))
+                if etag_matches(etag, version.etag().map(String::as_str))? =>
+            {
+                Ok(GetIfMatchResult::Matched(stream))
+            }
+            _ => Ok(GetIfMatchResult::Modified),
+        }
     }
 }
 
@@ -1589,6 +1630,7 @@ impl S3Storage {
         path: &str,
         range: Option<&Range<u64>>,
         previous_version: Option<&VersionInfo>,
+        if_match: Option<&ETag>,
     ) -> StorageResult<
         Option<(
             Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
@@ -1615,6 +1657,10 @@ impl S3Storage {
         {
             req = req.if_none_match(strip_quotes(etag));
         };
+
+        if let Some(etag) = if_match {
+            req = req.if_match(strip_quotes(&etag.0));
+        }
 
         match req.customize().config_override(attribution_override(ctx)).send().await {
             Ok(output) => match output.e_tag {
@@ -1652,6 +1698,14 @@ impl S3Storage {
                             .is_some_and(|x| x.status().as_u16() == 304) =>
                     {
                         trace!("Received 304 (Not Modified). Treating requested object as up-to-date.");
+                        Ok(None)
+                    }
+                    Some(_)
+                        if if_match.is_some()
+                            && sdk_err
+                                .raw_response()
+                                .is_some_and(|x| x.status().as_u16() == 412) =>
+                    {
                         Ok(None)
                     }
                     _ => obj_store_error_res(sdk_err),
@@ -2174,9 +2228,66 @@ mod tests {
 
     const TEST_CA: &[u8] = include_bytes!("../../icechunk-python/tests/data/tls/ca.pem");
 
+    /// GH2442: a name whose first address drops packets, before a live one of the
+    /// same family. hyper alone tries the dead one until the connect timeout.
+    #[tokio_test]
+    async fn get_object_skips_unreachable_address() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener =
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return, // a resolver probe
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                        .await;
+                });
+            }
+        });
+
+        // RFC 5737 TEST-NET-1, never assigned: with a default route the SYN is dropped.
+        let blackhole = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let resolver = HappyEyeballsResolver::with_static_addrs(
+            port,
+            vec![blackhole, IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
+        let sdk_config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://s3.example.invalid:{port}"))
+            .credentials_provider(aws_credential_types::Credentials::for_tests())
+            .http_client(https_client(None, resolver))
+            .timeout_config(
+                TimeoutConfig::builder().connect_timeout(Duration::from_secs(2)).build(),
+            )
+            .retry_config(RetryConfig::disabled())
+            .load()
+            .await;
+        let client =
+            Client::from_conf(Builder::from(&sdk_config).force_path_style(true).build());
+
+        let start = std::time::Instant::now();
+        let object =
+            client.get_object().bucket("bucket").key("key").send().await.unwrap();
+        let body = object.body.collect().await.unwrap().into_bytes();
+        assert_eq!(&body[..], b"hello");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
     #[test]
     fn https_client_with_roots_builds() {
-        https_client_with_roots(Some(TEST_CA.to_vec()));
+        https_client_with_roots(Some(TEST_CA.to_vec()), HappyEyeballsResolver::new(443));
     }
 
     #[test]
@@ -2585,5 +2696,135 @@ mod tests {
         assert!(json.contains(r#""key_layout":"LegacyRoot""#), "got: {json}");
         let restored: S3Storage = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.key_layout.get().copied(), Some(KeyLayout::LegacyRoot));
+    }
+
+    /// Storage at prefix `repo` whose client records the `prefix` of each list
+    /// request and answers with the `keys` that start with it, as S3 does.
+    fn listing_storage(
+        bucket: &str,
+        keys: &'static [&'static str],
+    ) -> (S3Storage, Arc<std::sync::Mutex<Vec<String>>>) {
+        let storage = S3Storage::new(
+            S3Options::default(),
+            bucket.to_string(),
+            Some("repo".to_string()),
+            S3Credentials::FromEnv,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&prefixes);
+        let http = aws_smithy_http_client::test_util::infallible_client_fn(move |req| {
+            let prefix = req
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("prefix="))
+                .unwrap_or_default()
+                .replace("%2F", "/");
+            let contents: String = keys
+                .iter()
+                .filter(|k| k.starts_with(&prefix))
+                .map(|k| {
+                    format!(
+                        "<Contents><Key>{k}</Key><LastModified>2026-01-01T00:00:00.000Z\
+                         </LastModified><Size>1</Size></Contents>"
+                    )
+                })
+                .collect();
+            seen.lock().unwrap().push(prefix);
+            http::Response::builder()
+                .status(200)
+                .body(format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}\
+                     </ListBucketResult>"
+                ))
+                .unwrap()
+        });
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "key", "secret", None, None, "test",
+            ))
+            .disable_s3_express_session_auth(true)
+            .http_client(http)
+            .build();
+        storage.client.set(Arc::new(Client::from_conf(config))).unwrap();
+        (storage, prefixes)
+    }
+
+    async fn sorted_ids(
+        listing: BoxStream<'_, StorageResult<ListInfo<String>>>,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> =
+            listing.map_ok(|li| li.id).try_collect().await.unwrap();
+        ids.sort();
+        ids
+    }
+
+    const SNAPSHOT_KEYS: &[&str] =
+        &["repo/snapshots/0AAA", "repo/snapshots/1BBB", "repo/snapshots/2CCC"];
+
+    /// Directory buckets reject a list prefix that does not end in `/` (#2538).
+    #[tokio_test]
+    async fn directory_bucket_lists_directory_with_trailing_delimiter() {
+        let (s, prefixes) = listing_storage("b--use1-az4--x-s3", SNAPSHOT_KEYS);
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let ids = sorted_ids(s.list_objects(&ctx, "snapshots").await.unwrap()).await;
+        assert_eq!(*prefixes.lock().unwrap(), ["repo/snapshots/"]);
+        assert_eq!(ids, ["0AAA", "1BBB", "2CCC"]);
+    }
+
+    /// `list_refs` passes `refs/`: the backend must not send `repo/refs//`.
+    #[tokio_test]
+    async fn directory_bucket_keeps_one_trailing_delimiter() {
+        let (s, prefixes) = listing_storage("b--use1-az4--x-s3", &["repo/refs/main"]);
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let ids = sorted_ids(s.list_objects(&ctx, "refs/").await.unwrap()).await;
+        assert_eq!(*prefixes.lock().unwrap(), ["repo/refs/"]);
+        assert_eq!(ids, ["main"]);
+    }
+
+    /// An id prefix such as `repo/snapshots/0` is never a valid directory
+    /// bucket prefix, so the backend lists the directory and filters ids.
+    #[tokio_test]
+    async fn directory_bucket_filters_id_prefixes_from_one_directory_listing() {
+        let (s, prefixes) = listing_storage("b--use1-az4--x-s3", SNAPSHOT_KEYS);
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        assert!(!s.lists_id_prefixes_natively());
+        let listing = s
+            .list_objects_with_id_prefixes(&ctx, "snapshots", &["0".into(), "2".into()])
+            .await
+            .unwrap();
+        let ids = sorted_ids(listing).await;
+        assert_eq!(*prefixes.lock().unwrap(), ["repo/snapshots/"]);
+        assert_eq!(ids, ["0AAA", "2CCC"]);
+    }
+
+    #[tokio_test]
+    async fn general_purpose_bucket_lists_each_id_prefix() {
+        let (s, prefixes) = listing_storage("bucket", SNAPSHOT_KEYS);
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        assert!(s.lists_id_prefixes_natively());
+        let ids = sorted_ids(s.list_objects(&ctx, "snapshots").await.unwrap()).await;
+        assert_eq!(ids, ["0AAA", "1BBB", "2CCC"]);
+        let listing = s
+            .list_objects_with_id_prefixes(&ctx, "snapshots", &["0".into(), "2".into()])
+            .await
+            .unwrap();
+        let ids = sorted_ids(listing).await;
+        let mut sent = prefixes.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(sent, ["repo/snapshots", "repo/snapshots/0", "repo/snapshots/2"]);
+        assert_eq!(ids, ["0AAA", "2CCC"]);
     }
 }

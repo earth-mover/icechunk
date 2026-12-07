@@ -3,10 +3,10 @@
 
 use std::pin::pin;
 
-use futures::TryStreamExt as _;
+use futures::{TryStreamExt as _, future::try_join_all};
 use icechunk_types::error::ICResultCtxExt as _;
 
-use super::{Extracted, IndexDefinition, IndexOp, invalid_def};
+use super::{Extracted, IndexDefinition, IndexKind, IndexOp, invalid_def};
 use crate::{
     asset_manager::AssetManager,
     format::{
@@ -43,6 +43,8 @@ pub fn record_entries(
 }
 
 /// The keys of `rec` in the index of `def`; `enforce_strict` = false skips silently.
+/// With `index_missing`, a record `where` accepts that yields no values has the
+/// missing key.
 pub(crate) fn def_entries(
     def: &IndexDefinition,
     rec: &NodeRecord,
@@ -50,26 +52,29 @@ pub(crate) fn def_entries(
     enforce_strict: bool,
     mut out: impl FnMut(Vec<u8>),
 ) -> SessionResult<()> {
-    if let Some(w) = &def.r#where
+    let IndexKind::BTree(b) = &def.kind;
+    if let Some(w) = &b.r#where
         && !w.eval(rec, path)?
     {
         return Ok(());
     }
-    let Extracted { values, skipped } = def.pipeline.extract(def.value_type, rec)?;
-    if enforce_strict && def.strict && skipped > 0 {
+    let Extracted { values, skipped } = b.pipeline.extract(b.value_type, rec)?;
+    if enforce_strict && b.strict && skipped > 0 {
         return Err(invalid(format!(
             "strict index {:?}: {skipped} value(s) of node {path} don't convert to {:?}",
-            def.name, def.value_type
+            def.name, b.value_type
         )))
         .inject();
     }
-    values.iter().for_each(|v| out(index_key(v, &rec.key)));
+    values.iter().for_each(|v| out(index_key(Some(v), &rec.key)));
+    if b.index_missing && values.is_empty() {
+        out(index_key(None, &rec.key));
+    }
     Ok(())
 }
 
 /// Builds a new index tree from every record of the base node tree (scan, evaluate,
 /// sort, pack).
-// FIXME(ic3): holds every key in memory before packing; an external sort would bound it.
 pub async fn build_index(
     reader: &TreeReader<'_>,
     am: &AssetManager,
@@ -77,39 +82,55 @@ pub async fn build_index(
     def: &IndexDefinition,
     policy: &TreePolicy,
 ) -> SessionResult<TreeRootData> {
-    build_index_except(reader, am, id, def, policy, &[]).await
+    build_indexes_except(reader, am, &[(id, def)], policy, &[])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("an index build returned no tree"))
+        .inject()
 }
 
-/// [`build_index`], without enforcing `strict` on the records under `replaced`
-/// (sorted node keys): the commit replaces or deletes them.
-pub(crate) async fn build_index_except(
+/// Builds one index tree per definition, in `defs` order, from a single scan of the
+/// base node tree, without enforcing `strict` on the records under `replaced` (sorted
+/// node keys): the commit replaces or deletes them.
+// FIXME(ic3): holds every key in memory before packing; an external sort would bound it.
+pub(crate) async fn build_indexes_except(
     reader: &TreeReader<'_>,
     am: &AssetManager,
-    id: IndexId,
-    def: &IndexDefinition,
+    defs: &[(IndexId, &IndexDefinition)],
     policy: &TreePolicy,
     replaced: &[Vec<u8>],
-) -> SessionResult<TreeRootData> {
-    let mut keys = Vec::new();
-    let mut leaves = pin!(reader.scan(TreeSel::Nodes, Vec::new(), None));
-    while let Some((leaf, range)) = leaves.try_next().await.inject()? {
-        let records = match leaf.entries().inject()? {
-            LeafEntries::Node(records) => records,
-            other => {
-                return Err(malformed(format!("a {:?} in a node scan", other.kind())))
+) -> SessionResult<Vec<TreeRootData>> {
+    let mut keys: Vec<Vec<Vec<u8>>> = vec![Vec::new(); defs.len()];
+    if !defs.is_empty() {
+        let mut leaves = pin!(reader.scan(TreeSel::Nodes, Vec::new(), None));
+        while let Some((leaf, range)) = leaves.try_next().await.inject()? {
+            let records = match leaf.entries().inject()? {
+                LeafEntries::Node(records) => records,
+                other => {
+                    return Err(malformed(format!(
+                        "a {:?} in a node scan",
+                        other.kind()
+                    )))
                     .inject();
+                }
+            };
+            for rec in records.iter().take(range.end).skip(range.start) {
+                let path = rec.path().or_repo().inject()?;
+                let strict = replaced.binary_search(&rec.key).is_err();
+                for ((_, def), out) in defs.iter().zip(keys.iter_mut()) {
+                    def_entries(def, rec, &path, strict, |key| out.push(key))?;
+                }
             }
-        };
-        for rec in records.iter().take(range.end).skip(range.start) {
-            let path = rec.path().or_repo().inject()?;
-            let strict = replaced.binary_search(&rec.key).is_err();
-            def_entries(def, rec, &path, strict, |key| keys.push(key))?;
         }
     }
-    keys.sort_unstable();
-    keys.dedup();
-    tracing::debug!(index = ?id, entries = keys.len(), "building an index tree");
-    build_tree(am, TreeSel::Index(0), LeafEntries::Index(keys), policy).await.inject()
+    try_join_all(defs.iter().zip(keys).map(|((id, _), mut keys)| async move {
+        keys.sort_unstable();
+        keys.dedup();
+        tracing::debug!(index = ?id, entries = keys.len(), "building an index tree");
+        build_tree(am, TreeSel::Index(0), LeafEntries::BTree(keys), policy).await.inject()
+    }))
+    .await
 }
 
 /// Where an index of [`plan_index_ops`] comes from.
@@ -141,7 +162,7 @@ pub fn plan_index_ops(
                 if position(&out, &def.name).is_some() {
                     return invalid_def(format!("an index named {:?} exists", def.name));
                 }
-                out.push((IndexOrigin::Created(creates), def.clone()));
+                out.push((IndexOrigin::Created(creates), def.as_ref().clone()));
                 creates = creates
                     .checked_add(1)
                     .ok_or_else(|| invalid("too many indexes created in one commit"))
@@ -175,7 +196,7 @@ mod tests {
     use serde_json::json;
 
     use super::{super::test_utils::group, *};
-    use crate::format::v3::ids::CommitStamp;
+    use crate::format::v3::{ids::CommitStamp, values::IndexValue};
 
     fn def(name: &str, pointer: &str, strict: bool) -> IndexDefinition {
         serde_json::from_value(json!({
@@ -195,9 +216,7 @@ mod tests {
         let defs = vec![(id(0), def("a", "/a", false)), (id(1), def("b", "/b", true))];
         let rec = group("/g", json!({"a": [3, 1, "x"], "b": 7}));
         let got = record_entries(&defs, &rec)?;
-        let key = |v: i64| {
-            index_key(&crate::format::v3::values::IndexValue::Int64(v), &rec.key)
-        };
+        let key = |v: i64| index_key(Some(&IndexValue::Int64(v)), &rec.key);
         assert_eq!(got, vec![(id(0), key(1)), (id(0), key(3)), (id(1), key(7))]);
 
         let bad = group("/a/bad", json!({"b": "nope"}));
@@ -208,9 +227,54 @@ mod tests {
     }
 
     #[icechunk_macros::test]
+    fn missing_entries_of_records() -> SessionResult<()> {
+        let with_missing = |strict: bool| -> IndexDefinition {
+            serde_json::from_value(json!({
+                "name": "m", "value_type": "int64", "strict": strict,
+                "index_missing": true,
+                "where": {"path_glob": "/in/*"},
+                "pipeline": {"selector": {"attr": "/v"}},
+            }))
+            .unwrap()
+        };
+        let defs = vec![(id(0), with_missing(false))];
+        let keys = |attrs: serde_json::Value| -> SessionResult<Vec<Vec<u8>>> {
+            let rec = group("/in/g", attrs);
+            Ok(record_entries(&defs, &rec)?.into_iter().map(|(_, k)| k).collect())
+        };
+        let node = group("/in/g", json!({})).key;
+        let missing = index_key(None, &node);
+        let value = |v: i64| index_key(Some(&IndexValue::Int64(v)), &node);
+
+        for attrs in [
+            json!({}),
+            json!({"v": null}),
+            json!({"v": []}),
+            json!({"v": [null]}),
+            json!({"v": "x"}),
+            json!({"v": ["x", null]}),
+        ] {
+            assert_eq!(keys(attrs.clone())?, vec![missing.clone()], "{attrs}");
+        }
+        assert_eq!(keys(json!({"v": 3}))?, vec![value(3)]);
+        assert_eq!(keys(json!({"v": [3, "x"]}))?, vec![value(3)]);
+        // outside the population
+        assert!(record_entries(&defs, &group("/out/g", json!({})))?.is_empty());
+
+        // strict: an unconvertible value fails instead of counting as missing
+        let strict = vec![(id(0), with_missing(true))];
+        assert!(record_entries(&strict, &group("/in/g", json!({"v": "x"}))).is_err());
+        assert_eq!(
+            record_entries(&strict, &group("/in/g", json!({})))?,
+            vec![(id(0), missing)]
+        );
+        Ok(())
+    }
+
+    #[icechunk_macros::test]
     fn ops_need_free_and_existing_names() -> SessionResult<()> {
         let base = vec![(id(0), def("a", "/a", false)), (id(1), def("b", "/b", false))];
-        let create = |n: &str| IndexOp::Create(def(n, "/x", false));
+        let create = |n: &str| IndexOp::Create(Box::new(def(n, "/x", false)));
         let drop = |n: &str| IndexOp::Drop { name: n.into() };
         let rename = |f: &str, t: &str| IndexOp::Rename { from: f.into(), to: t.into() };
         let names = |ops: &[IndexOp]| -> SessionResult<Vec<(IndexOrigin, String)>> {
@@ -226,7 +290,7 @@ mod tests {
         assert!(names(&[rename("c", "d")]).is_err());
         assert!(names(&[rename("a", "b")]).is_err());
         assert!(names(&[rename("a", "")]).is_err());
-        assert!(names(&[IndexOp::Create(def("", "/x", false))]).is_err());
+        assert!(names(&[create("")]).is_err());
         assert!(names(&[create("c"), drop("c"), drop("c")]).is_err());
 
         assert_eq!(

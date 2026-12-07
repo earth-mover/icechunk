@@ -17,8 +17,8 @@ use tracing::debug;
 use super::{
     V3ResultExt as _,
     index::{
-        IndexDefinition,
-        delta::{overlapping_parts, visible_entries},
+        IndexDefinition, IndexKind, btree_data,
+        delta::{overlapping_deltas, visible_entries},
     },
     invalid, malformed,
     snapshot::{SnapshotV3, TreeSel},
@@ -29,9 +29,11 @@ use crate::{
         Path,
         v3::{
             fields::reassemble,
-            ids::IndexId,
             keys::{path_from_node_key, prefix_successor},
-            values::{IndexValue, ValueType, split_index_key},
+            values::{
+                IndexValue, MISSING_PREFIX, PRESENT_PREFIX, ValueType, split_index_key,
+                value_prefix,
+            },
         },
     },
     session::SessionResult,
@@ -40,13 +42,16 @@ use crate::{
 /// A query over named indexes. JSON form: `{"eq": {"index": "tile", "value": "T01"}}`,
 /// `{"range": {"index": "cloud", "lo": 0, "hi": 10}}` (`lo ≤ v < hi`, an absent
 /// bound is open; `lo_inclusive` and `hi_inclusive` change `≤` and `<`),
-/// `{"and": [..]}`, `{"or": [..]}`.
+/// `{"missing": {"index": "version"}}`, `{"and": [..]}`, `{"or": [..]}`.
 ///
 /// JSON query values go through the index's value pipeline, lossy transforms included,
 /// so they compare in the index's value space: on an index with `round(floor)`,
 /// `Range { hi: 10.5 }` becomes `hi = 10` and excludes 10. A value the pipeline can't
 /// convert is an error. `Eq(NaN)` matches NaN entries; `Range` never matches NaN, even
 /// with an open upper bound.
+///
+/// `Missing` is the nodes the index's `where` accepts that have no value in it; the
+/// index needs `index_missing`. `Eq` and `Range` never match those nodes.
 ///
 /// In a table filter, `{"arrow": i}` is entry `i` of a separate list of Arrow literals.
 /// It is a stored value with no pipeline and no NaN rule. A leaf can't mix JSON and
@@ -68,6 +73,9 @@ pub enum QueryExpr {
         lo_inclusive: bool,
         #[serde(default)]
         hi_inclusive: bool,
+    },
+    Missing {
+        index: String,
     },
     And(Vec<QueryExpr>),
     Or(Vec<QueryExpr>),
@@ -136,18 +144,18 @@ const MAX_PROBE_VALUES: i128 = 1024;
 /// The most keys one probe looks up; beyond, the predicate is scanned.
 const MAX_PROBE_KEYS: usize = 1 << 20;
 
-/// A leaf predicate: the index keys in `[lo, hi)` (`hi` `None`: unbounded).
+/// A leaf predicate: the index keys in `[lo, hi)` (`hi` `None`: unbounded); keys
+/// carry the presence tag.
 #[derive(Debug)]
 struct Leaf {
     /// Position in the snapshot's index list.
     pos: usize,
-    id: IndexId,
     vt: ValueType,
     lo: Vec<u8>,
     hi: Option<Vec<u8>>,
     /// The encoded values a probe looks up, ascending; `None`: not enumerable.
     values: Option<Vec<Vec<u8>>>,
-    /// An `Eq`: each node has at most one entry in the range.
+    /// An `Eq` or a `Missing`: each node has at most one entry in the range.
     eq: bool,
 }
 
@@ -160,12 +168,6 @@ enum Pred {
 
 fn invalid_query<T>(m: impl std::fmt::Display) -> SessionResult<T> {
     Err(invalid(format!("query: {m}"))).inject()
-}
-
-fn encode(v: &IndexValue) -> Vec<u8> {
-    let mut out = Vec::new();
-    v.encode(&mut out);
-    out
 }
 
 pub async fn run_query(
@@ -186,13 +188,13 @@ pub async fn run_query_with(
     limit: Option<u64>,
     strategy: QueryStrategy,
 ) -> SessionResult<QueryResult> {
-    let pred = compile(reader.snap, expr)?;
+    let pred = compile(reader.snapshot().inject()?, expr)?;
     // Entry counts are node counts only where a node has at most one entry in range:
     // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
     // single-valued flag would allow `Range` too.
     if let (QueryOutput::Count, Pred::Leaf(l)) = (output, &pred)
         && l.eq
-        && parts(reader, l).is_empty()
+        && deltas(reader, l)?.is_empty()
     {
         debug!(index = l.pos, "query plan: count from entry counts");
         let n =
@@ -225,15 +227,18 @@ pub async fn run_query_with(
 fn resolve_index(
     snap: &SnapshotV3,
     name: &str,
-) -> SessionResult<(usize, IndexId, IndexDefinition)> {
+) -> SessionResult<(usize, IndexDefinition)> {
     match snap.index_by_name(name) {
-        Some((pos, d)) => Ok((pos, d.id, IndexDefinition::from_data(d)?)),
+        Some((pos, _)) => {
+            Ok((pos, IndexDefinition::from_entry(&snap.data.indexes[pos])?))
+        }
         None => invalid_query(format!("unknown index {name:?}")),
     }
 }
 
 fn not_converted(def: &IndexDefinition, v: &Value) -> String {
-    format!("value {v} doesn't convert to {:?} for index {:?}", def.value_type, def.name)
+    let IndexKind::BTree(b) = &def.kind;
+    format!("value {v} doesn't convert to {:?} for index {:?}", b.value_type, def.name)
 }
 
 #[cfg(feature = "arrow")]
@@ -243,6 +248,8 @@ pub(crate) struct IndexRange {
     pub(crate) name: String,
     pub(crate) pos: usize,
     pub(crate) vt: ValueType,
+    /// The index can hold missing entries: rows with a null value.
+    pub(crate) index_missing: bool,
     pub(crate) ranges: KeyRanges,
 }
 
@@ -323,9 +330,11 @@ impl KeyRanges {
 
 fn compile(snap: &SnapshotV3, e: &QueryExpr) -> SessionResult<Pred> {
     match e {
-        QueryExpr::Eq { index: name, .. } | QueryExpr::Range { index: name, .. } => {
-            let (pos, id, def) = resolve_index(snap, name)?;
-            compile_leaf(pos, id, &def, e, &[], FilterMode::Exact).map(Pred::Leaf)
+        QueryExpr::Eq { index: name, .. }
+        | QueryExpr::Range { index: name, .. }
+        | QueryExpr::Missing { index: name } => {
+            let (pos, def) = resolve_index(snap, name)?;
+            compile_leaf(pos, &def, e, &[], FilterMode::Exact).map(Pred::Leaf)
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
             if children.is_empty() {
@@ -353,26 +362,34 @@ pub(crate) fn index_ranges(
     literals: &[ArrowLiteral],
     mode: FilterMode,
 ) -> SessionResult<IndexRange> {
-    let (pos, id, def) = resolve_index(snap, index)?;
+    let (pos, def) = resolve_index(snap, index)?;
     let ranges = match filter {
         None => KeyRanges::all(),
-        Some(e) => expr_ranges(pos, id, &def, e, literals, mode)?,
+        Some(e) => expr_ranges(pos, &def, e, literals, mode)?,
     };
-    Ok(IndexRange { name: def.name, pos, vt: def.value_type, ranges })
+    let IndexKind::BTree(b) = &def.kind;
+    Ok(IndexRange {
+        vt: b.value_type,
+        index_missing: b.index_missing,
+        name: def.name,
+        pos,
+        ranges,
+    })
 }
 
 #[cfg(feature = "arrow")]
 /// A leaf is one range, `And` intersects, `Or` unites.
 fn expr_ranges(
     pos: usize,
-    id: IndexId,
     def: &IndexDefinition,
     e: &QueryExpr,
     literals: &[ArrowLiteral],
     mode: FilterMode,
 ) -> SessionResult<KeyRanges> {
     match e {
-        QueryExpr::Eq { index, .. } | QueryExpr::Range { index, .. } => {
+        QueryExpr::Eq { index, .. }
+        | QueryExpr::Range { index, .. }
+        | QueryExpr::Missing { index } => {
             if *index != def.name {
                 return invalid_query(format!(
                     "{}: a leaf on index {index:?} in a filter of index {:?}",
@@ -380,7 +397,7 @@ fn expr_ranges(
                     def.name
                 ));
             }
-            let l = compile_leaf(pos, id, def, e, literals, mode)?;
+            let l = compile_leaf(pos, def, e, literals, mode)?;
             Ok(KeyRanges::range(l.lo, l.hi))
         }
         QueryExpr::And(children) | QueryExpr::Or(children) => {
@@ -389,7 +406,7 @@ fn expr_ranges(
             }
             let ranges = children
                 .iter()
-                .map(|c| expr_ranges(pos, id, def, c, literals, mode))
+                .map(|c| expr_ranges(pos, def, c, literals, mode))
                 .collect::<SessionResult<Vec<_>>>()?;
             Ok(match e {
                 QueryExpr::And(_) => {
@@ -401,17 +418,32 @@ fn expr_ranges(
     }
 }
 
-/// A leaf `Eq` or `Range` on index `def`.
+/// A leaf `Eq`, `Range` or `Missing` on index `def`.
 fn compile_leaf(
     pos: usize,
-    id: IndexId,
     def: &IndexDefinition,
     e: &QueryExpr,
     literals: &[ArrowLiteral],
     mode: FilterMode,
 ) -> SessionResult<Leaf> {
-    let vt = def.value_type;
+    let IndexKind::BTree(b) = &def.kind;
+    let vt = b.value_type;
     let (raw, flags) = match e {
+        QueryExpr::Missing { index } => {
+            if !b.index_missing {
+                return invalid_query(format!(
+                    "index {index:?} doesn't index missing values"
+                ));
+            }
+            return Ok(Leaf {
+                pos,
+                vt,
+                lo: MISSING_PREFIX.to_vec(),
+                hi: Some(PRESENT_PREFIX.to_vec()),
+                values: Some(vec![MISSING_PREFIX.to_vec()]),
+                eq: true,
+            });
+        }
         QueryExpr::Eq { value, .. } => (vec![Some(value)], None),
         QueryExpr::Range { lo, hi, lo_inclusive, hi_inclusive, .. } => {
             (vec![lo.as_ref(), hi.as_ref()], Some((*lo_inclusive, *hi_inclusive)))
@@ -423,7 +455,6 @@ fn compile_leaf(
         LeafValues::All => {
             return Ok(Leaf {
                 pos,
-                id,
                 vt,
                 lo: Vec::new(),
                 hi: None,
@@ -431,14 +462,13 @@ fn compile_leaf(
                 eq: false,
             });
         }
-        LeafValues::Empty => return Ok(empty_leaf(pos, id, vt)),
+        LeafValues::Empty => return Ok(empty_leaf(pos, vt)),
     };
     match (values.as_slice(), flags) {
         ([Some(v)], None) => {
-            let enc = encode(v);
+            let enc = value_prefix(v);
             Ok(Leaf {
                 pos,
-                id,
                 vt,
                 hi: prefix_successor(&enc),
                 lo: enc.clone(),
@@ -456,7 +486,7 @@ fn compile_leaf(
             }
             let (lo, hi) =
                 (bound(lo.as_ref(), lo_inclusive), bound(hi.as_ref(), hi_inclusive));
-            Ok(range_leaf(pos, id, vt, lo, hi, !arrow))
+            Ok(range_leaf(pos, vt, lo, hi, !arrow))
         }
         _ => invalid_query(format!("{}: malformed leaf", leaf_json(e))),
     }
@@ -535,7 +565,8 @@ fn stored_values(
     if mode == FilterMode::Superset && lits.iter().flatten().any(|l| l.is_null()) {
         return Ok(LeafValues::Empty);
     }
-    let vt = def.value_type;
+    let IndexKind::BTree(b) = &def.kind;
+    let vt = b.value_type;
     let mut out = Vec::with_capacity(lits.len());
     for lit in lits {
         let Some(lit) = lit else {
@@ -543,7 +574,7 @@ fn stored_values(
             continue;
         };
         let value = match lit {
-            Literal::Json(v) => def.pipeline.convert(vt, v)?,
+            Literal::Json(v) => b.pipeline.convert(vt, v)?,
             #[cfg(feature = "arrow")]
             Literal::Arrow(a) => arrow_value(vt, a.as_ref()),
             #[cfg(not(feature = "arrow"))]
@@ -680,19 +711,24 @@ fn range_keys(
     key_bounds(lo, hi)
 }
 
-/// Encoded key bounds; `None`: the range is empty.
+/// Encoded key bounds over the entries with a value; `None`: the range is empty.
 pub(crate) fn key_bounds(
     lo: Bound<&IndexValue>,
     hi: Bound<&IndexValue>,
 ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    // The first key after the entries with `v`; `None`: no value is above `v`.
+    let after = |v: &IndexValue| {
+        prefix_successor(&value_prefix(v)).filter(|k| k.starts_with(&PRESENT_PREFIX))
+    };
     let lo_enc = match lo {
-        Bound::Included(v) => encode(v),
-        Bound::Excluded(v) => prefix_successor(&encode(v))?,
-        Bound::Unbounded => Vec::new(),
+        Bound::Included(v) => value_prefix(v),
+        Bound::Excluded(v) => after(v)?,
+        // an open lower bound starts after the missing entries
+        Bound::Unbounded => PRESENT_PREFIX.to_vec(),
     };
     let hi_enc = match hi {
-        Bound::Excluded(v) => Some(encode(v)),
-        Bound::Included(v) => prefix_successor(&encode(v)),
+        Bound::Excluded(v) => Some(value_prefix(v)),
+        Bound::Included(v) => after(v),
         Bound::Unbounded => None,
     };
     if hi_enc.as_ref().is_some_and(|hi| *hi <= lo_enc) {
@@ -702,10 +738,9 @@ pub(crate) fn key_bounds(
 }
 
 /// A leaf that no key matches.
-fn empty_leaf(pos: usize, id: IndexId, vt: ValueType) -> Leaf {
+fn empty_leaf(pos: usize, vt: ValueType) -> Leaf {
     Leaf {
         pos,
-        id,
         vt,
         lo: Vec::new(),
         hi: Some(Vec::new()),
@@ -717,7 +752,6 @@ fn empty_leaf(pos: usize, id: IndexId, vt: ValueType) -> Leaf {
 /// A `Range` leaf; `nan_rule`: with the `Range` NaN rules of [`range_keys`].
 fn range_leaf(
     pos: usize,
-    id: IndexId,
     vt: ValueType,
     lo: Bound<&IndexValue>,
     hi: Bound<&IndexValue>,
@@ -725,7 +759,7 @@ fn range_leaf(
 ) -> Leaf {
     let keys = if nan_rule { range_keys(vt, lo, hi) } else { key_bounds(lo, hi) };
     let Some((lo_enc, hi_enc)) = keys else {
-        return empty_leaf(pos, id, vt);
+        return empty_leaf(pos, vt);
     };
     // the int64 values in `[start, end)`; an inclusive upper end at `i64::MAX` is
     // scanned
@@ -745,27 +779,28 @@ fn range_leaf(
         (Some(a), Some(b)) if b - a <= MAX_PROBE_VALUES => Some(
             (a..b)
                 .filter_map(|v| i64::try_from(v).ok())
-                .map(|v| encode(&IndexValue::Int64(v)))
+                .map(|v| value_prefix(&IndexValue::Int64(v)))
                 .collect(),
         ),
         _ if vt == ValueType::Bool => Some(
             [false, true]
-                .map(|b| encode(&IndexValue::Bool(b)))
+                .map(|b| value_prefix(&IndexValue::Bool(b)))
                 .into_iter()
                 .filter(|v| *v >= lo_enc && hi_enc.as_ref().is_none_or(|hi| v < hi))
                 .collect(),
         ),
         _ => None,
     };
-    Leaf { pos, id, vt, lo: lo_enc, hi: hi_enc, values, eq: false }
+    Leaf { pos, vt, lo: lo_enc, hi: hi_enc, values, eq: false }
 }
 
-/// The delta parts overlapping the predicate's range, oldest first.
-fn parts(reader: &TreeReader<'_>, l: &Leaf) -> Vec<TreeSel> {
-    overlapping_parts(&reader.snap.data.deltas, &l.id, &l.lo, l.hi.as_deref())
+/// The deltas of the predicate's index overlapping its range, oldest first.
+fn deltas(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Vec<TreeSel>> {
+    let btree = btree_data(reader.snapshot().inject()?, l.pos)?;
+    Ok(overlapping_deltas(l.pos, &btree.deltas, &l.lo, l.hi.as_deref()))
 }
 
-/// Without reads: a leaf's from its embedded root and its overlapping parts' put
+/// Without reads: a leaf's from its embedded root and its overlapping deltas' put
 /// counts, an `Or`'s the sum of its children's, an `And`'s their least.
 fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
     match p {
@@ -782,29 +817,28 @@ fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
 fn estimate(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<u64> {
     let base =
         reader.root_estimate(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).inject()?;
-    parts(reader, l).into_iter().try_fold(base, |acc, sel| {
-        let puts = part_data(reader, sel)?.puts;
+    deltas(reader, l)?.into_iter().try_fold(base, |acc, sel| {
+        let puts = delta_data(reader, sel)?.puts;
         match acc.checked_add(puts) {
             Some(n) => Ok(n),
-            None => Err(malformed("delta part puts overflow")).inject(),
+            None => Err(malformed("delta puts overflow")).inject(),
         }
     })
 }
 
-fn part_data<'a>(
+fn delta_data<'a>(
     reader: &TreeReader<'a>,
     sel: TreeSel,
-) -> SessionResult<&'a crate::format::v3::page::DeltaPartData> {
-    let deltas = &reader.snap.data.deltas;
+) -> SessionResult<&'a crate::format::v3::page::BTreeDeltaData> {
     let found = match sel {
-        TreeSel::DeltaPart { delta, part } => {
-            deltas.get(delta).and_then(|d| d.parts.get(part))
+        TreeSel::Delta { index, delta } => {
+            reader.snapshot().inject()?.btree(index).and_then(|b| b.deltas.get(delta))
         }
         _ => None,
     };
     match found {
-        Some(p) => Ok(p),
-        None => Err(invalid(format!("{sel:?} is not a delta part"))).inject(),
+        Some(d) => Ok(d),
+        None => Err(invalid(format!("{sel:?} is not a delta"))).inject(),
     }
 }
 
@@ -946,9 +980,10 @@ async fn evaluate_and(
     Ok(candidates)
 }
 
-/// The candidates with a visible entry `v ‖ k` for some value `v`: the keys are looked
-/// up in the index tree and the overlapping delta parts together, one round per
-/// level, and the newest part holding a key decides.
+/// The candidates with a visible entry `p ‖ k` for some key prefix `p` of `values`
+/// (a tagged value, or the missing prefix): the keys are looked
+/// up in the index tree and its overlapping deltas together, one round per level,
+/// and the newest delta holding a key decides.
 async fn probe_leaf(
     reader: &TreeReader<'_>,
     l: &Leaf,
@@ -960,18 +995,18 @@ async fn probe_leaf(
         .iter()
         .flat_map(|v| candidates.iter().map(move |c| [v.as_slice(), c].concat()))
         .collect();
-    let in_part = |sel: TreeSel| -> SessionResult<Range<usize>> {
-        let p = part_data(reader, sel)?;
-        let first = keys.partition_point(|k| *k < p.min_key);
-        let end = keys.partition_point(|k| *k <= p.max_key);
+    let in_delta = |sel: TreeSel| -> SessionResult<Range<usize>> {
+        let d = delta_data(reader, sel)?;
+        let first = keys.partition_point(|k| *k < d.min_key);
+        let end = keys.partition_point(|k| *k <= d.max_key);
         Ok(first..end.max(first))
     };
-    let parts = parts(reader, l)
+    let overlapping = deltas(reader, l)?
         .into_iter()
-        .map(|sel| Ok((sel, in_part(sel)?)))
+        .map(|sel| Ok((sel, in_delta(sel)?)))
         .collect::<SessionResult<Vec<_>>>()?;
     let tree = async { reader.find_many(TreeSel::Index(l.pos), &keys).await.inject() };
-    let deltas = try_join_all(parts.into_iter().map(|(sel, range)| {
+    let deltas = try_join_all(overlapping.into_iter().map(|(sel, range)| {
         let keys = &keys[range.clone()];
         async move {
             let found = reader.find_many(sel, keys).await.inject()?;
@@ -986,7 +1021,7 @@ async fn probe_leaf(
     }));
     let (tree, deltas) = futures::try_join!(tree, deltas)?;
     let mut visible: Vec<bool> = tree.iter().map(Option::is_some).collect();
-    // oldest first: newer parts overwrite
+    // oldest first: newer deltas overwrite
     for (j, put) in deltas.into_iter().flatten() {
         visible[j] = put;
     }
@@ -1033,18 +1068,16 @@ mod tests {
     }
 
     fn in_range(l: &Leaf, v: &IndexValue) -> bool {
-        let k = encode(v);
+        let k = value_prefix(v);
         k >= l.lo && l.hi.as_ref().is_none_or(|hi| k < *hi)
     }
 
     #[icechunk_macros::test]
     fn ranges_and_enumerable_values() {
-        let id = IndexId([1; 16]);
         let leaf = |vt, lo: Option<IndexValue>, hi: Option<IndexValue>| {
             let lo = lo.as_ref().map_or(Bound::Unbounded, Bound::Included);
             range_leaf(
                 0,
-                id,
                 vt,
                 lo,
                 hi.as_ref().map_or(Bound::Unbounded, Bound::Excluded),
@@ -1054,7 +1087,7 @@ mod tests {
 
         let l = leaf(ValueType::Int64, int(-2), int(3));
         let values: Vec<Vec<u8>> =
-            (-2..3).map(|v| encode(&IndexValue::Int64(v))).collect();
+            (-2..3).map(|v| value_prefix(&IndexValue::Int64(v))).collect();
         assert_eq!(l.values, Some(values));
         assert!(
             in_range(&l, &IndexValue::Int64(-2)) && !in_range(&l, &IndexValue::Int64(3))
@@ -1087,6 +1120,12 @@ mod tests {
             assert!(!in_range(&l, &nan) && !in_range(&l, &IndexValue::Float64(1.0)));
         }
         assert_eq!(open.values, None);
+
+        // an open lower bound starts after the missing entries
+        let open_lo = leaf(ValueType::Int64, None, int(5));
+        assert_eq!(open_lo.lo, PRESENT_PREFIX.to_vec());
+        assert!(MISSING_PREFIX.to_vec() < open_lo.lo);
+        assert!(value_prefix(&IndexValue::Int64(i64::MIN)) >= open_lo.lo);
     }
 
     #[icechunk_macros::test]
@@ -1154,6 +1193,10 @@ mod tests {
                 },
             ])
         );
+        let m: QueryExpr =
+            serde_json::from_value(serde_json::json!({"missing": {"index": "version"}}))
+                .unwrap();
+        assert_eq!(m, QueryExpr::Missing { index: "version".into() });
     }
 
     #[icechunk_macros::test]
@@ -1185,12 +1228,11 @@ mod tests {
     #[icechunk_macros::test]
     fn range_flags_probe_values() {
         use std::ops::Bound::{Excluded, Included, Unbounded};
-        let id = IndexId([1; 16]);
         let (a, b) = (IndexValue::Int64(2), IndexValue::Int64(5));
         let ints = |r: Range<i64>| -> Option<Vec<Vec<u8>>> {
-            Some(r.map(|v| encode(&IndexValue::Int64(v))).collect())
+            Some(r.map(|v| value_prefix(&IndexValue::Int64(v))).collect())
         };
-        let values = |lo, hi| range_leaf(0, id, ValueType::Int64, lo, hi, true).values;
+        let values = |lo, hi| range_leaf(0, ValueType::Int64, lo, hi, true).values;
         assert_eq!(values(Included(&a), Excluded(&b)), ints(2..5));
         assert_eq!(values(Excluded(&a), Excluded(&b)), ints(3..5));
         assert_eq!(values(Included(&a), Included(&b)), ints(2..6));
@@ -1200,10 +1242,9 @@ mod tests {
         // extremes: an exclusive lower bound at the maximum is empty, an inclusive
         // upper bound at the maximum is scanned
         let (max, near) = (IndexValue::Int64(i64::MAX), IndexValue::Int64(i64::MAX - 3));
-        let l = range_leaf(0, id, ValueType::Int64, Excluded(&max), Unbounded, true);
+        let l = range_leaf(0, ValueType::Int64, Excluded(&max), Unbounded, true);
         assert_eq!((l.hi, l.values), (Some(vec![]), Some(vec![])));
-        let l =
-            range_leaf(0, id, ValueType::Int64, Included(&near), Included(&max), true);
+        let l = range_leaf(0, ValueType::Int64, Included(&near), Included(&max), true);
         assert_eq!(l.values, None);
         assert!(in_range(&l, &max) && in_range(&l, &near));
         assert_eq!(values(Included(&near), Excluded(&max)), ints(i64::MAX - 3..i64::MAX));
@@ -1211,12 +1252,11 @@ mod tests {
         // an Arrow leaf has no NaN rule: an open float64 upper end includes NaN
         let nan = IndexValue::Float64(f64::NAN);
         let one = IndexValue::Float64(1.0);
-        let l = range_leaf(0, id, ValueType::Float64, Included(&one), Unbounded, false);
+        let l = range_leaf(0, ValueType::Float64, Included(&one), Unbounded, false);
         assert!(in_range(&l, &nan));
-        let l = range_leaf(0, id, ValueType::Float64, Included(&one), Unbounded, true);
+        let l = range_leaf(0, ValueType::Float64, Included(&one), Unbounded, true);
         assert!(!in_range(&l, &nan));
-        let l =
-            range_leaf(0, id, ValueType::Float64, Excluded(&one), Included(&one), true);
+        let l = range_leaf(0, ValueType::Float64, Excluded(&one), Included(&one), true);
         assert_eq!(l.hi, Some(vec![]));
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "icechunk"
-version = "2.3.1"
+version = "3.0.0-alpha.1"
 description = "Transactional storage engine for Zarr designed for use on cloud object storage"
 readme = "README.md"
 repository = "https://github.com/earth-mover/icechunk"
@@ -38,6 +38,7 @@ quick_cache.workspace = true
 rand.workspace = true
 regex.workspace = true
 rmp-serde.workspace = true
+roaring.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
@@ -82,6 +83,17 @@ tokio = { workspace = true, features = [
   "time",
   "io-util",
 ] }
+
+# Browser (wasm32-unknown-unknown): no Tokio runtime, tasks run on the JS
+# event loop. See `src/rt.rs`.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+gloo-timers = { version = "0.3.0", features = ["futures"] }
+wasm-bindgen-futures = "0.4.64"
+# Randomness comes from `crypto.getRandomValues`. Libraries normally leave this
+# choice to the application, but icechunk already requires a JS host here (it
+# runs tasks on the JS event loop), so enabling it saves every app the step.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+uuid = { workspace = true, features = ["js"] }
 
 [target.'cfg(unix)'.dependencies]
 rlimit.workspace = true
@@ -129,7 +141,6 @@ default = [
   "object-store-fs",
   "redirect",
 ]
-napi-send-contract = []
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 s3 = ["dep:icechunk-s3"]
 fs = ["dep:icechunk-fs"]
@@ -177,4 +188,5 @@ harness = false
 bench = false
 
 [package.metadata.cargo-machete]
-ignored = ["serde_bytes"]
+# getrandom and uuid are only listed to turn on their browser backends
+ignored = ["serde_bytes", "getrandom", "uuid"]

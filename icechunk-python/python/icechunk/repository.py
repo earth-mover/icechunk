@@ -1,9 +1,9 @@
 import datetime
 import json
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import Any, Self, cast
+from typing import Any, Literal, Self, cast
 
 from icechunk._icechunk_python import (
     AncestryGraph,
@@ -16,6 +16,13 @@ from icechunk._icechunk_python import (
 from icechunk.config import Attribution, FeatureFlag, RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.credentials import AnyCredential
+from icechunk.merge import (
+    BatchConflictPolicy,
+    MergeBatchResult,
+    MergeConflictResolver,
+    Side,
+    resolver_args,
+)
 from icechunk.ops import GCSummary, Update
 from icechunk.session import Session
 from icechunk.snapshots import Diff, ManifestFileInfo, SnapshotInfo
@@ -1402,9 +1409,15 @@ class Repository:
         """
         await self._repository.delete_branch_async(branch)
 
-    def compact_indexes(self, branch: str) -> str | None:
+    def compact_indexes(
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
+    ) -> str | None:
         """
-        Fold the top-tier index delta of a branch's tip into the index trees
+        Fold the index deltas of a branch's tip into the index trees
         (spec version 3 repositories only).
 
         The result is a maintenance snapshot on the branch with the same nodes and
@@ -1414,17 +1427,272 @@ class Repository:
         ----------
         branch : str
             The branch to compact.
+        scope : "all" | "top_tier"
+            Which deltas to fold. "all" leaves no deltas, so queries read only the
+            index trees. "top_tier" folds only the top tier, which commits never
+            merge; the smaller, lower-tier deltas stay.
+        indexes : Sequence[str], optional
+            The names of the indexes to compact; all of them by default. `scope`
+            applies to each of them. A name the branch doesn't have is an error.
 
         Returns
         -------
         str | None
-            The new snapshot id, or None when the tip has no top-tier delta.
+            The new snapshot id, or None when `scope` selects no delta of those
+            indexes.
         """
-        return self._repository.compact_indexes(branch)
+        return self._repository.compact_indexes(
+            branch, scope=scope, indexes=None if indexes is None else list(indexes)
+        )
 
-    async def compact_indexes_async(self, branch: str) -> str | None:
+    async def compact_indexes_async(
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
+    ) -> str | None:
         """Compact a branch's indexes (async version of `compact_indexes`)."""
-        return await self._repository.compact_indexes_async(branch)
+        return await self._repository.compact_indexes_async(
+            branch, scope=scope, indexes=None if indexes is None else list(indexes)
+        )
+
+    def merge(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> str | None:
+        """
+        Merge a branch, tag or snapshot into a branch (spec version 3 repositories only).
+
+        Adds one commit to `into` with every change of `source` that `into`
+        doesn't have. Its parent is the previous tip of `into`, and it records
+        `source` as its merge source (`SnapshotInfo.merge_source`). `source` is
+        not changed.
+
+        Changes made on one side only are taken. Different changes to the same
+        thing on both sides are conflicts: `solver` decides them, and any it
+        leaves unresolved fail the merge without changing `into`.
+
+        Don't amend a merge commit that another branch has merged since: every
+        later merge between the two branches fails as a criss-cross.
+
+        Of the feature flags, only `commit` and `merge` are checked (and
+        `set_default_commit_metadata` when default commit metadata is set). The
+        content flags (`create_new_nodes`, `delete_nodes`, `update_chunks`,
+        `update_array_metadata`, `update_group_metadata`) are not: the merge
+        brings in changes of commits that passed them. To freeze the content of
+        a branch, also disable `merge`.
+
+        Parameters
+        ----------
+        source : str
+            The name of a branch, else of a tag, else a snapshot id.
+        into : str
+            The branch to merge into.
+        message : str | None, optional
+            The commit message. Default: "Merge <source> into <into>".
+        metadata : dict[str, Any] | None, optional
+            Metadata for the merge commit, over the repository's default commit
+            metadata.
+        solver : MergeConflictResolver | None, optional
+            Decides the conflicts. Default: every conflict fails the merge. A
+            `BasicMergeConflictResolver` runs in Rust; the methods a subclass of
+            `MergeConflictResolver` overrides are called one at a time, from
+            another thread, while the merge runs. A resolver must not use the
+            Repository being merged (it can block forever); read through the
+            `ctx` sessions.
+        tries : int, optional
+            Maximum number of attempts; the merge starts over when `into` moves
+            while it runs, or when `source` is a branch that moves while it
+            runs. Default 10.
+
+        Returns
+        -------
+        str | None
+            The id of the merge commit, or None when `into` already has every
+            change of `source`.
+
+        Raises
+        ------
+        icechunk.MergeFailedError
+            If conflicts were left unresolved.
+        icechunk.ConflictError
+            With kind `merge-attempts-exhausted` when `into` or the `source`
+            branch moved during every attempt.
+        icechunk.IcechunkError
+            With kind `merge-base-ambiguous` for a criss-cross merge, and
+            `merge-index-conflict` when the index definitions of the two sides
+            conflict, `merge-resolver-failed` when a method of `solver` raised
+            an exception or returned an answer of the wrong type, and
+            `invalid-merge-resolution` when an answer can't be applied.
+        ValueError
+            If `tries` is not between 1 and 65535.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        return self._repository.merge(
+            source,
+            into,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+
+    async def merge_async(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> str | None:
+        """Merge a branch, tag or snapshot into a branch (async version of `merge`).
+
+        A resolver must not use the Repository being merged (it can block
+        forever); read through the `ctx` sessions.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        return await self._repository.merge_async(
+            source,
+            into,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+
+    def merge_batch(
+        self,
+        into: str,
+        base: str,
+        sources: Sequence[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> MergeBatchResult:
+        """
+        Merge detached snapshots into a branch as one commit (spec version 3
+        repositories only).
+
+        The sources are snapshots `Session.write_detached` wrote on sessions from
+        `detached_session(base)`. They are merged in order; the result is that of
+        merging them one at a time, but sources that change different parts of
+        the hierarchy are merged together, in one pass.
+
+        Garbage collection deletes detached snapshots no branch reaches: merge them
+        before collecting garbage.
+
+        Parameters
+        ----------
+        into : str
+            The branch to merge into. `base` must be on it.
+        base : str
+            The snapshot the detached sessions were created on.
+        sources : Sequence[str]
+            The detached snapshots, each written on `base`, each once.
+        policy : BatchConflictPolicy
+            What happens to a source that keeps conflicts after `solver`: left out
+            of the commit (`Skip`), or the whole batch fails (`Abort`).
+        message : str | None, optional
+            The commit message. Default: "Merge <n> snapshots into <into>".
+        metadata : dict[str, Any] | None, optional
+            Metadata for the batch commit, over the repository's default commit
+            metadata.
+        solver : MergeConflictResolver | None, optional
+            Decides the conflicts. Default: every conflict is unresolved and goes
+            to `policy`. A resolver asked about a source may see a target that
+            already holds later sources of the batch that change other parts of
+            the hierarchy. A resolver must not use the Repository being merged (it
+            can block forever); read through the `ctx` sessions.
+        tries : int, optional
+            Maximum number of attempts. When `into` moves during the batch, the
+            batch is redone from the new tip, asking `solver` again: its answers
+            should be deterministic. Default 10.
+
+        Returns
+        -------
+        MergeBatchResult
+            The batch commit and the merged and skipped sources.
+
+        Raises
+        ------
+        icechunk.MergeFailedError
+            With kind `merge-batch-aborted` when `policy` is `Abort` and a source
+            kept conflicts; `into` is not changed.
+        icechunk.InvalidInputError
+            With kind `merge-batch-wrong-base` when a source was not written on
+            `base`, `merge-batch-base-not-in-branch` when `base` is not on
+            `into`, `merge-batch-duplicate-source` when a source is given twice,
+            and `invalid-snapshot-id` for a malformed id.
+        icechunk.SnapshotNotFoundError
+            If `base` or a source doesn't exist.
+        icechunk.ConflictError
+            With kind `merge-attempts-exhausted` when `into` moved during every
+            attempt.
+        icechunk.IcechunkError
+            As `Repository.merge` for a failure of `solver`; the message names the
+            source.
+        ValueError
+            If `tries` is not between 1 and 65535.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        tip, merged, skipped = self._repository.merge_batch(
+            into,
+            base,
+            list(sources),
+            policy=policy,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+        return MergeBatchResult(tip=tip, merged=merged, skipped=skipped)
+
+    async def merge_batch_async(
+        self,
+        into: str,
+        base: str,
+        sources: Sequence[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        solver: MergeConflictResolver | None = None,
+        tries: int = 10,
+    ) -> MergeBatchResult:
+        """Merge detached snapshots into a branch as one commit (async version of
+        `merge_batch`).
+
+        A resolver must not use the Repository being merged (it can block
+        forever); read through the `ctx` sessions.
+        """
+        basic_resolver, custom_resolver = merge_resolver_args(solver, tries)
+        tip, merged, skipped = await self._repository.merge_batch_async(
+            into,
+            base,
+            list(sources),
+            policy=policy,
+            message=message,
+            metadata=metadata,
+            basic_resolver=basic_resolver,
+            custom_resolver=custom_resolver,
+            tries=tries,
+        )
+        return MergeBatchResult(tip=tip, merged=merged, skipped=skipped)
 
     def delete_tag(self, tag: str) -> None:
         """
@@ -1560,7 +1828,13 @@ class Repository:
         Both versions, `from` and `to`, must be identified. Identification can be done using a branch, tag or snapshot id.
         The styles used to identify the `from` and `to` versions can be different.
 
-        The `from` version must be a member of the `ancestry` of `to`.
+        For spec version 3 repositories, `from` and `to` can be any two versions, and
+        the result is the net change between them: `moved_nodes` lists each moved
+        root once (not the nodes that moved with it), and a moved node's changes are
+        listed under its new path. Chunk coordinates are not read here: use
+        `Diff.updated_chunks_of` for the arrays in `Diff.arrays_with_updated_chunks`.
+        For earlier spec versions, the `from` version must be a member of the
+        `ancestry` of `to`.
 
         Returns
         -------
@@ -1592,7 +1866,13 @@ class Repository:
         Both versions, `from` and `to`, must be identified. Identification can be done using a branch, tag or snapshot id.
         The styles used to identify the `from` and `to` versions can be different.
 
-        The `from` version must be a member of the `ancestry` of `to`.
+        For spec version 3 repositories, `from` and `to` can be any two versions, and
+        the result is the net change between them: `moved_nodes` lists each moved
+        root once (not the nodes that moved with it), and a moved node's changes are
+        listed under its new path. Chunk coordinates are not read here: use
+        `Diff.updated_chunks_of` for the arrays in `Diff.arrays_with_updated_chunks`.
+        For earlier spec versions, the `from` version must be a member of the
+        `ancestry` of `to`.
 
         Returns
         -------
@@ -1734,6 +2014,41 @@ class Repository:
         """
         return Session(await self._repository.writable_session_async(branch))
 
+    def detached_session(self, snapshot_id: str) -> Session:
+        """
+        Create a writable session on a snapshot that no branch follows (spec version 3
+        repositories only).
+
+        Write its changes with `Session.write_detached`, then merge the detached
+        snapshots into a branch with `Repository.merge_batch`. Every worker of a
+        distributed write opens its own detached session on the same base: like
+        any writable session, it can't be pickled.
+
+        Parameters
+        ----------
+        snapshot_id : str
+            The snapshot to base the session on, usually the tip of the branch the
+            batch will be merged into.
+
+        Returns
+        -------
+        Session
+            The detached session.
+
+        Raises
+        ------
+        icechunk.SnapshotNotFoundError
+            If the snapshot doesn't exist.
+        """
+        return Session(self._repository.detached_session(snapshot_id))
+
+    async def detached_session_async(self, snapshot_id: str) -> Session:
+        """
+        Create a writable session on a snapshot that no branch follows (async version
+        of `detached_session`).
+        """
+        return Session(await self._repository.detached_session_async(snapshot_id))
+
     def rearrange_session(self, branch: str) -> Session:
         """
         Create a session to move/rename nodes in the Zarr hierarchy.
@@ -1789,7 +2104,7 @@ class Repository:
         *,
         message: str,
         metadata: dict[str, Any] | None = None,
-        rebase_with: ConflictSolver | None = None,
+        rebase_with: ConflictSolver | MergeConflictResolver | None = None,
         rebase_tries: int = 1_000,
     ) -> Iterator[IcechunkStore]:
         """
@@ -1807,10 +2122,14 @@ class Repository:
             The commit message to use when committing the session.
         metadata : dict[str, Any] | None, optional
             Additional metadata to store with the commit snapshot.
-        rebase_with : ConflictSolver | None, optional
-            If other session committed while the current session was writing, use Session.rebase with this solver.
+        rebase_with : ConflictSolver | MergeConflictResolver | None, optional
+            If the branch moved since the session started, rebase onto its tip.
+            Icechunk 3 repositories take a `MergeConflictResolver` (`Side.Target`
+            is the branch, `Side.Source` this session; `MergeConflictResolver()`
+            fails on any conflict); Icechunk 2 repositories take a `ConflictSolver`.
         rebase_tries : int, optional
-            If other session committed while the current session was writing, use Session.rebase up to this many times in a loop.
+            Rebase at most this many times while other sessions keep moving the branch
+            (in Icechunk 3, each rebase merges onto the new tip).
 
         Yields
         -------
@@ -1853,6 +2172,11 @@ class Repository:
         carefully. The repository can still operate concurrently while
         `expire_snapshots` runs, but other readers can get inconsistent
         views of the repository history.
+
+        `older_than` must be earlier than any version that is concurrently
+        being read, listed, or used as the parent of a commit. Do not run
+        this concurrently with another expiration or garbage collection
+        operation.
 
         Parameters
         ----------
@@ -1905,6 +2229,11 @@ class Repository:
         carefully. The repository can still operate concurrently while
         `expire_snapshots` runs, but other readers can get inconsistent
         views of the repository history.
+
+        `older_than` must be earlier than any version that is concurrently
+        being read, listed, or used as the parent of a commit. Do not run
+        this concurrently with another expiration or garbage collection
+        operation.
 
         Parameters
         ----------
@@ -2036,6 +2365,13 @@ class Repository:
         `garbage_collect` runs, but other reades can get inconsistent
         views if they are trying to access the expired snapshots.
 
+        `delete_object_older_than` must be earlier than the start of the
+        oldest write session that is still running or may still commit,
+        otherwise the chunks that session has written but not yet committed
+        can be deleted. Do not run garbage collection with a cutoff shorter
+        than your longest writing session, and do not run it concurrently
+        with another garbage collection or expiration operation.
+
         Parameters
         ----------
         delete_object_older_than: datetime.datetime
@@ -2124,6 +2460,13 @@ class Repository:
         carefully. The repository can still operate concurrently while
         `garbage_collect` runs, but other reades can get inconsistent
         views if they are trying to access the expired snapshots.
+
+        `delete_object_older_than` must be earlier than the start of the
+        oldest write session that is still running or may still commit,
+        otherwise the chunks that session has written but not yet committed
+        can be deleted. Do not run garbage collection with a cutoff shorter
+        than your longest writing session, and do not run it concurrently
+        with another garbage collection or expiration operation.
 
         Parameters
         ----------
@@ -2466,10 +2809,8 @@ class Repository:
             Keys: ``header``, ``spec_version``, ``branches``, ``tags``,
             ``deleted_tags``, ``snapshots``, ``metadata``, ``latest_updates``,
             ``status`` and, when present, ``repo_before_updates`` and
-            ``writer_features``. ``status`` is the status as stored: for a
-            repository with writer features, the read-only status that
-            Icechunk versions which don't implement them read, with the
-            repository's own status under ``underlying``.
+            ``writer_features``. ``status`` is the status as stored,
+            including availability values this library never writes.
 
             Every ``inspect_*`` method reports a ``header`` describing the
             binary header of the file it read. Keys: ``written_by`` (the
@@ -2499,10 +2840,8 @@ class Repository:
             Keys: ``header``, ``spec_version``, ``branches``, ``tags``,
             ``deleted_tags``, ``snapshots``, ``metadata``, ``latest_updates``,
             ``status`` and, when present, ``repo_before_updates`` and
-            ``writer_features``. ``status`` is the status as stored: for a
-            repository with writer features, the read-only status that
-            Icechunk versions which don't implement them read, with the
-            repository's own status under ``underlying``.
+            ``writer_features``. ``status`` is the status as stored,
+            including availability values this library never writes.
 
             Every ``inspect_*`` method reports a ``header`` describing the
             binary header of the file it read. Keys: ``written_by`` (the
@@ -2662,3 +3001,23 @@ class Repository:
     @property
     def spec_version(self) -> SpecVersion:
         return self._repository.spec_version
+
+
+def merge_resolver_args(
+    solver: MergeConflictResolver | None, tries: int
+) -> tuple[
+    tuple[bool, Side | None] | None,
+    tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]] | None,
+]:
+    """Checks the arguments of `Repository.merge`; the options of a basic resolver,
+    or a custom resolver and the methods its class overrides."""
+    # a u16 in Rust
+    if not 1 <= tries <= 65_535:
+        raise ValueError(f"tries must be between 1 and 65535, got {tries}")
+    if solver is None:
+        return None, None
+    if isinstance(solver, MergeConflictResolver):
+        return resolver_args(solver)
+    raise TypeError(
+        f"solver must be a MergeConflictResolver, got {type(solver).__name__}"
+    )

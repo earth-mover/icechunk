@@ -17,7 +17,7 @@ import pytest
 import icechunk as ic
 import xarray as xr
 import zarr
-from icechunk.query import to_wire
+from icechunk.query import definition_from_json, to_wire
 from icechunk.xarray import to_icechunk
 from tests.conftest import Permission
 from zarr.core.buffer import default_buffer_prototype
@@ -243,6 +243,10 @@ def test_query_classes() -> None:
             {"eq": {"index": "z", "value": "w"}},
         ]
     }
+    assert ic.Missing("x").to_json() == {"missing": {"index": "x"}}
+    assert (ic.Missing("x") | a).to_json() == {
+        "or": [{"missing": {"index": "x"}}, {"eq": {"index": "x", "value": 1}}]
+    }
 
 
 def test_list_rename_drop_indexes(granules: Granules) -> None:
@@ -259,6 +263,7 @@ def test_list_rename_drop_indexes(granules: Granules) -> None:
         transforms=[],
         strict=True,
     )
+    assert isinstance(cloud_def, ic.IndexDefinition)
     assert (cloud_def.value_type, cloud_def.selector, cloud_def.strict) == (
         "int64",
         "/cloud",
@@ -280,6 +285,138 @@ def test_list_rename_drop_indexes(granules: Granules) -> None:
         session.query(ic.Eq("tile", "T03"))
     with pytest.raises(ic.IcechunkError):
         session.query(ic.Eq("cloud", 3), output="count")
+
+
+@pytest.fixture
+def repo() -> ic.Repository:
+    return ic.Repository.create(ic.in_memory_storage(), spec_version=3)
+
+
+def test_kind_defaults_to_btree(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    session.create_index("cloud", "int64", "/cloud")
+    session.create_index("tile", "string", "/tile", kind="btree")
+    session.commit("indexes")
+    defs = {d.name: d for d in repo.readonly_session("main").list_indexes()}
+    assert isinstance(defs["cloud"], ic.IndexDefinition)
+    assert defs["cloud"].kind == "btree"
+    assert defs["tile"].kind == "btree"
+
+
+def test_missing_values(repo: ic.Repository) -> None:
+    where = {"path_glob": "/img/*"}
+    session = repo.writable_session("main")
+    for name, attrs in [("a", {"version": 3}), ("b", {}), ("c", {"version": 4})]:
+        zarr.open_group(session.store, path=f"img/{name}", mode="a").attrs.update(attrs)
+    session.create_index(
+        "version", "int64", "/version", where=where, strict=True, index_missing=True
+    )
+    session.create_index("plain", "int64", "/version", where=where)
+    session.commit("images")
+
+    session = repo.readonly_session("main")
+    defs = {d.name: d for d in session.list_indexes()}
+    assert isinstance(defs["version"], ic.IndexDefinition)
+    assert isinstance(defs["plain"], ic.IndexDefinition)
+    assert defs["version"].index_missing
+    assert not defs["plain"].index_missing
+
+    todo = ic.Missing("version") | ic.Range("version", hi=4)
+    assert session.query(ic.Missing("version")) == ["/img/b"]
+    assert session.query(ic.Range("version")) == ["/img/a", "/img/c"]
+    assert session.query(todo) == ["/img/a", "/img/b"]
+    assert session.query(todo, output="count") == 2
+    with pytest.raises(ic.IcechunkError):
+        session.query(ic.Missing("plain"))
+
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, path="img/b", mode="r+").attrs["version"] = 4
+    session.commit("process b")
+    session = repo.readonly_session("main")
+    assert session.query(todo) == ["/img/a"]
+    assert session.query(ic.Missing("version"), output="count") == 0
+
+
+def test_index_missing_needs_where(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    with pytest.raises(ic.IcechunkError):
+        session.create_index("version", "int64", "/version", index_missing=True)
+        session.commit("no where", allow_empty=True)
+
+
+def test_unknown_kind_is_rejected(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    with pytest.raises(ic.IcechunkError, match="ivf_rq"):
+        session.create_index("emb", "int64", "/emb", kind="ivf_rq")  # type: ignore[arg-type]
+
+
+def test_unsupported_listing_from_json() -> None:
+    d = definition_from_json(
+        "00ff",
+        {
+            "name": "emb",
+            "kind": "ivf_rq",
+            "kind_version": 7,
+            "unsupported": True,
+            "reason": "unknown kind",
+            "definition": "{}",
+        },
+    )
+    assert d == ic.UnsupportedIndex(
+        id="00ff",
+        name="emb",
+        kind="ivf_rq",
+        kind_version=7,
+        definition="{}",
+        reason="unknown kind",
+    )
+
+
+def test_definition_from_json_without_kind_is_btree() -> None:
+    d = definition_from_json(
+        "00ff",
+        {"name": "c", "value_type": "int64", "pipeline": {"selector": {"attr": "/c"}}},
+    )
+    assert isinstance(d, ic.IndexDefinition)
+    assert d.kind == "btree"
+
+
+def test_index_stats(granules: Granules) -> None:
+    session = granules.repo.readonly_session("main")
+    defs = {d.name: d for d in session.list_indexes()}
+    stats = session.index_stats()
+    assert set(stats) == {"indexes"}
+    for index in stats["indexes"]:
+        assert set(index) == {
+            "id",
+            "name",
+            "kind",
+            "kind_version",
+            "unsupported",
+            "value_type",
+            "entries",
+            "height",
+            "objects",
+            "stored_bytes",
+            "deltas",
+        }
+        d = defs[index["name"]]
+        assert isinstance(d, ic.IndexDefinition)
+        assert (index["id"], index["kind"], index["kind_version"]) == (d.id, "btree", 1)
+        assert (index["unsupported"], index["value_type"]) == (False, d.value_type)
+        assert index["entries"] > 0
+        assert index["deltas"]
+        for delta in index["deltas"]:
+            assert set(delta) == {
+                "id",
+                "tier",
+                "puts",
+                "tombstones",
+                "entries",
+                "height",
+                "objects",
+                "stored_bytes",
+            }
 
 
 def test_index_transforms_and_meta_selector() -> None:
@@ -311,7 +448,10 @@ def test_index_transforms_and_meta_selector() -> None:
     taken = datetime.datetime(2025, 7, 15, 10, 30, tzinfo=UTC)
     assert session.query(ic.Eq("taken", taken)) == ["/a"]
     assert session.query(ic.Eq("dtype", "uint8")) == ["/x"]
-    by_name = {d.name: d for d in session.list_indexes()}
+    by_name = {
+        d.name: d for d in session.list_indexes() if isinstance(d, ic.IndexDefinition)
+    }
+    assert set(by_name) == {"cover", "taken", "dtype"}
     assert by_name["dtype"].selector == {"meta": "dtype"}
     assert by_name["taken"].transforms == [
         {"parse_timestamp": "%Y%jT%H%M%S"},
@@ -331,10 +471,15 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     repo = granules.repo
     paths = sorted(granules.attrs)
 
-    def top_tier(stats: dict[str, Any]) -> int:
-        return max((d["tier"] for d in stats["deltas"]), default=-1)
+    def deltas(stats: dict[str, Any]) -> list[dict[str, Any]]:
+        return [d for i in stats["indexes"] for d in i["deltas"]]
 
-    assert repo.compact_indexes("main") is None
+    def top_tier(stats: dict[str, Any]) -> int:
+        return max((d["tier"] for d in deltas(stats)), default=-1)
+
+    assert repo.compact_indexes("main", scope="top_tier") is None
+    with pytest.raises(ValueError):
+        repo.compact_indexes("main", scope="lower")  # type: ignore[arg-type]
     commits = 0
     # default Ic3Config: 10 deltas per tier, 3 tiers, so the top tier needs ~100 commits
     while top_tier(repo.readonly_session("main").index_stats()) < 2:
@@ -343,18 +488,19 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
         granules.update_cloud(session, paths[commits % len(paths)])
         session.commit(f"update {commits}")
         commits += 1
+    # reaching the top tier consumed the lower tiers; refill them
+    for extra in range(2):
+        session = repo.writable_session("main")
+        granules.update_cloud(session, paths[extra])
+        session.commit(f"extra {extra}")
 
     session = repo.readonly_session("main")
     check_queries(granules, session)
     before = session.index_stats()
     assert {i["name"] for i in before["indexes"]} == {"datetime", "tile", "cloud"}
-    assert all(
-        {p["index"] for p in d["parts"]} <= {"datetime", "tile", "cloud"}
-        for d in before["deltas"]
-    )
     tip = session.snapshot_id
 
-    snapshot = repo.compact_indexes("main")
+    snapshot = repo.compact_indexes("main", scope="top_tier")
     assert snapshot is not None
     ancestry = list(repo.ancestry(branch="main"))
     assert (ancestry[0].id, ancestry[1].id) == (snapshot, tip)
@@ -362,11 +508,50 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     session = repo.readonly_session("main")
     after = session.index_stats()
     assert top_tier(after) < 2
-    assert len(after["deltas"]) < len(before["deltas"])
+    assert 0 < len(deltas(after)) < len(deltas(before))
+    # only cloud, the index the updates touch, has deltas in the top tier
     entries = {i["name"]: i["entries"] for i in after["indexes"]}
-    assert entries["tile"] == len(granules.attrs)
+    assert entries["cloud"] == len(granules.attrs)
+    assert [i for i in after["indexes"] if i["name"] != "cloud"] == [
+        i for i in before["indexes"] if i["name"] != "cloud"
+    ]
+    check_queries(granules, session)
+    assert repo.compact_indexes("main", scope="top_tier") is None
+
+    snapshot_all = repo.compact_indexes("main")
+    assert snapshot_all is not None
+    ancestry = list(repo.ancestry(branch="main"))
+    assert (ancestry[0].id, ancestry[1].id) == (snapshot_all, snapshot)
+    session = repo.readonly_session("main")
+    stats = session.index_stats()
+    assert deltas(stats) == []
+    assert all(i["entries"] == len(granules.attrs) for i in stats["indexes"])
     check_queries(granules, session)
     assert repo.compact_indexes("main") is None
+
+
+def test_compaction_of_selected_indexes(granules: Granules) -> None:
+    repo = granules.repo
+
+    def deltas(session: ic.Session) -> dict[str, int]:
+        return {i["name"]: len(i["deltas"]) for i in session.index_stats()["indexes"]}
+
+    def others(counts: dict[str, int]) -> dict[str, int]:
+        return {name: n for name, n in counts.items() if name != "tile"}
+
+    before = deltas(repo.readonly_session("main"))
+    assert before["tile"] > 0
+    with pytest.raises(ic.IcechunkError, match="nope"):
+        repo.compact_indexes("main", indexes=["tile", "nope"])
+    assert repo.compact_indexes("main", indexes=[]) is None
+
+    assert repo.compact_indexes("main", indexes=("tile",)) is not None
+    session = repo.readonly_session("main")
+    after = deltas(session)
+    assert after["tile"] == 0
+    assert others(after) == others(before)
+    check_queries(granules, session)
+    assert repo.compact_indexes("main", indexes=["tile"]) is None
 
 
 async def test_async_variants(granules: Granules) -> None:
@@ -381,7 +566,12 @@ async def test_async_variants(granules: Granules) -> None:
         d.name for d in session.list_indexes()
     ]
     assert await session.index_stats_async() == session.index_stats()
+    assert await repo.compact_indexes_async("main", scope="top_tier") is None
+    assert await repo.compact_indexes_async("main") is not None
     assert await repo.compact_indexes_async("main") is None
+    session = repo.readonly_session("main")
+    assert all(i["deltas"] == [] for i in session.index_stats()["indexes"])
+    assert session.query(q) == oracle(granules, q)
 
     w = repo.writable_session("main")
     await w.create_index_async("tile2", "string", "/tile", where=INDEX_WHERE)

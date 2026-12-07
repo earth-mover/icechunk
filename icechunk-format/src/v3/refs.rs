@@ -405,6 +405,70 @@ impl<'a> PackedRefsView<'a> {
         }
         Ok(out)
     }
+
+    /// Calls `f` with the writer and sequence number of every native ref, block by
+    /// block and in order. Builds no payload: virtual and inline refs are skipped
+    /// over in their columns, with the same checks as [`Self::block`].
+    pub fn for_each_native(&self, mut f: impl FnMut(&WriterId, u64)) -> V3Result<()> {
+        let s = &self.s;
+        let cols = [s.writers_col, s.seqs, s.locations_col, s.offsets, s.lengths];
+        for b in 0..self.blocks as u32 {
+            let (start, end) = self.rows(b)?;
+            // Each column read is bounded by the block's end row.
+            let col = |j: usize| &cols[j - 1][..end[j]];
+            let mut pos = start;
+            let mut prev_seq = 0u64;
+            for r in start[0]..end[0] {
+                let kind = if s.kinds.is_empty() { s.uniform_kind } else { s.kinds[r] };
+                match kind {
+                    KIND_NATIVE => {
+                        let w = get_uvarint_usize(col(1), &mut pos[1])?;
+                        let writer = s.writer_table.get(w).ok_or_else(|| {
+                            malformed(format!("writer {w} of {}", s.writer_table.len()))
+                        })?;
+                        let delta = unzigzag(get_uvarint(col(2), &mut pos[2])?);
+                        let seq = prev_seq.wrapping_add(delta as u64);
+                        get_uvarint(col(4), &mut pos[4])?;
+                        get_uvarint(col(5), &mut pos[5])?;
+                        prev_seq = seq;
+                        f(writer, seq);
+                    }
+                    KIND_VIRTUAL => {
+                        let l = get_uvarint_usize(col(3), &mut pos[3])?;
+                        if l >= s.location_table.len() {
+                            return Err(malformed(format!(
+                                "location {l} of {}",
+                                s.location_table.len()
+                            )));
+                        }
+                        get_uvarint(col(4), &mut pos[4])?;
+                        get_uvarint(col(5), &mut pos[5])?;
+                    }
+                    KIND_INLINE => {
+                        let p = pos[6];
+                        if p >= end[6] {
+                            return Err(malformed(format!("block {b}: payloads short")));
+                        }
+                        let from =
+                            if p == 0 { 0 } else { s.payload_ends[p - 1] as usize };
+                        let to = s.payload_ends[p] as usize;
+                        if from > to || to > s.payloads.len() {
+                            return Err(malformed(format!(
+                                "payload {p} at {from}..{to} of {}",
+                                s.payloads.len()
+                            )));
+                        }
+                        pos[6] += 1;
+                    }
+                    k => return Err(malformed(format!("ref {r}: unknown kind {k}"))),
+                }
+            }
+            if pos[1..] != end[1..] {
+                return Err(malformed(format!("block {b}: trailing column values")));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +515,17 @@ mod tests {
         w.finish()
     }
 
+    fn natives(blocks: &[Vec<ChunkPayload>]) -> Vec<(WriterId, u64)> {
+        blocks
+            .iter()
+            .flatten()
+            .filter_map(|p| match p {
+                ChunkPayload::Native(r) => Some((r.writer, r.seq)),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn check_round_trip(blocks: &[Vec<ChunkPayload>]) -> PackedRefsSection {
         let s = pack(blocks);
         let v = s.view().unwrap();
@@ -459,6 +534,9 @@ mod tests {
             assert_eq!(&v.block(i as u32).unwrap(), b);
             assert_eq!(v.block_len(i as u32).unwrap(), b.len());
         }
+        let mut seen = Vec::new();
+        v.for_each_native(|writer, seq| seen.push((*writer, seq))).unwrap();
+        assert_eq!(seen, natives(blocks));
         assert!(v.block(blocks.len() as u32).is_err());
         s
     }
@@ -556,9 +634,24 @@ mod tests {
         let mut bad = s.clone();
         bad.kinds[0] = 7;
         assert!(bad.view().unwrap().block(0).is_err());
+        assert!(bad.view().unwrap().for_each_native(|_, _| {}).is_err());
         let mut bad = s.clone();
         bad.writer_table.clear();
         assert!(bad.view().unwrap().block(0).is_err());
+        assert!(bad.view().unwrap().for_each_native(|_, _| {}).is_err());
+        // An inline payload that ends past `payloads`; `view` refuses it.
+        let mut bad = s.clone();
+        bad.payload_ends[0] = 5;
+        assert!(bad.view().is_err());
+        let v = PackedRefsView::new_unchecked(bad.slices());
+        assert!(matches!(v.for_each_native(|_, _| {}), Err(V3Error::Malformed(_))));
+        let mut bad = pack(&[vec![virt("s3://b/x.nc", 0, 1, None), native(w0, 1, 2, 3)]]);
+        bad.location_table.clear();
+        assert!(bad.view().unwrap().block(0).is_err());
+        assert!(matches!(
+            bad.view().unwrap().for_each_native(|_, _| {}),
+            Err(V3Error::Malformed(_))
+        ));
         let mut bad = s.clone();
         bad.lengths.push(0);
         assert!(bad.view().is_err());
@@ -575,6 +668,7 @@ mod tests {
         let v = bad.view().unwrap();
         assert!(matches!(v.block(0), Err(V3Error::Malformed(_))));
         assert!(matches!(v.block_len(0), Err(V3Error::Malformed(_))));
+        assert!(matches!(v.for_each_native(|_, _| {}), Err(V3Error::Malformed(_))));
     }
 
     fn payload() -> impl Strategy<Value = ChunkPayload> {

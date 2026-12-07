@@ -10,13 +10,17 @@ __all__ = [
     "And",
     "Eq",
     "IndexDefinition",
+    "IndexKind",
+    "Missing",
     "Or",
     "Query",
     "Range",
+    "UnsupportedIndex",
     "ValueType",
 ]
 
 type ValueType = Literal["int64", "float64", "timestamp", "bool", "string"]
+type IndexKind = Literal["btree"]
 
 
 @dataclass(frozen=True)
@@ -114,6 +118,17 @@ class Range(QueryOps):
 
 
 @dataclass(frozen=True)
+class Missing(QueryOps):
+    """Nodes the index's `where` accepts that have no value in it; the index must
+    have been created with `index_missing=True`."""
+
+    index: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {"missing": {"index": self.index}}
+
+
+@dataclass(frozen=True)
 class And(QueryOps):
     """Nodes matching every item."""
 
@@ -133,7 +148,7 @@ class Or(QueryOps):
         return {"or": [i.to_json() for i in self.items]}
 
 
-type Query = Eq | Range | And | Or
+type Query = Eq | Range | Missing | And | Or
 
 
 def to_wire(q: Query) -> tuple[str, list[object]]:
@@ -165,29 +180,62 @@ class IndexDefinition:
     where: dict[str, Any] | None
     transforms: list[dict[str, Any]]
     strict: bool
+    kind: IndexKind = "btree"
+    index_missing: bool = False
+
+
+@dataclass(frozen=True)
+class UnsupportedIndex:
+    """An index this version of Icechunk can't use: it can't be queried, and the branch can't be committed to.
+
+    `definition` is the stored definition as text; `reason` says why it isn't
+    understood.
+    """
+
+    id: str
+    name: str
+    kind: str
+    kind_version: int
+    definition: str
+    reason: str
 
 
 def definition_json(
     name: str,
+    kind: IndexKind,
     value_type: ValueType,
     selector: str | dict[str, str],
     where: dict[str, Any] | None,
     transforms: list[dict[str, Any]] | None,
     strict: bool,
+    index_missing: bool,
 ) -> dict[str, Any]:
     sel = {"attr": selector} if isinstance(selector, str) else selector
     d: dict[str, Any] = {
         "name": name,
+        "kind": kind,
         "value_type": value_type,
         "pipeline": {"selector": sel, "transforms": transforms or []},
         "strict": strict,
+        "index_missing": index_missing,
     }
     if where is not None:
         d["where"] = where
     return d
 
 
-def definition_from_json(index_id: str, d: dict[str, Any]) -> IndexDefinition:
+def definition_from_json(
+    index_id: str, d: dict[str, Any]
+) -> IndexDefinition | UnsupportedIndex:
+    if d.get("unsupported", False):
+        return UnsupportedIndex(
+            id=index_id,
+            name=d["name"],
+            kind=d["kind"],
+            kind_version=d["kind_version"],
+            definition=d["definition"],
+            reason=d["reason"],
+        )
     sel = d["pipeline"]["selector"]
     return IndexDefinition(
         id=index_id,
@@ -197,4 +245,6 @@ def definition_from_json(index_id: str, d: dict[str, Any]) -> IndexDefinition:
         where=d.get("where"),
         transforms=d["pipeline"].get("transforms", []),
         strict=d.get("strict", False),
+        kind=d.get("kind", "btree"),
+        index_missing=d.get("index_missing", False),
     )

@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    num::{NonZeroU16, NonZeroUsize},
     sync::Arc,
 };
 
@@ -23,25 +22,30 @@ use icechunk::{
             ArrayShape, DimensionName, NodeData, NodeSnapshot, SnapshotProperties,
         },
         v3::{
-            ids::{IndexId, REPO_D_DIR, chunk_name, is_handle, node_generation},
+            ids::{
+                CATALOG_ROOTS_DIR, IndexId, REPO_D_DIR, catalog_root_path, chunk_name,
+                is_handle, node_generation, snapshot_path,
+            },
             keys::node_key,
-            page::SnapshotKind,
+            page::{
+                BTreeDeltaData, BTreeIndexData, IndexEntryData, PageId, SnapshotKind,
+            },
             record::{ArrayMeta, RecordBody, RecordRefs},
         },
     },
     ic3::{
-        index::{IndexDefinition, delta::visible_entries, maintain::record_entries},
+        compact::CompactionScope,
+        index::{
+            IndexDefinition, IndexKind, delta::visible_entries, maintain::record_entries,
+        },
+        merge::resolver::Strict,
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
         read::{existing_descendants, existing_record},
         snapshot::SnapshotV3,
         tree::{TreeReader, one_range},
     },
     new_in_memory_storage, new_local_filesystem_storage,
-    ops::{
-        GCError,
-        gc::{GCConfig, garbage_collect},
-    },
-    repository::{RepositoryErrorKind, VersionInfo},
+    repository::{MergeOptions, MergeOutcome, RepositoryErrorKind, VersionInfo},
     session::{Session, SessionErrorKind, get_chunk},
     storage::{Settings, StorageContext, latency::LatencyStorage},
     store::Store,
@@ -51,7 +55,7 @@ use itertools::Itertools as _;
 use pretty_assertions::assert_eq;
 use tokio::sync::RwLock;
 
-async fn create_v3(
+pub(crate) async fn create_v3(
     storage: &Arc<dyn Storage + Send + Sync>,
 ) -> Result<Repository, Box<dyn std::error::Error>> {
     Ok(Repository::create(Arc::clone(storage))
@@ -60,7 +64,7 @@ async fn create_v3(
         .await?)
 }
 
-async fn listed(
+pub(crate) async fn listed(
     storage: &Arc<dyn Storage + Send + Sync>,
     prefix: &str,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -74,19 +78,6 @@ async fn listed(
         .await?;
     names.sort();
     Ok(names)
-}
-
-/// Waits for the background tidy-up of `repo.d/` to leave the current version alone.
-async fn tidied(
-    storage: &Arc<dyn Storage + Send + Sync>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for _ in 0..500 {
-        if listed(storage, REPO_D_DIR).await?.len() == 1 {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    Err(format!("repo.d/ holds {:?}", listed(storage, REPO_D_DIR).await?).into())
 }
 
 fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
@@ -103,15 +94,29 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
     assert!(Repository::exists(Arc::clone(&storage), None).await?);
 
     // the first version is numbered with the creation time in milliseconds
-    let versions = listed(&storage, REPO_D_DIR).await?;
-    assert_eq!(versions.len(), 1);
-    let n: u64 = versions[0].parse()?;
+    let markers = listed(&storage, REPO_D_DIR).await?;
+    assert_eq!(markers.len(), 1);
+    let n: u64 = markers[0].parse()?;
     assert!(n >= before && n <= chrono::Utc::now().timestamp_millis() as u64);
+    assert_eq!(
+        listed(&storage, CATALOG_ROOTS_DIR).await?,
+        vec![catalog_root_path(n).replacen(&format!("{CATALOG_ROOTS_DIR}/"), "", 1)]
+    );
+    let settings = Settings::default();
+    let marker = storage
+        .get_object(
+            &StorageContext::unattributed(&settings),
+            &format!("{REPO_D_DIR}/{n}"),
+            None,
+        )
+        .await?;
+    assert!(icechunk::asset_manager::async_reader_to_bytes(marker, 0).await?.is_empty());
     // no IC2 repo object, no transaction log
     assert!(listed(&storage, "transactions").await?.is_empty());
     let all = listed(&storage, "").await?;
     assert!(!all.contains(&"repo".to_string()), "{all:?}");
     assert!(all.contains(&format!("{REPO_D_DIR}/{n}")), "{all:?}");
+    assert!(all.contains(&catalog_root_path(n)), "{all:?}");
     assert!(all.iter().all(|name| !name.starts_with("refs/")), "{all:?}");
 
     let main = repo.lookup_branch("main").await?;
@@ -203,17 +208,15 @@ async fn repo_info_changes() -> Result<(), Box<dyn std::error::Error>> {
     let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
     assert_eq!(reopened.get_status().await?.availability, RepoAvailability::Online);
 
-    let (ops, _, _) = reopened.ops_log().await?;
+    let (ops, _) = reopened.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
     // initialization, metadata, config, flag, flag, tag, status, status
     assert_eq!(ops.len(), 8);
-    tidied(&storage).await?;
     Ok(())
 }
 
 #[tokio_test]
-async fn changes_leave_one_version_and_backups() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn changes_keep_every_version() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
     // creation and four changes: five versions
     let repo = create_v3(&storage).await?;
@@ -223,8 +226,9 @@ async fn changes_leave_one_version_and_backups() -> Result<(), Box<dyn std::erro
     repo.create_tag("t", &main).await?;
     repo.delete_branch("a").await?;
 
-    tidied(&storage).await?;
-    assert_eq!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.len(), 4);
+    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?.len(), 5);
+    assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 2);
+    assert!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.is_empty());
     assert_eq!(repo.list_branches().await?, names(["b", "main"]));
     Ok(())
 }
@@ -246,9 +250,9 @@ async fn concurrent_changes_retry() -> Result<(), Box<dyn std::error::Error>> {
     b?;
     let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
     assert_eq!(reopened.list_branches().await?, names(["a", "b", "main"]));
-    tidied(&storage).await?;
-    // two winning changes and the attempt that lost
-    assert_eq!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.len(), 3);
+    // creation and the two changes; the attempt that lost wrote no version
+    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?.len(), 3);
+    assert!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.is_empty());
     Ok(())
 }
 
@@ -257,38 +261,8 @@ async fn unsupported_operations() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
     let repo = create_v3(&storage).await?;
     let main = repo.lookup_branch("main").await?;
-
-    let gc = garbage_collect(
-        Arc::clone(repo.asset_manager()),
-        &GCConfig::clean_all(
-            chrono::Utc::now(),
-            chrono::Utc::now(),
-            None,
-            NonZeroU16::MIN,
-            NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
-            NonZeroU16::MIN,
-            NonZeroU16::MIN,
-            NonZeroU16::MIN,
-            None,
-            false,
-        ),
-        None,
-        100,
-    )
-    .await
-    .expect_err("no GC in ic3");
-    assert!(
-        matches!(
-            &gc,
-            GCError::Repository(err) if matches!(&err.kind, RepositoryErrorKind::Unsupported(_))
-        ),
-        "{gc}"
-    );
     let err = repo.lookup_manifest_files(&main).await.err().expect("no manifests in ic3");
     assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
-    let err = repo.rearrange_session("main").await.expect_err("no moves in ic3");
-    assert_eq!(err.kind.to_string(), "rearrange sessions is not supported in ic3");
     Ok(())
 }
 
@@ -306,15 +280,15 @@ async fn filesystem_storage_is_refused() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-fn path(p: &str) -> Path {
+pub(crate) fn path(p: &str) -> Path {
     Path::new(p).expect("valid path")
 }
 
-fn json(bytes: &[u8]) -> serde_json::Value {
+pub(crate) fn json(bytes: &[u8]) -> serde_json::Value {
     serde_json::from_slice(bytes).expect("JSON metadata")
 }
 
-fn group_meta(attrs: &serde_json::Value) -> Bytes {
+pub(crate) fn group_meta(attrs: &serde_json::Value) -> Bytes {
     serde_json::to_vec(&serde_json::json!({
         "zarr_format": 3, "node_type": "group", "attributes": attrs
     }))
@@ -322,7 +296,7 @@ fn group_meta(attrs: &serde_json::Value) -> Bytes {
     .into()
 }
 
-fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
+pub(crate) fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
     serde_json::to_vec(&serde_json::json!({
         "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": "int32",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1]}},
@@ -334,15 +308,17 @@ fn array_meta(shape: &[u64], attrs: &serde_json::Value) -> Bytes {
     .into()
 }
 
-fn dims() -> Option<Vec<DimensionName>> {
+pub(crate) fn dims() -> Option<Vec<DimensionName>> {
     Some(vec![DimensionName::Name("t".to_string()), DimensionName::NotSpecified])
 }
 
-fn shape(lens: &[u64]) -> ArrayShape {
+pub(crate) fn shape(lens: &[u64]) -> ArrayShape {
     ArrayShape::new(lens.iter().map(|&n| (n, n as u32))).expect("shape")
 }
 
-async fn main_session(repo: &Repository) -> Result<Session, Box<dyn std::error::Error>> {
+pub(crate) async fn main_session(
+    repo: &Repository,
+) -> Result<Session, Box<dyn std::error::Error>> {
     Ok(repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?)
 }
 
@@ -381,7 +357,7 @@ async fn assert_nodes(
     Ok(())
 }
 
-async fn snapshot_generation(
+pub(crate) async fn snapshot_generation(
     repo: &Repository,
     id: &SnapshotId,
 ) -> Result<u64, Box<dyn std::error::Error>> {
@@ -587,7 +563,28 @@ async fn many_groups() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A commit whose branch moved fails with a conflict; there is no rebase.
+#[tokio_test]
+async fn snapshot_ids_ascend_along_a_branch() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut ids = Vec::new();
+    for name in ["/a", "/b", "/c"] {
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(path(name), group_meta(&serde_json::json!({}))).await?;
+        ids.push(session.commit(name).execute().await?);
+        // ids order by the millisecond
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(ids.is_sorted(), "{ids:?}");
+    assert!(ids.iter().map(|id| id.to_string()).is_sorted(), "{ids:?}");
+    let stored = listed(&storage, "").await?;
+    for id in &ids {
+        assert!(stored.contains(&snapshot_path(id)), "{id} not in {stored:?}");
+    }
+    Ok(())
+}
+
+/// A commit whose branch moved fails with a conflict; standalone rebase is refused.
 #[tokio_test]
 async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
@@ -606,17 +603,42 @@ async fn commit_on_a_moved_branch_conflicts() -> Result<(), Box<dyn std::error::
         ),
         "{err}"
     );
-    let err = second
-        .commit("second")
-        .rebase(&ConflictDetector, 3)
-        .execute()
-        .await
-        .expect_err("no rebase in ic3");
-    assert_eq!(err.kind.to_string(), "rebase is not supported in ic3");
+    let err = second.rebase(&ConflictDetector).await.expect_err("no standalone rebase");
+    assert!(matches!(err.kind, SessionErrorKind::RebaseNotAvailableInIc3), "{err}");
+    assert!(err.kind.to_string().contains("commit with a merge conflict resolver"));
     assert_eq!(repo.lookup_branch("main").await?, tip);
     let reader = main_session(&repo).await?;
     reader.get_node(&path("/a")).await?;
     assert!(reader.get_node(&path("/b")).await.is_err());
+    Ok(())
+}
+
+/// Amend can't be combined with rebase.
+#[tokio_test]
+async fn amend_with_rebase_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/a"), group_meta(&serde_json::json!({}))).await?;
+    session.commit("first").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/b"), group_meta(&serde_json::json!({}))).await?;
+    let err = session
+        .commit("amend")
+        .amend()
+        .rebase_with_resolver(&Strict, 3)
+        .execute()
+        .await
+        .expect_err("amend + rebase");
+    assert!(
+        matches!(
+            err.kind,
+            SessionErrorKind::InvalidCommitConfiguration {
+                reason: "amend cannot be combined with rebase"
+            }
+        ),
+        "{err}"
+    );
     Ok(())
 }
 
@@ -691,16 +713,16 @@ async fn invalid_metadata_and_forks() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn coords(c: &[u32]) -> ChunkIndices {
+pub(crate) fn coords(c: &[u32]) -> ChunkIndices {
     ChunkIndices(c.to_vec())
 }
 
 /// Above the default inline threshold (512 bytes), distinct per `i`.
-fn chunk_bytes(i: usize) -> Bytes {
+pub(crate) fn chunk_bytes(i: usize) -> Bytes {
     Bytes::from(format!("{i:08}").repeat(80))
 }
 
-async fn write_chunk(
+pub(crate) async fn write_chunk(
     session: &mut Session,
     p: &str,
     c: &[u32],
@@ -711,7 +733,7 @@ async fn write_chunk(
     Ok(payload)
 }
 
-async fn read_chunk(
+pub(crate) async fn read_chunk(
     session: &Session,
     p: &str,
     c: &[u32],
@@ -720,7 +742,7 @@ async fn read_chunk(
     Ok(get_chunk(reader).await?)
 }
 
-async fn chunk_coords(
+pub(crate) async fn chunk_coords(
     session: &Session,
     p: &str,
 ) -> Result<Vec<Vec<u32>>, Box<dyn std::error::Error>> {
@@ -730,7 +752,7 @@ async fn chunk_coords(
     Ok(listed.into_iter().map(|c| c.0).sorted().dedup().collect())
 }
 
-async fn record_at(
+pub(crate) async fn record_at(
     repo: &Repository,
     snap: &SnapshotId,
     p: &str,
@@ -743,18 +765,18 @@ async fn record_at(
     }
 }
 
-async fn chunk_refs_entries(
+pub(crate) async fn chunk_refs_entries(
     repo: &Repository,
     snap: &SnapshotId,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(repo.asset_manager().fetch_snapshot_v3(snap).await?.data.chunk_refs.entry_count)
 }
 
-async fn create_v3_with(
+pub(crate) async fn create_v3_with(
     storage: &Arc<dyn Storage + Send + Sync>,
-    ic3: Ic3Config,
+    ic3: &Ic3Config,
 ) -> Result<Repository, Box<dyn std::error::Error>> {
-    let config = RepositoryConfig { ic3: Some(ic3), ..RepositoryConfig::default() };
+    let config = RepositoryConfig { ic3: Some(*ic3), ..RepositoryConfig::default() };
     Ok(Repository::create(Arc::clone(storage))
         .spec_version(SpecVersionBin::V3)
         .config(config)
@@ -762,7 +784,7 @@ async fn create_v3_with(
         .await?)
 }
 
-async fn add_array(
+pub(crate) async fn add_array(
     session: &mut Session,
     p: &str,
     lens: &[u64],
@@ -773,7 +795,7 @@ async fn add_array(
 }
 
 /// Distinct pseudo-random chunk coordinates in a `rows × cols` grid.
-fn random_coords(n: usize, rows: u32, cols: u32) -> BTreeSet<Vec<u32>> {
+pub(crate) fn random_coords(n: usize, rows: u32, cols: u32) -> BTreeSet<Vec<u32>> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut out = BTreeSet::new();
     while out.len() < n {
@@ -860,7 +882,7 @@ async fn dense_refs_in_the_record() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn small_tree_config() -> Ic3Config {
+pub(crate) fn small_tree_config() -> Ic3Config {
     Ic3Config {
         in_record_refs_max_bytes: Some(256),
         chunk_refs_leaf_target_bytes: Some(1 << 10),
@@ -874,7 +896,7 @@ fn small_tree_config() -> Ic3Config {
 #[tokio_test]
 async fn sparse_refs_in_the_tree() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[100, 100]).await?;
     let mut model = BTreeMap::new();
@@ -907,7 +929,7 @@ async fn sparse_refs_in_the_tree() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn refs_move_to_the_tree() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[20, 20]).await?;
     let all = random_coords(108, 20, 20).into_iter().collect_vec();
@@ -955,7 +977,7 @@ async fn virtual_and_inline_refs() -> Result<(), Box<dyn std::error::Error>> {
         let storage = new_in_memory_storage().await?;
         let ic3 =
             Ic3Config { in_record_refs_max_bytes: in_record_max, ..Ic3Config::default() };
-        let repo = create_v3_with(&storage, ic3).await?;
+        let repo = create_v3_with(&storage, &ic3).await?;
         let mut session = repo.writable_session("main").await?;
         add_array(&mut session, "/v", &[50, 1]).await?;
         add_array(&mut session, "/i", &[4, 1]).await?;
@@ -1022,7 +1044,7 @@ async fn virtual_and_inline_refs() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn delete_chunks_and_shrink() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/t", &[10, 10]).await?;
     add_array(&mut session, "/r", &[4, 1]).await?;
@@ -1075,7 +1097,7 @@ async fn delete_chunks_and_shrink() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn delete_an_in_tree_array() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[10, 10]).await?;
     add_array(&mut session, "/b", &[10, 10]).await?;
@@ -1142,7 +1164,7 @@ async fn zarr_round_trip() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn regrow_after_shrink() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/t", &[10, 10]).await?;
     let written = random_coords(40, 10, 10).into_iter().collect_vec();
@@ -1223,7 +1245,7 @@ async fn shift_a_committed_array() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn recreate_an_in_tree_array() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
-    let repo = create_v3_with(&storage, small_tree_config()).await?;
+    let repo = create_v3_with(&storage, &small_tree_config()).await?;
     let mut session = repo.writable_session("main").await?;
     add_array(&mut session, "/a", &[10, 10]).await?;
     let old = random_coords(40, 10, 10).into_iter().collect_vec();
@@ -1291,10 +1313,10 @@ async fn dense_to_sparse() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The latest change in the repo info.
-async fn last_change(
+pub(crate) async fn last_change(
     repo: &Repository,
 ) -> Result<UpdateType, Box<dyn std::error::Error>> {
-    let (ops, _, _) = repo.ops_log().await?;
+    let (ops, _) = repo.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
     Ok(ops.into_iter().next().expect("a change").1)
 }
@@ -1374,6 +1396,122 @@ async fn detached_flush_and_amend() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(read_chunk(&tip, "/a", &[0, 0]).await?, Some(chunk_bytes(0)));
     assert_eq!(read_chunk(&tip, "/a", &[0, 1]).await?, Some(chunk_bytes(2)));
     assert_eq!(read_chunk(&tip, "/a", &[1, 1]).await?, None);
+    Ok(())
+}
+
+async fn parent_of(
+    repo: &Repository,
+    snap: &SnapshotId,
+) -> Result<Option<SnapshotId>, Box<dyn std::error::Error>> {
+    Ok(repo.asset_manager().fetch_snapshot_v3(snap).await?.data.parent_id.clone())
+}
+
+#[tokio_test]
+async fn snapshots_record_their_parent() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let initial = repo.lookup_branch("main").await?;
+    assert_eq!(parent_of(&repo, &initial).await?, None);
+
+    let mut s = repo.writable_session("main").await?;
+    add_array(&mut s, "/a", &[4]).await?;
+    let c1 = s.commit("c1").execute().await?;
+    assert_eq!(parent_of(&repo, &c1).await?, Some(initial.clone()));
+
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[0], Bytes::from_static(b"x")).await?;
+    let c2 = s.commit("c2").execute().await?;
+    assert_eq!(parent_of(&repo, &c2).await?, Some(c1.clone()));
+
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[2], Bytes::from_static(b"z")).await?;
+    let detached = s.commit("detached").anonymous().execute().await?;
+    assert_eq!(parent_of(&repo, &detached).await?, Some(c2.clone()));
+
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[1], Bytes::from_static(b"y")).await?;
+    let amended = s.commit("c2'").amend().execute().await?;
+    assert_eq!(parent_of(&repo, &amended).await?, Some(c1.clone()));
+
+    // amending an amended commit keeps the original parent
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[3], Bytes::from_static(b"w")).await?;
+    let amended = s.commit("c2''").amend().execute().await?;
+    assert_eq!(parent_of(&repo, &amended).await?, Some(c1));
+    Ok(())
+}
+
+/// Both merge paths (target unmoved since the base, and three-way) and a rebase
+/// write snapshots whose parent is the target's tip.
+#[tokio_test]
+async fn merges_and_rebases_record_the_target_tip()
+-> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let mut s = repo.writable_session("main").await?;
+    add_array(&mut s, "/a", &[4]).await?;
+    let m = s.commit("m").execute().await?;
+    repo.create_branch("dev", &m).await?;
+    let dev = VersionInfo::BranchTipRef("dev".to_string());
+
+    let mut s = repo.writable_session("dev").await?;
+    write_chunk(&mut s, "/a", &[0], Bytes::from_static(b"d0")).await?;
+    s.commit("dev 0").execute().await?;
+    let MergeOutcome::Merged(x) =
+        repo.merge(&dev, "main", MergeOptions::default()).await?
+    else {
+        panic!("a merge commit expected");
+    };
+    assert_eq!(parent_of(&repo, &x).await?, Some(m));
+
+    let mut s = repo.writable_session("dev").await?;
+    write_chunk(&mut s, "/a", &[1], Bytes::from_static(b"d1")).await?;
+    s.commit("dev 1").execute().await?;
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[2], Bytes::from_static(b"m2")).await?;
+    let t = s.commit("main 2").execute().await?;
+    let MergeOutcome::Merged(y) =
+        repo.merge(&dev, "main", MergeOptions::default()).await?
+    else {
+        panic!("a merge commit expected");
+    };
+    assert_eq!(parent_of(&repo, &y).await?, Some(t));
+
+    let mut behind = repo.writable_session("main").await?;
+    let mut s = repo.writable_session("main").await?;
+    write_chunk(&mut s, "/a", &[3], Bytes::from_static(b"m3")).await?;
+    let tip = s.commit("main 3").execute().await?;
+    write_chunk(&mut behind, "/a", &[0], Bytes::from_static(b"b0")).await?;
+    let rebased =
+        behind.commit("rebased").rebase_with_resolver(&Strict, 3).execute().await?;
+    assert_eq!(repo.lookup_snapshot(&rebased).await?.parent_id, Some(tip.clone()));
+    assert_eq!(parent_of(&repo, &rebased).await?, Some(tip));
+    Ok(())
+}
+
+#[tokio_test]
+async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(
+        &storage,
+        &Ic3Config { delta_tiers: Some(1), ..Ic3Config::default() },
+    )
+    .await?;
+    let mut s = repo.writable_session("main").await?;
+    for p in ["/", "/2025", "/2025/07", "/2025/07/01"] {
+        s.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+    }
+    for def in granule_indexes() {
+        s.create_index(def).await?;
+    }
+    s.commit("indexes").execute().await?;
+    let mut s = repo.writable_session("main").await?;
+    s.add_group(granule_path(0), group_meta(&granule_attrs(0, 5))).await?;
+    let tip = s.commit("granule").execute().await?;
+
+    let compacted =
+        repo.compact_indexes("main", CompactionScope::All, None).await?.expect("a delta");
+    assert_eq!(parent_of(&repo, &compacted).await?, Some(tip));
     Ok(())
 }
 
@@ -1538,6 +1676,15 @@ impl Lcg {
 
 type IndexEntriesByName = BTreeMap<String, (IndexId, Vec<Vec<u8>>)>;
 
+fn btree(entry: &IndexEntryData) -> &BTreeIndexData {
+    entry.data.btree().expect("a btree index")
+}
+
+/// The deltas of every index of a snapshot, index by index.
+fn all_deltas(snap: &SnapshotV3) -> impl Iterator<Item = &BTreeDeltaData> {
+    snap.data.indexes.iter().flat_map(|i| &btree(i).deltas)
+}
+
 /// Every index's entries visible in a snapshot: its tree merged with its deltas.
 async fn visible(
     repo: &Repository,
@@ -1545,7 +1692,7 @@ async fn visible(
 ) -> Result<IndexEntriesByName, Box<dyn std::error::Error>> {
     let reader = TreeReader::new(Arc::clone(repo.asset_manager()), snap);
     let mut out = BTreeMap::new();
-    for (pos, (def, _)) in snap.data.indexes.iter().enumerate() {
+    for (pos, IndexEntryData { def, .. }) in snap.data.indexes.iter().enumerate() {
         let entries: Vec<Vec<u8>> =
             visible_entries(&reader, pos, one_range(Vec::new(), None))
                 .try_collect()
@@ -1564,7 +1711,7 @@ async fn brute_force(
         .data
         .indexes
         .iter()
-        .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+        .map(|i| Ok((i.def.id, IndexDefinition::from_data(&i.def)?)))
         .collect::<Result<_, icechunk::session::SessionError>>()?;
     let mut by_id: BTreeMap<IndexId, Vec<Vec<u8>>> =
         defs.iter().map(|(id, _)| (*id, Vec::new())).collect();
@@ -1603,11 +1750,12 @@ impl GranuleHistory {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let repo = create_v3_with(
             storage,
-            Ic3Config {
+            &Ic3Config {
                 node_leaf_target_bytes: Some(4 << 10),
                 index_leaf_target_bytes: Some(1 << 10),
                 internal_target_bytes: Some(1 << 10),
                 root_budget_bytes: Some(2 << 10),
+                index_root_budget_bytes: Some(2 << 10),
                 delta_root_budget_bytes: Some(256),
                 delta_fanout: Some(GRANULE_FANOUT),
                 delta_tiers: Some(GRANULE_TIERS),
@@ -1685,20 +1833,20 @@ impl GranuleHistory {
 
 /// Indexes created after 10 commits of granules, then 15 commits of new, updated and
 /// deleted granules: after every commit each index's tree merged with its deltas
-/// equals the entries of the current records, and the delta list stays within the
-/// N§8.4 bound while deltas merge up the tiers.
+/// equals the entries of the current records, and each index's delta list stays within
+/// the N§8.4 bound while deltas merge up the tiers.
 #[tokio_test]
 async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Error>> {
     let (fanout, tiers) = (GRANULE_FANOUT, GRANULE_TIERS);
     let storage = new_in_memory_storage().await?;
     let mut history = GranuleHistory::new(&storage).await?;
-    let (mut max_tier, mut paged_parts, mut paged_trees) = (0u8, false, false);
+    let (mut max_tier, mut paged_deltas, mut paged_trees) = (0u8, false, false);
     for commit in 1..=25u32 {
         let id = history.commit(commit).await?;
         let repo = &history.repo;
         let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
         if commit <= 10 {
-            assert!(snap.data.indexes.is_empty() && snap.data.deltas.is_empty());
+            assert!(snap.data.indexes.is_empty());
             continue;
         }
         let got = visible(repo, &snap).await?;
@@ -1707,22 +1855,26 @@ async fn index_deltas_match_the_records() -> Result<(), Box<dyn std::error::Erro
         for (name, (_, entries)) in &got {
             assert_eq!(entries.len(), history.live.len(), "{name} after commit {commit}");
         }
-        let below_top = snap.data.deltas.iter().filter(|d| d.tier < tiers - 1).count();
-        assert!(below_top <= usize::from(tiers - 1) * usize::from(fanout - 1));
-        assert!(snap.data.deltas.windows(2).all(|w| w[0].tier >= w[1].tier));
-        max_tier =
-            snap.data.deltas.iter().map(|d| d.tier).max().unwrap_or(0).max(max_tier);
-        paged_parts |=
-            snap.data.deltas.iter().flat_map(|d| &d.parts).any(|p| p.tree.height > 0);
-        paged_trees |= snap.data.indexes.iter().any(|(_, t)| t.height > 0);
+        for deltas in snap.data.indexes.iter().map(|i| &btree(i).deltas) {
+            let below_top = deltas.iter().filter(|d| d.tier < tiers - 1).count();
+            assert!(below_top <= usize::from(tiers - 1) * usize::from(fanout - 1));
+            assert!(deltas.windows(2).all(|w| w[0].tier >= w[1].tier));
+        }
+        max_tier = all_deltas(&snap).map(|d| d.tier).max().unwrap_or(0).max(max_tier);
+        paged_deltas |= all_deltas(&snap).any(|d| d.tree.height > 0);
+        paged_trees |= snap.data.indexes.iter().any(|i| btree(i).tree.height > 0);
     }
     assert_eq!((history.updated, history.deleted), (200, 100));
     assert_eq!(history.live.len(), 1900);
     assert_eq!(max_tier, tiers - 1);
-    assert!(paged_parts && paged_trees);
+    assert!(paged_deltas && paged_trees);
     let session = main_session(&history.repo).await?;
-    let listed: Vec<String> =
-        session.list_indexes().await?.into_iter().map(|(_, d)| d.name).collect();
+    let listed: Vec<String> = session
+        .list_indexes()
+        .await?
+        .into_iter()
+        .map(|(_, d)| d.name().to_string())
+        .collect();
     assert_eq!(
         listed.into_iter().sorted().collect::<Vec<_>>(),
         ["cloud", "datetime", "tile"]
@@ -1737,7 +1889,7 @@ async fn indexed_granules(
 ) -> Result<(Repository, SnapshotId, BTreeMap<u32, u32>), Box<dyn std::error::Error>> {
     let repo = create_v3_with(
         storage,
-        Ic3Config {
+        &Ic3Config {
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
             delta_root_budget_bytes: Some(256),
@@ -1827,8 +1979,8 @@ async fn one_index_session(
     Ok(repo.readonly_session(&VersionInfo::SnapshotId(id)).await?)
 }
 
-/// A dropped index loses its tree and its delta parts, the others keep their
-/// entries; a renamed index keeps its id and entries.
+/// A dropped index loses its tree and its deltas, the others keep their entries and
+/// deltas; a renamed index keeps its id and entries.
 #[tokio_test]
 async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
@@ -1837,18 +1989,15 @@ async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     let before = visible(&repo, &before_snap).await?;
     assert_eq!(before, brute_force(&repo, &before_snap).await?);
     let cloud = before["cloud"].0;
-    assert!(before_snap.data.deltas.iter().any(|d| d.tier == 1));
-    assert!(
-        before_snap.data.deltas.iter().all(|d| d.parts.iter().any(|p| p.index == cloud))
-    );
+    assert!(all_deltas(&before_snap).any(|d| d.tier == 1));
+    let cloud_entry = before_snap.data.indexes.iter().find(|i| i.def.id == cloud);
+    assert!(!btree(cloud_entry.expect("cloud")).deltas.is_empty());
 
     let mut session = repo.writable_session("main").await?;
     session.drop_index("cloud").await?;
     let id = session.commit("drop cloud").execute().await?;
     let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-    assert!(snap.data.indexes.iter().all(|(d, _)| d.id != cloud && d.name != "cloud"));
-    assert!(snap.data.deltas.iter().flat_map(|d| &d.parts).all(|p| p.index != cloud));
-    assert_eq!(snap.data.deltas.len(), before_snap.data.deltas.len());
+    assert!(snap.data.indexes.iter().all(|i| i.def.id != cloud && i.def.name != "cloud"));
     let mut expected = before.clone();
     expected.remove("cloud");
     assert_eq!(visible(&repo, &snap).await?, expected);
@@ -1858,7 +2007,7 @@ async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
             .data
             .indexes
             .iter()
-            .filter(|(d, _)| d.id != cloud)
+            .filter(|i| i.def.id != cloud)
             .cloned()
             .collect::<Vec<_>>()
     );
@@ -1873,8 +2022,12 @@ async fn drop_and_rename_indexes() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!renamed.contains_key("tile"));
     assert_eq!(renamed, brute_force(&repo, &snap).await?);
     let session = main_session(&repo).await?;
-    let listed: BTreeMap<String, IndexId> =
-        session.list_indexes().await?.into_iter().map(|(id, d)| (d.name, id)).collect();
+    let listed: BTreeMap<String, IndexId> = session
+        .list_indexes()
+        .await?
+        .into_iter()
+        .map(|(id, d)| (d.name().to_string(), id))
+        .collect();
     assert_eq!(listed["mgrs"], expected["tile"].0);
     assert_eq!(listed.len(), 2);
 
@@ -1905,7 +2058,8 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
     assert!(session.rename_index("tile", "x").await.is_err());
     assert!(session.rename_index("cloud", "").await.is_err());
     let mut invalid = tile.clone();
-    invalid.r#where = serde_json::from_value(serde_json::json!({"path_glob": "x"}))?;
+    let IndexKind::BTree(b) = &mut invalid.kind;
+    b.r#where = serde_json::from_value(serde_json::json!({"path_glob": "x"}))?;
     assert!(session.create_index(invalid).await.is_err());
     // only the valid operation was recorded
     session.commit("cloud").execute().await?;
@@ -1981,6 +2135,113 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
             Err(SessionErrorKind::Unsupported(_))
         ));
     }
+    Ok(())
+}
+
+/// Three indexes created in one commit equal the same indexes created one per
+/// commit: the same entries and query answers. The commits also add, update and
+/// delete granules, one of them a record the strict index can't convert.
+#[tokio_test]
+async fn indexes_created_together_equal_one_per_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3_with(
+        &storage,
+        &Ic3Config {
+            node_leaf_target_bytes: Some(4 << 10),
+            index_leaf_target_bytes: Some(1 << 10),
+            internal_target_bytes: Some(1 << 10),
+            root_budget_bytes: Some(2 << 10),
+            index_root_budget_bytes: Some(2 << 10),
+            ..Ic3Config::default()
+        },
+    )
+    .await?;
+    let mut session = repo.writable_session("main").await?;
+    for p in ["/", "/2025", "/2025/07"] {
+        session.add_group(path(p), group_meta(&serde_json::json!({}))).await?;
+    }
+    for d in 1..=28 {
+        let p = path(&format!("/2025/07/{d:02}"));
+        session.add_group(p, group_meta(&serde_json::json!({}))).await?;
+    }
+    let mut live = BTreeMap::new();
+    for i in 0..300 {
+        session
+            .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
+            .await?;
+        live.insert(i, i % 101);
+    }
+    let mut bad = granule_attrs(300, 1);
+    bad["datetime"] = serde_json::json!("yesterday");
+    session.add_group(granule_path(300), group_meta(&bad)).await?;
+    let base = session.commit("granules").execute().await?;
+    let base_snap = repo.asset_manager().fetch_snapshot_v3(&base).await?;
+    assert!(base_snap.data.nodes.object_count >= 3);
+    repo.create_branch("separate", &base).await?;
+
+    let changes =
+        async |session: &mut Session| -> Result<(), Box<dyn std::error::Error>> {
+            session.delete_group(granule_path(300)).await?;
+            for i in 0..10 {
+                session
+                    .update_group(
+                        &granule_path(i),
+                        group_meta(&granule_attrs(i, 100 - i)),
+                    )
+                    .await?;
+            }
+            for i in 10..15 {
+                session.delete_group(granule_path(i)).await?;
+            }
+            for i in 301..321 {
+                session
+                    .add_group(granule_path(i), group_meta(&granule_attrs(i, i % 101)))
+                    .await?;
+            }
+            Ok(())
+        };
+    (0..10).for_each(|i| {
+        live.insert(i, 100 - i);
+    });
+    (10..15).for_each(|i| {
+        live.remove(&i);
+    });
+    (301..321).for_each(|i| {
+        live.insert(i, i % 101);
+    });
+
+    let mut s = repo.writable_session("main").await?;
+    changes(&mut s).await?;
+    for def in granule_indexes() {
+        s.create_index(def).await?;
+    }
+    let together = s.commit("together").execute().await?;
+
+    let mut separate = base;
+    for (n, def) in granule_indexes().into_iter().enumerate() {
+        let mut s = repo.writable_session("separate").await?;
+        if n == 0 {
+            changes(&mut s).await?;
+        }
+        s.create_index(def).await?;
+        separate = s.commit(format!("index {n}")).execute().await?;
+    }
+
+    let entries = async |id: &SnapshotId| -> Result<_, Box<dyn std::error::Error>> {
+        let snap = repo.asset_manager().fetch_snapshot_v3(id).await?;
+        let got = visible(&repo, &snap).await?;
+        assert_eq!(got, brute_force(&repo, &snap).await?);
+        Ok(got.into_iter().map(|(name, (_, keys))| (name, keys)).collect::<Vec<_>>())
+    };
+    let got = entries(&together).await?;
+    assert_eq!(got, entries(&separate).await?);
+    assert_eq!(
+        got.iter().map(|(name, keys)| (name.as_str(), keys.len())).collect::<Vec<_>>(),
+        [("cloud", live.len()), ("datetime", live.len()), ("tile", live.len())]
+    );
+    check_granule_queries(&repo, &together, &live).await?;
+    check_granule_queries(&repo, &separate, &live).await?;
     Ok(())
 }
 
@@ -2119,6 +2380,8 @@ fn granule_matches(e: &QueryExpr, i: u32, cloud: u32) -> bool {
                 if *hi_inclusive { v <= hi } else { v < hi }
             })
         }
+        // every granule has every indexed attribute
+        QueryExpr::Missing { .. } => false,
         QueryExpr::And(children) => children.iter().all(|c| granule_matches(c, i, cloud)),
         QueryExpr::Or(children) => children.iter().any(|c| granule_matches(c, i, cloud)),
     }
@@ -2229,7 +2492,7 @@ async fn queries_match_brute_force() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-        assert!(!snap.data.deltas.is_empty());
+        assert!(all_deltas(&snap).next().is_some());
         for q in &queries {
             check_query(&session, q, &brute_force_query(&history.live, q)).await?;
         }
@@ -2293,22 +2556,25 @@ async fn check_granule_queries(
 }
 
 /// Compacting the granule history folds its top-tier delta into the index trees as a
-/// maintenance snapshot on `main`: every index's entries and every query answer stay
-/// the same, also after a later commit; tips without a top-tier delta are left alone.
+/// maintenance snapshot on `main`, then compacting all folds the lower tiers too:
+/// every index's entries and every query answer stay the same, also after a later
+/// commit; tips without a delta in scope are left alone.
 #[tokio_test]
 async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
+    const TOP: CompactionScope = CompactionScope::TopTier;
+    const ALL: CompactionScope = CompactionScope::All;
     let storage = new_in_memory_storage().await?;
     let mut history = GranuleHistory::new(&storage).await?;
     let top = GRANULE_TIERS - 1;
     let mut untouched_with_deltas = 0;
-    // tiers after commit 29: [2, 2, 0]
+    // each index's tiers after commit 29: [2, 2, 0]
     for commit in 1..=29u32 {
         let id = history.commit(commit).await?;
         let snap = history.repo.asset_manager().fetch_snapshot_v3(&id).await?;
-        if snap.data.deltas.iter().all(|d| d.tier < top) {
-            assert_eq!(history.repo.compact_indexes("main").await?, None);
+        if all_deltas(&snap).all(|d| d.tier < top) {
+            assert_eq!(history.repo.compact_indexes("main", TOP, None).await?, None);
             assert_eq!(history.repo.lookup_branch("main").await?, id);
-            untouched_with_deltas += usize::from(!snap.data.deltas.is_empty());
+            untouched_with_deltas += usize::from(all_deltas(&snap).next().is_some());
         }
     }
     assert!(untouched_with_deltas > 0);
@@ -2317,15 +2583,15 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     let tip_id = repo.lookup_branch("main").await?;
     let tip = repo.asset_manager().fetch_snapshot_v3(&tip_id).await?;
     let (consumed, kept): (Vec<_>, Vec<_>) =
-        tip.data.deltas.iter().partition(|d| d.tier == top);
+        all_deltas(&tip).partition(|d| d.tier == top);
     assert!(consumed.len() > 1 && !kept.is_empty());
     let before = visible(repo, &tip).await?;
     check_granule_queries(repo, &tip_id, &history.live).await?;
 
-    let id = repo.compact_indexes("main").await?.expect("a top-tier delta");
+    let id = repo.compact_indexes("main", TOP, None).await?.expect("a top-tier delta");
     assert_eq!(repo.lookup_branch("main").await?, id);
     assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(tip_id.clone()));
-    let (ops, _, _) = repo.ops_log().await?;
+    let (ops, _) = repo.ops_log().await?;
     let ops: Vec<_> = ops.try_collect().await?;
     assert_eq!(
         ops[0].1,
@@ -2342,21 +2608,35 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
     assert!(snap.data.flushed_at > tip.data.flushed_at);
     assert_eq!(snap.data.nodes, tip.data.nodes);
     assert_eq!(snap.data.chunk_refs, tip.data.chunk_refs);
-    assert_eq!(snap.data.deltas.iter().collect::<Vec<_>>(), kept);
-    assert!(snap.data.deltas.len() < tip.data.deltas.len());
+    assert_eq!(all_deltas(&snap).collect::<Vec<_>>(), kept);
+    assert!(all_deltas(&snap).count() < all_deltas(&tip).count());
     assert_eq!(snap.data.indexes.len(), tip.data.indexes.len());
-    for ((def, root), (old_def, old_root)) in
-        snap.data.indexes.iter().zip(&tip.data.indexes)
-    {
-        assert_eq!(def, old_def);
-        let folded = consumed.iter().flat_map(|d| &d.parts).any(|p| p.index == def.id);
-        assert_eq!(root != old_root, folded, "index {}", def.name);
+    for (new, old) in snap.data.indexes.iter().zip(&tip.data.indexes) {
+        assert_eq!(new.def, old.def);
+        let folded = btree(old).deltas.iter().any(|d| d.tier == top);
+        assert_eq!(btree(new).tree != btree(old).tree, folded, "index {}", new.def.name);
     }
     let after = visible(repo, &snap).await?;
     assert_eq!(after, before);
     assert_eq!(after, brute_force(repo, &snap).await?);
     check_granule_queries(repo, &id, &history.live).await?;
-    assert_eq!(repo.compact_indexes("main").await?, None);
+    assert_eq!(repo.compact_indexes("main", TOP, None).await?, None);
+
+    let top_id = id;
+    let id = repo.compact_indexes("main", ALL, None).await?.expect("lower-tier deltas");
+    assert_eq!(repo.lookup_snapshot(&id).await?.parent_id, Some(top_id));
+    let all = repo.asset_manager().fetch_snapshot_v3(&id).await?;
+    assert_eq!(all.data.kind, SnapshotKind::Maintenance);
+    assert!(all_deltas(&all).next().is_none());
+    assert_eq!(
+        (&all.data.nodes, &all.data.chunk_refs),
+        (&tip.data.nodes, &tip.data.chunk_refs)
+    );
+    let all_visible = visible(repo, &all).await?;
+    assert_eq!(all_visible, before);
+    assert_eq!(all_visible, brute_force(repo, &all).await?);
+    check_granule_queries(repo, &id, &history.live).await?;
+    assert_eq!(repo.compact_indexes("main", ALL, None).await?, None);
 
     let id = history.commit(30).await?;
     let repo = &history.repo;
@@ -2368,7 +2648,7 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
         .spec_version(SpecVersionBin::V2)
         .execute()
         .await?;
-    let err = v2.compact_indexes("main").await.expect_err("unsupported");
+    let err = v2.compact_indexes("main", ALL, None).await.expect_err("unsupported");
     assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
     Ok(())
 }
@@ -2394,14 +2674,16 @@ async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> 
             let tip = repo.lookup_branch("main").await?;
             let tip = repo.asset_manager().fetch_snapshot_v3(&tip).await?;
             // tier 1 is the top
-            if tip.data.deltas.iter().any(|d| d.tier == 1) {
+            if all_deltas(&tip).any(|d| d.tier == 1) {
                 break;
             }
             update(&repo).await?.commit("more").execute().await?;
         }
         let mut session = update(&repo).await?;
-        let (compacted, committed) =
-            tokio::join!(repo.compact_indexes("main"), session.commit("race").execute());
+        let (compacted, committed) = tokio::join!(
+            repo.compact_indexes("main", CompactionScope::TopTier, None),
+            session.commit("race").execute()
+        );
         let tip = repo.lookup_branch("main").await?;
         match (compacted, committed) {
             (Ok(Some(id)), Err(err)) => {
@@ -2422,6 +2704,382 @@ async fn compaction_and_commit_race() -> Result<(), Box<dyn std::error::Error>> 
             }
             other => panic!("one of them must win: {other:?}"),
         }
+    }
+    Ok(())
+}
+
+/// Indexes "a" on `/a` of the groups `/a*` and "b" on `/b` of the groups `/b*`,
+/// fanout 3 and 2 tiers. Commit 0 creates them, commit 1 adds `/b0`, commits 2–4
+/// add `/a0`–`/a2`; the snapshot of each commit, in order.
+async fn two_index_history(
+    storage: &Arc<dyn Storage + Send + Sync>,
+) -> Result<(Repository, Vec<SnapshotId>), Box<dyn std::error::Error>> {
+    let repo = create_v3_with(
+        storage,
+        &Ic3Config {
+            delta_fanout: Some(3),
+            delta_tiers: Some(2),
+            ..Ic3Config::default()
+        },
+    )
+    .await?;
+    let def = |name: &str| -> IndexDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "int64",
+            "where": {"path_glob": format!("/{name}*")},
+            "pipeline": {"selector": {"attr": format!("/{name}")}},
+        }))
+        .expect("index definition")
+    };
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+    session.create_index(def("a")).await?;
+    session.create_index(def("b")).await?;
+    let mut snaps = vec![session.commit("indexes").execute().await?];
+    for (name, n) in [("b", 1), ("a", 0), ("a", 1), ("a", 2)] {
+        let mut session = repo.writable_session("main").await?;
+        let attrs = serde_json::json!({ name: n });
+        session.add_group(path(&format!("/{name}{n}")), group_meta(&attrs)).await?;
+        snaps.push(session.commit(format!("{name}{n}")).execute().await?);
+    }
+    Ok((repo, snaps))
+}
+
+/// Id and tier of each delta of index `name` in snapshot `snap`.
+async fn deltas_of(
+    repo: &Repository,
+    snap: &SnapshotId,
+    name: &str,
+) -> Result<Vec<(PageId, u8)>, Box<dyn std::error::Error>> {
+    let snap = repo.asset_manager().fetch_snapshot_v3(snap).await?;
+    let entry =
+        snap.data.indexes.iter().find(|i| i.def.name == name).ok_or("no index")?;
+    Ok(btree(entry).deltas.iter().map(|d| (d.id.clone(), d.tier)).collect())
+}
+
+async fn count(
+    session: &Session,
+    q: QueryExpr,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    match session.query(&q, QueryOutput::Count, None).await? {
+        QueryResult::Count(n) => Ok(n),
+        other => Err(format!("a count expected, got {other:?}").into()),
+    }
+}
+
+/// Paths by scan and by every probe driver, and the count, equal `expected`.
+async fn check_paths(
+    session: &Session,
+    e: &QueryExpr,
+    expected: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths: Vec<Path> = expected.iter().map(|p| path(p)).collect();
+    let mut strategies = vec![QueryStrategy::Auto, QueryStrategy::Scan];
+    if let QueryExpr::And(children) = e {
+        strategies.push(QueryStrategy::Probe { driver: None });
+        strategies.extend(
+            (0..children.len()).map(|d| QueryStrategy::Probe { driver: Some(d) }),
+        );
+    }
+    for strategy in strategies {
+        let got = session.query_with(e, QueryOutput::Paths, None, strategy).await?;
+        assert_eq!(got, QueryResult::Paths(paths.clone()), "{e:?} {strategy:?}");
+    }
+    assert_eq!(count(session, e.clone()).await?, expected.len() as u64, "{e:?}");
+    Ok(())
+}
+
+/// An index with `index_missing` over the groups `/img/*`: the nodes without a
+/// version are found by `missing` and never by `eq` or `range`, after the build and
+/// after commits that add, update and delete nodes.
+#[tokio_test]
+async fn missing_values_are_indexed() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let repo = create_v3(&storage).await?;
+    let def = |name: &str, index_missing: bool| -> IndexDefinition {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "int64", "index_missing": index_missing,
+            "where": {"path_glob": "/img/*"},
+            "pipeline": {"selector": {"attr": format!("/{name}")}},
+        }))
+        .expect("index definition")
+    };
+    let missing = || QueryExpr::Missing { index: "version".into() };
+    let below = |hi: i64| range("version", None, Some(hi.into()));
+    let any_version = || range("version", None, None);
+    let campaign = |c: i64| QueryExpr::Eq { index: "campaign".into(), value: c.into() };
+    let meta = |attrs: serde_json::Value| group_meta(&attrs);
+    let main = || VersionInfo::BranchTipRef("main".to_string());
+
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/"), meta(serde_json::json!({}))).await?;
+    session.add_group(path("/img"), meta(serde_json::json!({}))).await?;
+    session
+        .add_group(path("/img/a"), meta(serde_json::json!({"version": 3, "campaign": 1})))
+        .await?;
+    session.add_group(path("/img/b"), meta(serde_json::json!({}))).await?;
+    session.commit("images").execute().await?;
+
+    // built from the existing nodes; `/other` is outside the population
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/other"), meta(serde_json::json!({}))).await?;
+    session.create_index(def("version", true)).await?;
+    session.create_index(def("campaign", false)).await?;
+    session.commit("indexes").execute().await?;
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/b"]).await?;
+    check_paths(&session, &below(4), &["/img/a"]).await?;
+    check_paths(&session, &any_version(), &["/img/a"]).await?;
+    check_paths(
+        &session,
+        &QueryExpr::Or(vec![missing(), below(4)]),
+        &["/img/a", "/img/b"],
+    )
+    .await?;
+    let err = session
+        .query(&QueryExpr::Missing { index: "campaign".into() }, QueryOutput::Count, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("campaign"), "{err}");
+
+    // deltas: new nodes, a node that gets a version, a node that loses it
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(path("/img/c"), meta(serde_json::json!({"campaign": 1}))).await?;
+    session
+        .add_group(path("/img/d"), meta(serde_json::json!({"version": 4, "campaign": 2})))
+        .await?;
+    session
+        .update_group(&path("/img/b"), meta(serde_json::json!({"version": 4})))
+        .await?;
+    session
+        .update_group(&path("/img/a"), meta(serde_json::json!({"campaign": 1})))
+        .await?;
+    session.commit("process").execute().await?;
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/a", "/img/c"]).await?;
+    check_paths(&session, &below(5), &["/img/b", "/img/d"]).await?;
+    check_paths(&session, &any_version(), &["/img/b", "/img/d"]).await?;
+    check_paths(
+        &session,
+        &QueryExpr::And(vec![missing(), campaign(1)]),
+        &["/img/a", "/img/c"],
+    )
+    .await?;
+    check_paths(&session, &QueryExpr::And(vec![missing(), campaign(2)]), &[]).await?;
+
+    let mut session = repo.writable_session("main").await?;
+    session.delete_group(path("/img/c")).await?;
+    session.commit("delete").execute().await?;
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/a"]).await?;
+
+    // without deltas the count of `missing` comes from entry counts
+    repo.compact_indexes("main", CompactionScope::All, None).await?.expect("deltas");
+    let session = repo.readonly_session(&main()).await?;
+    check_paths(&session, &missing(), &["/img/a"]).await?;
+    check_paths(&session, &any_version(), &["/img/b", "/img/d"]).await?;
+    Ok(())
+}
+
+/// Tiers are per index: commits that only add entries to "a" merge a's deltas and
+/// leave b's delta untouched.
+#[tokio_test]
+async fn tiers_are_per_index() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, snaps) = two_index_history(&storage).await?;
+    assert!(deltas_of(&repo, &snaps[1], "a").await?.is_empty());
+    let a_before = deltas_of(&repo, &snaps[3], "a").await?;
+    assert_eq!(a_before.iter().map(|(_, tier)| *tier).collect::<Vec<_>>(), [0, 0]);
+    assert_ne!(a_before[0].0, a_before[1].0);
+    let b_before = deltas_of(&repo, &snaps[3], "b").await?;
+    let a_after = deltas_of(&repo, &snaps[4], "a").await?;
+    let b_after = deltas_of(&repo, &snaps[4], "b").await?;
+    assert_eq!(a_after.iter().map(|(_, tier)| *tier).collect::<Vec<_>>(), [1]);
+    assert_eq!(b_after, b_before);
+    assert_eq!(b_after.len(), 1);
+    assert_eq!(b_after, deltas_of(&repo, &snaps[1], "b").await?);
+    let session4 =
+        repo.readonly_session(&VersionInfo::SnapshotId(snaps[4].clone())).await?;
+    assert_eq!(count(&session4, eq("a", 2.into())).await?, 1);
+    assert_eq!(count(&session4, eq("a", 0.into())).await?, 1);
+    assert_eq!(count(&session4, eq("b", 1.into())).await?, 1);
+    Ok(())
+}
+
+/// Compaction applies its scope index by index.
+#[tokio_test]
+async fn compaction_is_per_index() -> Result<(), Box<dyn std::error::Error>> {
+    let storage = new_in_memory_storage().await?;
+    let (repo, snaps) = two_index_history(&storage).await?;
+    let tip = repo.asset_manager().fetch_snapshot_v3(&snaps[4]).await?;
+    let check = async |id: &SnapshotId| -> Result<(), Box<dyn std::error::Error>> {
+        let snap = repo.asset_manager().fetch_snapshot_v3(id).await?;
+        assert_eq!(visible(&repo, &snap).await?, brute_force(&repo, &snap).await?);
+        let session = repo.readonly_session(&VersionInfo::SnapshotId(id.clone())).await?;
+        for (name, n) in [("a", 0), ("a", 1), ("a", 2), ("b", 1)] {
+            assert_eq!(count(&session, eq(name, n.into())).await?, 1, "{name} {n}");
+        }
+        Ok(())
+    };
+
+    // a's tier-1 delta is the top tier with 2 tiers; b's tier-0 delta isn't
+    let top =
+        repo.compact_indexes("main", CompactionScope::TopTier, None).await?.expect("a");
+    assert!(deltas_of(&repo, &top, "a").await?.is_empty());
+    assert_eq!(
+        deltas_of(&repo, &top, "b").await?,
+        deltas_of(&repo, &snaps[4], "b").await?
+    );
+    let snap = repo.asset_manager().fetch_snapshot_v3(&top).await?;
+    let tree = |s: &SnapshotV3, name: &str| {
+        let (pos, _) = s.index_by_name(name).expect("an index");
+        btree(&s.data.indexes[pos]).tree.clone()
+    };
+    assert_ne!(tree(&snap, "a"), tree(&tip, "a"));
+    assert_eq!(tree(&snap, "b"), tree(&tip, "b"));
+    check(&top).await?;
+    assert_eq!(repo.compact_indexes("main", CompactionScope::TopTier, None).await?, None);
+
+    let all = repo.compact_indexes("main", CompactionScope::All, None).await?.expect("b");
+    let snap = repo.asset_manager().fetch_snapshot_v3(&all).await?;
+    assert!(all_deltas(&snap).next().is_none());
+    assert_ne!(tree(&snap, "b"), tree(&tip, "b"));
+    check(&all).await?;
+    assert_eq!(repo.compact_indexes("main", CompactionScope::All, None).await?, None);
+    Ok(())
+}
+
+/// Compaction folds only the indexes it is given, and applies its scope to them.
+#[tokio_test]
+async fn compaction_of_selected_indexes() -> Result<(), Box<dyn std::error::Error>> {
+    const ALL: CompactionScope = CompactionScope::All;
+    const TOP: CompactionScope = CompactionScope::TopTier;
+    let storage = new_in_memory_storage().await?;
+    let (repo, snaps) = two_index_history(&storage).await?;
+    let tip = repo.asset_manager().fetch_snapshot_v3(&snaps[4]).await?;
+    let tree = |s: &SnapshotV3, name: &str| {
+        let (pos, _) = s.index_by_name(name).expect("an index");
+        btree(&s.data.indexes[pos]).tree.clone()
+    };
+    let check = async |id: &SnapshotId| -> Result<(), Box<dyn std::error::Error>> {
+        let snap = repo.asset_manager().fetch_snapshot_v3(id).await?;
+        assert_eq!(visible(&repo, &snap).await?, brute_force(&repo, &snap).await?);
+        Ok(())
+    };
+
+    let err = repo
+        .compact_indexes("main", ALL, Some(&["a", "nope"]))
+        .await
+        .expect_err("an unknown index");
+    assert!(err.to_string().contains("\"nope\""), "{err}");
+    assert_eq!(repo.lookup_branch("main").await?, snaps[4]);
+
+    assert_eq!(repo.compact_indexes("main", ALL, Some(&[])).await?, None);
+    // a has a top-tier delta, but only b is selected, and b's delta is tier 0
+    assert_eq!(repo.compact_indexes("main", TOP, Some(&["b"])).await?, None);
+
+    let only_b = repo.compact_indexes("main", ALL, Some(&["b"])).await?.expect("b");
+    assert!(deltas_of(&repo, &only_b, "b").await?.is_empty());
+    assert_eq!(
+        deltas_of(&repo, &only_b, "a").await?,
+        deltas_of(&repo, &snaps[4], "a").await?
+    );
+    let snap = repo.asset_manager().fetch_snapshot_v3(&only_b).await?;
+    assert_eq!(tree(&snap, "a"), tree(&tip, "a"));
+    assert_ne!(tree(&snap, "b"), tree(&tip, "b"));
+    check(&only_b).await?;
+    // nothing left to fold in b, though a still has its delta
+    assert_eq!(repo.compact_indexes("main", ALL, Some(&["b"])).await?, None);
+
+    let only_a = repo.compact_indexes("main", TOP, Some(&["a", "a"])).await?.expect("a");
+    let snap = repo.asset_manager().fetch_snapshot_v3(&only_a).await?;
+    assert!(all_deltas(&snap).next().is_none());
+    assert_ne!(tree(&snap, "a"), tree(&tip, "a"));
+    check(&only_a).await?;
+    Ok(())
+}
+
+/// The data of the only index in `snap`.
+async fn only_btree_index(
+    repo: &Repository,
+    snap: &SnapshotId,
+) -> Result<BTreeIndexData, Box<dyn std::error::Error>> {
+    let stored = repo.asset_manager().fetch_snapshot_v3(snap).await?;
+    let [entry] = stored.data.indexes.as_slice() else {
+        panic!("one index expected");
+    };
+    Ok(btree(entry).clone())
+}
+
+/// An index tree larger than its budget lives outside the snapshot, whether built by
+/// the commit that creates the index or by compaction; queries agree.
+#[tokio_test]
+async fn large_index_trees_are_not_embedded() -> Result<(), Box<dyn std::error::Error>> {
+    let value = |i: u32| serde_json::json!(format!("value-{i:04}"));
+    // sorts right after `value(i)`
+    let later_value = |i: u32| serde_json::json!(format!("value-{i:04}x"));
+    let def: IndexDefinition = serde_json::from_value(serde_json::json!({
+        "name": "v", "value_type": "string", "strict": false,
+        "where": {"node_type": "group"},
+        "pipeline": {"selector": {"attr": "/v"}},
+    }))?;
+    for (index_root_budget_bytes, embedded) in [(None, false), (Some(1 << 20), true)] {
+        let storage = new_in_memory_storage().await?;
+        let repo = create_v3_with(
+            &storage,
+            &Ic3Config { index_root_budget_bytes, ..Ic3Config::default() },
+        )
+        .await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(path("/"), group_meta(&serde_json::json!({}))).await?;
+        for i in 0..3_000 {
+            let attrs = serde_json::json!({"v": value(i)});
+            session.add_group(path(&format!("/g{i:04}")), group_meta(&attrs)).await?;
+        }
+        session.commit("groups").execute().await?;
+
+        let mut session = repo.writable_session("main").await?;
+        session.create_index(def.clone()).await?;
+        let created = session.commit("index").execute().await?;
+        let index = only_btree_index(&repo, &created).await?;
+        assert_eq!(index.tree.entry_count, 3_000);
+        assert!(index.deltas.is_empty());
+        let height = index.tree.height;
+        assert_eq!(height == 0, embedded, "{index_root_budget_bytes:?}: built {height}");
+
+        let mut session = repo.writable_session("main").await?;
+        for i in 1_000..1_500 {
+            let attrs = serde_json::json!({"v": later_value(i)});
+            session.add_group(path(&format!("/h{i:04}")), group_meta(&attrs)).await?;
+        }
+        let later = session.commit("later groups").execute().await?;
+        assert_eq!(only_btree_index(&repo, &later).await?.deltas.len(), 1);
+        let compacted = repo
+            .compact_indexes("main", CompactionScope::All, None)
+            .await?
+            .expect("a compacted snapshot");
+        let index = only_btree_index(&repo, &compacted).await?;
+        assert_eq!(index.tree.entry_count, 3_500);
+        assert!(index.deltas.is_empty());
+        let height = index.tree.height;
+        assert_eq!(
+            height == 0,
+            embedded,
+            "{index_root_budget_bytes:?}: compacted {height}"
+        );
+
+        let session = main_session(&repo).await?;
+        for v in [value(1234), later_value(1234)] {
+            assert_eq!(
+                session.query(&eq("v", v), QueryOutput::Count, None).await?,
+                QueryResult::Count(1)
+            );
+        }
+        let between = range("v", Some(value(1000)), Some(value(2000)));
+        assert_eq!(
+            session.query(&between, QueryOutput::Count, None).await?,
+            QueryResult::Count(1_500)
+        );
     }
     Ok(())
 }
@@ -2448,6 +3106,8 @@ fn multi_valued_matches(e: &QueryExpr, bands: &[i64], kind: &str) -> bool {
             lo.as_ref().is_none_or(|lo| lo.as_i64().expect("an int") <= *b)
                 && hi.as_ref().is_none_or(|hi| *b < hi.as_i64().expect("an int"))
         }),
+        // every node has bands and a kind
+        QueryExpr::Missing { .. } => false,
         QueryExpr::And(children) => {
             children.iter().all(|c| multi_valued_matches(c, bands, kind))
         }
@@ -2465,10 +3125,11 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(
         &storage,
-        Ic3Config {
+        &Ic3Config {
             index_leaf_target_bytes: Some(1 << 10),
             internal_target_bytes: Some(1 << 10),
             root_budget_bytes: Some(2 << 10),
+            index_root_budget_bytes: Some(2 << 10),
             delta_root_budget_bytes: Some(256),
             ..Ic3Config::default()
         },
@@ -2541,8 +3202,8 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     session.create_index(def("kind", "string", "/kind")).await?;
     let id = session.commit("indexes").execute().await?;
     let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-    assert!(snap.data.deltas.is_empty());
-    assert!(snap.data.indexes.iter().any(|(_, t)| t.height > 0));
+    assert!(all_deltas(&snap).next().is_none());
+    assert!(snap.data.indexes.iter().any(|i| btree(i).tree.height > 0));
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let fours = live.values().filter(|b| b.contains(&4)).count() as u64;
     assert!(fours > 0);
@@ -2587,7 +3248,10 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
     live.insert(0, original);
     let id = session.commit("back").execute().await?;
     let snap = repo.asset_manager().fetch_snapshot_v3(&id).await?;
-    assert_eq!(snap.data.deltas.len(), 2);
+    // "back" changes no `kind` entry
+    let deltas: Vec<_> =
+        snap.data.indexes.iter().map(|i| (&*i.def.name, btree(i).deltas.len())).collect();
+    assert_eq!(deltas, [("bands", 2), ("kind", 1)]);
     let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
     let QueryResult::Paths(paths) =
         session.query(&probe_back, QueryOutput::Paths, None).await?
@@ -2602,6 +3266,8 @@ async fn queries_on_a_multi_valued_index() -> Result<(), Box<dyn std::error::Err
 #[cfg(feature = "arrow")]
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
 enum Cell {
+    /// The value of a missing entry.
+    Null,
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -2636,7 +3302,9 @@ fn table_rows(
         let paths = batch.column_by_name("path").expect("path column");
         let paths: &StringViewArray = paths.as_string_view();
         for i in 0..batch.num_rows() {
-            let cell = if let Some(a) = value.as_any().downcast_ref::<StringViewArray>() {
+            let cell = if value.is_null(i) {
+                Cell::Null
+            } else if let Some(a) = value.as_any().downcast_ref::<StringViewArray>() {
                 Cell::Str(a.value(i).to_string())
             } else if let Some(a) = value.as_any().downcast_ref::<Int64Array>() {
                 Cell::Int(a.value(i))
@@ -3020,6 +3688,109 @@ async fn table_where(
     let source = session.index_table_source(index, Some(expr), literals, mode).await?;
     let (_, batches) = read_table(source).await?;
     Ok(table_rows(&batches, BATCH_ROWS))
+}
+
+/// A table of an index with `index_missing` has one row with a null value for each
+/// missing entry, before the rows with a value. `Missing` keeps those rows, and `Eq`
+/// and `Range` never keep them.
+#[cfg(feature = "arrow")]
+#[tokio_test]
+async fn index_table_missing_entries() -> Result<(), Box<dyn std::error::Error>> {
+    use icechunk::ic3::index::table::BATCH_ROWS;
+
+    let repo = create_v3(&new_in_memory_storage().await?).await?;
+    let mut session = repo.writable_session("main").await?;
+    let groups = [
+        ("/a", serde_json::json!({"n": 2, "s": "a-value-longer-than-twelve-bytes"})),
+        ("/b", serde_json::json!({})),
+        ("/c", serde_json::json!({"n": 1, "s": "a-value-longer-than-twelve-bytes"})),
+        ("/d", serde_json::json!({})),
+    ];
+    for (p, attrs) in &groups {
+        session.add_group(path(p), group_meta(attrs)).await?;
+    }
+    for (name, value_type, index_missing) in
+        [("n", "int64", true), ("s", "string", true), ("plain", "int64", false)]
+    {
+        session
+            .create_index(serde_json::from_value(serde_json::json!({
+                "name": name, "value_type": value_type, "index_missing": index_missing,
+                "where": {"path_glob": "/*"},
+                "pipeline": {"selector": {"attr": format!("/{}", name.replace("plain", "n"))}},
+            }))?)
+            .await?;
+    }
+    let id = session.commit("indexes").execute().await?;
+    let session = repo.readonly_session(&VersionInfo::SnapshotId(id)).await?;
+    let row = |c: Cell, p: &str| (c, p.to_string());
+    let missing = |index: &str| QueryExpr::Missing { index: index.into() };
+
+    for batch_rows in [1, BATCH_ROWS] {
+        let source = session
+            .index_table_source("n", None, &[], FilterMode::Exact)
+            .await?
+            .with_batch_rows(batch_rows);
+        assert!(source.schema().field_with_name("value")?.is_nullable());
+        let (schema, batches) = read_table(source).await?;
+        assert!(batches.iter().all(|b| b.schema() == schema));
+        assert_eq!(
+            table_rows(&batches, batch_rows),
+            [
+                row(Cell::Null, "/b"),
+                row(Cell::Null, "/d"),
+                row(Cell::Int(1), "/c"),
+                row(Cell::Int(2), "/a"),
+            ]
+        );
+    }
+    let long = || Cell::Str("a-value-longer-than-twelve-bytes".into());
+    let (_, batches) =
+        read_table(session.index_table_source("s", None, &[], FilterMode::Exact).await?)
+            .await?;
+    assert_eq!(
+        table_rows(&batches, BATCH_ROWS),
+        [
+            row(Cell::Null, "/b"),
+            row(Cell::Null, "/d"),
+            row(long(), "/a"),
+            row(long(), "/c")
+        ]
+    );
+
+    for mode in [FilterMode::Exact, FilterMode::Superset] {
+        assert_eq!(
+            table_where(&session, "n", &missing("n"), &[], mode).await?,
+            [row(Cell::Null, "/b"), row(Cell::Null, "/d")]
+        );
+        assert_eq!(
+            table_where(&session, "n", &range("n", None, None), &[], mode).await?,
+            [row(Cell::Int(1), "/c"), row(Cell::Int(2), "/a")]
+        );
+        assert_eq!(
+            table_where(&session, "n", &eq("n", 1.into()), &[], mode).await?,
+            [row(Cell::Int(1), "/c")]
+        );
+        let either = QueryExpr::Or(vec![missing("n"), eq("n", 2.into())]);
+        assert_eq!(
+            table_where(&session, "n", &either, &[], mode).await?,
+            [row(Cell::Null, "/b"), row(Cell::Null, "/d"), row(Cell::Int(2), "/a")]
+        );
+    }
+
+    // an index without `index_missing` has no null and no `Missing` filter
+    let source =
+        session.index_table_source("plain", None, &[], FilterMode::Exact).await?;
+    assert!(!source.schema().field_with_name("value")?.is_nullable());
+    let (_, batches) = read_table(source).await?;
+    assert_eq!(
+        table_rows(&batches, BATCH_ROWS),
+        [row(Cell::Int(1), "/c"), row(Cell::Int(2), "/a")]
+    );
+    let err = table_where(&session, "plain", &missing("plain"), &[], FilterMode::Exact)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("doesn't index missing values"), "{err}");
+    Ok(())
 }
 
 /// A table filter has row meaning: an `And` of two ranges that one node matches with

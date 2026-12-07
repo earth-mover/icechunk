@@ -10,8 +10,8 @@ use crate::{
         v3::{
             V3Error, V3Result,
             page::{
-                IndexDefData, LeafEntries, LeafOrInternal, ObjectKind, SnapshotData,
-                SnapshotKind, TreeRootData,
+                BTreeIndexData, IndexDefData, LeafEntries, LeafOrInternal, ObjectKind,
+                SnapshotData, SnapshotKind, TreeRootData,
             },
         },
     },
@@ -25,18 +25,20 @@ pub struct SnapshotV3 {
     metadata: SnapshotProperties,
 }
 
-/// A tree of a snapshot.
+/// A tree of a snapshot or of the repo info.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TreeSel {
     Nodes,
     ChunkRefs,
-    /// By position in `SnapshotData::indexes`.
+    /// The base tree of the index at this position in `SnapshotData::indexes`.
     Index(usize),
-    /// Part `part` of delta `delta`, by position in `SnapshotData::deltas`.
-    DeltaPart {
+    /// Delta `delta` of the index at position `index`.
+    Delta {
+        index: usize,
         delta: usize,
-        part: usize,
     },
+    CatalogSnapshots,
+    CatalogOps,
 }
 
 impl TreeSel {
@@ -45,7 +47,9 @@ impl TreeSel {
             TreeSel::Nodes => PageDir::Nodes,
             TreeSel::ChunkRefs => PageDir::ChunkRefs,
             TreeSel::Index(_) => PageDir::IndexBase,
-            TreeSel::DeltaPart { .. } => PageDir::IndexDelta,
+            TreeSel::Delta { .. } => PageDir::IndexDelta,
+            TreeSel::CatalogSnapshots => PageDir::CatalogSnapshots,
+            TreeSel::CatalogOps => PageDir::CatalogOps,
         }
     }
 
@@ -53,8 +57,9 @@ impl TreeSel {
         match self {
             TreeSel::Nodes => ObjectKind::NodeLeaf,
             TreeSel::ChunkRefs => ObjectKind::ChunkRefsLeaf,
-            TreeSel::Index(_) => ObjectKind::IndexLeaf,
-            TreeSel::DeltaPart { .. } => ObjectKind::DeltaLeaf,
+            TreeSel::Index(_) => ObjectKind::BTreeLeaf,
+            TreeSel::Delta { .. } => ObjectKind::BTreeDeltaLeaf,
+            TreeSel::CatalogSnapshots | TreeSel::CatalogOps => ObjectKind::RecordLeaf,
         }
     }
 
@@ -63,8 +68,11 @@ impl TreeSel {
         match self {
             TreeSel::Nodes => LeafEntries::Node(Vec::new()),
             TreeSel::ChunkRefs => LeafEntries::ChunkRefs(Vec::new()),
-            TreeSel::Index(_) => LeafEntries::Index(Vec::new()),
-            TreeSel::DeltaPart { .. } => LeafEntries::Delta(Vec::new()),
+            TreeSel::Index(_) => LeafEntries::BTree(Vec::new()),
+            TreeSel::Delta { .. } => LeafEntries::BTreeDelta(Vec::new()),
+            TreeSel::CatalogSnapshots | TreeSel::CatalogOps => {
+                LeafEntries::Record(Vec::new())
+            }
         }
     }
 
@@ -103,10 +111,10 @@ impl SnapshotV3 {
             metadata: Vec::new(),
             kind: SnapshotKind::Commit,
             generation: 0,
+            parent_id: None,
             nodes: TreeSel::Nodes.empty_root(),
             chunk_refs: TreeSel::ChunkRefs.empty_root(),
             indexes: Vec::new(),
-            deltas: Vec::new(),
         }
     }
 
@@ -114,15 +122,24 @@ impl SnapshotV3 {
         &self.data.id
     }
 
+    pub fn metadata(&self) -> &SnapshotProperties {
+        &self.metadata
+    }
+
     pub fn root(&self, tree: TreeSel) -> Option<&TreeRootData> {
         match tree {
             TreeSel::Nodes => Some(&self.data.nodes),
             TreeSel::ChunkRefs => Some(&self.data.chunk_refs),
-            TreeSel::Index(i) => self.data.indexes.get(i).map(|(_, t)| t),
-            TreeSel::DeltaPart { delta, part } => {
-                self.data.deltas.get(delta)?.parts.get(part).map(|p| &p.tree)
+            TreeSel::Index(i) => self.btree(i).map(|b| &b.tree),
+            TreeSel::Delta { index, delta } => {
+                self.btree(index)?.deltas.get(delta).map(|d| &d.tree)
             }
+            TreeSel::CatalogSnapshots | TreeSel::CatalogOps => None,
         }
+    }
+
+    pub fn btree(&self, index: usize) -> Option<&BTreeIndexData> {
+        self.data.indexes.get(index)?.data.btree()
     }
 
     pub(crate) fn existing_root(&self, tree: TreeSel) -> RepositoryResult<&TreeRootData> {
@@ -136,8 +153,8 @@ impl SnapshotV3 {
             .indexes
             .iter()
             .enumerate()
-            .find(|(_, (def, _))| def.name == name)
-            .map(|(i, (def, _))| (i, def))
+            .find(|(_, i)| i.def.name == name)
+            .map(|(pos, i)| (pos, &i.def))
     }
 
     /// The parent is not stored in the snapshot.
@@ -149,6 +166,7 @@ impl SnapshotV3 {
             message: self.data.message.clone(),
             metadata: self.metadata.clone(),
             pruned_ancestor_tx_logs: Vec::new(),
+            merge_source: None,
         }
     }
 }

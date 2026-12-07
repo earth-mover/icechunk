@@ -1025,15 +1025,26 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    #[ignore = "FIXME(ic3): diff is not supported in ic3"]
     async fn test_diff() {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
         let (repo_alias, config, root) = setup_test_repo(&temp).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::new()).await.unwrap();
-        session.add_group("/a".try_into().unwrap(), Bytes::new()).await.unwrap();
+        session
+            .add_group(
+                Path::root(),
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await
+            .unwrap();
+        session
+            .add_group(
+                "/a".try_into().unwrap(),
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await
+            .unwrap();
         session.commit("add groups").execute().await.unwrap();
         let args =
             DiffArgs { repo: repo_alias, from: root.to_string(), to: "main".to_string() };
@@ -1047,7 +1058,6 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    #[ignore = "FIXME(ic3): diff is not supported in ic3"]
     async fn test_diff_updated_array() {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
@@ -1056,12 +1066,33 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
         let path: Path = "/array".try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::new()).await.unwrap();
-        session.add_array(path.clone(), shape.clone(), None, Bytes::new()).await.unwrap();
+        session
+            .add_group(
+                Path::root(),
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await
+            .unwrap();
+        session
+            .add_array(
+                path.clone(),
+                shape.clone(),
+                None,
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"array"}"#),
+            )
+            .await
+            .unwrap();
         let from = session.commit("add array").execute().await.unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
         session
-            .update_array(&path, shape, None, Bytes::from_static(b"new"))
+            .update_array(
+                &path,
+                shape,
+                None,
+                Bytes::from_static(
+                    br#"{"zarr_format":3,"node_type":"array","attributes":{"new":true}}"#,
+                ),
+            )
             .await
             .unwrap();
         let coords = ChunkIndices(vec![0]);

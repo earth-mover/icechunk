@@ -16,6 +16,7 @@ The tree::
     IcechunkError
     ├── ConflictError
     │   └── RebaseFailedError
+    ├── MergeFailedError
     ├── NotFoundError                 (also a KeyError)
     │   ├── NodeNotFoundError
     │   ├── SnapshotNotFoundError
@@ -26,26 +27,17 @@ The tree::
     ├── InvalidInputError             (also a ValueError)
     ├── SessionStateError
     ├── StorageError
-    ├── RepositoryForkedError
-    │   └── UpdateDurableButRepositoryForkedError
-    │       └── CommitDurableButRepositoryForkedError
     ├── FormatError
     └── InternalError
 """
 
 from enum import StrEnum
 
-from icechunk._icechunk_python import (
-    CommitDurableButRepositoryForkedError,
-    IcechunkError,
-    RepositoryForkedError,
-    UpdateDurableButRepositoryForkedError,
-)
+from icechunk._icechunk_python import IcechunkError
 
 # the Rust classifier looks every raised class up in this module
 __all__ = [
     "AlreadyExistsError",
-    "CommitDurableButRepositoryForkedError",
     "ErrorKind",
     "FormatError",
     "IcechunkError",
@@ -55,12 +47,10 @@ __all__ = [
     "NotFoundError",
     "ReadOnlyError",
     "RefNotFoundError",
-    "RepositoryForkedError",
     "RepositoryNotFoundError",
     "SessionStateError",
     "SnapshotNotFoundError",
     "StorageError",
-    "UpdateDurableButRepositoryForkedError",
 ]
 
 
@@ -81,10 +71,22 @@ class ErrorKind(StrEnum):
     COMMIT_CONFLICT = "commit-conflict"
     BRANCH_UPDATE_CONFLICT = "branch-update-conflict"
     REBASE_FAILED = "rebase-failed"
+    REBASE_NOT_AVAILABLE = "rebase-not-available"
     CONFIG_UPDATED = "config-updated"
     REPO_INFO_UPDATED = "repo-info-updated"
     UPDATE_ATTEMPTS_EXHAUSTED = "update-attempts-exhausted"
     GC_DELETES_FAILING = "gc-deletes-failing"
+    # branch merges
+    MERGE_CONFLICTS_UNRESOLVED = "merge-conflicts-unresolved"
+    MERGE_BASE_AMBIGUOUS = "merge-base-ambiguous"
+    MERGE_INDEX_CONFLICT = "merge-index-conflict"
+    INVALID_MERGE_RESOLUTION = "invalid-merge-resolution"
+    MERGE_RESOLVER_FAILED = "merge-resolver-failed"
+    MERGE_ATTEMPTS_EXHAUSTED = "merge-attempts-exhausted"
+    MERGE_BATCH_ABORTED = "merge-batch-aborted"
+    MERGE_BATCH_WRONG_BASE = "merge-batch-wrong-base"
+    MERGE_BATCH_BASE_NOT_IN_BRANCH = "merge-batch-base-not-in-branch"
+    MERGE_BATCH_DUPLICATE_SOURCE = "merge-batch-duplicate-source"
     # not found
     NODE_NOT_FOUND = "node-not-found"
     ANCESTOR_NODE_NOT_FOUND = "ancestor-node-not-found"
@@ -138,6 +140,7 @@ class ErrorKind(StrEnum):
     COMMIT_NOT_ALLOWED = "commit-not-allowed"
     MERGE_NOT_ALLOWED = "merge-not-allowed"
     CANNOT_FORK_READ_ONLY_SESSION = "cannot-fork-read-only-session"
+    NOT_A_DETACHED_SESSION = "not-a-detached-session"
     REARRANGE_SESSION_ONLY = "rearrange-session-only"
     NON_REARRANGE_SESSION = "non-rearrange-session"
     MOVE_INTO_SELF_OR_DESCENDANT = "move-into-self-or-descendant"
@@ -157,10 +160,6 @@ class ErrorKind(StrEnum):
     TAG_ERROR = "tag-error"
     INVALID_REPOSITORY_MIGRATION = "invalid-repository-migration"
     LAYOUT_CONVERSION_IN_PROGRESS = "layout-conversion-in-progress"
-    # forks
-    REPOSITORY_FORKED = "repository-forked"
-    UPDATE_DURABLE_BUT_REPOSITORY_FORKED = "update-durable-but-repository-forked"
-    COMMIT_DURABLE_BUT_REPOSITORY_FORKED = "commit-durable-but-repository-forked"
     # storage / environment
     OBJECT_NOT_FOUND = "object-not-found"
     OBJECT_STORE = "object-store"
@@ -174,7 +173,6 @@ class ErrorKind(StrEnum):
     VIRTUAL_CHUNK_FETCH = "virtual-chunk-fetch"
     VIRTUAL_CHUNK_MODIFIED = "virtual-chunk-modified"
     INVALID_OBJECT_SIZE = "invalid-object-size"
-    MIRROR_UNREADABLE = "mirror-unreadable"
     # format
     SERIALIZATION = "serialization"
     DESERIALIZATION = "deserialization"

@@ -2,7 +2,6 @@
 
 use std::{ops::Range, pin::Pin, sync::Arc};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, stream::BoxStream};
@@ -28,9 +27,10 @@ use icechunk_storage::sealed;
 use icechunk_types::ICResultExt as _;
 
 use super::{
-    DeleteObjectsResult, GcPhase, GetModifiedResult, ListInfo, PutCondition,
-    RepositoryCreation, Settings, Storage, StorageContext, StorageError, StorageInfo,
-    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    VersionedUpdateResult, WriteHint,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,7 +332,7 @@ impl std::fmt::Display for RedirectStorage {
     }
 }
 
-#[async_trait]
+#[icechunk_storage::maybe_send_async_trait]
 #[typetag::serde]
 impl Storage for RedirectStorage {
     fn storage_info(&self) -> StorageInfo {
@@ -348,14 +348,6 @@ impl Storage for RedirectStorage {
 
     async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
         self.backend().await?.writer_features().await
-    }
-
-    async fn gc_hook(
-        &self,
-        ctx: &StorageContext<'_>,
-        phase: GcPhase<'_>,
-    ) -> StorageResult<()> {
-        self.backend().await?.gc_hook(ctx, phase).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -382,6 +374,16 @@ impl Storage for RedirectStorage {
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
         self.backend().await?.get_object_range(ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.backend().await?.get_object_range_if_match(ctx, path, range, etag).await
     }
 
     async fn put_object(

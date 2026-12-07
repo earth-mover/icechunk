@@ -8,6 +8,7 @@
 //! - **Writable**: Can read and write chunks/metadata
 //! - **Rearrange**: Can move/rename nodes (no chunk writes)
 
+use crate::rt::JoinError;
 use async_stream::try_stream;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -26,7 +27,6 @@ use std::{
     },
 };
 use thiserror::Error;
-use tokio::task::JoinError;
 use tracing::{Instrument as _, Span, debug, info, instrument, trace, warn};
 
 use crate::{
@@ -65,6 +65,7 @@ use crate::{
             NodeType, Snapshot, SnapshotInfo, SnapshotProperties,
             inject_icechunk_metadata,
         },
+        timestamp_after,
         transaction_log::TransactionLog,
         v3::{
             fields::split_doc,
@@ -75,12 +76,23 @@ use crate::{
     },
     ic3::{
         self,
-        index::{IndexDefinition, IndexOp},
+        catalog::{
+            edit::{NewSnapshot, RepoEdit, SnapshotTarget},
+            store,
+        },
+        index::{IndexDefinition, IndexListing, IndexOp},
+        merge::{
+            MergeRequest, MergeResult, merge_snapshots,
+            resolver::{MergeConflictResolver, SolverContext, UnresolvedConflict},
+        },
         query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
+        snapshot::SnapshotV3,
         tree::TreeReader,
     },
     refs::{RefError, RefErrorKind, fetch_branch_tip_v1, update_branch},
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, conflicts_summary,
+    },
     storage::{self, RequestAttribution, StorageContext, StorageErrorKind, WriteHint},
     virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver},
 };
@@ -129,6 +141,8 @@ pub enum SessionErrorKind {
         "cannot flush a forked session, merge the fork back into the base session and flush that instead. See https://icechunk.io/en/latest/parallel/ for more"
     )]
     CannotFlushForkSession,
+    #[error("only a detached session can write a detached snapshot")]
+    NotADetachedSession,
     #[error(
         "This session was created to rearrange the hierarchy, other write operations cannot be executed. Commit or abandon the sessions and create a regular writable session"
     )]
@@ -190,17 +204,20 @@ pub enum SessionErrorKind {
     ConcurrencyError(#[from] JoinError),
     #[error("branch update conflict: `({expected_parent:?}) != ({actual_parent:?})`")]
     Conflict { expected_parent: Option<SnapshotId>, actual_parent: Option<SnapshotId> },
-    /// The commit or flush landed, but the storage found the repository forked.
-    #[error(
-        "snapshot {snapshot} is durable (repo info version {new_version}) and must not be retried, but the repository is forked (its repo file was overwritten bypassing repo.d); see the recovery steps for a forked repository in the filesystem storage documentation: {detail}"
-    )]
-    CommitDurableButRepositoryForked {
-        snapshot: SnapshotId,
-        new_version: Box<storage::VersionInfo>,
-        detail: String,
-    },
     #[error("cannot rebase snapshot {snapshot} on top of the branch")]
     RebaseFailed { snapshot: SnapshotId, conflicts: Vec<Conflict> },
+    #[error(
+        "cannot rebase on top of the branch tip {snapshot}: {} conflict(s) left unresolved: {}",
+        conflicts.len(),
+        conflicts_summary(conflicts)
+    )]
+    // FIXME(ic3): API break: IC2 reports rebase conflicts as RebaseFailed { conflicts: Vec<Conflict> };
+    // IC3 as RebaseConflicts with merge conflicts.
+    RebaseConflicts { snapshot: SnapshotId, conflicts: Vec<UnresolvedConflict> },
+    #[error(
+        "`Session::rebase` is not available in Icechunk 3: commit with a merge conflict resolver instead (`CommitBuilder::rebase_with_resolver`; Python: `Session.commit(rebase_with=...)` with a `MergeConflictResolver`), or merge branches with `Repository::merge`"
+    )]
+    RebaseNotAvailableInIc3,
     #[error(
         "cannot rebase: transaction log {tx_log} of an expiration-pruned ancestor of \
          {snapshot} is missing (likely deleted by an older Icechunk GC), so conflicts \
@@ -258,6 +275,10 @@ pub enum SessionErrorKind {
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
+    #[error(
+        "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
+    )]
+    UnsupportedIndex { name: String, kind: Box<str>, kind_version: u8, reason: Box<str> },
 }
 
 pub type SessionError = ICError<SessionErrorKind>;
@@ -361,6 +382,7 @@ pub struct CommitBuilder<'a> {
     amend: bool,
     kind: CommitKind,
     rebase_solver: Option<&'a (dyn ConflictSolver + Send + Sync)>,
+    rebase_resolver: Option<&'a dyn MergeConflictResolver>,
     rebase_attempts: u16,
     before_rebase: Option<RebaseHook>,
     after_rebase: Option<RebaseHook>,
@@ -389,6 +411,7 @@ impl<'a> CommitBuilder<'a> {
             amend: false,
             kind: CommitKind::NewCommit,
             rebase_solver: None,
+            rebase_resolver: None,
             rebase_attempts: 0,
             before_rebase: None,
             after_rebase: None,
@@ -410,6 +433,10 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Replaces the branch tip instead of adding a commit after it. An amended merge
+    /// commit stays a merge commit. Don't amend a merge commit that another branch
+    /// has merged since: every later merge between the two branches fails as a
+    /// criss-cross (`MergeBaseAmbiguous`).
     pub fn amend(mut self) -> Self {
         self.amend = true;
         self
@@ -433,12 +460,28 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    // FIXME(ic3): API break: IC3 rebases only with a MergeConflictResolver; IC2 solvers
+    // are refused.
+    /// Icechunk 2 only; Icechunk 3 uses [`CommitBuilder::rebase_with_resolver`].
     pub fn rebase(
         mut self,
         solver: &'a (dyn ConflictSolver + Send + Sync),
         attempts: u16,
     ) -> Self {
         self.rebase_solver = Some(solver);
+        self.rebase_attempts = attempts;
+        self
+    }
+
+    /// Icechunk 3: if the branch moved, merge the commit onto the new tip with
+    /// `resolver` (`Side::Target` is the branch, `Side::Source` this session), at
+    /// most `attempts` times. Icechunk 2 repositories use [`CommitBuilder::rebase`].
+    pub fn rebase_with_resolver(
+        mut self,
+        resolver: &'a dyn MergeConflictResolver,
+        attempts: u16,
+    ) -> Self {
+        self.rebase_resolver = Some(resolver);
         self.rebase_attempts = attempts;
         self
     }
@@ -454,8 +497,31 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self) -> SessionResult<SnapshotId> {
-        let has_rebase = self.rebase_solver.is_some();
+        let has_rebase = self.rebase_solver.is_some() || self.rebase_resolver.is_some();
         let has_hooks = self.before_rebase.is_some() || self.after_rebase.is_some();
+
+        let ic3 = self.session.spec_version() >= SpecVersionBin::V3;
+        if self.rebase_solver.is_some() && self.rebase_resolver.is_some() {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "rebase and rebase_with_resolver exclude each other",
+                },
+            ));
+        }
+        if ic3 && self.rebase_solver.is_some() {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "Icechunk 3 repositories rebase with a merge conflict resolver: use Strict (Python: MergeConflictResolver()) instead of ConflictDetector, and BasicMergeConflictResolver with on_chunk_conflict Source instead of BasicConflictSolver",
+                },
+            ));
+        }
+        if !ic3 && self.rebase_resolver.is_some() {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "merge conflict resolvers rebase only in Icechunk 3 repositories; use a ConflictSolver (ConflictDetector, BasicConflictSolver)",
+                },
+            ));
+        }
 
         if matches!(self.kind, CommitKind::Flush { .. }) && self.amend {
             return Err(SessionError::capture(
@@ -485,10 +551,17 @@ impl<'a> CommitBuilder<'a> {
                 },
             ));
         }
+        if self.amend && has_rebase {
+            return Err(SessionError::capture(
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "amend cannot be combined with rebase",
+                },
+            ));
+        }
         if has_hooks && !has_rebase {
             return Err(SessionError::capture(
                 SessionErrorKind::InvalidCommitConfiguration {
-                    reason: "rebase hooks require .rebase() to be set",
+                    reason: "rebase hooks require .rebase() or .rebase_with_resolver() to be set",
                 },
             ));
         }
@@ -525,7 +598,19 @@ impl<'a> CommitBuilder<'a> {
                     .await
             }
             CommitKind::NewCommit => {
-                if let Some(solver) = self.rebase_solver {
+                if let Some(resolver) = self.rebase_resolver {
+                    self.session
+                        .do_commit_rebasing_v3(
+                            resolver,
+                            self.rebase_attempts,
+                            &self.message,
+                            self.properties,
+                            self.allow_empty,
+                            self.before_rebase,
+                            self.after_rebase,
+                        )
+                        .await
+                } else if let Some(solver) = self.rebase_solver {
                     self.session
                         .do_commit_rebasing(
                             solver,
@@ -596,6 +681,9 @@ pub struct Session {
     snapshot_id: SnapshotId,
     change_set: ChangeSet,
     default_commit_metadata: SnapshotProperties,
+    /// Created by `Repository::detached_session`; only such sessions `write_detached`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detached: bool,
     /// Clones share it; every deserialization draws a new writer id.
     #[serde(skip, default = "ChunkWriterState::fresh")]
     chunk_writer: Arc<ChunkWriterState>,
@@ -624,6 +712,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_edits(),
             default_commit_metadata: SnapshotProperties::default(),
+            detached: false,
             chunk_writer: ChunkWriterState::fresh(),
         }
     }
@@ -658,6 +747,7 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_edits(),
             default_commit_metadata,
+            detached: false,
             chunk_writer: ChunkWriterState::fresh(),
         }
     }
@@ -687,8 +777,15 @@ impl Session {
             snapshot_id,
             change_set: ChangeSet::for_rearranging(),
             default_commit_metadata,
+            detached: false,
             chunk_writer: ChunkWriterState::fresh(),
         }
+    }
+
+    /// Marks this writable session as detached (see `Repository::detached_session`).
+    pub(crate) fn into_detached(mut self) -> Self {
+        self.detached = true;
+        self
     }
 
     #[instrument(skip(bytes))]
@@ -803,6 +900,40 @@ impl Session {
             snap,
             self.default_commit_metadata.clone(),
         ))
+    }
+
+    /// Writes this detached session's changes as a snapshot that is not in the repo
+    /// info, with this session's snapshot as its `parent_id`, and makes the session
+    /// read-only. Garbage collection deletes detached snapshots no branch reaches:
+    /// merge them ([`Repository::merge_batch`](crate::Repository::merge_batch))
+    /// before collecting garbage.
+    ///
+    /// Pages are shared across snapshots, detached ones included: a merge references
+    /// the chunk-refs leaf pages of its sources' new arrays instead of copying them, so
+    /// pages a detached snapshot wrote stay live after the merge while the snapshot
+    /// stays outside history. Garbage collection must find live pages by walking the
+    /// trees of the snapshots it keeps, and must never free a page because the
+    /// snapshot that wrote it is not in history.
+    ///
+    /// Every detached snapshot on the same base gets the same generation, so their
+    /// node ids and commit stamps differ only in their random 56-bit salt; collisions
+    /// are negligible at the expected task counts.
+    pub async fn write_detached(
+        &mut self,
+        message: &str,
+        properties: Option<SnapshotProperties>,
+    ) -> SessionResult<SnapshotId> {
+        if self.spec_version() < SpecVersionBin::V3 || !self.detached {
+            return Err(SessionError::capture(SessionErrorKind::NotADetachedSession));
+        }
+        if self.read_only() {
+            return Err(SessionError::capture(SessionErrorKind::ReadOnlySession));
+        }
+        let mut builder = self.commit(message).unregistered_anonymous();
+        if let Some(p) = properties {
+            builder = builder.properties(p);
+        }
+        builder.execute().await
     }
 
     /// Returns true if this is a fork session (writable, not attached to a branch).
@@ -1034,6 +1165,21 @@ impl Session {
                 to.to_string(),
             )));
         }
+        let v3 = self.spec_version() >= SpecVersionBin::V3;
+        // spec version 3 can have nodes under `to` without a node at `to`
+        if v3 {
+            let snap =
+                self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+            let moves = self.change_set().move_tracker();
+            if !ic3::read::moved_descendants(&self.asset_manager, &snap, moves, &to)
+                .await?
+                .is_empty()
+            {
+                return Err(SessionError::capture(SessionErrorKind::MoveWontOverwrite(
+                    to.to_string(),
+                )));
+            }
+        }
 
         // destination's immediate parent must exist and be a group. Deeper
         // ancestors are guaranteed groups when the immediate parent is one
@@ -1058,6 +1204,17 @@ impl Session {
                     ));
                 }
             }
+        }
+
+        if v3 {
+            // the session keeps the list of moves, nothing per node
+            return self.change_set_mut()?.move_node(
+                from,
+                to,
+                std::iter::empty(),
+                &node.id,
+                node.node_type(),
+            );
         }
 
         // Get updated subtree
@@ -1118,7 +1275,8 @@ impl Session {
             panic!("bug in reindex")
         };
 
-        let mut original_chunks = self.chunk_coordinates(array_path).await?.boxed();
+        let mut original_chunks =
+            crate::compat::maybe_send_boxed!(self.chunk_coordinates(array_path).await?);
         let mut change_set = ChangeSet::for_edits();
         let mut destinations = HashSet::new();
 
@@ -1527,7 +1685,7 @@ impl Session {
     /// The base snapshot (spec version 3), with its trees' roots, index definitions
     /// and deltas.
     #[instrument(skip(self))]
-    pub async fn snapshot_v3(&self) -> SessionResult<Arc<ic3::snapshot::SnapshotV3>> {
+    pub async fn snapshot_v3(&self) -> SessionResult<Arc<SnapshotV3>> {
         self.require_indexes("snapshot_v3")?;
         self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()
     }
@@ -1825,12 +1983,14 @@ impl Session {
         if self.spec_version() >= SpecVersionBin::V3 {
             let snap =
                 self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+            let moves = self.change_set().move_tracker();
             let existing =
-                ic3::read::existing_children(&self.asset_manager, &snap, group).await?;
+                ic3::read::moved_children(&self.asset_manager, &snap, moves, group)
+                    .await?;
             let mut nodes = Vec::with_capacity(existing.len());
             for rec in &existing {
                 let node = ic3::read::record_to_node(rec)?;
-                nodes.extend(self.change_set().update_existing_node(node));
+                nodes.extend(self.change_set().update_moved_node(node));
             }
             nodes.extend(self.change_set().new_nodes_iterator().filter(is_child));
             Ok(nodes)
@@ -1844,7 +2004,7 @@ impl Session {
     /// base snapshot after the pending index operations.
     #[instrument(skip(self, def))]
     pub async fn create_index(&mut self, def: IndexDefinition) -> SessionResult<()> {
-        self.add_index_op("create_index", IndexOp::Create(def)).await
+        self.add_index_op("create_index", IndexOp::Create(Box::new(def))).await
     }
 
     /// Records the drop of an index (spec version 3).
@@ -1860,16 +2020,17 @@ impl Session {
         self.add_index_op("rename_index", op).await
     }
 
-    /// The index definitions of the base snapshot, by id (spec version 3).
+    /// Every index of the base snapshot, by id (spec version 3); those this client
+    /// doesn't understand come back `Unsupported`.
     #[instrument(skip(self))]
-    pub async fn list_indexes(&self) -> SessionResult<Vec<(IndexId, IndexDefinition)>> {
+    pub async fn list_indexes(&self) -> SessionResult<Vec<(IndexId, IndexListing)>> {
         self.require_indexes("list_indexes")?;
         let snap =
             self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
         snap.data
             .indexes
             .iter()
-            .map(|(d, _)| Ok((d.id, IndexDefinition::from_data(d)?)))
+            .map(|i| Ok((i.def.id, IndexListing::from_entry(i)?)))
             .collect()
     }
 
@@ -1946,7 +2107,14 @@ impl Session {
         if self.read_only() {
             return Err(SessionError::capture(SessionErrorKind::ReadOnlySession));
         }
-        let base = self.list_indexes().await?;
+        let snap =
+            self.asset_manager.fetch_snapshot_v3(&self.snapshot_id).await.inject()?;
+        let base = snap
+            .data
+            .indexes
+            .iter()
+            .map(|i| Ok((i.def.id, IndexDefinition::from_entry(i)?)))
+            .collect::<SessionResult<Vec<_>>>()?;
         let ops: Vec<IndexOp> =
             self.change_set().index_ops().iter().cloned().chain([op.clone()]).collect();
         ic3::index::maintain::plan_index_ops(&base, &ops)?;
@@ -2099,11 +2267,31 @@ impl Session {
             ))
         };
 
-        self.asset_manager
+        let _ = self
+            .asset_manager
             .update_repo_info(self.config.repo_update_retries(), do_update)
             .await
-            .map(|_| ())
-            .map_err(|err| commit_error(err, new_snap_id))
+            .inject()?;
+        Ok(())
+    }
+
+    async fn flush_v3(
+        &mut self,
+        new_snap: &SnapshotV3,
+        required_flags: &[CommitFlag],
+    ) -> SessionResult<()> {
+        let target = SnapshotTarget::Detached { parent: self.snapshot_id().clone() };
+        let edit = RepoEdit::AddSnapshot(NewSnapshot::new(
+            new_snap,
+            None,
+            target,
+            required_flags,
+        ));
+        self.asset_manager
+            .update_repo_info_v3(self.config.repo_update_retries(), &edit)
+            .await
+            .inject()?;
+        Ok(())
     }
 
     async fn flush_v1(&mut self, _: Arc<Snapshot>) -> SessionResult<()> {
@@ -2229,25 +2417,32 @@ impl Session {
             self.write_flush_snapshot(message, max_concurrent_nodes, properties).await?;
         let new_snap_id = new_snap.id();
 
-        let res = match (new_snap, register) {
+        match (new_snap, register) {
             (FlushedSnapshot::File(snap), _) => self.flush_v1(snap).await,
             (FlushedSnapshot::Info(info), true) => {
                 self.flush_v2(info, &required_flags).await
             }
+            (FlushedSnapshot::V3(snap), true) => {
+                self.flush_v3(&snap, &required_flags).await
+            }
             // unregistered snapshots don't touch the repo info
-            (FlushedSnapshot::Info(_), false) => Ok(()),
-        };
-        if let Err(err) = res {
-            self.mark_if_durable(&err);
-            return Err(err);
-        }
+            (FlushedSnapshot::Info(_) | FlushedSnapshot::V3(_), false) => Ok(()),
+        }?;
 
         info!(
             parent_id=%self.snapshot_id(),
             new_snapshot_id=%new_snap_id,
             "Flush done"
         );
-        self.mark_committed(new_snap_id.clone());
+        // if the commit was successful, we update the session to be
+        // a read only session pointed at the new snapshot
+        self.change_set = ChangeSet::for_edits();
+        self.snapshot_id = new_snap_id.clone();
+        // Once committed, the session is now read only, which we control
+        // by setting the branch_name to None (you can only write to a branch session)
+        self.read_only = true;
+        self.branch_name = None;
+
         Ok(new_snap_id)
     }
 
@@ -2337,7 +2532,7 @@ impl Session {
             shrinks_array,
         );
 
-        let res = do_commit(
+        let id = do_commit(
             Arc::clone(&self.asset_manager),
             branch_name.as_str(),
             &self.snapshot_id,
@@ -2352,37 +2547,18 @@ impl Session {
             &required_flags,
             num_updates,
         )
-        .await;
-        let id = match res {
-            Ok(id) => id,
-            Err(err) => {
-                self.mark_if_durable(&err);
-                return Err(err);
-            }
-        };
-        self.mark_committed(id.clone());
-        Ok(id)
-    }
+        .await?;
 
-    /// After a commit or a flush, the session is read only, pointed at the new
-    /// snapshot.
-    /// A commit or flush that landed though its storage found a fork: a
-    /// second one would duplicate it.
-    fn mark_if_durable(&mut self, err: &SessionError) {
-        if let SessionErrorKind::CommitDurableButRepositoryForked { snapshot, .. } =
-            err.kind()
-        {
-            self.mark_committed(snapshot.clone());
-        }
-    }
-
-    fn mark_committed(&mut self, snapshot: SnapshotId) {
+        // if the commit was successful, we update the session to be
+        // a read only session pointed at the new snapshot
         self.change_set = ChangeSet::for_edits();
-        self.snapshot_id = snapshot;
-        // Read only is controlled by setting the branch_name to None (you can
-        // only write to a branch session)
+        self.snapshot_id = id.clone();
+        // Once committed, the session is now read only, which we control
+        // by setting the branch_name to None (you can only write to a branch session)
         self.read_only = true;
         self.branch_name = None;
+
+        Ok(id)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2444,6 +2620,202 @@ impl Session {
             allow_empty,
         )
         .await
+    }
+
+    /// Design doc 021, "Rebase": the session's snapshot `S` is written once on its
+    /// base `B`; each time the branch has moved to some `T`, the merge of `S` into `T`
+    /// with base `B` is committed on `T` instead. `S` never enters the repo info.
+    #[expect(clippy::too_many_arguments)]
+    #[instrument(skip(self, resolver, properties, before_rebase, after_rebase))]
+    async fn do_commit_rebasing_v3(
+        &mut self,
+        resolver: &dyn MergeConflictResolver,
+        rebase_attempts: u16,
+        message: &str,
+        properties: Option<SnapshotProperties>,
+        allow_empty: bool,
+        before_rebase: Option<RebaseHook>,
+        after_rebase: Option<RebaseHook>,
+    ) -> SessionResult<SnapshotId> {
+        let Some(branch_name) = self.branch_name.clone() else {
+            return Err(SessionError::capture(SessionErrorKind::CommitNotAllowed));
+        };
+        info!(branch_name, old_snapshot_id=%self.snapshot_id, "Commit started");
+        let _ = self.change_set_mut()?;
+        if !allow_empty && self.change_set.is_empty() {
+            return Err(SessionError::capture(SessionErrorKind::NoChangesToCommit));
+        }
+        let mut required_flags = commit_required_flags(
+            &self.change_set,
+            CommitMethod::NewCommit,
+            false,
+            !self.default_commit_metadata.is_empty(),
+            self.shrinks_existing_array().await?,
+        );
+        raise_if_commit_disabled_before_upload(&self.asset_manager, &required_flags)
+            .await?;
+        let properties = self.resolve_properties(properties);
+        let with_attempt = |attempt: u16| {
+            let mut props = properties.clone();
+            inject_icechunk_metadata(
+                &mut props,
+                "rebase_attempts",
+                serde_json::Value::from(attempt),
+            );
+            props
+        };
+
+        let am = Arc::clone(&self.asset_manager);
+        let base_id = self.snapshot_id.clone();
+        let source = ic3::commit::write_snapshot(ic3::commit::CommitRequest {
+            am: &am,
+            config: &self.config,
+            base: &base_id,
+            method: CommitMethod::NewCommit,
+            change_set: &self.change_set,
+            message,
+            properties: with_attempt(0),
+            kind: V3SnapshotKind::Commit,
+        })
+        .await?
+        .snapshot;
+        let session_on = |id: &SnapshotId| {
+            Self::create_readonly_session(
+                self.config.clone(),
+                self.storage_settings.as_ref().clone(),
+                Arc::clone(&self.storage),
+                Arc::clone(&am),
+                Arc::clone(&self.virtual_resolver),
+                id.clone(),
+            )
+        };
+        let (base_session, source_session) =
+            (session_on(&base_id), session_on(source.id()));
+
+        let mut committed = Arc::clone(&source);
+        let mut parent = base_id.clone();
+        let mut attempt = 0;
+        loop {
+            let res = do_commit_v3(
+                Arc::clone(&am),
+                &branch_name,
+                &parent,
+                &committed,
+                None,
+                CommitMethod::NewCommit,
+                &required_flags,
+                self.config.repo_update_retries(),
+                None,
+            )
+            .await;
+            match res {
+                Ok(new_version) => {
+                    info!(
+                        branch_name,
+                        new_commit_object_version=?new_version,
+                        new_snapshot_id=%committed.id(),
+                        "Commit done"
+                    );
+                    break;
+                }
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::Conflict { actual_parent: Some(tip), .. },
+                    ..
+                }) if attempt < rebase_attempts => {
+                    attempt += 1;
+                    debug!(%branch_name, %tip, attempt, "Branch tip has changed, rebasing");
+                    if attempt == 1 {
+                        required_flags
+                            .push(CommitFlag { id: REBASE_FLAG, noun: Some("rebase") });
+                        raise_if_commit_disabled_before_upload(&am, &required_flags)
+                            .await?;
+                    }
+                    if let Some(hook) = &before_rebase {
+                        hook(attempt).await;
+                    }
+                    let (base, target) = futures::try_join!(
+                        am.fetch_snapshot_v3(&base_id),
+                        am.fetch_snapshot_v3(&tip)
+                    )
+                    .inject()?;
+                    let target_session = session_on(&tip);
+                    let ctx = SolverContext {
+                        base: &base_session,
+                        target: &target_session,
+                        source: &source_session,
+                    };
+                    let merged = merge_snapshots(MergeRequest {
+                        am: &am,
+                        config: &self.config,
+                        base: &base,
+                        target: &target,
+                        source: &source,
+                        parent: &tip,
+                        resolver,
+                        ctx: &ctx,
+                        message,
+                        properties: with_attempt(attempt),
+                    })
+                    .await
+                    .map_err(|err| match err {
+                        RepositoryError {
+                            kind:
+                                RepositoryErrorKind::UnsupportedIndex {
+                                    name,
+                                    kind,
+                                    kind_version,
+                                    reason,
+                                },
+                            context,
+                        } => ICError {
+                            kind: SessionErrorKind::UnsupportedIndex {
+                                name,
+                                kind,
+                                kind_version,
+                                reason,
+                            },
+                            context,
+                        },
+                        err => err.inject(),
+                    })?;
+                    committed = match merged {
+                        MergeResult::Snapshot(merged) => merged,
+                        MergeResult::Unresolved(conflicts) => {
+                            return Err(SessionError::capture(
+                                SessionErrorKind::RebaseConflicts {
+                                    snapshot: tip,
+                                    conflicts,
+                                },
+                            ));
+                        }
+                    };
+                    if let Some(hook) = &after_rebase {
+                        hook(attempt).await;
+                    }
+                    parent = tip;
+                }
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::Conflict { expected_parent, actual_parent },
+                    context,
+                }) => {
+                    return Err(ICError {
+                        kind: SessionErrorKind::Conflict {
+                            expected_parent,
+                            actual_parent,
+                        },
+                        context,
+                    });
+                }
+                Err(err) => return Err(err.inject()),
+            }
+        }
+
+        let id = committed.id().clone();
+        self.change_set = ChangeSet::for_edits();
+        self.snapshot_id = id.clone();
+        self.read_only = true;
+        self.branch_name = None;
+        Ok(id)
     }
 
     /// Apply one transaction log during a rebase: diff the current change set
@@ -2549,6 +2921,11 @@ impl Session {
         &mut self,
         solver: &(dyn ConflictSolver + Send + Sync),
     ) -> SessionResult<()> {
+        // FIXME(ic3): API break: IC2 can move an uncommitted session onto the branch tip
+        // and keep writing; IC3 only rebases inside a commit (design doc 021, "Rebase").
+        if self.spec_version() >= SpecVersionBin::V3 {
+            return Err(SessionError::capture(SessionErrorKind::RebaseNotAvailableInIc3));
+        }
         let Some(branch_name) = &self.branch_name else {
             return Err(SessionError::capture(SessionErrorKind::CommitNotAllowed));
         };
@@ -2567,7 +2944,11 @@ impl Session {
                     self.commits_to_rebase_v2(branch_name.as_str()).await?;
                 (commits, Some(repo_info))
             }
-            SpecVersionBin::V3 => return unsupported_in_ic3("rebase"),
+            SpecVersionBin::V3 => {
+                return Err(SessionError::capture(
+                    SessionErrorKind::RebaseNotAvailableInIc3,
+                ));
+            }
         };
 
         trace!("Found {} commits to rebase over", new_commits.len());
@@ -2756,8 +3137,10 @@ async fn updated_chunk_iterator<'a>(
         let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
         // FIXME(ic3): collects every descendant record (with in-record refs) before
         // the first chunk; stream them instead (P5).
+        let moves = change_set.move_tracker();
         let records =
-            ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
+            ic3::read::moved_descendants(asset_manager, &snap, moves, parent_group)
+                .await?;
         let arrays: Vec<(NodeSnapshot, NodeRecord)> = records
             .into_iter()
             .filter(|rec| matches!(rec.body, RecordBody::Array(_)))
@@ -2943,7 +3326,10 @@ fn ic3_node_chunks<'a>(
         let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
         let rec = match rec {
             Some(rec) => Some(rec),
-            None => ic3::read::existing_record(asset_manager, &snap, &node.path).await?,
+            None => {
+                let moves = change_set.move_tracker();
+                ic3::read::moved_record(asset_manager, &snap, moves, &node.path).await?
+            }
         };
         let rec = rec.filter(|rec| {
             rec.id == node.id && matches!(rec.body, RecordBody::Array(_))
@@ -3032,14 +3418,16 @@ async fn updated_existing_nodes<'a>(
 ) -> SessionResult<impl Iterator<Item = SessionResult<NodeSnapshot>> + use<'a>> {
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
         let snap = asset_manager.fetch_snapshot_v3(parent_id).await.inject()?;
+        let moves = change_set.move_tracker();
         let records =
-            ic3::read::existing_descendants(asset_manager, &snap, parent_group).await?;
+            ic3::read::moved_descendants(asset_manager, &snap, moves, parent_group)
+                .await?;
         let nodes: Vec<NodeSnapshot> =
             records.iter().map(ic3::read::record_to_node).try_collect()?;
         return Ok(itertools::Either::Left(
             nodes
                 .into_iter()
-                .filter_map(move |node| change_set.update_existing_node(node))
+                .filter_map(move |node| change_set.update_moved_node(node))
                 .map(Ok),
         ));
     }
@@ -3171,16 +3559,17 @@ async fn existing_node_v3(
     change_set: &ChangeSet,
     snapshot_id: &SnapshotId,
     path: &Path,
-) -> SessionResult<(NodeSnapshot, Arc<ic3::snapshot::SnapshotV3>, NodeRecord)> {
+) -> SessionResult<(NodeSnapshot, Arc<SnapshotV3>, NodeRecord)> {
     let snap = asset_manager.fetch_snapshot_v3(snapshot_id).await.inject()?;
-    let rec = ic3::read::existing_record(asset_manager, &snap, path).await?.ok_or_else(
-        || {
+    let moves = change_set.move_tracker();
+    let rec = ic3::read::moved_record(asset_manager, &snap, moves, path)
+        .await?
+        .ok_or_else(|| {
             SessionError::capture(SessionErrorKind::NodeNotFound {
                 path: path.clone(),
                 message: "existing node not found".to_string(),
             })
-        },
-    )?;
+        })?;
     let node =
         with_updated_metadata(change_set, Arc::new(ic3::read::record_to_node(&rec)?));
     Ok((node, snap, rec))
@@ -3703,12 +4092,14 @@ pub enum CommitMethod {
     Amend,
 }
 
-/// A written snapshot: spec version 1 branches point at the snapshot file, later
-/// versions record its info in the repo info.
+/// A written snapshot: spec version 1 branches point at the snapshot file, spec
+/// version 2 records its info in the repo info, spec version 3 an entry made from the
+/// stored snapshot.
 enum FlushedSnapshot {
     File(Arc<Snapshot>),
     /// Without a parent.
     Info(SnapshotInfo),
+    V3(Arc<SnapshotV3>),
 }
 
 impl FlushedSnapshot {
@@ -3716,6 +4107,7 @@ impl FlushedSnapshot {
         match self {
             FlushedSnapshot::File(snap) => snap.id(),
             FlushedSnapshot::Info(info) => info.id.clone(),
+            FlushedSnapshot::V3(snap) => snap.id().clone(),
         }
     }
 }
@@ -3743,13 +4135,14 @@ async fn flush_snapshot(
                 am: asset_manager,
                 config,
                 base: parent_id,
+                method: commit_method,
                 change_set,
                 message,
                 properties,
                 kind: V3SnapshotKind::Commit,
             })
             .await?;
-            Ok((FlushedSnapshot::Info(res.snapshot.info(None)), res.assigned))
+            Ok((FlushedSnapshot::V3(res.snapshot), res.assigned))
         }
         spec_version @ (SpecVersionBin::V1 | SpecVersionBin::V2) => {
             let flush_data = FlushProcess::new(
@@ -3965,6 +4358,7 @@ async fn do_flush(
         None
     };
 
+    let old_ts = old_snapshot.flushed_at().inject()?;
     let new_snapshot = Snapshot::from_iter(
         None,
         parent_id,
@@ -3972,13 +4366,13 @@ async fn do_flush(
         message,
         Some(properties),
         flush_data.manifest_files.into_iter().collect(),
-        None,
+        // must be after the parent; see timestamp_after
+        Some(timestamp_after(Utc::now(), old_ts)),
         all_nodes.into_iter().map(Ok::<_, IcechunkFormatError>),
     )
     .inject()?;
 
     let new_ts = new_snapshot.flushed_at().inject()?;
-    let old_ts = old_snapshot.flushed_at().inject()?;
     if new_ts <= old_ts {
         tracing::error!(
             new_timestamp = %new_ts,
@@ -3996,7 +4390,7 @@ async fn do_flush(
     let new_snapshot = Arc::new(new_snapshot);
     let new_snapshot_c = Arc::clone(&new_snapshot);
     let asset_manager = Arc::clone(&flush_data.asset_manager);
-    let snapshot_timestamp = tokio::spawn(
+    let snapshot_timestamp = crate::rt::spawn(
         async move {
             asset_manager
                 .write_snapshot(Arc::clone(&new_snapshot_c), WriteHint::NewObject)
@@ -4019,7 +4413,7 @@ async fn do_flush(
             Some(previous_log) => {
                 let snapshot_id = new_snapshot_id.clone();
                 let span = Span::current();
-                tokio::task::spawn_blocking(move || {
+                crate::rt::spawn_blocking(move || {
                     let _entered = span.entered();
                     TransactionLog::merge(
                         &snapshot_id,
@@ -4124,10 +4518,17 @@ async fn raise_if_flags_disabled_before_upload(
     verb: &str,
     required_flags: &[CommitFlag],
 ) -> SessionResult<()> {
-    if asset_manager.spec_version() >= SpecVersionBin::V2 {
-        let (repo_info, _) = asset_manager.fetch_repo_info().await.inject()?;
-        raise_if_commit_flags_disabled(repo_info.as_ref(), verb, required_flags)
-            .inject()?;
+    match asset_manager.spec_version() {
+        SpecVersionBin::V1 => {}
+        SpecVersionBin::V2 => {
+            let (repo_info, _) = asset_manager.fetch_repo_info().await.inject()?;
+            raise_if_commit_flags_disabled(repo_info.as_ref(), verb, required_flags)
+                .inject()?;
+        }
+        SpecVersionBin::V3 => {
+            let info = asset_manager.fetch_repo_info_v3().await.inject()?;
+            raise_if_commit_flags_disabled(&info.data, verb, required_flags).inject()?;
+        }
     }
     Ok(())
 }
@@ -4140,8 +4541,8 @@ async fn raise_if_commit_disabled_before_upload(
     required_flags: &[CommitFlag],
 ) -> SessionResult<()> {
     if asset_manager.spec_version() >= SpecVersionBin::V3
-        && let Some(seen) = asset_manager.last_seen_repo_d_info().inject()?
-        && raise_if_commit_flags_disabled(seen.as_ref(), "commit", required_flags).is_ok()
+        && let Some(seen) = asset_manager.last_seen_repo_info_v3().inject()?
+        && raise_if_commit_flags_disabled(&seen.data, "commit", required_flags).is_ok()
     {
         return Ok(());
     }
@@ -4216,6 +4617,20 @@ async fn do_commit(
             )
             .await
         }
+        FlushedSnapshot::V3(snap) => {
+            do_commit_v3(
+                asset_manager,
+                branch_name,
+                snapshot_id,
+                &snap,
+                None,
+                commit_method,
+                required_flags,
+                config.repo_update_retries(),
+                None,
+            )
+            .await
+        }
     };
 
     match res {
@@ -4239,29 +4654,7 @@ async fn do_commit(
             kind: RepositoryErrorKind::NoAmendForInitialCommit,
             context,
         }) => Err(ICError { kind: SessionErrorKind::NoAmendForInitialCommit, context }),
-        Err(err) => Err(commit_error(err, new_snapshot_id)),
-    }
-}
-
-/// The error of the repo-info change of a commit or flush of `snapshot`: one
-/// that landed though its storage found a fork names the snapshot.
-fn commit_error(err: RepositoryError, snapshot: SnapshotId) -> SessionError {
-    match err {
-        RepositoryError {
-            kind:
-                RepositoryErrorKind::StorageError(
-                    StorageErrorKind::RepositoryForkedAfterUpdate { new_version, detail },
-                ),
-            context,
-        } => ICError {
-            kind: SessionErrorKind::CommitDurableButRepositoryForked {
-                snapshot,
-                new_version,
-                detail: format!("{detail}. {}", storage::FORK_EXPLANATION),
-            },
-            context,
-        },
-        err => err.inject(),
+        Err(err) => Err(err.inject()),
     }
 }
 
@@ -4371,6 +4764,37 @@ pub(crate) async fn do_commit_v2(
 
     let res = asset_manager.update_repo_info(repo_update_retries, do_update).await?;
     Ok(res)
+}
+
+/// The commit of `new_snapshot` on `branch_name`, whose tip must be
+/// `parent_snapshot_id`. `merge_source_branch`: for a merge commit, the branch its
+/// source must still be the tip of (`MergeSourceMoved` otherwise).
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn do_commit_v3(
+    asset_manager: Arc<AssetManager>,
+    branch_name: &str,
+    parent_snapshot_id: &SnapshotId,
+    new_snapshot: &SnapshotV3,
+    merge_source: Option<SnapshotId>,
+    commit_method: CommitMethod,
+    required_flags: &[CommitFlag],
+    repo_update_retries: &RepoUpdateRetryConfig,
+    merge_source_branch: Option<&str>,
+) -> RepositoryResult<storage::VersionInfo> {
+    let target = SnapshotTarget::Branch {
+        name: branch_name.to_string(),
+        expected_tip: parent_snapshot_id.clone(),
+        method: commit_method,
+        merge_source_branch: merge_source_branch.map(str::to_string),
+    };
+    let edit = RepoEdit::AddSnapshot(NewSnapshot::new(
+        new_snapshot,
+        merge_source,
+        target,
+        required_flags,
+    ));
+    let new = asset_manager.update_repo_info_v3(repo_update_retries, &edit).await?;
+    Ok(store::version_info(new.n))
 }
 
 async fn fetch_manifest(
@@ -6302,13 +6726,72 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn implicit_group_creation_in_move() -> Result<(), Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+    async fn test_amend_with_rebase_is_refused() -> Result<(), Box<dyn Error>> {
         let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        session.commit("make root").execute().await?;
 
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        let err = session
+            .commit("amend")
+            .amend()
+            .rebase(&ConflictDetector, 3)
+            .execute()
+            .await
+            .expect_err("amend + rebase");
+        assert!(
+            matches!(
+                err.kind,
+                SessionErrorKind::InvalidCommitConfiguration {
+                    reason: "amend cannot be combined with rebase"
+                }
+            ),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_merge_conflict_resolver_is_refused_in_ic2() -> Result<(), Box<dyn Error>>
+    {
+        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        let err = session
+            .commit("x")
+            .rebase_with_resolver(&ic3::merge::resolver::Strict, 3)
+            .execute()
+            .await
+            .expect_err("resolver in IC2");
+        assert!(
+            matches!(
+                err.kind,
+                SessionErrorKind::InvalidCommitConfiguration { reason }
+                    if reason.contains("only in Icechunk 3")
+            ),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio_test]
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn implicit_group_creation_in_move(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
+
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
         session.commit("setup").max_concurrent_nodes(8).execute().await?;
 
         // Try to move a node into a group that doesn't exist
@@ -6328,18 +6811,24 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn move_into_self_or_descendant_is_rejected() -> Result<(), Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
-        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn move_into_self_or_descendant_is_rejected(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
 
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/a/b".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session
-            .add_group("/a/b/c".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/a/b".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        session
+            .add_group("/a/b/c".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session.commit("setup").max_concurrent_nodes(8).execute().await?;
 
@@ -6384,7 +6873,9 @@ mod tests {
 
     #[tokio_test]
     async fn test_session_amending_with_move() -> Result<(), Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: an edit can't amend a move commit in
+        // IC2 (RearrangeSessionOnly); IC3 amends either way
+        // (test_ic3_moves::amend_with_moves)
         let repo = create_memory_store_repository(SpecVersionBin::V2).await;
 
         let mut session = repo.writable_session("main").await?;
@@ -6706,23 +7197,28 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_basic_move() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn test_basic_move(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let in_mem_storage = new_in_memory_storage().await?;
         let storage = Arc::clone(&in_mem_storage);
         let storage: Arc<dyn Storage + Send + Sync> = storage;
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 3)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
-        session.add_group(Path::new("/foo").unwrap(), Bytes::new()).await?;
-        session.add_group(Path::new("/foo/old").unwrap(), Bytes::new()).await?;
+        let meta = Bytes::from_static(b"{}");
+        session.add_group(Path::root(), meta.clone()).await?;
+        session.add_group(Path::new("/foo").unwrap(), meta.clone()).await?;
+        session.add_group(Path::new("/foo/old").unwrap(), meta.clone()).await?;
         let apath: Path = "/foo/old/array".try_into()?;
-        session.add_array(apath.clone(), shape, None, Bytes::new()).await?;
+        session.add_array(apath.clone(), shape, None, meta).await?;
         session.commit("first commit").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.rearrange_session("main").await?;
@@ -6775,7 +7271,12 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_move_into_then_move_parent() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn test_move_into_then_move_parent(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         // When a node is moved INTO a subtree and then that subtree is moved,
         // the moved-in node must follow along.
         //
@@ -6801,15 +7302,15 @@ mod tests {
             Path::new(s).unwrap()
         }
 
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
-        let repo = create_memory_store_repository(SpecVersionBin::V2).await;
+        let repo = create_memory_store_repository(spec_version).await;
         let mut session = repo.writable_session("main").await?;
         let shape = ArrayShape::new(vec![(2, 2)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
-        session.add_group(p("/a"), Bytes::new()).await?;
-        session.add_array(p("/a/0"), shape.clone(), None, Bytes::new()).await?;
-        session.add_group(p("/c"), Bytes::new()).await?;
-        session.add_array(p("/c/0"), shape, None, Bytes::new()).await?;
+        let meta = Bytes::from_static(b"{}");
+        session.add_group(Path::root(), meta.clone()).await?;
+        session.add_group(p("/a"), meta.clone()).await?;
+        session.add_array(p("/a/0"), shape.clone(), None, meta.clone()).await?;
+        session.add_group(p("/c"), meta.clone()).await?;
+        session.add_array(p("/c/0"), shape, None, meta).await?;
         session.commit("init").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.rearrange_session("main").await?;
@@ -6828,22 +7329,27 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_move_errors() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn test_move_errors(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let in_mem_storage = new_in_memory_storage().await?;
         let storage = Arc::clone(&in_mem_storage);
         let storage: Arc<dyn Storage + Send + Sync> = storage;
-        // FIXME(ic3): pinned to spec version 2: moves are not supported in ic3
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::V2)
+            .spec_version(spec_version)
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 3)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
+        let meta = Bytes::from_static(b"{}");
+        session.add_group(Path::root(), meta.clone()).await?;
         let apath: Path = "/foo/old/array".try_into()?;
-        session.add_array(apath.clone(), shape, None, Bytes::new()).await?;
-        session.add_group("/foo/other".try_into()?, Bytes::new()).await?;
+        session.add_array(apath.clone(), shape, None, meta.clone()).await?;
+        session.add_group("/foo/other".try_into()?, meta).await?;
         session.commit("first commit").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.rearrange_session("main").await?;
@@ -7211,7 +7717,8 @@ mod tests {
     /// Group: /foo/bar
     /// Array: /foo/bar/some-array
     async fn get_repo_for_conflict() -> Result<Repository, Box<dyn Error>> {
-        // FIXME(ic3): pinned to spec version 2: rebase and conflict detection are not supported in ic3
+        // FIXME(ic3): pinned to spec version 2: tests standalone Session::rebase and IC2
+        // conflict solvers; IC3 rebases inside commits (test_ic3_rebase)
         let repository = create_memory_store_repository(SpecVersionBin::V2).await;
         let mut ds = repository.writable_session("main").await?;
 
@@ -8213,6 +8720,55 @@ mod tests {
             }) if snapshot == 1 && nodes == 0
         ));
 
+        Ok(())
+    }
+
+    #[tokio_test]
+    #[apply(spec_version_cases)]
+    async fn commit_after_parent_from_the_same_clock_tick(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        // A coarse clock, such as `Date.now()` in the browser, can return the same
+        // time for a snapshot and its parent. Simulate that with a parent written a
+        // little in the future, so `Utc::now()` is not after it.
+        let repo = create_memory_store_repository(spec_version).await;
+        let session = repo.writable_session("main").await?;
+        let parent = Arc::new(Snapshot::from_iter(
+            None,
+            None,
+            spec_version,
+            "parent",
+            None,
+            vec![],
+            Some(Utc::now() + chrono::TimeDelta::seconds(5)),
+            Vec::<Result<NodeSnapshot, IcechunkFormatError>>::new(),
+        )?);
+        session
+            .asset_manager
+            .write_snapshot(Arc::clone(&parent), WriteHint::NewObject)
+            .await?;
+        let parent_id = parent.id();
+        let parent_ts = parent.flushed_at()?;
+
+        let manifest_config = ManifestConfig::default();
+        let flush_data = FlushProcess::new(
+            Arc::clone(&session.asset_manager),
+            &session.change_set,
+            &parent_id,
+            &manifest_config,
+        );
+        let child = do_flush(
+            flush_data,
+            "child",
+            1,
+            Default::default(),
+            false,
+            CommitMethod::NewCommit,
+            manifest_config.splitting(),
+        )
+        .await?;
+
+        assert_eq!(child.flushed_at()?, parent_ts + chrono::TimeDelta::microseconds(1));
         Ok(())
     }
 

@@ -1076,6 +1076,10 @@ pub struct PyCachingConfig {
     pub num_bytes_attributes: Option<u64>,
     #[pyo3(get, set)]
     pub num_bytes_chunks: Option<u64>,
+    #[pyo3(get, set)]
+    pub num_bytes_metadata_pages: Option<u64>,
+    #[pyo3(get, set)]
+    pub num_bytes_decoded_metadata_pages: Option<u64>,
 }
 
 impl PyRepr for PyCachingConfig {
@@ -1128,6 +1132,22 @@ impl PyRepr for PyCachingConfig {
                     mode,
                 ),
             ),
+            (
+                "num_bytes_metadata_pages",
+                py_option_or_default(
+                    &self.num_bytes_metadata_pages,
+                    &d.num_bytes_metadata_pages().to_string(),
+                    mode,
+                ),
+            ),
+            (
+                "num_bytes_decoded_metadata_pages",
+                py_option_or_default(
+                    &self.num_bytes_decoded_metadata_pages,
+                    &d.num_bytes_decoded_metadata_pages().to_string(),
+                    mode,
+                ),
+            ),
         ]
     }
 }
@@ -1140,7 +1160,7 @@ impl PyCachingConfig {
         CachingConfig::default().into()
     }
 
-    #[pyo3(signature = (num_snapshot_nodes=None, num_chunk_refs=None, num_transaction_changes=None, num_bytes_attributes=None, num_bytes_chunks=None))]
+    #[pyo3(signature = (num_snapshot_nodes=None, num_chunk_refs=None, num_transaction_changes=None, num_bytes_attributes=None, num_bytes_chunks=None, num_bytes_metadata_pages=None, num_bytes_decoded_metadata_pages=None))]
     #[new]
     pub fn new(
         num_snapshot_nodes: Option<u64>,
@@ -1148,6 +1168,8 @@ impl PyCachingConfig {
         num_transaction_changes: Option<u64>,
         num_bytes_attributes: Option<u64>,
         num_bytes_chunks: Option<u64>,
+        num_bytes_metadata_pages: Option<u64>,
+        num_bytes_decoded_metadata_pages: Option<u64>,
     ) -> Self {
         Self {
             num_snapshot_nodes,
@@ -1155,6 +1177,8 @@ impl PyCachingConfig {
             num_transaction_changes,
             num_bytes_attributes,
             num_bytes_chunks,
+            num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages,
         }
     }
 
@@ -1179,6 +1203,8 @@ impl From<&PyCachingConfig> for CachingConfig {
             num_transaction_changes: value.num_transaction_changes,
             num_bytes_attributes: value.num_bytes_attributes,
             num_bytes_chunks: value.num_bytes_chunks,
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages: value.num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -1191,6 +1217,8 @@ impl From<CachingConfig> for PyCachingConfig {
             num_transaction_changes: value.num_transaction_changes,
             num_bytes_attributes: value.num_bytes_attributes,
             num_bytes_chunks: value.num_bytes_chunks,
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages: value.num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -3100,24 +3128,6 @@ impl PyFilesystemStorage {
             converted(filesystem.convert_to_object_store_layout().await)
         })
     }
-
-    fn publish_mirror(&self, py: Python<'_>) -> PyResult<PyPublishOutcome> {
-        let filesystem = Arc::clone(&self.filesystem);
-        py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(async move { published(filesystem.publish_mirror().await) })
-        })
-    }
-
-    fn publish_mirror_async<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, pyo3::PyAny>> {
-        let filesystem = Arc::clone(&self.filesystem);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            published(filesystem.publish_mirror().await)
-        })
-    }
 }
 
 /// Whether the call converted the repository.
@@ -3127,62 +3137,6 @@ fn converted(
 ) -> PyResult<bool> {
     let outcome = outcome.map_err(PyIcechunkStoreError::StorageError)?;
     Ok(matches!(outcome, storage::ConversionOutcome::Converted))
-}
-
-#[cfg(unix)]
-fn published(
-    outcome: storage::StorageResult<storage::PublishOutcome>,
-) -> PyResult<PyPublishOutcome> {
-    let outcome = outcome.map_err(PyIcechunkStoreError::StorageError)?;
-    Ok(match outcome {
-        storage::PublishOutcome::Current => {
-            PyPublishOutcome { current: true, left: None }
-        }
-        storage::PublishOutcome::GaveUp { left } => PyPublishOutcome {
-            current: false,
-            left: left.as_ref().and_then(version_name),
-        },
-    })
-}
-
-/// A version of `repo.d` by its file name, `<N>.<h>`.
-#[cfg(unix)]
-fn version_name(version: &storage::VersionInfo) -> Option<String> {
-    let storage::Generation(n) = version.generation.as_ref()?;
-    Some(format!("{n}.{}", version.etag()?))
-}
-
-/// What `FilesystemStorage.publish_mirror` did.
-#[pyclass(name = "PublishOutcome", frozen, eq)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PyPublishOutcome {
-    #[pyo3(get)]
-    current: bool,
-    #[pyo3(get)]
-    left: Option<String>,
-}
-
-impl PyRepr for PyPublishOutcome {
-    const EXECUTABLE: bool = false;
-    fn cls_name() -> &'static str {
-        "icechunk.storage.PublishOutcome"
-    }
-    fn fields(&self, _mode: ReprMode) -> Vec<(&str, String)> {
-        vec![("current", py_bool(self.current)), ("left", py_option_str(&self.left))]
-    }
-}
-
-#[pymethods]
-impl PyPublishOutcome {
-    fn __repr__(&self) -> String {
-        <Self as PyRepr>::__repr__(self)
-    }
-    fn __str__(&self) -> String {
-        <Self as PyRepr>::__str__(self)
-    }
-    fn _repr_html_(&self) -> String {
-        <Self as PyRepr>::_repr_html_(self)
-    }
 }
 
 /// Effective `(read, write)` extra-header vecs.

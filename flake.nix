@@ -47,6 +47,8 @@
           [
             fenix.packages.${system}.stable.toolchain
             fenix.packages.${system}.targets.wasm32-wasip1-threads.stable.rust-std
+            # icechunk-js browser build (`just js-build-browser`)
+            fenix.packages.${system}.targets.wasm32-unknown-unknown.stable.rust-std
           ]
           ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             fenix.packages.${system}.targets.x86_64-unknown-linux-musl.stable.rust-std
@@ -114,6 +116,7 @@
                 pkgs.cairo # mkdocs-material social plugin dlopens libcairo
                 pkgs.nodejs_22 # icechunk-js
                 pkgs.corepack_22 # provisions yarn per package.json packageManager
+                pkgs.wasm-bindgen-cli_0_2_114 # must match wasm-bindgen in Cargo.lock
                 python315t
 
                 # necessary for reqwest
@@ -145,6 +148,9 @@
                 CC_wasm32_wasip1_threads = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
                 CXX_wasm32_wasip1_threads = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang++";
                 AR_wasm32_wasip1_threads = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
+                # `just js-build-browser`: same, for the browser target.
+                CC_wasm32_unknown_unknown = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+                AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
               }
               // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
                 # `just fs-stress-static`: a fully static fs-stress for hosts
