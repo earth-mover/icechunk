@@ -1,4 +1,6 @@
 pub(crate) mod capture;
+#[expect(dead_code, reason = "only gc_bench lists proxies")]
+pub(crate) mod toxiproxy;
 
 use std::{env, sync::Arc};
 
