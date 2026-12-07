@@ -51,7 +51,7 @@ fn static_credentials(access_key_id: &str, secret_access_key: &str) -> S3Credent
 
 /// rustfs server admin credentials: can create buckets and access any bucket.
 fn root_credentials() -> S3Credentials {
-    static_credentials("test123", "test123")
+    static_credentials("test1234", "test1234")
 }
 
 fn root_storage(
