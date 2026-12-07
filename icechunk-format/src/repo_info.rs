@@ -445,7 +445,6 @@ impl RepoInfo {
         sorted_disabled_feature_flags: Option<DFFIt>,
         header: &RepoHeader,
     ) -> IcechunkResult<Self> {
-        check_update_supported(spec_version, &update.update_type)?;
         let mut snapshots: Vec<_> = snapshots.into_iter().collect();
         snapshots.sort_by_key(|a| a.id.0);
         let tags = resolve_ref_iter(&snapshots, tags)?;
@@ -497,6 +496,12 @@ impl RepoInfo {
         header: &RepoHeader,
     ) -> IcechunkResult<Self> {
         trace!("Creating new repo info from parts");
+        if spec_version != SpecVersionBin::V2 {
+            return Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: spec_version as u8,
+            })
+            .capture();
+        }
         let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(4_096);
         let tags = sorted_tags
             .into_iter()
@@ -563,27 +568,14 @@ impl RepoInfo {
                     }
                     None => Ok::<_, IcechunkFormatError>(-1),
                 }?;
-                let merge_source_offset = match snap.merge_source.as_ref() {
-                    Some(_) if spec_version < SpecVersionBin::V3 => {
-                        Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
-                            version: spec_version as u8,
-                        })
-                        .capture()
-                    }
-                    // FIXME(ic3): written before spec version 3 had its own repo
-                    // info (`v3::repo_info`), which is where expiration and GC keep
-                    // or clear merge sources now. Check if this arm is still used.
-                    Some(source_id) => {
-                        let index = snapshot_index
-                            .get(source_id)
-                            .ok_or_else(|| IcechunkFormatErrorKind::SnapshotIdNotFound {
-                                snapshot_id: source_id.clone(),
-                            })
-                            .capture()?;
-                        Ok(*index as i32)
-                    }
-                    None => Ok(-1),
-                }?;
+                if snap.merge_source.is_some() {
+                    return Err(
+                        IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                            version: SpecVersionBin::V2 as u8,
+                        },
+                    )
+                    .capture();
+                }
 
                 let metadata_items: Vec<_> = snap
                     .metadata
@@ -632,7 +624,7 @@ impl RepoInfo {
                     message: Some(builder.create_string(snap.message.as_str())),
                     metadata: Some(metadata),
                     pruned_ancestor_tx_logs,
-                    merge_source_offset,
+                    ..Default::default()
                 };
                 Ok::<_, IcechunkFormatError>(generated::SnapshotInfo::create(
                     &mut builder,
@@ -1178,7 +1170,6 @@ impl RepoInfo {
         previous_file: &str,
         num_updates_per_file: u16,
     ) -> IcechunkResult<Self> {
-        check_update_supported(spec_version, &update_type)?;
         let mut snapshots: Vec<_> = self.all_snapshots()?.try_collect()?;
         let new_index = match snapshots.binary_search_by_key(&&snap.id, |snap| &snap.id) {
             Ok(_) => Err(IcechunkFormatErrorKind::DuplicateSnapshotId {
@@ -1789,7 +1780,14 @@ impl RepoInfo {
         }
         for snap in root.snapshots().iter() {
             parent_index(&root, &snap)?;
-            merge_source_index(&root, &snap)?;
+            if snap.merge_source_offset() != -1 {
+                return Err(IcechunkFormatErrorKind::MalformedRepoInfo(format!(
+                    "snapshot {} has merge source offset {}, spec 2.x has no merge commits",
+                    SnapshotId::new(snap.id().0),
+                    snap.merge_source_offset()
+                )))
+                .capture();
+            }
         }
         Ok(())
     }
@@ -1872,22 +1870,21 @@ impl RepoInfo {
         Ok(SnapshotId::new(snap.id().0))
     }
 
-    /// The spec version in the `Repo` table: 2 or 3 (spec 1 repositories
-    /// have no repo info).
+    /// The spec version in the `Repo` table: always 2 (spec 1 repositories
+    /// have no repo info, and spec 3 repositories keep theirs elsewhere).
     pub fn spec_version(&self) -> IcechunkResult<SpecVersionBin> {
         let raw = self.root()?.spec_version();
         match raw {
             n if n == SpecVersionBin::V2 as u8 => Ok(SpecVersionBin::V2),
-            n if n == SpecVersionBin::V3 as u8 => Ok(SpecVersionBin::V3),
-            n if n < SpecVersionBin::V2 as u8 => {
-                Err(IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: n })
-                    .capture()
+            n if n > SpecVersionBin::current() as u8 => {
+                Err(IcechunkFormatErrorKind::InvalidSpecVersion {
+                    found: n,
+                    max_supported: SpecVersionBin::current() as u8,
+                })
+                .capture()
             }
-            n => Err(IcechunkFormatErrorKind::InvalidSpecVersion {
-                found: n,
-                max_supported: SpecVersionBin::current() as u8,
-            })
-            .capture(),
+            n => Err(IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: n })
+                .capture(),
         }
     }
 
@@ -2026,12 +2023,11 @@ impl RepoInfo {
                 })
             }
             generated::UpdateType::BranchMergedUpdate => {
-                let up = table(update.update_type_as_branch_merged_update())?;
-                Ok(UpdateType::BranchMergedUpdate {
-                    branch: up.branch().to_string(),
-                    new_snap_id: SnapshotId::new(up.new_snap_id().0),
-                    source_snap_id: SnapshotId::new(up.source_snap_id().0),
-                })
+                Err(IcechunkFormatErrorKind::MalformedRepoInfo(
+                    "the ops log has a branch merged update, spec 2.x has no merge commits"
+                        .to_string(),
+                ))
+                .capture()
             }
             generated::UpdateType::NewDetachedSnapshotUpdate => {
                 let up = table(update.update_type_as_new_detached_snapshot_update())?;
@@ -2106,7 +2102,7 @@ impl RepoInfo {
         })
     }
 
-    /// The lowest common ancestor of `target` and `source` over parents and merge sources.
+    /// The lowest common ancestor of `target` and `source` over parents.
     pub fn merge_base(
         &self,
         target: &SnapshotId,
@@ -2141,13 +2137,9 @@ impl RepoInfo {
         }
 
         let edges: Vec<_> =
-            common.iter().map(|&ix| snapshot_edges(&root, ix)).try_collect()?;
+            common.iter().map(|&ix| parent_at(&root, ix)).try_collect()?;
         let mut dominated = vec![false; len];
-        mark_reachable(
-            &root,
-            &mut dominated,
-            edges.into_iter().flatten().flatten().collect(),
-        )?;
+        mark_reachable(&root, &mut dominated, edges.into_iter().flatten().collect())?;
 
         let mut lowest: Vec<SnapshotId> = common
             .into_iter()
@@ -2203,22 +2195,6 @@ impl RepoState for RepoInfo {
 
     fn status(&self) -> IcechunkResult<RepoStatus> {
         RepoInfo::status(self)
-    }
-}
-
-/// Merges exist only in spec version 3 and later.
-fn check_update_supported(
-    spec_version: SpecVersionBin,
-    update_type: &UpdateType,
-) -> IcechunkResult<()> {
-    match update_type {
-        UpdateType::BranchMergedUpdate { .. } if spec_version < SpecVersionBin::V3 => {
-            Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
-                version: spec_version as u8,
-            })
-            .capture()
-        }
-        _ => Ok(()),
     }
 }
 
@@ -2290,26 +2266,14 @@ fn parent_index(
     stored_snapshot_index(repo, snap, "parent offset", snap.parent_offset())
 }
 
-/// The index of `snap`'s merge source, validated like `parent_index`.
-fn merge_source_index(
-    repo: &generated::Repo<'_>,
-    snap: &generated::SnapshotInfo<'_>,
-) -> IcechunkResult<Option<usize>> {
-    stored_snapshot_index(repo, snap, "merge source offset", snap.merge_source_offset())
+/// The index of the parent of the snapshot at `index`.
+fn parent_at(repo: &generated::Repo<'_>, index: usize) -> IcechunkResult<Option<usize>> {
+    parent_index(repo, &snapshot_at(repo, index)?)
 }
 
-/// The indexes of the parent and the merge source of the snapshot at `index`.
-fn snapshot_edges(
-    repo: &generated::Repo<'_>,
-    index: usize,
-) -> IcechunkResult<[Option<usize>; 2]> {
-    let snap = snapshot_at(repo, index)?;
-    Ok([parent_index(repo, &snap)?, merge_source_index(repo, &snap)?])
-}
-
-/// Marks `pending` and every snapshot reachable from it over parents and merge
-/// sources. A marked snapshot is never expanded again, so this visits each
-/// snapshot at most once, cycles included.
+/// Marks `pending` and every snapshot reachable from it over parents. A marked
+/// snapshot is never expanded again, so this visits each snapshot at most once,
+/// cycles included.
 fn mark_reachable(
     repo: &generated::Repo<'_>,
     marks: &mut [bool],
@@ -2318,7 +2282,7 @@ fn mark_reachable(
     while let Some(ix) = pending.pop() {
         if !marks[ix] {
             marks[ix] = true;
-            pending.extend(snapshot_edges(repo, ix)?.into_iter().flatten());
+            pending.extend(parent_at(repo, ix)?);
         }
     }
     Ok(())
@@ -2357,9 +2321,6 @@ fn mk_snapshot_info(
     let parent_id = parent_index(repo, snap)?
         .map(|ix| snapshot_at(repo, ix).map(|parent| parent.id()))
         .transpose()?;
-    let merge_source = merge_source_index(repo, snap)?
-        .map(|ix| snapshot_at(repo, ix).map(|source| SnapshotId::new(source.id().0)))
-        .transpose()?;
     let metadata = snap
         .metadata()
         .map(|items| {
@@ -2390,7 +2351,7 @@ fn mk_snapshot_info(
         metadata,
         parent_id: parent_id.map(|buf| SnapshotId::new(buf.0)),
         pruned_ancestor_tx_logs,
-        merge_source,
+        merge_source: None,
     })
 }
 
@@ -2539,22 +2500,12 @@ fn update_type_to_fb<'bldr>(
                 .as_union_value(),
             ))
         }
-        UpdateType::BranchMergedUpdate { branch, new_snap_id, source_snap_id } => {
-            let branch = Some(builder.create_string(branch));
-            let new_snap_id = generated::ObjectId12::new(&new_snap_id.0);
-            let source_snap_id = generated::ObjectId12::new(&source_snap_id.0);
-            Ok((
-                generated::UpdateType::BranchMergedUpdate,
-                generated::BranchMergedUpdate::create(
-                    builder,
-                    &generated::BranchMergedUpdateArgs {
-                        branch,
-                        new_snap_id: Some(&new_snap_id),
-                        source_snap_id: Some(&source_snap_id),
-                    },
-                )
-                .as_union_value(),
-            ))
+        // spec 2.x has no merge commits
+        UpdateType::BranchMergedUpdate { .. } => {
+            Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: SpecVersionBin::V2 as u8,
+            })
+            .capture()
         }
         UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => {
             let object_id12 = generated::ObjectId12::new(&new_snap_id.0);
@@ -2622,7 +2573,7 @@ mod tests {
     fn valid_repo_info() -> impl Strategy<Value = RepoInfo> {
         proptest::collection::vec(any::<String>(), 1..5).prop_map(|messages| {
             RepoInfo::initial(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 a_snapshot_info(messages.first().map_or("initial", |m| m.as_str())),
                 100,
                 None::<&()>,
@@ -2692,7 +2643,7 @@ mod tests {
         let repo = generated::Repo::create(
             &mut builder,
             &generated::RepoArgs {
-                spec_version: SpecVersionBin::current() as u8,
+                spec_version: SpecVersionBin::V2 as u8,
                 tags: Some(tags),
                 branches: Some(branches),
                 deleted_tags: Some(deleted_tags),
@@ -2790,7 +2741,7 @@ mod tests {
         let repo = generated::Repo::create(
             &mut builder,
             &generated::RepoArgs {
-                spec_version: SpecVersionBin::current() as u8,
+                spec_version: SpecVersionBin::V2 as u8,
                 tags: Some(tags),
                 branches: Some(branches),
                 deleted_tags: Some(deleted_tags),
@@ -2827,7 +2778,7 @@ mod tests {
         let snapshots: Vec<_> = (0..n).map(|_| a_snapshot_info("")).collect();
         let branch_target = snapshots[0].id.clone();
         let info = RepoInfo::new(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             [],
             [("main", branch_target)],
             [],
@@ -2874,7 +2825,7 @@ mod tests {
             merge_source: None,
         };
         let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap1.clone(),
             100,
             None::<&()>,
@@ -2892,7 +2843,7 @@ mod tests {
             ..snap1.clone()
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap2.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -2926,7 +2877,7 @@ mod tests {
             ..snap2.clone()
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap3.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -2969,7 +2920,7 @@ mod tests {
             merge_source: None,
         };
         let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             root.clone(),
             100,
             None::<&()>,
@@ -2991,7 +2942,7 @@ mod tests {
             merge_source: None,
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             tip.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -3048,113 +2999,66 @@ mod tests {
         )
     }
 
-    /// `A <- B` and `C`, with parent `A` and merge source `B`, `main` at `C`.
-    fn merged_repo(spec_version: SpecVersionBin) -> IcechunkResult<RepoInfo> {
-        let a = info_at(0x10, None, None, 1_000_000);
+    fn refused_for_version<T>(result: &IcechunkResult<T>, version: u8) -> bool {
+        matches!(
+            result,
+            Err(IcechunkFormatError {
+                kind: IcechunkFormatErrorKind::UnsupportedOperationForVersion { version: v },
+                ..
+            }) if *v == version
+        )
+    }
+
+    #[test]
+    fn writing_a_merge_source_is_refused() -> Result<(), Box<dyn std::error::Error>> {
         let repo = RepoInfo::initial(
-            spec_version,
-            a,
+            SpecVersionBin::V2,
+            info_at(0x10, None, None, 1_000_000),
             100,
             None::<&()>,
             Some(at(1_000_000)),
             &[],
         );
-        let repo = add_detached(
-            &repo,
-            spec_version,
-            info_at(0x20, Some(0x10), None, 2_000_000),
-        )?;
-        let c = info_at(0x30, Some(0x10), Some(0x20), 3_000_000);
-        repo.add_snapshot(
-            spec_version,
-            c.clone(),
-            Some("main"),
-            UpdateType::BranchMergedUpdate {
-                branch: "main".to_string(),
-                new_snap_id: c.id,
-                source_snap_id: SnapshotId::new([0x20; 12]),
-            },
-            Some(at(3_000_000)),
-            "backup",
-            100,
-        )
-    }
-
-    #[test]
-    fn merge_source_round_trips() -> Result<(), Box<dyn std::error::Error>> {
-        let (b, c) = (SnapshotId::new([0x20; 12]), SnapshotId::new([0x30; 12]));
-        let repo = merged_repo(SpecVersionBin::V3)?;
-        let read_c = repo.find_snapshot(&c)?;
-        assert_eq!(read_c.merge_source, Some(b.clone()));
-        assert_eq!(read_c.parent_id, Some(SnapshotId::new([0x10; 12])));
-        assert_eq!(repo.find_snapshot(&b)?.merge_source, None);
-        let repo = RepoInfo::from_buffer(repo.bytes().to_vec())?;
-        assert_eq!(repo.find_snapshot(&c)?.merge_source, Some(b));
-        Ok(())
-    }
-
-    #[test]
-    fn merge_source_survives_index_shifts() -> Result<(), Box<dyn std::error::Error>> {
-        let (b, c) = (SnapshotId::new([0x20; 12]), SnapshotId::new([0x30; 12]));
-        let repo = merged_repo(SpecVersionBin::V3)?;
-        // sorts between A and B, so B and C move one index up
-        let repo = add_detached(
-            &repo,
-            SpecVersionBin::V3,
-            info_at(0x15, Some(0x10), None, 4_000_000),
-        )?;
-        let read_c = repo.find_snapshot(&c)?;
-        assert_eq!(read_c.merge_source, Some(b));
-        assert_eq!(read_c.parent_id, Some(SnapshotId::new([0x10; 12])));
-        Ok(())
-    }
-
-    #[test]
-    fn unknown_merge_source_is_not_found() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = merged_repo(SpecVersionBin::V3)?;
         let res = add_detached(
             &repo,
-            SpecVersionBin::V3,
-            info_at(0x40, Some(0x30), Some(0x99), 4_000_000),
+            SpecVersionBin::V2,
+            info_at(0x20, Some(0x10), Some(0x10), 2_000_000),
         );
-        assert!(matches!(
-            res,
-            Err(IcechunkFormatError {
-                kind: IcechunkFormatErrorKind::SnapshotIdNotFound { snapshot_id },
-                ..
-            }) if snapshot_id == SnapshotId::new([0x99; 12])
-        ));
+        assert!(refused_for_version(&res, 2), "{res:?}");
         Ok(())
     }
 
     #[test]
-    fn merge_source_needs_spec_version_3() {
-        assert!(matches!(
-            merged_repo(SpecVersionBin::V2),
-            Err(IcechunkFormatError {
-                kind: IcechunkFormatErrorKind::UnsupportedOperationForVersion {
-                    version: 2
+    fn writing_spec_version_3_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let build = |spec_version| {
+            RepoInfo::new(
+                spec_version,
+                [],
+                [("main", SnapshotId::new([0x10; 12]))],
+                [],
+                [info_at(0x10, None, None, 1_000_000)],
+                &Default::default(),
+                UpdateInfo {
+                    update_type: UpdateType::RepoInitializedUpdate,
+                    update_time: at(1_000_000),
+                    previous_updates: [],
                 },
-                ..
-            })
+                None,
+                100,
+                None,
+                None,
+                None::<std::iter::Empty<u16>>,
+                None::<std::iter::Empty<u16>>,
+                &RepoHeader::new(&[], &read_only("r")),
+            )
+        };
+        assert!(refused_for_version(&build(SpecVersionBin::V3), 3));
+        let repo = build(SpecVersionBin::V2)?;
+        let id = repo.resolve_branch("main")?;
+        assert!(refused_for_version(
+            &repo.add_branch(SpecVersionBin::V3, "dev", &id, "backup", 100),
+            3
         ));
-    }
-
-    #[test]
-    fn branch_merged_update_round_trips() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = merged_repo(SpecVersionBin::V3)?;
-        let repo = RepoInfo::from_buffer(repo.bytes().to_vec())?;
-        let (newest, updated_at, _) =
-            repo.latest_updates()?.next().ok_or("empty ops log")??;
-        assert_eq!(updated_at, at(3_000_000));
-        assert_eq!(
-            newest,
-            UpdateType::BranchMergedUpdate {
-                branch: "main".to_string(),
-                new_snap_id: SnapshotId::new([0x30; 12]),
-                source_snap_id: SnapshotId::new([0x20; 12]),
-            }
-        );
         Ok(())
     }
 
@@ -3203,23 +3107,12 @@ mod tests {
                     .all(|snap| snap.merge_source_offset() == -1)
             );
         }
-
-        // the check above does see a stored merge source
-        let merged = merged_repo(SpecVersionBin::V3)?;
-        let stored_ids: Vec<_> = merged
-            .root()?
-            .snapshots()
-            .iter()
-            .filter(stored)
-            .map(|snap| SnapshotId::new(snap.id().0))
-            .collect();
-        assert_eq!(stored_ids, [SnapshotId::new([0x30; 12])]);
         Ok(())
     }
 
     #[test]
-    fn branch_merged_update_needs_spec_version_3()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn adding_a_branch_merged_update_is_refused() -> Result<(), Box<dyn std::error::Error>>
+    {
         let repo = RepoInfo::initial(
             SpecVersionBin::V2,
             info_at(0x10, None, None, 1_000_000),
@@ -3242,25 +3135,16 @@ mod tests {
             "backup",
             100,
         );
-        assert!(matches!(
-            res,
-            Err(IcechunkFormatError {
-                kind: IcechunkFormatErrorKind::UnsupportedOperationForVersion {
-                    version: 2
-                },
-                ..
-            })
-        ));
+        assert!(refused_for_version(&res, 2), "{res:?}");
         Ok(())
     }
 
     #[test]
-    fn out_of_range_merge_source_offsets_are_errors_not_panics()
+    fn stored_merge_source_offsets_are_malformed()
     -> Result<(), Box<dyn std::error::Error>> {
-        // parsing rejects merge source offsets past the end, or negative other
-        // than -1
-        for offset in [1, 5, -2, i32::MIN] {
-            let err = crafted_snapshots_with_merges(&[-1], &[offset], 0, 0)
+        // in range or not
+        for offset in [0, 1, 2, 5, -2, i32::MIN] {
+            let err = crafted_repo(&[-1, 0], &[-1, offset], 1, 0, 2)
                 .err()
                 .and_then(|e| e.downcast::<IcechunkFormatError>().ok())
                 .map(|e| e.kind);
@@ -3269,30 +3153,60 @@ mod tests {
                 "{offset}: {err:?}"
             );
         }
-        let (info, ids) = crafted_snapshots_with_merges(&[-1, 0], &[-1, 0], 1, 0)?;
-        assert_eq!(info.find_snapshot(&ids[1])?.merge_source, Some(ids[0].clone()));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_branch_merged_update_is_malformed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let info = crafted(|b| {
+            let branch = Some(b.create_string("main"));
+            let id = generated::ObjectId12::new(&[1; 12]);
+            let up = generated::BranchMergedUpdate::create(
+                b,
+                &generated::BranchMergedUpdateArgs {
+                    branch,
+                    new_snap_id: Some(&id),
+                    source_snap_id: Some(&id),
+                },
+            )
+            .as_union_value();
+            vec![update(b, generated::UpdateType::BranchMergedUpdate, up, None)]
+        })?;
+        let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
+        let res = info.latest_updates()?.try_collect::<_, Vec<_>, _>();
+        assert!(
+            matches!(
+                res,
+                Err(IcechunkFormatError {
+                    kind: IcechunkFormatErrorKind::MalformedRepoInfo(_),
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
         Ok(())
     }
 
     type Graph = (RepoInfo, HashMap<&'static str, SnapshotId>);
-    type Edge = (&'static str, Option<&'static str>, Option<&'static str>);
+    type Edge = (&'static str, Option<&'static str>);
 
-    /// A V3 repo info with one snapshot per `(name, parent, merge source)`,
-    /// `main` at the first one, and the ids by name.
+    /// A repo info with one snapshot per `(name, parent)`, `main` at the first
+    /// one, and the ids by name.
     fn graph(snaps: &[Edge]) -> Result<Graph, Box<dyn std::error::Error>> {
         let ids: HashMap<_, _> =
-            snaps.iter().map(|(name, _, _)| (*name, SnapshotId::random())).collect();
-        let infos = snaps.iter().map(|(name, parent, merge_source)| SnapshotInfo {
+            snaps.iter().map(|(name, _)| (*name, SnapshotId::random())).collect();
+        let infos = snaps.iter().map(|(name, parent)| SnapshotInfo {
             id: ids[name].clone(),
             parent_id: parent.map(|p| ids[p].clone()),
             flushed_at: at(1_000_000),
             message: name.to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
-            merge_source: merge_source.map(|m| ids[m].clone()),
+            merge_source: None,
         });
         let repo = RepoInfo::new(
-            SpecVersionBin::V3,
+            SpecVersionBin::V2,
             [],
             [("main", ids[snaps[0].0].clone())],
             [],
@@ -3314,136 +3228,50 @@ mod tests {
         Ok((repo, ids))
     }
 
-    const FIRST_MERGE: [Edge; 6] = [
-        ("M", None, None),
-        ("S1", Some("M"), None),
-        ("S2", Some("S1"), None),
-        ("S3", Some("S2"), None),
-        ("T1", Some("M"), None),
-        ("T2", Some("T1"), None),
+    const FORK: [Edge; 6] = [
+        ("M", None),
+        ("S1", Some("M")),
+        ("S2", Some("S1")),
+        ("S3", Some("S2")),
+        ("T1", Some("M")),
+        ("T2", Some("T1")),
     ];
 
-    const LATER_MERGE: [Edge; 4] = [
-        ("X", Some("T2"), Some("S3")),
-        ("T3", Some("X"), None),
-        ("S4", Some("S3"), None),
-        ("S5", Some("S4"), None),
-    ];
-
-    fn later_merge(more: &[Edge]) -> Result<Graph, Box<dyn std::error::Error>> {
-        graph(&[&FIRST_MERGE[..], &LATER_MERGE[..], more].concat())
-    }
-
     #[test]
-    fn merge_base_first_merge() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = graph(&FIRST_MERGE)?;
-        assert_eq!(
-            repo.merge_base(&ids["T2"], &ids["S3"])?,
-            MergeBase::Unique(ids["M"].clone())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_later_merge() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = later_merge(&[])?;
-        assert_eq!(
-            repo.merge_base(&ids["T3"], &ids["S5"])?,
-            MergeBase::Unique(ids["S3"].clone())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_nothing_to_merge() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = later_merge(&[])?;
-        for source in ["S3", "S2", "T3"] {
+    fn merge_base_of_a_fork_is_the_fork_point() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (repo, ids) = graph(&FORK)?;
+        for (target, source) in [("T2", "S3"), ("S3", "T2"), ("T1", "S1"), ("M", "S3")] {
             assert_eq!(
-                repo.merge_base(&ids["T3"], &ids[source])?,
-                MergeBase::AlreadyMerged
+                repo.merge_base(&ids[target], &ids[source])?,
+                MergeBase::Unique(ids["M"].clone()),
+                "{target} {source}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_unmoved_target() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = graph(&FIRST_MERGE)?;
         assert_eq!(
-            repo.merge_base(&ids["M"], &ids["S3"])?,
-            MergeBase::Unique(ids["M"].clone())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_opposite_direction() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = later_merge(&[])?;
-        assert_eq!(
-            repo.merge_base(&ids["S5"], &ids["T3"])?,
-            MergeBase::Unique(ids["S3"].clone())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_sync_loop() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = later_merge(&[
-            ("Z", Some("S5"), Some("X")),
-            ("S6", Some("Z"), None),
-            ("T4", Some("T3"), None),
-        ])?;
-        assert_eq!(
-            repo.merge_base(&ids["T4"], &ids["S6"])?,
-            MergeBase::Unique(ids["X"].clone())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_amended_source() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) =
-            later_merge(&[("S3'", Some("S2"), None), ("S4'", Some("S3'"), None)])?;
-        assert_eq!(
-            repo.merge_base(&ids["T3"], &ids["S4'"])?,
-            MergeBase::Unique(ids["S2"].clone())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn merge_base_reset_source() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = later_merge(&[("R1", Some("S1"), None)])?;
-        assert_eq!(
-            repo.merge_base(&ids["T3"], &ids["R1"])?,
+            repo.merge_base(&ids["S1"], &ids["S3"])?,
             MergeBase::Unique(ids["S1"].clone())
         );
         Ok(())
     }
 
     #[test]
-    fn merge_base_criss_cross() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = graph(&[
-            ("M", None, None),
-            ("T1", Some("M"), None),
-            ("S1", Some("M"), None),
-            ("X", Some("T1"), Some("S1")),
-            ("Z", Some("S1"), Some("T1")),
-            ("T2", Some("X"), None),
-            ("S2", Some("Z"), None),
-        ])?;
-        let mut expected = vec![ids["S1"].clone(), ids["T1"].clone()];
-        expected.sort();
-        assert_eq!(
-            repo.merge_base(&ids["T2"], &ids["S2"])?,
-            MergeBase::Ambiguous(expected)
-        );
+    fn merge_base_of_an_ancestor_is_already_merged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, ids) = graph(&FORK)?;
+        for source in ["S3", "S2", "M"] {
+            assert_eq!(
+                repo.merge_base(&ids["S3"], &ids[source])?,
+                MergeBase::AlreadyMerged,
+                "{source}"
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn merge_base_unknown_id() -> Result<(), Box<dyn std::error::Error>> {
-        let (repo, ids) = graph(&FIRST_MERGE)?;
+        let (repo, ids) = graph(&FORK)?;
         let unknown = SnapshotId::random();
         for (target, source) in [(&ids["T2"], &unknown), (&unknown, &ids["S3"])] {
             assert!(matches!(
@@ -3488,18 +3316,18 @@ mod tests {
             merge_source: None,
         };
         let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap1.clone(),
             100,
             None::<&()>,
             None,
             &[],
         );
-        let repo = repo.add_branch(SpecVersionBin::current(), "foo", &id1, "foo", 100)?;
-        let repo = repo.add_branch(SpecVersionBin::current(), "bar", &id1, "bar", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "foo", &id1, "foo", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "bar", &id1, "bar", 100)?;
         assert!(matches!(
             repo.add_branch(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 "bad-snap",
                 &SnapshotId::random(),
                 "bad",
@@ -3512,7 +3340,7 @@ mod tests {
         ));
         // cannot add existing
         assert!(matches!(
-            repo.add_branch(SpecVersionBin::current(), "bar", &id1, "/foo/bar", 100),
+            repo.add_branch(SpecVersionBin::V2, "bar", &id1, "/foo/bar", 100),
             Err(IcechunkFormatError {
                 kind: IcechunkFormatErrorKind::BranchAlreadyExists { .. },
                 ..
@@ -3533,7 +3361,7 @@ mod tests {
             ..snap1.clone()
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap2.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -3544,14 +3372,13 @@ mod tests {
             "foo",
             100,
         )?;
-        let repo =
-            repo.add_branch(SpecVersionBin::current(), "baz", &id2, "/foo/bar", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "baz", &id2, "/foo/bar", 100)?;
         assert_eq!(repo.resolve_branch("main")?, id2.clone());
         assert_eq!(repo.resolve_branch("foo")?, id1.clone());
         assert_eq!(repo.resolve_branch("bar")?, id1.clone());
         assert_eq!(repo.resolve_branch("baz")?, id2.clone());
 
-        let repo = repo.delete_branch(SpecVersionBin::current(), "bar", "bar", 100)?;
+        let repo = repo.delete_branch(SpecVersionBin::V2, "bar", "bar", 100)?;
         assert!(repo.resolve_branch("bar").is_err());
         assert_eq!(
             repo.all_branches()?.map(|(n, _)| n).collect::<HashSet<_>>(),
@@ -3559,16 +3386,15 @@ mod tests {
         );
 
         assert!(
-            repo.delete_branch(SpecVersionBin::current(), "bad-branch", "bad", 100)
-                .is_err()
+            repo.delete_branch(SpecVersionBin::V2, "bad-branch", "bad", 100).is_err()
         );
 
         // tags
-        let repo = repo.add_tag(SpecVersionBin::current(), "tag1", &id1, "tag1", 100)?;
-        let repo = repo.add_tag(SpecVersionBin::current(), "tag2", &id2, "tag2", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "tag1", &id1, "tag1", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "tag2", &id2, "tag2", 100)?;
         assert!(
             repo.add_tag(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 "bad-snap",
                 &SnapshotId::random(),
                 "bad",
@@ -3577,8 +3403,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            repo.add_tag(SpecVersionBin::current(), "tag1", &id1, "tag1-again", 100)
-                .is_err()
+            repo.add_tag(SpecVersionBin::V2, "tag1", &id1, "tag1-again", 100).is_err()
         );
         assert_eq!(repo.resolve_tag("tag1")?, id1.clone());
         assert_eq!(repo.resolve_tag("tag2")?, id2.clone());
@@ -3588,21 +3413,19 @@ mod tests {
         );
 
         // delete tags
-        let repo = repo.add_tag(SpecVersionBin::current(), "tag3", &id1, "tag3", 100)?;
-        let repo =
-            repo.delete_tag(SpecVersionBin::current(), "tag3", "delete-tag3", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "tag3", &id1, "tag3", 100)?;
+        let repo = repo.delete_tag(SpecVersionBin::V2, "tag3", "delete-tag3", 100)?;
         assert_eq!(
             repo.all_tags()?.map(|(n, _)| n).collect::<HashSet<_>>(),
             ["tag1", "tag2"].into()
         );
         // cannot add deleted
         assert!(
-            repo.add_tag(SpecVersionBin::current(), "tag3", &id1, "tag3-again", 100)
-                .is_err()
+            repo.add_tag(SpecVersionBin::V2, "tag3", &id1, "tag3-again", 100).is_err()
         );
         // cannot delete deleted
         assert!(
-            repo.delete_tag(SpecVersionBin::current(), "tag3", "delete-tag3-again", 100)
+            repo.delete_tag(SpecVersionBin::V2, "tag3", "delete-tag3-again", 100)
                 .is_err()
         );
         assert_eq!(
@@ -3631,7 +3454,7 @@ mod tests {
 
         // check updates for a new repo
         let mut repo = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap1,
             num_updates_per_file,
             None::<&()>,
@@ -3647,7 +3470,7 @@ mod tests {
         // fill the first page of updates by adding branches
         for i in 1..=(n - 1) {
             repo = repo.add_branch(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 i.to_string().as_str(),
                 &id1,
                 (i - 1).to_string().as_str(),
@@ -3680,7 +3503,7 @@ mod tests {
 
         // Now, if we add another change, it won't fit in the first "page" of repo updates
         repo = repo.add_tag(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "tag",
             &id1,
             "first-branches",
@@ -3734,14 +3557,8 @@ mod tests {
             pruned_ancestor_tx_logs: vec![],
             merge_source: None,
         };
-        let mut repo = RepoInfo::initial(
-            SpecVersionBin::current(),
-            snap1,
-            100,
-            None::<&()>,
-            Some(t0),
-            &[],
-        );
+        let mut repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, Some(t0), &[]);
 
         // An update not after the top of the ops log goes one microsecond after
         // it: a clock that did not advance (equal), one inside the same
@@ -3764,7 +3581,7 @@ mod tests {
                 merge_source: None,
             };
             repo = repo.add_snapshot(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 snap,
                 Some("main"),
                 UpdateType::NewCommitUpdate {
@@ -3796,18 +3613,11 @@ mod tests {
             merge_source: None,
         };
 
-        let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
-            snap1,
-            100,
-            None::<&()>,
-            None,
-            &[],
-        );
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, None, &[]);
 
         // Add a branch to have more than one ops log entry
-        let repo =
-            repo.add_branch(SpecVersionBin::current(), "dev", &id1, "backup0", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "dev", &id1, "backup0", 100)?;
 
         let updates_before: Vec<_> =
             repo.latest_updates()?.collect::<Result<Vec<_>, _>>()?;
@@ -3820,11 +3630,8 @@ mod tests {
             set_at: Utc::now(),
             limited_availability_reason: Some("maintenance".to_string()),
         };
-        let repo_normal = repo.set_status(
-            SpecVersionBin::current(),
-            &new_status,
-            Some(("backup1", 100)),
-        )?;
+        let repo_normal =
+            repo.set_status(SpecVersionBin::V2, &new_status, Some(("backup1", 100)))?;
         let updates_after_normal: Vec<_> =
             repo_normal.latest_updates()?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(updates_after_normal.len(), num_updates_before + 1);
@@ -3845,8 +3652,7 @@ mod tests {
             set_at: Utc::now(),
             limited_availability_reason: None,
         };
-        let repo_silent =
-            repo.set_status(SpecVersionBin::current(), &silent_status, None)?;
+        let repo_silent = repo.set_status(SpecVersionBin::V2, &silent_status, None)?;
 
         let updates_after_silent: Vec<_> =
             repo_silent.latest_updates()?.collect::<Result<Vec<_>, _>>()?;
@@ -3885,17 +3691,17 @@ mod tests {
         let snap1 = a_snapshot_info("snap 1");
         let id1 = snap1.id.clone();
         let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap1,
             100,
             None::<&()>,
             None,
             &[WriterFeature::FilesystemLayoutV1],
         );
-        let repo = repo.add_branch(SpecVersionBin::current(), "dev", &id1, "b0", 100)?;
-        let repo = repo.add_tag(SpecVersionBin::current(), "t", &id1, "b1", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "dev", &id1, "b0", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "t", &id1, "b1", 100)?;
         let repo = repo.set_status(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             &read_only("maintenance"),
             Some(("b2", 100)),
         )?;
@@ -3921,7 +3727,7 @@ mod tests {
     fn every_mutator_keeps_writer_features() -> Result<(), Box<dyn std::error::Error>> {
         let (base, id1) = featured_repo()?;
         assert_eq!(base.raw_writer_features()?, fs_layout());
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let snap2 = SnapshotInfo { parent_id: Some(id1.clone()), ..a_snapshot_info("2") };
         let new_status = RepoStatus {
             availability: RepoAvailability::Online,
@@ -4019,7 +3825,7 @@ mod tests {
             limited_availability_reason: None,
         };
         let plain = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             a_snapshot_info("1"),
             100,
             None::<&()>,
@@ -4030,7 +3836,7 @@ mod tests {
         assert!(plain.root()?.writer_features().is_none(), "never an empty vector");
 
         let layout = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             a_snapshot_info("1"),
             100,
             None::<&()>,
@@ -4049,11 +3855,8 @@ mod tests {
         // creation is not a change of writer features
         assert_eq!(layout.latest_updates()?.count(), 1);
 
-        let layout = layout.set_status(
-            SpecVersionBin::current(),
-            &read_only("why"),
-            Some(("b", 100)),
-        )?;
+        let layout =
+            layout.set_status(SpecVersionBin::V2, &read_only("why"), Some(("b", 100)))?;
         let layout = RepoInfo::from_buffer(layout.bytes().to_vec())?;
         assert_eq!(layout.status()?, read_only("why"));
         assert_eq!(layout.raw_status()?.repo_status(), read_only("why"));
@@ -4062,7 +3865,7 @@ mod tests {
 
     #[test]
     fn with_writer_features_add_then_remove() -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let repo = RepoInfo::initial(
             v,
             a_snapshot_info("1"),
@@ -4161,7 +3964,7 @@ mod tests {
     #[test]
     fn raw_writer_features_are_copied_unchanged() -> Result<(), Box<dyn std::error::Error>>
     {
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let snap = a_snapshot_info("1");
         let id = snap.id.clone();
         let raw = vec![
@@ -4216,7 +4019,7 @@ mod tests {
     #[test]
     fn with_writer_features_for_tests_checks_the_grammar()
     -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let repo = RepoInfo::initial(
             v,
             a_snapshot_info("1"),
@@ -4274,7 +4077,7 @@ mod tests {
 
     fn plain_repo() -> RepoInfo {
         RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             a_snapshot_info("1"),
             100,
             None::<&()>,
@@ -4401,7 +4204,7 @@ mod tests {
     #[test]
     fn writer_feature_change_persists_offline_as_read_only()
     -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let set_at = at(5_000_000);
         let offline = plain_repo()
             .with_raw_header_for_tests(vec![], stored(2, set_at, Some("down")))?;
@@ -4444,34 +4247,34 @@ mod tests {
     }
 
     #[test]
-    fn repo_info_spec_version_is_2_or_3() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(plain_repo().spec_version()?, SpecVersionBin::current());
-        let v1 = RepoInfo::initial(
-            SpecVersionBin::V1,
-            a_snapshot_info("1"),
-            100,
-            None::<&()>,
-            None,
-            &[],
-        );
-        let v1 = RepoInfo::from_buffer(v1.bytes().to_vec())?;
-        assert!(matches!(
-            v1.spec_version(),
-            Err(IcechunkFormatError {
-                kind: IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: 1 },
-                ..
-            })
-        ));
-        let v3 = RepoInfo::initial(
-            SpecVersionBin::V3,
-            a_snapshot_info("1"),
-            100,
-            None::<&()>,
-            None,
-            &[],
-        );
-        let v3 = RepoInfo::from_buffer(v3.bytes().to_vec())?;
-        assert_eq!(v3.spec_version()?, SpecVersionBin::V3);
+    fn repo_info_spec_version_is_2() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(plain_repo().spec_version()?, SpecVersionBin::V2);
+        for found in [0, 1, 3] {
+            let (info, _) = crafted_repo(&[-1], &[-1], 0, 0, found)?;
+            assert!(
+                matches!(
+                    info.spec_version(),
+                    Err(IcechunkFormatError {
+                        kind: IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: f },
+                        ..
+                    }) if f == found
+                ),
+                "{found}"
+            );
+        }
+        for found in [SpecVersionBin::current() as u8 + 1, u8::MAX] {
+            let (info, _) = crafted_repo(&[-1], &[-1], 0, 0, found)?;
+            assert!(
+                matches!(
+                    info.spec_version(),
+                    Err(IcechunkFormatError {
+                        kind: IcechunkFormatErrorKind::InvalidSpecVersion { found: f, .. },
+                        ..
+                    }) if f == found
+                ),
+                "{found}"
+            );
+        }
         Ok(())
     }
 
@@ -4482,7 +4285,7 @@ mod tests {
     /// A repo info whose ops log is built by `updates`, unverified.
     fn crafted(updates: CraftedUpdates) -> IcechunkResult<RepoInfo> {
         RepoInfo::from_parts(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             [],
             [("main", 0)],
             [],
@@ -4563,7 +4366,7 @@ mod tests {
     #[test]
     fn malformed_ops_log_is_an_error_when_changing()
     -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let empty = crafted(|_| vec![])?;
         let newest_with_backup = crafted(|b| {
             let up = gc_ran(b);
@@ -4594,7 +4397,7 @@ mod tests {
     #[test]
     fn deepest_path_of_a_large_ops_log_verifies() -> Result<(), Box<dyn std::error::Error>>
     {
-        let v = SpecVersionBin::current();
+        let v = SpecVersionBin::V2;
         let mut repo = RepoInfo::initial(
             v,
             a_snapshot_info("1"),
@@ -4651,15 +4454,17 @@ mod tests {
         tag: u32,
     ) -> Result<(RepoInfo, Vec<SnapshotId>), Box<dyn std::error::Error>> {
         let merge_offsets = vec![-1; parent_offsets.len()];
-        crafted_snapshots_with_merges(parent_offsets, &merge_offsets, main, tag)
+        crafted_repo(parent_offsets, &merge_offsets, main, tag, SpecVersionBin::V2 as u8)
     }
 
-    /// Like `crafted_snapshots`, with the given merge source offsets.
-    fn crafted_snapshots_with_merges(
+    /// Like `crafted_snapshots`, with the given merge source offsets and
+    /// stored spec version.
+    fn crafted_repo(
         parent_offsets: &[i32],
         merge_source_offsets: &[i32],
         main: u32,
         tag: u32,
+        spec_version: u8,
     ) -> Result<(RepoInfo, Vec<SnapshotId>), Box<dyn std::error::Error>> {
         let mut ids: Vec<_> =
             parent_offsets.iter().map(|_| SnapshotId::random()).collect();
@@ -4703,7 +4508,7 @@ mod tests {
         let repo = generated::Repo::create(
             &mut b,
             &generated::RepoArgs {
-                spec_version: SpecVersionBin::V2 as u8,
+                spec_version,
                 tags: Some(tags),
                 branches: Some(branches),
                 deleted_tags: Some(deleted_tags),
@@ -4774,7 +4579,7 @@ mod tests {
 
     fn with_config(config: Option<&serde_json::Value>) -> RepoInfo {
         RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             a_snapshot_info("initial"),
             100,
             config,

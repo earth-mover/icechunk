@@ -51,7 +51,7 @@ pub(crate) fn committed_repo_info(
     };
     let committed = info
         .add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snapshot,
             Some("main"),
             UpdateType::NewCommitUpdate { branch: "main".to_string(), new_snap_id: id },
@@ -60,13 +60,13 @@ pub(crate) fn committed_repo_info(
             per_file,
         )
         .unwrap();
-    repo_info_file::encode(&committed, SpecVersionBin::current(), 3).unwrap()
+    repo_info_file::encode(&committed, SpecVersionBin::V2, 3).unwrap()
 }
 
 fn minimal(seq: u32, features: &[WriterFeature]) -> Vec<u8> {
     let time = at(seq);
     let info = RepoInfo::initial(
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         SnapshotInfo {
             id: SnapshotId::new([0; 12]),
             parent_id: None,
@@ -81,7 +81,7 @@ fn minimal(seq: u32, features: &[WriterFeature]) -> Vec<u8> {
         Some(time),
         features,
     );
-    repo_info_file::encode(&info, SpecVersionBin::current(), 3).unwrap()
+    repo_info_file::encode(&info, SpecVersionBin::V2, 3).unwrap()
 }
 
 fn at(seq: u32) -> DateTime<Utc> {

@@ -47,8 +47,7 @@ table SnapshotInfo {
     // written.
     pruned_ancestor_tx_logs: [ObjectId12];
 
-    // Index in Repo.snapshots of the snapshot this merge commit merged.
-    // -1 when this is not a merge commit. Spec version 3.
+    // Always -1: spec 2.x has no merge commits; readers refuse any other value.
     merge_source_offset: int32 = -1;
 }
 // --8<-- [end:snapshot_info]
@@ -116,6 +115,7 @@ table GCRanUpdate {
 table ExpirationRanUpdate {
 }
 
+// Never written in spec 2.x; readers refuse it.
 table BranchMergedUpdate {
   branch: string (required);
   new_snap_id: ObjectId12 (required);
@@ -151,6 +151,7 @@ union UpdateType {
   ExpirationRanUpdate,
   FeatureFlagChangedUpdate,
   RepoStatusChangedUpdate,
+  // Never written in spec 2.x; readers refuse it.
   BranchMergedUpdate,
 }
 // --8<-- [end:update_type_union]

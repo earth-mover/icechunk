@@ -1958,7 +1958,7 @@ fn conditional_write_contract_contents(
             let time = chrono::DateTime::from_timestamp(1_700_000_000 + seq, 0)
                 .ok_or("bad time")?;
             let info = RepoInfo::initial(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 SnapshotInfo {
                     id: SnapshotId::random(),
                     parent_id: None,
@@ -1973,7 +1973,7 @@ fn conditional_write_contract_contents(
                 Some(time),
                 &[WriterFeature::FilesystemLayoutV1],
             );
-            Ok(repo_info_file::encode(&info, SpecVersionBin::current(), 3)?.into())
+            Ok(repo_info_file::encode(&info, SpecVersionBin::V2, 3)?.into())
         };
         return Ok([
             repo_info(1)?,

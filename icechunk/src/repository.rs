@@ -6363,7 +6363,7 @@ mod tests {
         };
         let snapshot_id = snapshot.id.clone();
         let repo_info = Arc::new(RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snapshot,
             100,
             None::<&()>,

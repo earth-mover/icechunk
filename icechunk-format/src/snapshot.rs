@@ -404,8 +404,8 @@ pub struct SnapshotInfo {
 
 impl SnapshotInfo {
     /// Partial constructor: the snapshot file doesn't store
-    /// `pruned_ancestor_tx_logs` or `merge_source` (they live on `RepoInfo`),
-    /// so they are left empty.
+    /// `pruned_ancestor_tx_logs` (on `RepoInfo`) or `merge_source` (on the
+    /// spec version 3 repo info), so they are left empty.
     /// Only valid for V1 or fresh snapshots; V2 reads must use
     /// `RepoInfo::find_snapshot` instead.
     pub fn from_snapshot_file(snapshot: &Snapshot) -> Result<Self, IcechunkFormatError> {

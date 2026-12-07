@@ -405,7 +405,7 @@ mod tests {
     fn set_and_unset_flags_on_repo_info() {
         let initial = Snapshot::initial(SpecVersionBin::V2).unwrap();
         let ri = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo::from_snapshot_file(&initial).unwrap(),
             100,
             None::<&()>,
@@ -422,7 +422,7 @@ mod tests {
 
         let ri = ri
             .update_feature_flag(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 CREATE_TAG_FLAG,
                 Some(false),
                 "foo",
@@ -434,13 +434,7 @@ mod tests {
         assert!(feature_flag_enabled(&ri, MOVE_NODE_FLAG).unwrap());
 
         let ri = ri
-            .update_feature_flag(
-                SpecVersionBin::current(),
-                CREATE_TAG_FLAG,
-                None,
-                "foo",
-                100,
-            )
+            .update_feature_flag(SpecVersionBin::V2, CREATE_TAG_FLAG, None, "foo", 100)
             .unwrap();
         assert!(feature_flag_enabled(&ri, CREATE_TAG_FLAG).unwrap());
         assert!(feature_flag_enabled(&ri, DELETE_TAG_FLAG).unwrap());
@@ -448,7 +442,7 @@ mod tests {
 
         let ri = ri
             .update_feature_flag(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 CREATE_TAG_FLAG,
                 Some(true),
                 "foo",

@@ -74,7 +74,7 @@ mod tests {
 
     fn a_repo_info() -> RepoInfo {
         RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo {
                 id: SnapshotId::random(),
                 parent_id: None,
@@ -95,13 +95,10 @@ mod tests {
     fn encode_then_decode_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let info = a_repo_info();
         for level in [1, 3, 19] {
-            let bytes = encode(&info, SpecVersionBin::current(), level)?;
+            let bytes = encode(&info, SpecVersionBin::V2, level)?;
             assert_eq!(decode(&bytes)?.bytes(), info.bytes());
             // decoding then encoding again reproduces the file
-            assert_eq!(
-                encode(&decode(&bytes)?, SpecVersionBin::current(), level)?,
-                bytes
-            );
+            assert_eq!(encode(&decode(&bytes)?, SpecVersionBin::V2, level)?, bytes);
         }
         Ok(())
     }
@@ -109,11 +106,11 @@ mod tests {
     #[icechunk_macros::test]
     fn encode_writes_the_repo_info_envelope() -> Result<(), Box<dyn std::error::Error>> {
         let info = a_repo_info();
-        let bytes = encode(&info, SpecVersionBin::current(), 3)?;
+        let bytes = encode(&info, SpecVersionBin::V2, 3)?;
         assert_eq!(
             &bytes[..ICECHUNK_FILE_HEADER_LEN],
             binary_file_header(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 FileTypeBin::RepoInfo,
                 CompressionAlgorithmBin::Zstd
             )
@@ -123,7 +120,7 @@ mod tests {
             bytes,
             compress_with_header(
                 info.bytes(),
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 FileTypeBin::RepoInfo,
                 3
             )?
@@ -136,7 +133,7 @@ mod tests {
         let info = a_repo_info();
         let bytes = compress_with_header(
             info.bytes(),
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             FileTypeBin::Snapshot,
             3,
         )?;
@@ -159,7 +156,7 @@ mod tests {
     fn decode_rejects_uncompressed_bodies() -> Result<(), Box<dyn std::error::Error>> {
         let info = a_repo_info();
         let mut bytes = binary_file_header(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             FileTypeBin::RepoInfo,
             CompressionAlgorithmBin::Zstd,
         );
@@ -175,12 +172,12 @@ mod tests {
 
     #[icechunk_macros::test]
     fn decode_rejects_malformed_files() -> Result<(), Box<dyn std::error::Error>> {
-        let bytes = encode(&a_repo_info(), SpecVersionBin::current(), 3)?;
+        let bytes = encode(&a_repo_info(), SpecVersionBin::V2, 3)?;
         // a short header, a truncated frame, a frame that isn't zstd, a body
         // that isn't a repo info
         let not_a_repo_info = compress_with_header(
             b"not a flatbuffer",
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             FileTypeBin::RepoInfo,
             3,
         )?;

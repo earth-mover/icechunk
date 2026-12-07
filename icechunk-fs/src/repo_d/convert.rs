@@ -791,7 +791,7 @@ mod tests {
         let config =
             num_updates.map(|n| BTreeMap::from([("num_updates_per_repo_info_file", n)]));
         let info = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo {
                 id: SnapshotId::new([1; 12]),
                 parent_id: None,
@@ -806,7 +806,7 @@ mod tests {
             Some(time),
             &[],
         );
-        repo_info_file::encode(&info, SpecVersionBin::current(), 3).unwrap()
+        repo_info_file::encode(&info, SpecVersionBin::V2, 3).unwrap()
     }
 
     fn convert(
@@ -928,10 +928,10 @@ mod tests {
         };
         let info = repo_info_file::decode(&object_store_info(None))
             .unwrap()
-            .set_status(SpecVersionBin::current(), &read_only, Some(("repo.s", 10)))
+            .set_status(SpecVersionBin::V2, &read_only, Some(("repo.s", 10)))
             .unwrap();
         let object_store_info =
-            repo_info_file::encode(&info, SpecVersionBin::current(), 3).unwrap();
+            repo_info_file::encode(&info, SpecVersionBin::V2, 3).unwrap();
         plant(root.path(), &object_store_info);
         assert_eq!(converted(root.path()), ConversionOutcome::Converted);
         assert_converted(root.path(), &object_store_info);
@@ -1256,14 +1256,9 @@ mod tests {
         thread::sleep(Duration::from_millis(2));
         let info = repo_info_file::decode(bytes)
             .unwrap()
-            .set_metadata(
-                SpecVersionBin::current(),
-                &Default::default(),
-                backup,
-                num_updates,
-            )
+            .set_metadata(SpecVersionBin::V2, &Default::default(), backup, num_updates)
             .unwrap();
-        repo_info_file::encode(&info, SpecVersionBin::current(), 3).unwrap()
+        repo_info_file::encode(&info, SpecVersionBin::V2, 3).unwrap()
     }
 
     /// Writers change the repository between a crash after the directory
@@ -1559,11 +1554,11 @@ mod tests {
         };
         let info = repo_info_file::decode(&object_store_info(None))
             .unwrap()
-            .set_status(SpecVersionBin::current(), &read_only, Some(("repo.s", 10)))
+            .set_status(SpecVersionBin::V2, &read_only, Some(("repo.s", 10)))
             .unwrap();
         plant(
             root.path(),
-            &repo_info_file::encode(&info, SpecVersionBin::current(), 3).unwrap(),
+            &repo_info_file::encode(&info, SpecVersionBin::V2, 3).unwrap(),
         );
         converted(root.path());
         let Current { bytes, .. } = repo(root.path()).read_latest().unwrap().unwrap();

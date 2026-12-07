@@ -55,7 +55,7 @@ fn add_test_feature(dir: &Path) -> Result<(), Box<dyn Error>> {
     let backup = new_backup_path();
     std::fs::write(dir.join(OVERWRITTEN_FILES_PATH).join(&backup), &bytes)?;
     let with_feature = info.with_writer_features_for_tests(
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         &[FeatureName::new("test-feature-v1")],
         &[],
         &backup,
@@ -63,10 +63,7 @@ fn add_test_feature(dir: &Path) -> Result<(), Box<dyn Error>> {
         info.num_updates_per_repo_info_file()?
             .unwrap_or(DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE),
     )?;
-    std::fs::write(
-        &repo,
-        repo_info_file::encode(&with_feature, SpecVersionBin::current(), 3)?,
-    )?;
+    std::fs::write(&repo, repo_info_file::encode(&with_feature, SpecVersionBin::V2, 3)?)?;
     Ok(())
 }
 

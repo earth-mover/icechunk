@@ -148,7 +148,7 @@ fn change_features(
     let (add, remove): (Vec<_>, Vec<_>) = (names(add), names(remove));
     move |info| {
         info.with_writer_features_for_tests(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             &add,
             &remove,
             "test-backup",

@@ -468,19 +468,13 @@ session.commit(
 
 ## Repo info
 
-```
-table SnapshotInfo {
-  ...
-  // Index of the merge source in Repo.snapshots; -1 if not a merge commit.
-  merge_source_offset: int32 = -1;
-}
-
-table BranchMergedUpdate {
-  branch: string (required);
-  new_snap_id: ObjectId12 (required);
-  source_snap_id: ObjectId12 (required);
-}
-```
+- The Icechunk 3 repo info's snapshot entry (`SnapshotEntry`) stores:
+  - `merge_source`: the snapshot a merge commit merged, absent otherwise.
+  - `merged_ancestors`: kept ancestors reached through merges that expiration
+    released.
+- The ops log records a merge as a branch-merged update (`BranchMergedUpdate`):
+  the branch (`branch`), the new snapshot (`new_snap_id`) and the source
+  (`source_snap_id`).
 
 Snapshots are unchanged: parents and merge edges live only in the repo info.
 

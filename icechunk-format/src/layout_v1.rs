@@ -173,7 +173,7 @@ mod tests {
     fn initial(features: &[WriterFeature]) -> Result<RepoInfo, Box<dyn Error>> {
         let time = at(0)?;
         Ok(RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             SnapshotInfo {
                 id: SnapshotId::random(),
                 parent_id: None,
@@ -191,7 +191,7 @@ mod tests {
     }
 
     fn file(info: &RepoInfo) -> Result<Vec<u8>, Box<dyn Error>> {
-        Ok(encode(info, SpecVersionBin::current(), 3)?)
+        Ok(encode(info, SpecVersionBin::V2, 3)?)
     }
 
     fn with_feature() -> Result<Vec<u8>, Box<dyn Error>> {
@@ -307,7 +307,7 @@ mod tests {
             limited_availability_reason: Some("copying".to_string()),
         };
         let original = initial(&[])?.set_status(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             &read_only,
             Some(("repo.s", DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE)),
         )?;
