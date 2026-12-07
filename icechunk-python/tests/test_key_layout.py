@@ -13,7 +13,7 @@ import icechunk as ic
 
 ENDPOINT = "http://localhost:4200"
 REGION = "us-east-1"
-ROOT_KEY, ROOT_SECRET = "test123", "test123"
+ROOT_KEY, ROOT_SECRET = "test1234", "test1234"
 
 
 def empty_prefix_storage(prefix: str | None = None) -> ic.Storage:
