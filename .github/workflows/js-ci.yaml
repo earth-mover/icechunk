@@ -115,7 +115,9 @@ jobs:
       - name: Cache Dependencies
         uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
-          key: ${{ matrix.target }}
+          # yarn.lock pins the napi-cross C toolchain. aws-lc-sys's cached CMake
+          # build breaks when its compiler path changes.
+          key: ${{ matrix.target }}-${{ hashFiles('icechunk-js/yarn.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Setup toolchain
         # The napi-cross toolchain ships GCC 4.8 which lacks C11
