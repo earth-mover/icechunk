@@ -13,35 +13,42 @@ use std::{
 
 use futures::{StreamExt as _, stream::FuturesUnordered, try_join};
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tracing::info;
 
 use super::{
-    Generations, Stored, Upgrade, fail_if_stale,
+    Generations, Stored, Upgrade,
+    bulk::{self, Built, BulkArray, Source, row_major},
+    fail_if_stale,
     history::{History, fetch_v2_snapshot},
     nodes::{NodeChange, compare_nodes},
     other,
     plan::Survey,
-    refs::{ArrayRefs, RefChange, change_bytes, manifest_sizes, side},
+    refs::{ArrayRefs, GROUP_BYTES, RefChange, Side, change_bytes, manifest_sizes, side},
     repo_object::{RepoObject, read_repo_object},
 };
 use crate::{
     asset_manager::{AssetManager, ConvertedWrite},
     format::{
         ManifestId, NodeId, Path, SnapshotId,
-        snapshot::{NodeData, NodeSnapshot, Snapshot, SnapshotInfo},
+        snapshot::{
+            ArrayShape, DimensionName, NodeData, NodeSnapshot, Snapshot, SnapshotInfo,
+        },
         v3::{
-            fields::split_doc,
+            fields::{Doc, split_doc},
             ids::{SNAPSHOTS_DIR, converted_node_id, v2_node_id_of},
             page::SnapshotData,
-            record::{NodeRecord, RecordBody},
+            record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
         },
     },
     ic3::{
         V3ResultExt as _,
-        convert::{ConvertWriter, ConvertedInfo},
+        convert::{ArrayWriter, ConvertWriter, ConvertedInfo},
         malformed,
+        pack::TreePolicy,
         pages::PageDir,
-        read::existing_records,
-        snapshot::SnapshotV3,
+        read::{existing_records, record_refs},
+        snapshot::{SnapshotV3, TreeSel},
     },
     migrations::{MigrationError, MigrationErrorKind, MigrationResult},
     ops::deleter::{
@@ -92,6 +99,15 @@ impl Reservation {
     }
 }
 
+impl Reservation {
+    /// Gives back `bytes` it took.
+    fn shrink(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.bytes);
+        self.budget.used.fetch_sub(bytes, SeqCst);
+        self.bytes -= bytes;
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, SeqCst);
@@ -104,16 +120,18 @@ pub(crate) struct Prepared {
     pub(crate) generation: u64,
     sizes: Arc<HashMap<ManifestId, u64>>,
     nodes: Vec<NodeChange>,
-    /// Per entry of `nodes`, its ref changes in key order; `None`: read by `apply`.
-    refs: Option<Vec<Vec<RefChange>>>,
-    refs_read: u64,
+    /// Per entry of `nodes`, its ref changes in coordinate order; `None`: read by
+    /// `apply`.
+    refs: Vec<Option<Vec<RefChange>>>,
+    streamed: bool,
     _held: Reservation,
 }
 
 impl Prepared {
-    /// The delta didn't fit the budget: `apply` reads its refs.
+    /// The delta didn't fit the budget: `apply` reads the refs of the arrays from the
+    /// one that didn't fit on.
     pub(crate) fn streamed(&self) -> bool {
-        self.refs.is_none()
+        self.streamed
     }
 }
 
@@ -146,26 +164,41 @@ fn nodes_of(snapshot: &Snapshot) -> MigrationResult<Vec<NodeSnapshot>> {
     snapshot.iter().collect::<Result<_, _>>().inject()
 }
 
-/// The ref changes of `change` to read, if its refs may change.
-fn array_refs(
-    snapshot: &SnapshotId,
-    sizes: &Arc<HashMap<ManifestId, u64>>,
-    change: &NodeChange,
-) -> Option<ArrayRefs> {
+/// The sides of `change` whose refs may change: the parent's, if it has one, and the
+/// snapshot's.
+fn ref_sides(change: &NodeChange) -> Option<(Option<Side>, Side)> {
     let (old, new) = match change {
         NodeChange::New(new) => (None, new),
         NodeChange::Changed { old, new, refs: true, .. } => (side(old), new),
         _ => return None,
     };
-    let s = side(new)?;
-    Some(ArrayRefs::new(
+    Some((old, side(new)?))
+}
+
+/// `path` and `node`: the array's path and Icechunk 2 id in the snapshot.
+fn array_refs(
+    snapshot: &SnapshotId,
+    sizes: &Arc<HashMap<ManifestId, u64>>,
+    (path, node): (&Path, &NodeId),
+    (p, s): (Option<Side>, Side),
+    budget: u64,
+) -> ArrayRefs {
+    ArrayRefs::new(
         snapshot.clone(),
-        new.path.clone(),
-        new.id.clone(),
-        old,
+        path.clone(),
+        node.clone(),
+        p,
         s,
         Arc::clone(sizes),
-    ))
+        budget,
+    )
+}
+
+fn changed_node(change: &NodeChange) -> &NodeSnapshot {
+    match change {
+        NodeChange::New(node) | NodeChange::Deleted(node) => node,
+        NodeChange::Changed { new, .. } => new,
+    }
 }
 
 pub(crate) async fn prepare(
@@ -209,41 +242,42 @@ pub(crate) async fn prepare(
     let sizes = Arc::new(sizes);
 
     let mut held = budget.reserve();
-    let mut refs_read = 0u64;
-    let mut all = Vec::with_capacity(nodes.len());
-    let mut fits = true;
-    'nodes: for change in &nodes {
-        let Some(mut array) = array_refs(id, &sizes, change) else {
-            all.push(Vec::new());
+    let mut refs = Vec::with_capacity(nodes.len());
+    let mut streamed = false;
+    for change in &nodes {
+        let sides = ref_sides(change);
+        if streamed && sides.is_some() {
+            refs.push(None);
+            continue;
+        }
+        let Some(sides) = sides else {
+            refs.push(Some(Vec::new()));
             continue;
         };
+        let node = changed_node(change);
+        let mut array =
+            array_refs(id, &sizes, (&node.path, &node.id), sides, GROUP_BYTES);
         let mut changes = Vec::new();
+        let mut bytes = 0u64;
         while let Some(slice) = array.next_slice(up).await.map_err(damaged(id))? {
-            if !held.grow(slice.iter().map(change_bytes).sum()) {
-                fits = false;
-                break 'nodes;
+            let more = slice.iter().map(change_bytes).sum();
+            if !held.grow(more) {
+                streamed = true;
+                break;
             }
+            bytes += more;
             changes.extend(slice);
         }
-        refs_read += array.read;
+        if streamed {
+            held.shrink(bytes);
+            refs.push(None);
+            continue;
+        }
+        up.progress.add_refs(array.read);
         changes.sort_by(|a, b| a.0.cmp(&b.0));
-        all.push(changes);
+        refs.push(Some(changes));
     }
-    let (refs, held, refs_read) = if fits {
-        (Some(all), held, refs_read)
-    } else {
-        drop(all);
-        drop(held);
-        (None, budget.reserve(), 0)
-    };
-    Ok(Prepared { entry, generation, sizes, nodes, refs, refs_read, _held: held })
-}
-
-/// Ref changes of one array, computed ahead or read now.
-enum Changes {
-    None,
-    Ready(Vec<RefChange>),
-    Read(Box<ArrayRefs>),
+    Ok(Prepared { entry, generation, sizes, nodes, refs, streamed, _held: held })
 }
 
 /// P's record of `node`, which must hold `node`'s Icechunk 2 id and kind.
@@ -273,63 +307,85 @@ fn take_record(
     Ok(rec)
 }
 
-async fn write_node(
-    up: &Upgrade,
-    w: &mut ConvertWriter,
-    snapshot: &SnapshotId,
-    node: NodeSnapshot,
+/// An array's record but its refs.
+struct ArrayHead {
+    path: Path,
     id: NodeId,
-    old: Option<NodeRecord>,
-    changes: Changes,
-) -> MigrationResult<u64> {
-    let doc = split_doc(&node.user_data).map_err(|e| {
+    doc: Doc,
+    shape: ArrayShape,
+    dimension_names: Option<Vec<DimensionName>>,
+    /// Its record in the parent.
+    old: Option<ArrayMeta>,
+}
+
+impl ArrayHead {
+    fn open(self, w: &mut ConvertWriter) -> ArrayWriter<'_> {
+        w.array(self.path, self.id, self.doc, self.shape, self.dimension_names, self.old)
+    }
+}
+
+/// Where an array's ref changes come from.
+enum Changes {
+    None,
+    Ready(Vec<RefChange>),
+    /// The read-ahead.
+    Read,
+    /// The bulk build.
+    Built,
+}
+
+/// One write of an apply, in the order of the node changes.
+enum Step {
+    Delete {
+        path: Path,
+        old: NodeRecord,
+    },
+    /// A moved node's old path.
+    Unlink(Path),
+    Group {
+        path: Path,
+        id: NodeId,
+        doc: Doc,
+    },
+    Array {
+        head: ArrayHead,
+        changes: Changes,
+    },
+}
+
+/// Ref changes read ahead of their write, for the array at a step.
+type ReadAhead = (usize, Option<(Vec<RefChange>, OwnedSemaphorePermit)>);
+
+/// Bytes of ref changes the read-ahead of one apply holds, in KiB.
+const READ_AHEAD_QUEUE_KIB: u32 = 64 << 10;
+
+/// Whether the parent's record of an array holds no refs, in itself or in the tree.
+fn holds_no_refs(meta: Option<&ArrayMeta>) -> bool {
+    meta.is_none_or(|m| m.refs != RecordRefs::InTree && record_refs(m).is_empty())
+}
+
+fn split_node_doc(snapshot: &SnapshotId, node: &NodeSnapshot) -> MigrationResult<Doc> {
+    split_doc(&node.user_data).map_err(|e| {
         MigrationError::capture(MigrationErrorKind::InvalidNodeMetadata {
             snapshot: snapshot.clone(),
             path: node.path.to_string(),
             reason: e.to_string(),
             repo_replaced: false,
         })
-    })?;
-    let NodeData::Array { shape, dimension_names, .. } = node.node_data else {
-        w.put_group(&node.path, id, doc);
-        return Ok(0);
-    };
-    let old = old.and_then(|rec| match rec.body {
-        RecordBody::Array(meta) => Some(meta),
-        RecordBody::Group => None,
-    });
-    let mut array = w.array(node.path, id, doc, shape, dimension_names, old);
-    let mut read = 0;
-    match changes {
-        Changes::None => {}
-        Changes::Ready(changes) => {
-            for (coords, payload) in changes {
-                array.change(coords, payload).await.inject()?;
-            }
-        }
-        Changes::Read(mut refs) => {
-            while let Some(slice) =
-                refs.next_slice(up).await.map_err(damaged(snapshot))?
-            {
-                for (coords, payload) in slice {
-                    array.change(coords, payload).await.inject()?;
-                }
-            }
-            read = refs.read;
-        }
-    }
-    array.finish().await.inject()?;
-    Ok(read)
+    })
 }
 
 /// Applies `prepared` to `parent`, S's parent's converted snapshot (the empty
 /// snapshot for a root), and writes the trees' pages. Not the snapshot object.
+///
+/// Arrays whose refs start empty and arrive in key order are built in bulk; the
+/// changes of other arrays not computed ahead are read ahead of their write.
 pub(crate) async fn apply(
     up: &Upgrade,
     prepared: Prepared,
     parent: Arc<SnapshotV3>,
-) -> MigrationResult<SnapshotData> {
-    let Prepared { entry, generation, sizes, nodes, refs, refs_read, .. } = prepared;
+) -> MigrationResult<(SnapshotData, ArrayPaths)> {
+    let Prepared { entry, generation, sizes, nodes, refs, .. } = prepared;
     let old_paths: Vec<Path> = nodes
         .iter()
         .filter_map(|change| match change {
@@ -359,23 +415,20 @@ pub(crate) async fn apply(
     };
     let mut w = ConvertWriter::new(Arc::clone(&up.v3), up.repo.config(), parent, info)
         .inject()?;
-    let streamed = refs.is_none();
-    let mut ready = refs.map(Vec::into_iter);
-    let mut read = refs_read;
-    for change in nodes {
-        let changes = match ready.as_mut().and_then(Iterator::next) {
-            Some(changes) => Changes::Ready(changes),
-            None if streamed => match array_refs(&entry.id, &sizes, &change) {
-                Some(refs) => Changes::Read(Box::new(refs)),
-                None => Changes::None,
-            },
-            None => Changes::None,
-        };
-        match change {
+    let in_record_max = usize::try_from(w.in_record_max()).unwrap_or(usize::MAX);
+    let chunk = up.bulk_chunk_refs.max(in_record_max.saturating_add(1));
+    let snapshot = &entry.id;
+
+    let mut steps = Vec::with_capacity(nodes.len());
+    let mut bulk = Vec::new();
+    let mut reads = Vec::new();
+    for (change, ready) in nodes.into_iter().zip(refs) {
+        let sides = ref_sides(&change);
+        let (node, id, rec) = match change {
             NodeChange::Deleted(node) => {
                 let old = take_record(&mut records, &entry, &node)?;
-                w.delete_node(&node.path);
-                w.delete_refs(&old).await.inject()?;
+                steps.push(Step::Delete { path: node.path, old });
+                continue;
             }
             NodeChange::New(node) => {
                 let v2 = node.id.v2_bytes().ok_or_else(|| {
@@ -383,23 +436,278 @@ pub(crate) async fn apply(
                         .inject::<MigrationErrorKind>()
                 })?;
                 let id = converted_node_id(w.node_generation(), v2).or_repo().inject()?;
-                read +=
-                    write_node(up, &mut w, &entry.id, node, id, None, changes).await?;
+                (node, id, None)
             }
             NodeChange::Changed { old, new, moved, .. } => {
                 let rec = take_record(&mut records, &entry, &old)?;
                 if moved {
-                    w.delete_node(&old.path);
+                    steps.push(Step::Unlink(old.path));
                 }
-                let id = rec.id.clone();
-                read += write_node(up, &mut w, &entry.id, new, id, Some(rec), changes)
-                    .await?;
+                (new, rec.id.clone(), Some(rec))
+            }
+        };
+        let doc = split_node_doc(snapshot, &node)?;
+        let v2_id = node.id.clone();
+        let NodeData::Array { shape, dimension_names, .. } = node.node_data else {
+            steps.push(Step::Group { path: node.path, id, doc });
+            continue;
+        };
+        let old = rec.and_then(|rec| match rec.body {
+            RecordBody::Array(meta) => Some(meta),
+            RecordBody::Group => None,
+        });
+        let empty = holds_no_refs(old.as_ref());
+        let key_order = old.as_ref().and_then(|m| m.key_order.clone());
+        let slot = steps.len();
+        let bulk_array = |source| BulkArray {
+            slot,
+            id: id.clone(),
+            key_order: key_order.clone(),
+            source,
+        };
+        let changes = match (ready, sides) {
+            (_, None) => Changes::None,
+            (Some(changes), Some(_)) => {
+                let puts = changes.iter().filter(|(_, p)| p.is_some()).count();
+                if empty && puts >= chunk {
+                    bulk.push(bulk_array(Source::Ready(changes)));
+                    Changes::Built
+                } else {
+                    Changes::Ready(changes)
+                }
+            }
+            (None, Some(sides)) => {
+                let try_bulk = empty && row_major(key_order.as_deref());
+                let planned = try_bulk.then(|| {
+                    let at = (&node.path, &v2_id);
+                    array_refs(snapshot, &sizes, at, sides.clone(), up.bulk_group_bytes)
+                });
+                match planned {
+                    Some(refs) if refs.puts_in_order() => {
+                        bulk.push(bulk_array(Source::Read(refs.into_groups())));
+                        Changes::Built
+                    }
+                    _ => {
+                        reads.push((
+                            slot,
+                            array_refs(
+                                snapshot,
+                                &sizes,
+                                (&node.path, &v2_id),
+                                sides,
+                                GROUP_BYTES,
+                            ),
+                        ));
+                        Changes::Read
+                    }
+                }
+            }
+        };
+        let head = ArrayHead { path: node.path, id, doc, shape, dimension_names, old };
+        steps.push(Step::Array { head, changes });
+    }
+    let mut paths =
+        ArrayPaths { bulk: bulk.len() as u64, leaves: 0, read_ahead: reads.len() as u64 };
+
+    let (built_tx, mut built_rx) = mpsc::unbounded_channel();
+    let policy = TreePolicy::for_tree(up.repo.config().ic3(), TreeSel::ChunkRefs).leaf;
+    let cores =
+        std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+    let pool = async {
+        bulk::build(up, bulk, chunk, policy, cores, built_tx)
+            .await
+            .map_err(damaged(snapshot))
+    };
+
+    let (read_tx, mut read_rx) = mpsc::unbounded_channel::<ReadAhead>();
+    let queue = Arc::new(Semaphore::new(READ_AHEAD_QUEUE_KIB as usize));
+    let reader = async {
+        for (slot, mut refs) in reads {
+            let mut counted = 0;
+            while let Some(slice) =
+                refs.next_slice(up).await.map_err(damaged(snapshot))?
+            {
+                up.progress.add_refs(refs.read - counted);
+                counted = refs.read;
+                let kib = slice.iter().map(change_bytes).sum::<u64>().div_ceil(1 << 10);
+                let kib =
+                    u32::try_from(kib).unwrap_or(u32::MAX).clamp(1, READ_AHEAD_QUEUE_KIB);
+                let held = Arc::clone(&queue)
+                    .acquire_many_owned(kib)
+                    .await
+                    .map_err(|e| other(format!("read-ahead queue: {e}")))?;
+                if read_tx.send((slot, Some((slice, held)))).is_err() {
+                    return Ok(());
+                }
+            }
+            up.progress.add_refs(refs.read - counted);
+            if read_tx.send((slot, None)).is_err() {
+                return Ok(());
+            }
+        }
+        Ok::<_, MigrationError>(())
+    };
+
+    let writer = async {
+        let mut waiting = Waiting::default();
+        for (slot, step) in steps.into_iter().enumerate() {
+            while let Ok((at, built)) = built_rx.try_recv() {
+                waiting.built(&mut w, at, built).await?;
+            }
+            match step {
+                Step::Delete { path, old } => {
+                    w.delete_node(&path);
+                    w.delete_refs(&old).await.inject()?;
+                }
+                Step::Unlink(path) => w.delete_node(&path),
+                Step::Group { path, id, doc } => w.put_group(&path, id, doc),
+                Step::Array { head, changes: Changes::Built } => {
+                    waiting.head(&mut w, slot, head).await?;
+                }
+                Step::Array { head, changes } => {
+                    let mut array = head.open(&mut w);
+                    match changes {
+                        Changes::None | Changes::Built => {}
+                        Changes::Ready(changes) => {
+                            for (coords, payload) in changes {
+                                array.change(coords, payload).await.inject()?;
+                            }
+                        }
+                        Changes::Read => loop {
+                            match read_rx.recv().await {
+                                Some((at, Some((slice, _held)))) if at == slot => {
+                                    for (coords, payload) in slice {
+                                        array.change(coords, payload).await.inject()?;
+                                    }
+                                }
+                                Some((at, None)) if at == slot => break,
+                                _ => {
+                                    return Err(other(format!(
+                                        "the read-ahead lost step at step {slot}"
+                                    )));
+                                }
+                            }
+                        },
+                    }
+                    array.finish().await.inject()?;
+                }
+            }
+        }
+        while let Some((at, built)) = built_rx.recv().await {
+            waiting.built(&mut w, at, built).await?;
+        }
+        if !waiting.heads.is_empty() || !waiting.early.is_empty() {
+            return Err(other(format!(
+                "{} arrays were not built",
+                waiting.heads.len() + waiting.early.len()
+            )));
+        }
+        Ok(waiting.leaves)
+    };
+    ((), (), paths.leaves) = try_join!(pool, reader, writer)?;
+    if paths != ArrayPaths::default() {
+        info!(
+            snapshot = %snapshot,
+            bulk = paths.bulk,
+            leaves = paths.leaves,
+            read_ahead = paths.read_ahead,
+            "arrays built in bulk or read ahead"
+        );
+    }
+    Ok((w.finish().await.inject()?, paths))
+}
+
+/// How many arrays of an apply were built in bulk, how many of those had enough refs
+/// for leaves of their own, and how many were read ahead.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArrayPaths {
+    pub(crate) bulk: u64,
+    pub(crate) leaves: u64,
+    pub(crate) read_ahead: u64,
+}
+
+/// Arrays built in bulk whose step or build the writer hasn't reached yet.
+#[derive(Default)]
+struct Waiting {
+    heads: HashMap<usize, ArrayHead>,
+    early: HashMap<usize, Built>,
+    /// Arrays written from leaves.
+    leaves: u64,
+}
+
+impl Waiting {
+    async fn head(
+        &mut self,
+        w: &mut ConvertWriter,
+        at: usize,
+        head: ArrayHead,
+    ) -> MigrationResult<()> {
+        match self.early.remove(&at) {
+            Some(built) => self.write(w, head, built).await,
+            None => {
+                self.heads.insert(at, head);
+                Ok(())
             }
         }
     }
-    let data = w.finish().await.inject()?;
-    up.progress.add_refs(read);
-    Ok(data)
+
+    async fn built(
+        &mut self,
+        w: &mut ConvertWriter,
+        at: usize,
+        built: Built,
+    ) -> MigrationResult<()> {
+        match self.heads.remove(&at) {
+            Some(head) => self.write(w, head, built).await,
+            None if self.early.insert(at, built).is_none() => Ok(()),
+            None => Err(other(format!("step {at} built twice"))),
+        }
+    }
+
+    async fn write(
+        &mut self,
+        w: &mut ConvertWriter,
+        head: ArrayHead,
+        built: Built,
+    ) -> MigrationResult<()> {
+        if matches!(built, Built::Leaves(_)) {
+            self.leaves += 1;
+        }
+        write_built(w, head, built).await
+    }
+}
+
+async fn write_built(
+    w: &mut ConvertWriter,
+    head: ArrayHead,
+    built: Built,
+) -> MigrationResult<()> {
+    match built {
+        Built::Leaves(leaves) => {
+            let key_order = head.old.as_ref().and_then(|m| m.key_order.clone());
+            w.put_built_array(
+                &head.path,
+                head.id,
+                head.doc,
+                head.shape,
+                head.dimension_names,
+                key_order,
+                leaves,
+            )
+            .await
+            .inject()
+        }
+        Built::Small { puts, changed } => {
+            let mut array = head.open(w);
+            if changed {
+                array.mark_changed();
+            }
+            for (coords, payload) in puts {
+                array.change(coords, Some(payload)).await.inject()?;
+            }
+            array.finish().await.inject()
+        }
+    }
 }
 
 /// Writes the snapshot object. One already there must have the same parent and
@@ -451,6 +759,7 @@ pub(crate) async fn convert_pending(
 pub(crate) struct PipelineStats {
     pub(crate) precomputed: u64,
     pub(crate) streamed: u64,
+    pub(crate) arrays: ArrayPaths,
 }
 
 impl PipelineStats {
@@ -460,6 +769,12 @@ impl PipelineStats {
         } else {
             self.precomputed += 1;
         }
+    }
+
+    fn add(&mut self, paths: ArrayPaths) {
+        self.arrays.bulk += paths.bulk;
+        self.arrays.leaves += paths.leaves;
+        self.arrays.read_ahead += paths.read_ahead;
     }
 }
 
@@ -491,7 +806,8 @@ pub(crate) async fn pipeline(
         let p = prepare(up, history, &initial, &budget).await?;
         stats.count(&p);
         let generation = p.generation;
-        let data = apply(up, p, empty_base()?).await?;
+        let (data, paths) = apply(up, p, empty_base()?).await?;
+        stats.add(paths);
         if children.contains_key(&initial) {
             let snap = SnapshotV3::new(data.clone()).or_repo().inject()?;
             converted.insert(initial.clone(), Arc::new(snap));
@@ -530,8 +846,8 @@ pub(crate) async fn pipeline(
                     (None, Some(q)) => up.v3.fetch_snapshot_v3(q).await.inject()?,
                 };
                 let (id, generation) = (p.entry.id.clone(), p.generation);
-                let data = apply(up, p, parent).await?;
-                Ok::<_, MigrationError>((id, generation, data))
+                let (data, paths) = apply(up, p, parent).await?;
+                Ok::<_, MigrationError>((id, generation, data, paths))
             });
         }
         if preparing.is_empty() && applying.is_empty() && writing.is_empty() {
@@ -550,7 +866,8 @@ pub(crate) async fn pipeline(
                 }
             }
             Some(done) = applying.next(), if !applying.is_empty() => {
-                let (id, generation, data) = done?;
+                let (id, generation, data, paths) = done?;
+                stats.add(paths);
                 generations.insert(id.clone(), generation);
                 if children_left.get(&id).is_some_and(|&n| n > 0) {
                     let snap = SnapshotV3::new(data.clone()).or_repo().inject()?;
@@ -702,12 +1019,12 @@ mod tests {
     use icechunk_macros::tokio_test;
 
     use super::{
-        Budget, PipelineStats, apply, convert_pending, discard_converted, empty_base,
-        pipeline, prepare, write_converted,
+        ArrayPaths, Budget, PipelineStats, apply, convert_pending, discard_converted,
+        empty_base, pipeline, prepare, write_converted,
     };
     use crate::{
         Repository, RepositoryConfig,
-        config::Ic3Config,
+        config::{Ic3Config, ManifestConfig, ManifestSplittingConfig},
         format::{
             ChunkIndices, IcechunkFormatError, NodeId, Path, SnapshotId,
             format_constants::SpecVersionBin,
@@ -716,7 +1033,7 @@ mod tests {
             snapshot::{NodeData, NodeSnapshot, Snapshot, SnapshotInfo},
             v3::{
                 ids::{SNAPSHOTS_DIR, snapshot_path, v2_node_id_of},
-                record::{RecordBody, RecordRefs},
+                record::{NodeRecord, RecordBody, RecordRefs},
             },
         },
         ic3::{
@@ -747,16 +1064,17 @@ mod tests {
 
     /// Converts every pending snapshot, one at a time, in history order.
     pub(super) async fn convert_in_order(up: &Upgrade) -> TestResult<Generations> {
-        convert_with_budget(up, &Budget::new(u64::MAX), false).await
+        Ok(convert_with_budget(up, &Budget::new(u64::MAX), false).await?.0)
     }
 
     async fn convert_with_budget(
         up: &Upgrade,
         budget: &Arc<Budget>,
         streamed: bool,
-    ) -> TestResult<Generations> {
+    ) -> TestResult<(Generations, ArrayPaths)> {
         let history = History::read(up).await?;
         let mut generations = Generations::new();
+        let mut paths = ArrayPaths::default();
         let survey = survey(up, &history, &mut generations).await?;
         for id in &survey.pending {
             let prepared = prepare(up, &history, id, budget).await?;
@@ -768,11 +1086,14 @@ mod tests {
                 None => empty_base()?,
             };
             let generation = prepared.generation;
-            let data = apply(up, prepared, parent).await?;
+            let (data, applied) = apply(up, prepared, parent).await?;
+            paths.bulk += applied.bulk;
+            paths.leaves += applied.leaves;
+            paths.read_ahead += applied.read_ahead;
             write_converted(Arc::clone(&up.v3), data).await?;
             generations.insert(id.clone(), generation);
         }
-        Ok(generations)
+        Ok((generations, paths))
     }
 
     /// The converted snapshot shows what an Icechunk 2 session shows.
@@ -1477,6 +1798,174 @@ mod tests {
         assert_eq!(stored(&up).await?, before);
         assert!(!History::read(&up).await?.ordered().is_empty());
         Ok(())
+    }
+
+    /// Every converted snapshot's records, each with its refs, in history order.
+    type ConvertedState =
+        Vec<(SnapshotId, BTreeMap<Path, (NodeRecord, BTreeMap<Vec<u32>, ChunkPayload>)>)>;
+
+    async fn converted_state(up: &Upgrade) -> TestResult<ConvertedState> {
+        let mut out = Vec::new();
+        for entry in History::read(up).await?.ordered() {
+            let snap = up.v3.fetch_snapshot_v3(&entry.id).await?;
+            let mut nodes = BTreeMap::new();
+            for rec in existing_descendants(&up.v3, &snap, &Path::root()).await? {
+                let refs = match &rec.body {
+                    RecordBody::Array(_) => {
+                        existing_chunks(&up.v3, &snap, rec.clone())
+                            .map_ok(|(c, p)| (c.0, p))
+                            .try_collect()
+                            .await?
+                    }
+                    RecordBody::Group => BTreeMap::new(),
+                };
+                nodes.insert(rec.path()?, (rec, refs));
+            }
+            out.push((entry.id.clone(), nodes));
+        }
+        Ok(out)
+    }
+
+    fn bulk_config(root_budget: Option<u64>) -> RepositoryConfig {
+        RepositoryConfig {
+            // Puts above 96 never stay in a record.
+            ic3: Some(Ic3Config {
+                in_record_refs_max_bytes: Some(96),
+                root_budget_bytes: root_budget,
+                ..Default::default()
+            }),
+            manifest: Some(ManifestConfig {
+                splitting: Some(ManifestSplittingConfig::with_size(7)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Sets every chunk of `coords` of `path` to an inline ref tagged `tag`.
+    async fn set_chunks(
+        s: &mut crate::session::Session,
+        path: &str,
+        coords: impl IntoIterator<Item = Vec<u32>>,
+        tag: u32,
+    ) -> TestResult {
+        for c in coords {
+            let n = c.iter().fold(tag, |acc, &x| acc.wrapping_mul(31).wrapping_add(x));
+            s.set_chunk_ref(Path::new(path)?, ChunkIndices(c), Some(inline(n))).await?;
+        }
+        Ok(())
+    }
+
+    fn grid(rows: u32, cols: u32) -> impl Iterator<Item = Vec<u32>> {
+        (0..rows).flat_map(move |r| (0..cols).map(move |c| vec![r, c]))
+    }
+
+    /// Arrays born big and small, growing past the in-record limit, changed in the
+    /// tree, deleted and re-created, created empty and filled later.
+    async fn bulk_history(repo: &Repository) -> TestResult {
+        commit_group(repo, "main", "/").await?;
+        let mut s = repo.writable_session("main").await?;
+        s.add_array(Path::new("/a")?, shape(&[300]), None, array_json()).await?;
+        set_chunks(&mut s, "/a", (0..300).map(|i| vec![i]), 1).await?;
+        s.add_array(Path::new("/tiny")?, shape(&[300]), None, array_json()).await?;
+        set_chunks(&mut s, "/tiny", (0..3).map(|i| vec![i]), 2).await?;
+        s.add_array(Path::new("/m")?, shape(&[30, 12]), None, array_json()).await?;
+        set_chunks(&mut s, "/m", grid(30, 12), 3).await?;
+        s.add_array(Path::new("/e")?, shape(&[300]), None, array_json()).await?;
+        s.commit("born").execute().await?;
+
+        let mut s = repo.writable_session("main").await?;
+        s.add_array(Path::new("/b")?, shape(&[500]), None, array_json()).await?;
+        set_chunks(&mut s, "/b", (0..500).map(|i| vec![i]), 4).await?;
+        set_chunks(&mut s, "/tiny", (3..200).map(|i| vec![i]), 5).await?;
+        set_chunks(&mut s, "/a", (0..10).map(|i| vec![i]), 6).await?;
+        s.delete_chunks(&Path::new("/a")?, (290..300).map(|i| ChunkIndices(vec![i])))
+            .await?;
+        s.add_array(Path::new("/c")?, shape(&[300]), None, array_json()).await?;
+        set_chunks(&mut s, "/c", (0..50).map(|i| vec![i]), 7).await?;
+        s.commit("grown").execute().await?;
+
+        let mut s = repo.writable_session("main").await?;
+        s.delete_array(Path::new("/m")?).await?;
+        s.add_array(Path::new("/m")?, shape(&[30, 12]), None, array_json()).await?;
+        set_chunks(&mut s, "/m", grid(20, 12), 8).await?;
+        set_chunks(&mut s, "/e", (0..300).map(|i| vec![i]), 9).await?;
+        s.commit("renewed").execute().await?;
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn bulk_builds_convert_as_copy_on_write_does() -> TestResult {
+        for root_budget in [None, Some(128)] {
+            let repo =
+                v2_repo(new_in_memory_storage().await?, bulk_config(root_budget)).await?;
+            bulk_history(&repo).await?;
+            let run =
+                async |chunk: usize,
+                       group_bytes: u64,
+                       budget: u64|
+                       -> TestResult<(ConvertedState, ArrayPaths, u64)> {
+                    let mut up = upgrade(repo.reopen(None, None).await?);
+                    up.bulk_chunk_refs = chunk;
+                    up.bulk_group_bytes = group_bytes;
+                    up.progress.start_phase(Phase::Convert, 0, 0);
+                    discard_converted(&up).await?;
+                    let (_, paths) =
+                        convert_with_budget(&up, &Budget::new(budget), budget == 0)
+                            .await?;
+                    assert_all_converted(&up).await?;
+                    Ok((
+                        converted_state(&up).await?,
+                        paths,
+                        up.progress.refs_done_overall(),
+                    ))
+                };
+            let (cow, paths, read) = run(usize::MAX, u64::MAX, u64::MAX).await?;
+            assert_eq!(paths, ArrayPaths::default());
+            // Precomputed deltas; streamed ones in groups of about 15 manifests, of
+            // 105 refs in a one-dimensional array: some of them leaves, the last ones
+            // not; groups of one manifest or band each, none of them leaves; groups
+            // that cut bands of `/m`, which falls back.
+            let (some, one) = (4 << 20, 300 << 10);
+            for (group_bytes, budget, leaves) in
+                [(some, u64::MAX, true), (some, 0, true), (one, 0, false), (1, 0, false)]
+            {
+                let (bulk, paths, bulk_read) = run(8, group_bytes, budget).await?;
+                let case =
+                    format!("group bytes {group_bytes}, budget {budget}: {paths:?}");
+                assert_eq!(bulk, cow, "{case}");
+                assert_eq!(bulk_read, read, "{case}");
+                assert!(paths.bulk > 0, "{case}");
+                assert_eq!(paths.leaves > 0, leaves, "{case}");
+                assert_eq!(paths.read_ahead > 0, budget == 0, "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_failed_bulk_upload_fails_the_conversion_and_a_rerun_finishes() -> TestResult
+    {
+        let (storage, recorder) = recorded_storage().await;
+        let repo = v2_repo(Arc::clone(&storage), bulk_config(Some(128))).await?;
+        bulk_history(&repo).await?;
+        let mut up = upgrade(Repository::open(Arc::clone(&storage)).execute().await?);
+        up.bulk_chunk_refs = 8;
+        recorder.arm(Fault { req: Req::Put, prefix: "chunk-refs", after: None });
+        let (history, found, mut generations) = survey_now(&up).await?;
+        let err = convert_pending(&up, &history, &found, &mut generations)
+            .await
+            .expect_err("an injected failure");
+        assert!(err.to_string().contains("injected failure"), "{err}");
+
+        let mut up = upgrade(Repository::open(storage).execute().await?);
+        up.bulk_chunk_refs = 8;
+        let (history, found, mut generations) = survey_now(&up).await?;
+        assert!(!found.pending.is_empty());
+        assert!(found.converted > 0, "the run converted some snapshots first");
+        let stats = pipeline(&up, &history, &found, &mut generations).await?;
+        assert!(stats.arrays.bulk > 0, "{stats:?}");
+        assert_all_converted(&up).await
     }
 
     #[tokio_test]

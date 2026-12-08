@@ -4585,6 +4585,8 @@ def _upgrade_icechunk_repository(
     config: RepositoryConfig | None = None,
     delete_unused_v1_files: bool = True,
     prefetch_concurrency: int | None = None,
+    read_ahead_bytes: int | None = None,
+    concurrency: int | None = None,
 ) -> PyRepository:
     """
     Upgrade a repository to the next version of the Icechunk format: 1 → 2 or

@@ -29,6 +29,9 @@ pub(crate) const SLICE: usize = 65_536;
 /// Stored manifest bytes a group reads at once, unless one manifest and the
 /// manifests it overlaps need more.
 pub(crate) const GROUP_BYTES: u64 = 256 << 20;
+/// `GROUP_BYTES` for an array built in bulk: its groups read no other side, and run
+/// at once.
+pub(crate) const BULK_GROUP_BYTES: u64 = 64 << 20;
 /// Counted against `GROUP_BYTES` per manifest a group reads: an open cursor may hold
 /// a zstd context and dictionary for virtual refs besides the manifest.
 pub(crate) const CURSOR_BYTES: u64 = 256 << 10;
@@ -507,8 +510,8 @@ impl GroupMerge {
     }
 }
 
-/// The changes of one array, group after group, read from storage.
-pub(crate) struct ArrayRefs {
+/// What the groups of one array read.
+struct ArrayCtx {
     snapshot: SnapshotId,
     path: Path,
     /// The Icechunk 2 node id.
@@ -516,54 +519,38 @@ pub(crate) struct ArrayRefs {
     p: Side,
     s: Side,
     sizes: Arc<HashMap<ManifestId, u64>>,
-    groups: VecDeque<Group>,
-    current: Option<GroupMerge>,
+}
+
+/// The changes of one group, read from storage.
+pub(crate) struct GroupRefs {
+    ctx: Arc<ArrayCtx>,
+    group: Group,
+    merge: Option<GroupMerge>,
+    done: bool,
     /// Refs read so far.
     pub(crate) read: u64,
 }
 
-impl ArrayRefs {
-    pub(crate) fn new(
-        snapshot: SnapshotId,
-        path: Path,
-        node: NodeId,
-        p: Option<Side>,
-        s: Side,
-        sizes: Arc<HashMap<ManifestId, u64>>,
-    ) -> Self {
-        let p =
-            p.unwrap_or_else(|| Side { shape: s.shape.clone(), manifests: Vec::new() });
-        let planned = plan(
-            Some(&p),
-            &s,
-            |id| sizes.get(id).copied().unwrap_or(0) + CURSOR_BYTES,
-            GROUP_BYTES,
-        );
-        ArrayRefs {
-            snapshot,
-            path,
-            node,
-            p,
-            s,
-            sizes,
-            groups: planned.groups.into(),
-            current: None,
-            read: 0,
-        }
+impl GroupRefs {
+    /// Stored manifest bytes the group reads, counted as `plan` counts them.
+    pub(crate) fn cost(&self) -> u64 {
+        let (a, b) = self.ctx.sides(self.group.pass);
+        let size = |m: &ManifestRef| {
+            self.ctx.sizes.get(&m.object_id).copied().unwrap_or(0) + CURSOR_BYTES
+        };
+        self.group.driving.iter().map(|&j| size(&a.manifests[j])).sum::<u64>()
+            + self.group.others.iter().map(|&k| size(&b.manifests[k])).sum::<u64>()
     }
 
-    /// The next changes, at most `SLICE`; `None` at the end.
+    /// The next changes, at most `SLICE`, in coordinate order; `None` at the end.
     pub(crate) async fn next_slice(
         &mut self,
         up: &Upgrade,
     ) -> MigrationResult<Option<Vec<RefChange>>> {
-        loop {
-            let merge = match self.current.take() {
+        while !self.done {
+            let merge = match self.merge.take() {
                 Some(merge) => merge,
-                None => {
-                    let Some(group) = self.groups.pop_front() else { return Ok(None) };
-                    self.open(up, &group).await?
-                }
+                None => self.open(up).await?,
             };
             let (merge, slice, read) = up
                 .v2
@@ -576,26 +563,28 @@ impl ArrayRefs {
                 .await
                 .inject()?;
             self.read += read;
-            if !slice.is_empty() {
-                self.current = Some(merge);
+            if slice.is_empty() {
+                self.done = true;
+            } else {
+                self.merge = Some(merge);
                 return Ok(Some(slice));
             }
         }
+        Ok(None)
     }
 
-    /// `&mut self`: a shared `ArrayRefs` is not `Sync` (its open merge holds a `Send`
+    /// `&mut self`: a shared `GroupRefs` is not `Sync` (its open merge holds a `Send`
     /// iterator), and the upgrade's future must be `Send`.
-    async fn open(&mut self, up: &Upgrade, group: &Group) -> MigrationResult<GroupMerge> {
-        let (snapshot, path, sizes) = (&self.snapshot, &self.path, &self.sizes);
-        let (a, b) = match group.pass {
-            Pass::Puts => (&self.s, &self.p),
-            Pass::Deletes => (&self.p, &self.s),
-        };
-        let ids: BTreeSet<&ManifestId> = group
+    async fn open(&mut self, up: &Upgrade) -> MigrationResult<GroupMerge> {
+        let ctx = &self.ctx;
+        let (snapshot, path, sizes) = (&ctx.snapshot, &ctx.path, &ctx.sizes);
+        let (a, b) = ctx.sides(self.group.pass);
+        let ids: BTreeSet<&ManifestId> = self
+            .group
             .driving
             .iter()
             .map(|&j| &a.manifests[j].object_id)
-            .chain(group.others.iter().map(|&k| &b.manifests[k].object_id))
+            .chain(self.group.others.iter().map(|&k| &b.manifests[k].object_id))
             .collect();
         let fetched: HashMap<ManifestId, Arc<Manifest>> =
             try_join_all(ids.into_iter().map(|id| async move {
@@ -613,15 +602,131 @@ impl ArrayRefs {
             .await?
             .into_iter()
             .collect();
-        let node = self.node.clone();
-        GroupMerge::new(group, &self.p, &self.s, |id| {
+        GroupMerge::new(&self.group, &ctx.p, &ctx.s, |id| {
             let manifest = fetched
                 .get(id)
                 .ok_or_else(|| malformed(format!("manifest {id} was not fetched")))?;
-            let refs = Arc::clone(manifest).iter(node.clone()).map_err(|e| e.inject())?;
+            let refs =
+                Arc::clone(manifest).iter(ctx.node.clone()).map_err(|e| e.inject())?;
             Ok(Box::new(refs) as RefIter)
         })
         .inject()
+    }
+}
+
+impl ArrayCtx {
+    /// The driving side and the other side of `pass`.
+    fn sides(&self, pass: Pass) -> (&Side, &Side) {
+        match pass {
+            Pass::Puts => (&self.s, &self.p),
+            Pass::Deletes => (&self.p, &self.s),
+        }
+    }
+}
+
+/// The changes of one array, group after group, read from storage.
+pub(crate) struct ArrayRefs {
+    ctx: Arc<ArrayCtx>,
+    groups: VecDeque<GroupRefs>,
+    /// Refs read so far.
+    pub(crate) read: u64,
+}
+
+impl ArrayRefs {
+    /// `budget`: stored manifest bytes a group reads at once.
+    pub(crate) fn new(
+        snapshot: SnapshotId,
+        path: Path,
+        node: NodeId,
+        p: Option<Side>,
+        s: Side,
+        sizes: Arc<HashMap<ManifestId, u64>>,
+        budget: u64,
+    ) -> Self {
+        let p =
+            p.unwrap_or_else(|| Side { shape: s.shape.clone(), manifests: Vec::new() });
+        let planned = plan(
+            Some(&p),
+            &s,
+            |id| sizes.get(id).copied().unwrap_or(0) + CURSOR_BYTES,
+            budget,
+        );
+        let ctx = Arc::new(ArrayCtx { snapshot, path, node, p, s, sizes });
+        let groups = planned
+            .groups
+            .into_iter()
+            .map(|group| GroupRefs {
+                ctx: Arc::clone(&ctx),
+                group,
+                merge: None,
+                done: false,
+                read: 0,
+            })
+            .collect();
+        ArrayRefs { ctx, groups, read: 0 }
+    }
+
+    /// Whether the puts come in coordinate order across groups, not only within
+    /// each: the puts groups hold disjoint, ascending dimension-0 ranges.
+    pub(crate) fn puts_in_order(&self) -> bool {
+        let s = &self.ctx.s;
+        let rank = s.shape.len();
+        let puts: Vec<&Group> = self
+            .groups
+            .iter()
+            .map(|g| &g.group)
+            .filter(|g| g.pass == Pass::Puts)
+            .collect();
+        if puts.len() <= 1 {
+            return true;
+        }
+        let mut end = 0u32;
+        for group in puts {
+            let mut span: Option<Range<u32>> = None;
+            for &j in &group.driving {
+                let e = &s.manifests[j].extents;
+                if e.len() != rank || rank == 0 {
+                    return false;
+                }
+                if is_empty_box(e) {
+                    continue;
+                }
+                let r = range(e, 0);
+                span = Some(match span {
+                    Some(span) => span.start.min(r.start)..span.end.max(r.end),
+                    None => r,
+                });
+            }
+            let Some(span) = span else { continue };
+            if span.start < end {
+                return false;
+            }
+            end = span.end;
+        }
+        true
+    }
+
+    pub(crate) fn into_groups(self) -> Vec<GroupRefs> {
+        self.groups.into()
+    }
+
+    /// The next changes, at most `SLICE`; `None` at the end.
+    pub(crate) async fn next_slice(
+        &mut self,
+        up: &Upgrade,
+    ) -> MigrationResult<Option<Vec<RefChange>>> {
+        while let Some(group) = self.groups.front_mut() {
+            let before = group.read;
+            let slice = group.next_slice(up).await?;
+            self.read += group.read - before;
+            match slice {
+                Some(slice) => return Ok(Some(slice)),
+                None => {
+                    self.groups.pop_front();
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -638,13 +743,14 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        ArrayRefs, GroupMerge, Pass, RefChange, RefIter, Side, manifest_sizes, plan, side,
+        ArrayRefs, CURSOR_BYTES, GROUP_BYTES, GroupMerge, Pass, RefChange, RefIter, Side,
+        manifest_sizes, plan, side,
     };
     use crate::{
         Repository, RepositoryConfig,
         config::{ManifestConfig, ManifestSplittingConfig},
         format::{
-            ChunkIndices, ManifestId, Path,
+            ChunkIndices, ManifestId, NodeId, Path, SnapshotId,
             manifest::{ChunkPayload, ManifestExtents, ManifestRef},
             snapshot::ArrayShape,
         },
@@ -711,6 +817,36 @@ mod tests {
         assert_eq!(driving, vec![vec![0], vec![1], vec![2]]);
         let planned = plan(None, &s, |_| 1, 10);
         assert_eq!(planned.groups.len(), 1);
+    }
+
+    #[test]
+    fn puts_are_in_order_unless_a_band_is_cut() {
+        let two_d = |k: u8, rows: (u32, u32), cols: (u32, u32)| {
+            mref(k, ManifestExtents::new(&[rows.0, cols.0], &[rows.1, cols.1]))
+        };
+        let refs = |manifests| {
+            ArrayRefs::new(
+                SnapshotId::random(),
+                Path::root(),
+                NodeId::random_v2(),
+                None,
+                Side { shape: shape(&[4, 4]), manifests },
+                Arc::new(HashMap::new()),
+                // one manifest's cost per group
+                CURSOR_BYTES,
+            )
+        };
+        // a band of two manifests, cut between two groups
+        let cut = refs(vec![two_d(0, (0, 2), (0, 2)), two_d(1, (0, 2), (2, 4))]);
+        assert_eq!(cut.groups.len(), 2);
+        assert!(!cut.puts_in_order());
+        // two bands, a group each
+        let bands = refs(vec![two_d(0, (2, 4), (0, 4)), two_d(1, (0, 2), (0, 4))]);
+        assert_eq!(bands.groups.len(), 2);
+        assert!(bands.puts_in_order());
+        // a group with no manifest of its own rank
+        let wild = refs(vec![mref(0, ManifestExtents::ALL), two_d(1, (0, 2), (0, 4))]);
+        assert!(wild.groups.len() <= 1 || !wild.puts_in_order());
     }
 
     #[test]
@@ -971,6 +1107,7 @@ mod tests {
                 side(&old),
                 side(&new).ok_or("an array")?,
                 sizes,
+                GROUP_BYTES,
             );
             let mut out = Vec::new();
             while let Some(slice) = refs.next_slice(&up).await? {

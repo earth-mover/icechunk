@@ -3,6 +3,7 @@
 
 use std::{
     future::Future,
+    num::NonZeroU16,
     path::PathBuf,
     sync::{
         Arc,
@@ -141,6 +142,7 @@ fn parse_check(check: &str) -> PyResult<CheckScope> {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn upgrade_options(
     dry_run: bool,
     switch: bool,
@@ -149,8 +151,20 @@ pub(crate) fn upgrade_options(
     no_other_writers: bool,
     progress: Option<Py<PyAny>>,
     log_file: Option<PathBuf>,
+    read_ahead_bytes: Option<u64>,
+    concurrency: Option<u16>,
 ) -> PyResult<UpgradeOptions> {
     let mut options = UpgradeOptions::new(dry_run);
+    if let Some(bytes) = read_ahead_bytes {
+        if bytes == 0 {
+            return Err(PyValueError::new_err("read_ahead_bytes must be positive"));
+        }
+        options.read_ahead_bytes = bytes;
+    }
+    if let Some(n) = concurrency {
+        options.concurrency = NonZeroU16::new(n)
+            .ok_or_else(|| PyValueError::new_err("concurrency must be positive"))?;
+    }
     options.switch = switch;
     options.check = parse_check(check)?;
     options.discard_converted = discard_converted;

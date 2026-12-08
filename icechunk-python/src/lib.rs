@@ -203,7 +203,8 @@ fn user_agent() -> &'static str {
 #[pyo3(signature = (
     repo, *, dry_run = true, switch = true, check = "tips", discard_converted = false,
     no_other_writers = false, progress = None, log_file = None, config = None,
-    delete_unused_v1_files = true, prefetch_concurrency = None
+    delete_unused_v1_files = true, prefetch_concurrency = None, read_ahead_bytes = None,
+    concurrency = None
 ))]
 #[expect(clippy::too_many_arguments)]
 fn _upgrade_icechunk_repository(
@@ -219,6 +220,8 @@ fn _upgrade_icechunk_repository(
     config: Option<&PyRepositoryConfig>,
     delete_unused_v1_files: bool,
     prefetch_concurrency: Option<usize>,
+    read_ahead_bytes: Option<u64>,
+    concurrency: Option<u16>,
 ) -> PyResult<PyRepository> {
     let options = upgrade::upgrade_options(
         dry_run,
@@ -228,6 +231,8 @@ fn _upgrade_icechunk_repository(
         no_other_writers,
         progress,
         log_file,
+        read_ahead_bytes,
+        concurrency,
     )?;
     if let Ok(storage) = repo.extract::<PyStorage>() {
         let config =

@@ -164,6 +164,32 @@ def test_invalid_check_value() -> None:
     assert repo.spec_version == 2
 
 
+def test_upgrade_takes_read_ahead_and_concurrency() -> None:
+    repo = make_v2_repo()
+    before = read_history(repo)
+
+    upgraded = ic.upgrade_icechunk_repository(
+        repo, dry_run=False, check="all", read_ahead_bytes=1, concurrency=1
+    )
+
+    assert upgraded.spec_version == 3
+    assert_same_history(before, read_history(upgraded))
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ("read_ahead_bytes", "read_ahead_bytes must be positive"),
+        ("concurrency", "concurrency must be positive"),
+    ],
+)
+def test_zero_read_ahead_or_concurrency_is_rejected(option: str, message: str) -> None:
+    repo = make_v2_repo()
+    with pytest.raises(ValueError, match=message):
+        ic.upgrade_icechunk_repository(repo, dry_run=False, **{option: 0})  # type: ignore[arg-type]
+    assert repo.spec_version == 2
+
+
 def test_progress_callback_receives_upgrade_progress() -> None:
     repo = make_v2_repo()
     seen: list[ic.UpgradeProgress] = []

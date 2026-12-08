@@ -369,6 +369,8 @@ def upgrade_icechunk_repository(
     config: RepositoryConfig | None = None,
     delete_unused_v1_files: bool = True,
     prefetch_concurrency: int | None = None,
+    read_ahead_bytes: int | None = None,
+    concurrency: int | None = None,
 ) -> Repository:
     """
     Upgrade a repository to the next version of the Icechunk format.
@@ -446,6 +448,14 @@ def upgrade_icechunk_repository(
         1 → 2 only. Number of snapshots to prefetch concurrently. Defaults
         to 64. Lower this value for repositories that cannot fit many
         snapshots in memory.
+    read_ahead_bytes : int or None, optional
+        2 → 3 only. Memory for chunk refs read ahead of their write, shared
+        by the snapshots converted at once. Defaults to 1 GiB. Raise it on a
+        machine with many cores to read more arrays at once. The upgrade can
+        use several times this much memory.
+    concurrency : int or None, optional
+        2 → 3 only. Snapshots converted at once, and arrays compared at once
+        by the check. Defaults to 8.
 
     Returns
     -------
@@ -466,6 +476,8 @@ def upgrade_icechunk_repository(
         config=config,
         delete_unused_v1_files=delete_unused_v1_files,
         prefetch_concurrency=prefetch_concurrency,
+        read_ahead_bytes=read_ahead_bytes,
+        concurrency=concurrency,
     )
     if isinstance(repo, Repository) and not dry_run:
         repo._repository = _InvalidatedRepository()  # type: ignore[assignment]

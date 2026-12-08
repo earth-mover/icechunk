@@ -10,6 +10,7 @@ use std::{
 };
 
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 use crate::{
@@ -27,6 +28,7 @@ use crate::{
     storage::{self, Attribution, AttributionLabels, StorageContext},
 };
 
+mod bulk;
 mod check;
 pub mod cleanup;
 mod convert;
@@ -94,6 +96,9 @@ pub struct UpgradeOptions {
     /// Memory for deltas computed ahead of their apply. A delta larger than what is
     /// free is read again when its turn comes.
     pub delta_budget_bytes: u64,
+    /// Memory for refs read ahead of their write, shared by the snapshots converted
+    /// at once.
+    pub read_ahead_bytes: u64,
     pub progress_interval: Duration,
 }
 
@@ -110,6 +115,7 @@ impl UpgradeOptions {
             settle_wait: Duration::from_secs(5),
             concurrency: DEFAULT_CONCURRENCY,
             delta_budget_bytes: 512 << 20,
+            read_ahead_bytes: 1 << 30,
             progress_interval: Duration::from_secs(5),
         }
     }
@@ -128,6 +134,7 @@ impl fmt::Debug for UpgradeOptions {
             .field("settle_wait", &self.settle_wait)
             .field("concurrency", &self.concurrency)
             .field("delta_budget_bytes", &self.delta_budget_bytes)
+            .field("read_ahead_bytes", &self.read_ahead_bytes)
             .field("progress_interval", &self.progress_interval)
             .finish()
     }
@@ -176,10 +183,37 @@ pub(crate) struct Upgrade {
     pub(crate) v3: Arc<AssetManager>,
     pub(crate) options: UpgradeOptions,
     pub(crate) progress: Arc<Progress>,
+    /// `options.read_ahead_bytes`, in KiB: `read_ahead_kib` permits.
+    read_ahead: Arc<Semaphore>,
+    read_ahead_kib: u32,
+    /// Refs per leaf packing job of a bulk build: at least this many, under twice.
+    pub(crate) bulk_chunk_refs: usize,
+    /// Stored manifest bytes a group of an array built in bulk reads at once.
+    pub(crate) bulk_group_bytes: u64,
     /// Parent and generation of each converted snapshot this call wrote or read.
     stored: Mutex<HashMap<SnapshotId, Stored>>,
     /// The Icechunk 2 ops log this call read last, oldest first.
     known_ops: Mutex<Option<Arc<Vec<Op>>>>,
+}
+
+/// See [`Upgrade::bulk_chunk_refs`].
+const BULK_CHUNK_REFS: usize = 1 << 17;
+
+/// Bytes of the read-ahead memory, until dropped.
+pub(crate) struct ReadAhead(#[expect(dead_code, reason = "held")] OwnedSemaphorePermit);
+
+impl Upgrade {
+    /// Waits for `bytes` of the read-ahead memory, or all of it if `bytes` exceeds it.
+    pub(crate) async fn read_ahead(&self, bytes: u64) -> MigrationResult<ReadAhead> {
+        let kib = u32::try_from(bytes.div_ceil(1 << 10))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.read_ahead_kib);
+        let permit = Arc::clone(&self.read_ahead)
+            .acquire_many_owned(kib)
+            .await
+            .map_err(|e| other(format!("read-ahead memory: {e}")))?;
+        Ok(ReadAhead(permit))
+    }
 }
 
 /// Parent and generation of a converted snapshot.
@@ -189,12 +223,19 @@ impl Upgrade {
     pub(crate) fn new(repo: Repository, options: UpgradeOptions) -> Self {
         let v2 = Arc::clone(repo.asset_manager());
         let v3 = Arc::new(v2.clone_for_spec_version(SpecVersionBin::V3));
+        let most = u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX);
+        let kib =
+            u32::try_from(options.read_ahead_bytes >> 10).unwrap_or(most).clamp(1, most);
         Self {
             repo,
             v2,
             v3,
             options,
             progress: Progress::new(),
+            read_ahead: Arc::new(Semaphore::new(kib as usize)),
+            read_ahead_kib: kib,
+            bulk_chunk_refs: BULK_CHUNK_REFS,
+            bulk_group_bytes: refs::BULK_GROUP_BYTES,
             stored: Mutex::default(),
             known_ops: Mutex::default(),
         }

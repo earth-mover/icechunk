@@ -8,9 +8,10 @@ use futures::try_join;
 use super::{
     V3ResultExt as _,
     commit::{Placed, place, stored_metadata},
-    cow::{self, Mutation},
+    cow::{self, LeafRun, Mutation, RunPiece, pack_rebalanced},
+    malformed,
     merge::RefsBatcher,
-    pack::TreePolicy,
+    pack::{ClosePolicy, PackedPage, TreePolicy},
     read::record_refs,
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
@@ -26,7 +27,7 @@ use crate::{
             fields::Doc,
             ids::{CommitStamp, converted_refs_stamp},
             keys::{chunk_refs_key, chunk_refs_range, node_key},
-            page::{SnapshotData, SnapshotKind},
+            page::{ChildRef, LeafEntries, SnapshotData, SnapshotKind},
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
         },
     },
@@ -141,6 +142,39 @@ impl ConvertWriter {
         }
     }
 
+    /// Puts above this many refs never stay in a record.
+    pub(crate) fn in_record_max(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// The record of an array whose refs, in the tree, are `leaves`, written by
+    /// [`pack_refs`]. The parent's record holds no refs, neither in itself nor in the
+    /// tree. `leaves` hold more refs than [`ConvertWriter::in_record_max`].
+    #[expect(clippy::too_many_arguments, reason = "the parts of a record")]
+    pub(crate) async fn put_built_array(
+        &mut self,
+        path: &Path,
+        id: NodeId,
+        doc: Doc,
+        shape: ArrayShape,
+        dimension_names: Option<Vec<DimensionName>>,
+        key_order: Option<Vec<u8>>,
+        leaves: Vec<ChildRef>,
+    ) -> RepositoryResult<()> {
+        let (lo, hi) = chunk_refs_range(&id);
+        let pieces = leaves.into_iter().map(RunPiece::Leaf).collect();
+        self.refs.push(Mutation::Run(LeafRun { lo, hi, pieces })).await?;
+        let meta = ArrayMeta {
+            shape,
+            dimension_names,
+            key_order,
+            refs_stamp: Some(self.stamp),
+            refs: RecordRefs::InTree,
+        };
+        self.put(path, id, doc, RecordBody::Array(meta));
+        Ok(())
+    }
+
     /// Writes the trees' pages; the snapshot object is left to the caller.
     pub(crate) async fn finish(self) -> RepositoryResult<SnapshotData> {
         let Self { am, base, info, nodes, refs, node_policy, .. } = self;
@@ -227,6 +261,40 @@ fn merged(
     refs
 }
 
+/// Chunk-refs leaves, packed and not uploaded yet.
+pub(crate) struct PackedRefs {
+    pub(crate) pages: Vec<PackedPage>,
+    pub(crate) first_key: Vec<u8>,
+    pub(crate) last_key: Vec<u8>,
+}
+
+/// Packs the refs of array `id`, which must ascend by key, into leaves. CPU only.
+pub(crate) fn pack_refs(
+    id: &NodeId,
+    key_order: Option<&[u8]>,
+    refs: Vec<(Vec<u32>, ChunkPayload)>,
+    policy: ClosePolicy,
+) -> RepositoryResult<PackedRefs> {
+    let entries = refs
+        .into_iter()
+        .map(|(coords, payload)| Ok((chunk_refs_key(id, &coords, key_order)?, payload)))
+        .collect::<Result<Vec<_>, _>>()
+        .or_repo()?;
+    if let Some(i) = (1..entries.len()).find(|&i| entries[i - 1].0 >= entries[i].0) {
+        return Err(malformed(format!(
+            "chunk refs of node {id} out of key order at {:?}",
+            entries[i].0
+        )));
+    }
+    let (Some((first_key, _)), Some((last_key, _))) = (entries.first(), entries.last())
+    else {
+        return Err(malformed(format!("no chunk refs to pack for node {id}")));
+    };
+    let (first_key, last_key) = (first_key.clone(), last_key.clone());
+    let pages = pack_rebalanced(&LeafEntries::ChunkRefs(entries), policy, 1).or_repo()?;
+    Ok(PackedRefs { pages, first_key, last_key })
+}
+
 pub(crate) struct ArrayWriter<'w> {
     w: &'w mut ConvertWriter,
     path: Path,
@@ -241,6 +309,11 @@ pub(crate) struct ArrayWriter<'w> {
 }
 
 impl ArrayWriter<'_> {
+    /// As a change that leaves the refs as they are, like a delete of an absent ref.
+    pub(crate) fn mark_changed(&mut self) {
+        self.changed = true;
+    }
+
     pub(crate) async fn change(
         &mut self,
         coords: Vec<u32>,
