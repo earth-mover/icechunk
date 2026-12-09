@@ -1,5 +1,7 @@
 """Rebasing commits in spec version 3 repositories (design doc 021, "Rebase")."""
 
+from __future__ import annotations
+
 import pickle
 from typing import Any
 
