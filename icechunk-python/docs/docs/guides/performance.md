@@ -94,6 +94,10 @@ on Icechunk scalability.
     This is advanced material, and you will need it only if you have arrays with more than a million chunks.
     Icechunk aims to provide an excellent experience out of the box.
 
+!!! note
+
+    Manifests, and so manifest splitting, exist only in spec version 2 repositories. The examples below create one.
+
 Icechunk stores chunk references in a chunk manifest file stored in `manifests/`.
 By default, Icechunk stores all chunk references in a single manifest file per array.
 For very large arrays (millions of chunks), these files can get quite large.
@@ -208,7 +212,7 @@ storage = ic.local_filesystem_storage(
     f"/tmp/splitting-test/{random.randint(100, 20000)}"
 )
 # Note any config passed to Repository.create is persisted to disk.
-repo = ic.Repository.create(storage, config=repo_config)
+repo = ic.Repository.create(storage, config=repo_config, spec_version=2)
 ```
 
 Create an array

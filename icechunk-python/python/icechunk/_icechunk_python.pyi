@@ -3695,14 +3695,15 @@ class MeteredStorage(Storage):
     clients and are not counted. Wrapping a filesystem storage splits a large ``repo``
     read into ranged parts, each counted as a separate get: the wrapper doesn't forward
     the filesystem backend's whole-object read of ``repo``.
-
-    Parameters
-    ----------
-    inner : Storage
-        The storage backend to wrap.
     """
 
-    def __new__(cls, inner: Storage) -> MeteredStorage: ...
+    def __new__(cls, inner: Storage) -> MeteredStorage:
+        """
+        Parameters
+        ----------
+        inner : Storage
+            The storage backend to wrap.
+        """
     def counters(self) -> dict[tuple[str, str], tuple[int, int]]:
         """Cumulative ``(kind, op) -> (requests, bytes)``, nonzero entries only."""
 
