@@ -37,6 +37,8 @@ icechunk._icechunk_python.AzureStaticCredentials.SasToken.__new__
 icechunk._icechunk_python.BasicConflictSolver
 icechunk._icechunk_python.CachingConfig
 icechunk._icechunk_python.CachingConfig.default
+icechunk._icechunk_python.BatchConflictPolicy.Abort
+icechunk._icechunk_python.BatchConflictPolicy.Skip
 icechunk._icechunk_python.Cause.CreatedOnBoth
 icechunk._icechunk_python.Cause.DeletedVsChanged
 icechunk._icechunk_python.Cause.MetadataChangedOnBoth
