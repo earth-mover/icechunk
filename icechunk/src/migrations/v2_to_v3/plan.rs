@@ -11,6 +11,7 @@ use super::{
     other,
 };
 use crate::{
+    compat::maybe_send_boxed,
     format::{ManifestId, SnapshotId},
     migrations::{MigrationError, MigrationResult},
 };
@@ -53,7 +54,7 @@ pub(crate) async fn survey(
         .inject()?;
     // the stream is boxed: its closure over borrowed items makes the caller's
     // future not `Send`
-    let stored: Vec<Option<(Option<SnapshotId>, u64)>> = stream::iter(history.ordered())
+    let stored = stream::iter(history.ordered())
         .map(|entry| {
             let listed = &listed;
             async move {
@@ -69,10 +70,9 @@ pub(crate) async fn survey(
                 Ok(Some(found))
             }
         })
-        .buffered(concurrency)
-        .boxed()
-        .try_collect()
-        .await?;
+        .buffered(concurrency);
+    let stored: Vec<Option<(Option<SnapshotId>, u64)>> =
+        maybe_send_boxed!(stored).try_collect().await?;
 
     let mut pending = Vec::new();
     let mut stale = Vec::new();
@@ -114,7 +114,7 @@ pub(crate) async fn survey(
         }
     }
 
-    let measured: Vec<(u64, u64)> = stream::iter(&pending)
+    let measured = stream::iter(&pending)
         .map(|id| async move {
             let entry =
                 history.get(id).ok_or_else(|| other(format!("{id} left the history")))?;
@@ -139,10 +139,8 @@ pub(crate) async fn survey(
             up.progress.add_snapshots(1);
             Ok::<_, MigrationError>((refs, bytes))
         })
-        .buffered(concurrency)
-        .boxed()
-        .try_collect()
-        .await?;
+        .buffered(concurrency);
+    let measured: Vec<(u64, u64)> = maybe_send_boxed!(measured).try_collect().await?;
     Ok(Survey {
         refs_to_read: measured.iter().map(|(refs, _)| refs).sum(),
         manifest_bytes: measured.iter().map(|(_, bytes)| bytes).sum(),

@@ -17,6 +17,7 @@ use super::{
     other,
 };
 use crate::{
+    compat::maybe_send_boxed,
     format::{
         ChunkIndices, MANIFESTS_FILE_PATH, ManifestId, Path, SNAPSHOTS_FILE_PATH,
         SnapshotId,
@@ -141,14 +142,12 @@ pub(crate) async fn check_work(
     let limit = usize::from(up.options.concurrency.get());
     // the stream is boxed: its closure over borrowed items makes the caller's
     // future not `Send`
-    stream::iter(targets)
+    let refs = stream::iter(targets)
         .map(|id| async move {
             Ok::<_, MigrationError>(refs_in(&manifest_files(up, id).await?))
         })
-        .buffer_unordered(limit)
-        .boxed()
-        .try_fold(0u64, |total, n| async move { Ok(total + n) })
-        .await
+        .buffer_unordered(limit);
+    maybe_send_boxed!(refs).try_fold(0u64, |total, n| async move { Ok(total + n) }).await
 }
 
 pub(crate) async fn check(up: &Upgrade, targets: &[SnapshotId]) -> MigrationResult<()> {
@@ -156,7 +155,7 @@ pub(crate) async fn check(up: &Upgrade, targets: &[SnapshotId]) -> MigrationResu
     let arrays = Semaphore::new(limit);
     // the stream is boxed: its closure over borrowed items makes the caller's
     // future not `Send`
-    stream::iter(targets)
+    let checked = stream::iter(targets)
         .map(|id| {
             let arrays = &arrays;
             async move {
@@ -166,10 +165,8 @@ pub(crate) async fn check(up: &Upgrade, targets: &[SnapshotId]) -> MigrationResu
                 Ok::<_, MigrationError>(())
             }
         })
-        .buffer_unordered(limit)
-        .boxed()
-        .try_collect::<()>()
-        .await
+        .buffer_unordered(limit);
+    maybe_send_boxed!(checked).try_collect::<()>().await
 }
 
 /// Compares the snapshot as Icechunk 2 reads it with `converted`, which carries its id.
@@ -234,8 +231,8 @@ pub(super) async fn compare_snapshot(
             let _permit = arrays.acquire().await.map_err(|e| other(e.to_string()))?;
             compare_refs(up, session, converted, files, node, rec, meta).await
         })
-        .buffer_unordered(limit)
-        .boxed()
+        .buffer_unordered(limit);
+    let read = maybe_send_boxed!(read)
         .try_fold(0u64, |total, n| async move { Ok(total + n) })
         .await?;
     up.progress.add_refs(refs_in(files).saturating_sub(read));
