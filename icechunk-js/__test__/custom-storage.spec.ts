@@ -18,14 +18,21 @@ const GROUP = new TextEncoder().encode('{"node_type":"group","zarr_format":3}')
  * A failed condition is `not_on_latest_version`. This is what a fetch backend
  * talking to S3 (or to a proxy in front of it) must reproduce.
  */
-function memoryBackend({ raceUpdates = false, writeDelayMs = 0 } = {}) {
+function memoryBackend({ writeDelayMs = 0 } = {}) {
   const objects = new Map<string, { data: Uint8Array; etag: string; modified: Date }>()
   const stats = { conditionalPuts: 0, rejectedPuts: 0 }
-  // With `raceUpdates`, the first conditional update waits for a second one,
-  // so two writers both read the same version before either writes.
+  // After `raceNextUpdates`, the first conditional update waits for a second one,
+  // so two writers both read the same version before either writes. The
+  // updates are etag-conditional writes (spec version 2 refs) and the create-only
+  // writes of a root under `catalog/roots/` (spec version 3 commits).
+  let raceUpdates = false
+  const raceNextUpdates = () => {
+    raceUpdates = true
+  }
   let releaseFirstUpdate: (() => void) | undefined
-  const barrier = async (previous: StorageVersionInfo | null | undefined) => {
-    if (!raceUpdates || previous?.etag == null) return
+  const barrier = async (path: string, previous: StorageVersionInfo | null | undefined) => {
+    const commitsRoot = previous != null && path.startsWith('catalog/roots/')
+    if (!raceUpdates || (previous?.etag == null && !commitsRoot)) return
     if (releaseFirstUpdate) return releaseFirstUpdate()
     await new Promise<void>((resolve) => {
       releaseFirstUpdate = resolve
@@ -71,7 +78,7 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0 } = {}) {
       _err: null,
       { path, data, previousVersion }: { path: string; data: Uint8Array; previousVersion?: StorageVersionInfo | null },
     ) => {
-      await barrier(previousVersion)
+      await barrier(path, previousVersion)
       if (writeDelayMs) await new Promise((resolve) => setTimeout(resolve, writeDelayMs))
       return conflicts(path, previousVersion) ? { kind: 'not_on_latest_version' } : write(path, data)
     },
@@ -117,7 +124,7 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0 } = {}) {
     },
   }
   const storage = () => Storage.newCustom(backend as unknown as Parameters<typeof Storage.newCustom>[0])
-  return { storage, stats, objects, denyMissing }
+  return { storage, stats, objects, denyMissing, raceNextUpdates }
 }
 
 /** A spec version 3 repository with one commit on `main`, and that commit. */
@@ -226,13 +233,14 @@ test('a commit on a stale session is a conflict, and rebasing resolves it', asyn
 })
 
 test('when two commits race, the storage rejects one write and only one commit lands', async (t) => {
-  const backend = memoryBackend({ raceUpdates: true })
+  const backend = memoryBackend()
   await Repository.create(backend.storage())
   const [a, b] = await Promise.all([Repository.open(backend.storage()), Repository.open(backend.storage())])
   const sessions = await Promise.all([a.writableSession('main'), b.writableSession('main')])
   await sessions[0].store.set('zarr.json', GROUP)
   await sessions[1].store.set('zarr.json', GROUP)
 
+  backend.raceNextUpdates()
   const results = await Promise.allSettled(sessions.map((s, i) => s.commit(`writer ${i}`)))
   t.true(backend.stats.rejectedPuts > 0, 'the storage must have rejected the losing write')
   const landed = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
