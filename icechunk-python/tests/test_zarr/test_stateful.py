@@ -41,6 +41,17 @@ from zarr.testing.strategies import node_names, orthogonal_indices
 
 PROTOTYPE = default_buffer_prototype()
 
+# zarr's `attrs` strategy without lone surrogates: Python's json writes them as
+# `\udXXX` escapes, and spec version 3 rejects such zarr.json as invalid Unicode.
+attribute_text = st.characters(exclude_categories=["Cs"])
+attribute_keys = st.text(attribute_text, min_size=1)
+attribute_values = st.recursive(
+    st.none() | st.booleans() | st.text(attribute_text, max_size=5),
+    lambda children: st.lists(children) | st.dictionaries(attribute_keys, children),
+    max_leaves=3,
+)
+attributes = st.none() | st.dictionaries(attribute_keys, attribute_values)
+
 # zarr >= 3.3 draws the array on the model store and *recreates* it in the store
 # under test, dropping the sharding codec the strategy may have drawn (see
 # `add_array` below). Older zarr builds the same array in both stores, and its
@@ -202,6 +213,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
                     array_names=st.just(name),
                     zarr_formats=st.just(3),
                     compressors=st.just(BytesCodec()),
+                    attrs=attributes,
                     open_mode="a",
                 ),
                 label="generated array",
