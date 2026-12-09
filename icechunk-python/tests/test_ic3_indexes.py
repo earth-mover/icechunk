@@ -432,7 +432,7 @@ def test_index_transforms_and_meta_selector() -> None:
     with pytest.raises(ic.IcechunkError):
         session.create_index("cover", "int64", "/x")
     with pytest.raises(ic.IcechunkError):
-        session.create_index("bad", "int64", "/x", where={"wher": 1})
+        session.create_index("bad", "int64", "/x", where={"whree": 1})
     with pytest.raises(ic.IcechunkError):
         session.create_index("bad", "string", "/x", transforms=[{"round": "floor"}])
 

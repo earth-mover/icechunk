@@ -3,4 +3,4 @@
 skip = .git*,*.svg,*.lock,*lock.json,*.css,.codespellrc,icechunk-js/.yarn/releases/*,*.cjs,*/assets/illustrated/*
 check-hidden = true
 ignore-regex = ^\s*"image/\S+": ".*|\bND\b
-ignore-words-list = crate,firs,anc,asend,socio-economic
+ignore-words-list = crate,firs,anc,asend,socio-economic,ser

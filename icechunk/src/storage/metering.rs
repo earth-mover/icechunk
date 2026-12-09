@@ -583,7 +583,7 @@ impl Storage for MeteringStorage {
     }
 }
 
-/// Counts the bytes of a conditional get's body as they are read.
+/// Counts the body bytes of a conditional GET as they are read.
 struct CountingReader {
     inner: Pin<Box<dyn AsyncBufRead + Send>>,
     meter: Arc<Meter>,
@@ -816,7 +816,7 @@ mod tests {
             ((ObjectKind::Nodes, OpClass::Delete), t(1, 0)),
         ]);
         assert_eq!(storage.counters(), expected);
-        // the conditional get's bytes reach the per-method report too
+        // the bytes of the conditional GET reach the per-method report too
         assert_eq!(storage.snapshot().per_op["get_object_conditional"].bytes_read, 4);
 
         storage.reset();

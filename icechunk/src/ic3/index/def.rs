@@ -282,7 +282,7 @@ mod tests {
         let err = |v| serde_json::from_value::<IndexDefinition>(v).is_err();
         assert!(err(json!({"name": "x", "kind": "ivf", "value_type": "int64",
             "pipeline": {"selector": {"attr": "/x"}}})));
-        assert!(err(json!({"name": "x", "value_type": "int64", "wher": {},
+        assert!(err(json!({"name": "x", "value_type": "int64", "whree": {},
             "pipeline": {"selector": {"attr": "/x"}}})));
     }
 
@@ -380,7 +380,7 @@ mod tests {
             with("pipeline", json!({"selector": {"meta": "dtype"}})).validate().is_err()
         );
         let mut typo = base.clone();
-        typo["wher"] = json!({"node_type": "group"});
+        typo["whree"] = json!({"node_type": "group"});
         assert!(serde_json::from_value::<IndexDefinition>(typo).is_err());
         assert!(serde_json::from_value::<IndexDefinition>(json!({
             "name": "x", "value_type": "cell", "pipeline": {"selector": {"attr": "/x"}},
