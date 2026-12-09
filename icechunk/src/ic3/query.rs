@@ -2,7 +2,7 @@
 //! index trees, evaluated by scan or probe into sorted, distinct node keys, then
 //! counted, turned into paths, or into records read from the node tree.
 
-use std::{collections::BTreeMap, ops::Range, pin::pin};
+use std::{collections::BTreeMap, ops::Range, pin::pin, sync::LazyLock};
 
 use bytes::Bytes;
 use futures::{TryStreamExt as _, future::BoxFuture, future::try_join_all};
@@ -25,9 +25,10 @@ use super::{
 };
 use crate::{
     format::{
-        Path,
+        Path, SnapshotId,
         v3::{
             fields::reassemble,
+            ids::IndexId,
             keys::{node_key, path_from_node_key, prefix_successor},
             record::NodeRecord,
             values::{
@@ -119,6 +120,23 @@ type Keys = Vec<Vec<u8>>;
 const MAX_PROBE_VALUES: i128 = 1024;
 /// The most keys one probe looks up; beyond, the predicate is scanned.
 const MAX_PROBE_KEYS: usize = 1 << 20;
+/// A limited query is walked in node-key order (`walk`) when it expects to read at
+/// most 1/`WALK_RATIO` of the index keys a scan would.
+const WALK_RATIO: u128 = 16;
+/// The fewest and the most node records a walk reads before it gives up and the query
+/// is scanned instead (it reads 8× the records it expects, within these bounds).
+const WALK_MIN_NODES: u128 = 4096;
+const WALK_MAX_NODES: u128 = 1 << 16;
+/// A non-probed child of an `And` is left to the residual filter instead of scanned
+/// when its estimate is at least `DEFER_RATIO` times the smallest child's, and that
+/// one's is at most `DEFER_MAX_CANDIDATES`. A record read costs far more than an index
+/// key scanned: on Sentinel-2 (26M granules), testing 7k bbox candidates' records beat
+/// scanning 6.4M cloud-cover keys, but lost to scanning 400k keys of a month.
+const DEFER_RATIO: u128 = 256;
+const DEFER_MAX_CANDIDATES: u64 = 1 << 18;
+/// Above this least estimate, an `And`'s children are counted exactly before planning
+/// (`refine_estimate`): a few boundary leaves each, against a scan of that many keys.
+const REFINE_ABOVE: u64 = 4096;
 
 /// A leaf predicate: the index keys in `[lo, hi)` (`hi` `None`: unbounded); keys
 /// carry the presence tag.
@@ -199,24 +217,35 @@ pub async fn run_query_with(
 ) -> SessionResult<QueryResult> {
     let pred = compile(reader.snap, expr)?;
     // Entry counts are node counts only where a node has at most one entry in range:
-    // an `Eq`, since a record's values are distinct. FIXME(ic3): a per-index
-    // single-valued flag would allow `Range` too.
-    if let (QueryOutput::Count, Pred::Leaf(l), None) = (output, &pred, after)
-        && l.eq
-        && deltas(reader, l)?.is_empty()
+    // an `Eq`, since a record's values are distinct, or any range of an index this
+    // client has seen to be single-valued in this snapshot (`learn_single_valued`).
+    let counted_leaf = match (output, &pred, after) {
+        (QueryOutput::Count, Pred::Leaf(l), None) if deltas(reader, l)?.is_empty() => {
+            Some(l)
+        }
+        _ => None,
+    };
+    if let Some(l) = counted_leaf
+        && (l.eq || single_valued(reader.snap, l.pos))
     {
         debug!(index = l.pos, "query plan: count from entry counts");
         let n =
             reader.count(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).await.inject()?;
         return Ok(QueryResult::Count(n));
     }
-    let mut keys = match (&pred, strategy) {
+    if strategy == QueryStrategy::Auto
+        && output != QueryOutput::Count
+        && let Some(result) = walk_if_cheaper(reader, &pred, output, limit, after).await?
+    {
+        return Ok(result);
+    }
+    let (mut keys, deferred) = match (&pred, strategy) {
         (Pred::And(children), QueryStrategy::Auto | QueryStrategy::Probe { .. }) => {
             evaluate_and(reader, children, strategy).await?
         }
         _ => {
             debug!("query plan: scan");
-            scan(reader, &pred).await?
+            (scan(reader, &pred).await?, false)
         }
     };
     if let Some(after) = after {
@@ -225,22 +254,30 @@ pub async fn run_query_with(
     }
     let take =
         |n: usize| limit.map_or(n, |l| n.min(usize::try_from(l).unwrap_or(usize::MAX)));
-    if pred.has_intersects() {
+    if pred.has_intersects() || deferred {
         debug!(candidates = keys.len(), "query plan: residual filter");
         let defs = definitions(reader, &pred)?;
         let docs = output == QueryOutput::Records;
-        // with a limit, candidates are filtered in growing batches until it is reached
+        // with a limit, candidates are filtered in growing batches until it is reached;
+        // a batch holds every node leaf it touches, so batches stay under
+        // `RESIDUAL_BATCH` keys whatever the candidates or the limit
         let want = (output != QueryOutput::Count).then(|| take(keys.len()));
         let mut matched = Vec::new();
-        let (mut start, mut batch) = (0, want.map_or(keys.len(), |n| n.max(64)));
+        let mut counted = 0u64;
+        let (mut start, mut batch) =
+            (0, want.map_or(RESIDUAL_BATCH, |n| n.clamp(64, RESIDUAL_BATCH)));
         while start < keys.len() && want.is_none_or(|n| matched.len() < n) {
             let end = keys.len().min(start.saturating_add(batch));
-            matched
-                .extend(residual(reader, &pred, &keys[start..end], &defs, docs).await?);
-            (start, batch) = (end, batch.saturating_mul(2));
+            let found = residual(reader, &pred, &keys[start..end], &defs, docs).await?;
+            if output == QueryOutput::Count {
+                counted += found.len() as u64;
+            } else {
+                matched.extend(found);
+            }
+            (start, batch) = (end, batch.saturating_mul(2).min(RESIDUAL_BATCH));
         }
         if output == QueryOutput::Count {
-            return Ok(QueryResult::Count(matched.len() as u64));
+            return Ok(QueryResult::Count(counted));
         }
         matched.truncate(take(matched.len()));
         return Ok(match output {
@@ -252,6 +289,9 @@ pub async fn run_query_with(
             ),
             _ => QueryResult::Paths(matched.into_iter().map(|(p, _)| p).collect()),
         });
+    }
+    if let Some(l) = counted_leaf {
+        learn_single_valued(reader, l, keys.len() as u64).await?;
     }
     let first = &keys[..take(keys.len())];
     match output {
@@ -448,6 +488,31 @@ fn estimate_pred(reader: &TreeReader<'_>, p: &Pred) -> SessionResult<u64> {
     }
 }
 
+/// `coarse`, made exact for a leaf and an `intersects` (the index entries in range,
+/// from the trees' entry counts: boundary leaves only, plus the deltas' puts); an `And`
+/// or `Or` keeps its estimate.
+async fn refine_estimate(
+    reader: &TreeReader<'_>,
+    p: &Pred,
+    coarse: u64,
+) -> SessionResult<u64> {
+    let exact = async |l: &Leaf| -> SessionResult<u64> {
+        let base =
+            reader.count(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).await.inject()?;
+        deltas(reader, l)?.into_iter().try_fold(base, |acc, sel| {
+            Ok(acc.saturating_add(delta_data(reader, sel)?.puts))
+        })
+    };
+    match p {
+        Pred::Leaf(l) => exact(l).await,
+        Pred::Intersects { ranges, .. } => Ok(try_join_all(ranges.iter().map(exact))
+            .await?
+            .into_iter()
+            .fold(0u64, u64::saturating_add)),
+        Pred::And(_) | Pred::Or(_) => Ok(coarse),
+    }
+}
+
 fn estimate(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<u64> {
     let base =
         reader.root_estimate(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).inject()?;
@@ -504,6 +569,53 @@ fn scan<'a>(
 }
 
 /// The node keys of the visible index entries in the predicate's range.
+/// Most candidates whose node records a residual filter reads at once: a batch holds
+/// every node leaf its keys fall in.
+const RESIDUAL_BATCH: usize = 16_384;
+
+/// (snapshot, index) pairs whose index this client has seen to be single-valued: every
+/// node has at most one entry, so the entry count of any key range is its node count.
+/// Snapshots are immutable, so an entry never goes stale. Client-side only: the format
+/// records no such property.
+static SINGLE_VALUED: LazyLock<quick_cache::sync::Cache<(SnapshotId, IndexId), ()>> =
+    LazyLock::new(|| quick_cache::sync::Cache::new(SINGLE_VALUED_ENTRIES));
+const SINGLE_VALUED_ENTRIES: usize = 4096;
+
+fn single_valued_key(snap: &SnapshotV3, pos: usize) -> Option<(SnapshotId, IndexId)> {
+    snap.data.indexes.get(pos).map(|i| (snap.id().clone(), i.def.id))
+}
+
+fn single_valued(snap: &SnapshotV3, pos: usize) -> bool {
+    single_valued_key(snap, pos).is_some_and(|k| SINGLE_VALUED.get(&k).is_some())
+}
+
+/// After a count of `nodes` matches by scanning leaf `l` of an index without deltas:
+/// when the range holds every entry of the index and as many nodes as entries, no
+/// node has two entries, and later range counts of the index in this snapshot can use
+/// entry counts (`TreeReader::count`, which reads only boundary leaves).
+async fn learn_single_valued(
+    reader: &TreeReader<'_>,
+    l: &Leaf,
+    nodes: u64,
+) -> SessionResult<()> {
+    if l.eq || single_valued(reader.snap, l.pos) {
+        return Ok(());
+    }
+    let total = btree_data(reader.snap, l.pos)?.tree.entry_count;
+    if nodes != total {
+        return Ok(());
+    }
+    let in_range =
+        reader.count(TreeSel::Index(l.pos), &l.lo, l.hi.as_deref()).await.inject()?;
+    if in_range == total
+        && let Some(key) = single_valued_key(reader.snap, l.pos)
+    {
+        debug!(index = l.pos, entries = total, "index is single-valued");
+        SINGLE_VALUED.insert(key, ());
+    }
+    Ok(())
+}
+
 async fn scan_leaf(reader: &TreeReader<'_>, l: &Leaf) -> SessionResult<Keys> {
     let mut out = Vec::new();
     let mut entries = pin!(visible_entries(reader, l.pos, l.lo.clone(), l.hi.clone()));
@@ -551,17 +663,51 @@ fn intersect_all(mut lists: Vec<Keys>) -> Keys {
 /// values are enumerable; the children that can't be probed are scanned together with
 /// the driver, then the probes of the others run together. Without a driver every
 /// child is scanned and the lists intersect.
+///
+/// With `Auto`, a non-probed child far larger than the smallest child (`DEFER_RATIO`)
+/// is not evaluated here: the result is then a superset, and `true` says the residual
+/// filter must test every candidate's record against the whole query.
 async fn evaluate_and(
     reader: &TreeReader<'_>,
     children: &[Pred],
     strategy: QueryStrategy,
-) -> SessionResult<Keys> {
-    let estimates = children
+) -> SessionResult<(Keys, bool)> {
+    let mut estimates = children
         .iter()
         .map(|c| estimate_pred(reader, c))
         .collect::<SessionResult<Vec<_>>>()?;
+    if strategy == QueryStrategy::Auto
+        && estimates.iter().min().is_some_and(|&least| least > REFINE_ABOVE)
+    {
+        // the root's estimates count whole subtrees: too coarse to tell a small child
+        // (a bbox's few cells) from a large one, so count the leaves exactly
+        estimates = try_join_all(
+            children.iter().zip(&estimates).map(|(c, &e)| refine_estimate(reader, c, e)),
+        )
+        .await?;
+    }
     let mut order: Vec<usize> = (0..children.len()).collect();
     order.sort_by_key(|&i| (estimates[i], i));
+    let probeable =
+        |i: usize| matches!(&children[i], Pred::Leaf(l) if l.values.is_some());
+    let deferred: Vec<usize> = match (strategy, order.first()) {
+        (QueryStrategy::Auto, Some(&least))
+            if estimates[least] <= DEFER_MAX_CANDIDATES =>
+        {
+            let floor = u128::from(estimates[least]).max(1) * DEFER_RATIO;
+            order[1..]
+                .iter()
+                .copied()
+                .filter(|&i| !probeable(i) && u128::from(estimates[i]) >= floor)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if !deferred.is_empty() {
+        debug!(?estimates, ?deferred, "query plan: children left to the residual filter");
+        order.retain(|i| !deferred.contains(i));
+    }
+    let deferring = !deferred.is_empty();
     let probe = match strategy {
         QueryStrategy::Probe { driver: Some(d) } => {
             let Some(at) = order.iter().position(|&i| i == d) else {
@@ -585,12 +731,12 @@ async fn evaluate_and(
     };
     let Some((&driver, rest)) = order.split_first().filter(|_| probe) else {
         debug!(?estimates, "query plan: scan every child of the and");
-        let lists = try_join_all(children.iter().map(|c| scan(reader, c))).await?;
-        return Ok(intersect_all(lists));
+        let lists =
+            try_join_all(order.iter().map(|&i| scan(reader, &children[i]))).await?;
+        return Ok((intersect_all(lists), deferring));
     };
     debug!(?estimates, driver, ?order, "query plan: probe");
-    let probed = |i: usize| matches!(&children[i], Pred::Leaf(l) if l.values.is_some());
-    let scanned: Vec<usize> = rest.iter().copied().filter(|&i| !probed(i)).collect();
+    let scanned: Vec<usize> = rest.iter().copied().filter(|&i| !probeable(i)).collect();
     let (mut candidates, lists) = futures::try_join!(
         scan(reader, &children[driver]),
         try_join_all(scanned.iter().map(|&i| scan(reader, &children[i]))),
@@ -599,7 +745,7 @@ async fn evaluate_and(
         candidates = intersect(candidates, keys);
     }
     if candidates.is_empty() {
-        return Ok(candidates);
+        return Ok((candidates, false));
     }
     let probes = rest.iter().filter_map(|&i| match &children[i] {
         Pred::Leaf(l) => l.values.as_ref().map(|values| (l, values)),
@@ -619,7 +765,7 @@ async fn evaluate_and(
     for keys in &lists {
         candidates = intersect(candidates, keys);
     }
-    Ok(candidates)
+    Ok((candidates, deferring))
 }
 
 /// The candidates with a visible entry `p ‖ k` for some key prefix `p` of `values`
@@ -674,6 +820,84 @@ async fn probe_leaf(
         }
     }
     Ok(candidates.into_iter().zip(keep).filter_map(|(c, k)| k.then_some(c)).collect())
+}
+
+/// A limited query answered by reading node records in node-key order from `after`
+/// and testing each against `pred` (`record_matches`), when that is expected to read
+/// far fewer records than the index keys a scan would: a query matching a large share
+/// of the nodes, whose scan reads every match to return the first few. `None` when
+/// not cheaper, or when the walk read its budget without reaching the limit (the
+/// matches lie further along in node-key order than the estimate suggests).
+async fn walk_if_cheaper(
+    reader: &TreeReader<'_>,
+    pred: &Pred,
+    output: QueryOutput,
+    limit: Option<u64>,
+    after: Option<&Path>,
+) -> SessionResult<Option<QueryResult>> {
+    let Some(limit) = limit.filter(|&l| l > 0) else {
+        return Ok(None);
+    };
+    // an `intersects`' matches spread over node-key order wherever the nodes are, and its
+    // estimate counts whole cells: a walk would read its budget for nothing
+    if pred.has_intersects() {
+        return Ok(None);
+    }
+    let mut matches = estimate_pred(reader, pred)?;
+    if let Pred::And(children) = pred
+        && matches > REFINE_ABOVE
+    {
+        // as `evaluate_and`: the root's estimates are too coarse for the least child
+        let refined = try_join_all(children.iter().map(|c| async move {
+            refine_estimate(reader, c, estimate_pred(reader, c)?).await
+        }))
+        .await?;
+        matches = refined.into_iter().min().unwrap_or(matches);
+    }
+    let matches = u128::from(matches);
+    if matches == 0 {
+        return Ok(None);
+    }
+    let nodes = u128::from(reader.root_estimate(TreeSel::Nodes, &[], None).inject()?);
+    let expect = u128::from(limit).saturating_mul(nodes) / matches;
+    if expect.saturating_mul(WALK_RATIO) > matches || expect * 8 > WALK_MAX_NODES {
+        return Ok(None);
+    }
+    let budget = (expect * 8).clamp(WALK_MIN_NODES, WALK_MAX_NODES) as u64;
+    let defs = definitions(reader, pred)?;
+    let docs = output == QueryOutput::Records;
+    let want = usize::try_from(limit).unwrap_or(usize::MAX);
+    let lo = after.map(|a| [node_key(a).as_slice(), &[0]].concat()).unwrap_or_default();
+    debug!(?expect, budget, "query plan: walk in node-key order");
+    let mut leaves = pin!(reader.scan(TreeSel::Nodes, lo, None));
+    let (mut out, mut read) = (Vec::new(), 0u64);
+    while let Some((leaf, range)) = leaves.try_next().await.inject()? {
+        for i in range {
+            if read == budget {
+                debug!(read, found = out.len(), "query plan: walk gave up");
+                return Ok(None);
+            }
+            read += 1;
+            let path = path_from_node_key(&leaf.key(i).inject()?).or_repo().inject()?;
+            let rec = leaf.node_record(i).inject()?;
+            if record_matches(pred, &rec, &path, &defs)? {
+                out.push((path, docs.then(|| Bytes::from(reassemble(&rec.doc)))));
+                if out.len() == want {
+                    return Ok(Some(walked(output, out)));
+                }
+            }
+        }
+    }
+    Ok(Some(walked(output, out)))
+}
+
+fn walked(output: QueryOutput, found: Vec<(Path, Option<Bytes>)>) -> QueryResult {
+    match output {
+        QueryOutput::Records => QueryResult::Records(
+            found.into_iter().map(|(p, doc)| (p, doc.unwrap_or_default())).collect(),
+        ),
+        _ => QueryResult::Paths(found.into_iter().map(|(p, _)| p).collect()),
+    }
 }
 
 /// The definitions of the indexes in `pred`, by position.

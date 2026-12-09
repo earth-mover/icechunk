@@ -443,3 +443,195 @@ async fn merges_of_arrays_from_two_source_commits_around_a_target_array()
     }
     panic!("no attempt of {ATTEMPTS} put the target's array between the source's");
 }
+
+/// Range counts of an index read only the boundary leaves (entry counts) once this
+/// client has seen the index to be single-valued: a count of its whole range found as
+/// many nodes as it has entries. An index with several entries per node keeps
+/// scanning. Counts agree with scanning either way.
+#[tokio_test]
+async fn range_counts_of_single_valued_indexes_use_entry_counts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::ic3::{
+        index::IndexDefinition,
+        query::{QueryExpr, QueryOutput, QueryResult},
+    };
+    const N: u32 = 4_000;
+    let (storage, recorder) = recorded_storage().await;
+    let ic3 = Ic3Config {
+        index_leaf_target_bytes: Some(1 << 10),
+        index_root_budget_bytes: Some(1 << 10),
+        ..Ic3Config::default()
+    };
+    let repo = create_v3(&storage, ic3).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(Path::root(), group_meta()).await?;
+    for i in 0..N {
+        // `v`: one value per node; `tags`: two for even nodes
+        let tags = if i % 2 == 0 { vec![i, i + 1] } else { vec![i] };
+        let meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "group", "attributes": {"v": i, "tags": tags},
+        });
+        session
+            .add_group(path(&format!("/g{i:05}")), serde_json::to_vec(&meta)?.into())
+            .await?;
+    }
+    session.commit("groups").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    for (name, selector) in [("v", "/v"), ("tags", "/tags")] {
+        let def: IndexDefinition = serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "int64", "strict": false,
+            "where": {"node_type": "group"},
+            "pipeline": {"selector": {"attr": selector}},
+        }))?;
+        session.create_index(def).await?;
+    }
+    session.commit("indexes").execute().await?;
+
+    let range = |index: &str, lo: Option<u32>, hi: Option<u32>| QueryExpr::Range {
+        index: index.to_string(),
+        lo: lo.map(|v| v.into()),
+        hi: hi.map(|v| v.into()),
+    };
+    // (count, page reads) of `q` through a new repository instance's cold caches
+    let cold_count =
+        async |q: &QueryExpr| -> Result<(u64, usize), Box<dyn std::error::Error>> {
+            let repo = Repository::open(Arc::clone(&storage)).execute().await?;
+            let session = repo.readonly_session(&main_tip()).await?;
+            session.snapshot_v3().await?;
+            recorder.reset_reads();
+            let QueryResult::Count(n) =
+                session.query(q, QueryOutput::Count, None, None).await?
+            else {
+                panic!("a count expected");
+            };
+            Ok((n, recorder.reads.load(Ordering::SeqCst)))
+        };
+
+    let middle = range("v", Some(100), Some(3_900));
+    let (n, scanned) = cold_count(&middle).await?;
+    assert_eq!(n, 3_800);
+    assert!(scanned > 10, "a scan reads every leaf in range: {scanned}");
+    // the whole range: as many nodes as entries
+    assert_eq!(cold_count(&range("v", None, None)).await?.0, u64::from(N));
+    for (lo, hi, want) in
+        [(Some(100), Some(3_900), 3_800), (None, Some(7), 7), (Some(3_990), None, 10)]
+    {
+        let (n, reads) = cold_count(&range("v", lo, hi)).await?;
+        assert_eq!(n, want, "{lo:?}..{hi:?}");
+        assert!(reads <= 4, "{lo:?}..{hi:?}: boundary leaves only, read {reads}");
+    }
+
+    // `tags`: 6,000 entries for 4,000 nodes, so never learned single-valued
+    assert_eq!(cold_count(&range("tags", None, None)).await?.0, u64::from(N));
+    let (n, reads) = cold_count(&range("tags", Some(100), Some(3_900))).await?;
+    // node 99 is odd (one tag); node 3_898 has 3_899 too; node 3_899 is in range
+    assert_eq!(n, 3_800);
+    assert!(reads > 10, "still a scan: {reads}");
+    Ok(())
+}
+
+/// Limited queries matching much of the repository are walked in node-key order and
+/// read a few node leaves instead of every index leaf in range; a walk that doesn't
+/// reach its limit within its budget (matches clustered late in node-key order) falls
+/// back to the scan; an `And` with a small child and a far larger unprobed one tests
+/// the larger one on the candidates' records. Every plan returns what the scan does,
+/// pages (`after`) included.
+#[tokio_test]
+async fn walks_and_deferred_children_return_what_scans_do()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::ic3::{
+        index::IndexDefinition,
+        query::{QueryExpr, QueryOutput, QueryResult, QueryStrategy},
+    };
+    const N: u32 = 20_000;
+    let (storage, recorder) = recorded_storage().await;
+    let ic3 = Ic3Config {
+        index_leaf_target_bytes: Some(1 << 10),
+        index_root_budget_bytes: Some(1 << 10),
+        ..Ic3Config::default()
+    };
+    let repo = create_v3(&storage, ic3).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(Path::root(), group_meta()).await?;
+    for i in 0..N {
+        // `v`: one value per node; `b`: 0 to 19, in node-key order (clustered)
+        let meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "group", "attributes": {"v": i, "b": i / 1_000},
+        });
+        session
+            .add_group(path(&format!("/g{i:05}")), serde_json::to_vec(&meta)?.into())
+            .await?;
+    }
+    session.commit("groups").execute().await?;
+    let mut session = repo.writable_session("main").await?;
+    for (name, selector) in [("v", "/v"), ("b", "/b")] {
+        let def: IndexDefinition = serde_json::from_value(serde_json::json!({
+            "name": name, "value_type": "int64", "strict": false,
+            "where": {"node_type": "group"},
+            "pipeline": {"selector": {"attr": selector}},
+        }))?;
+        session.create_index(def).await?;
+    }
+    session.commit("indexes").execute().await?;
+
+    let range = |index: &str, lo: Option<u32>, hi: Option<u32>| QueryExpr::Range {
+        index: index.to_string(),
+        lo: lo.map(|v| v.into()),
+        hi: hi.map(|v| v.into()),
+    };
+    // (result, page reads) of `q` through a new repository instance's cold caches
+    let cold = async |q: &QueryExpr,
+                      output: QueryOutput,
+                      limit: Option<u64>,
+                      after: Option<&Path>,
+                      strategy: QueryStrategy|
+           -> Result<(QueryResult, usize), Box<dyn std::error::Error>> {
+        let repo = Repository::open(Arc::clone(&storage)).execute().await?;
+        let session = repo.readonly_session(&main_tip()).await?;
+        session.snapshot_v3().await?;
+        recorder.reset_reads();
+        let r = session.query_with(q, output, limit, after, strategy).await?;
+        Ok((r, recorder.reads.load(Ordering::SeqCst)))
+    };
+
+    let every = range("v", None, None);
+    let (walked, walk_reads) =
+        cold(&every, QueryOutput::Paths, Some(10), None, QueryStrategy::Auto).await?;
+    let (scanned, scan_reads) =
+        cold(&every, QueryOutput::Paths, Some(10), None, QueryStrategy::Scan).await?;
+    assert_eq!(walked, scanned);
+    assert!(
+        walk_reads * 4 < scan_reads,
+        "a walk reads a few node leaves ({walk_reads}), a scan every index leaf ({scan_reads})"
+    );
+    let QueryResult::Paths(first) = &walked else { panic!("paths expected") };
+    assert_eq!(first.len(), 10);
+    assert_eq!(first[0], path("/g00000"));
+
+    let and =
+        QueryExpr::And(vec![range("v", Some(100), Some(120)), range("b", None, None)]);
+    let cases = [
+        // walked, then paged
+        (every.clone(), Some(10), Some(path("/g00004"))),
+        (every.clone(), Some(25), Some(path("/g19990"))),
+        // matches only at the end of node-key order: the walk gives up
+        (range("b", Some(19), None), Some(10), None),
+        // few matches: scanned
+        (range("v", Some(2_000), Some(2_010)), Some(5), None),
+        // `b`'s child is deferred to the residual filter
+        (and.clone(), Some(7), None),
+        (and.clone(), None, None),
+        (and, Some(5), Some(path("/g00104"))),
+        (every, None, None),
+    ];
+    for (q, limit, after) in &cases {
+        for output in [QueryOutput::Paths, QueryOutput::Records, QueryOutput::Count] {
+            let (auto, _) =
+                cold(q, output, *limit, after.as_ref(), QueryStrategy::Auto).await?;
+            let (scan, _) =
+                cold(q, output, *limit, after.as_ref(), QueryStrategy::Scan).await?;
+            assert_eq!(auto, scan, "{q:?} {output:?} limit {limit:?} after {after:?}");
+        }
+    }
+    Ok(())
+}
