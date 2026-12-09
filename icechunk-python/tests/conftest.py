@@ -93,7 +93,7 @@ class Permission(Enum):
             case Permission.MODIFY:
                 return ("modify", "modifydata")
             case Permission.SUPERUSER:
-                return ("test123", "test123")
+                return ("test1234", "test1234")
 
 
 FS_BACKENDS = [

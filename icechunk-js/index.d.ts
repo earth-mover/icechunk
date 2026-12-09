@@ -192,9 +192,9 @@ export declare class Repository {
    * Not persisted or serialized.
    */
   setVirtualChunkStorage(urlPrefix: string, storage: JsStorage): Promise<void>
-  static create(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
-  static open(storage: JsStorage, config?: RepositoryConfig | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, freshness?: 'current' | 'recent' | undefined | null): Promise<Repository>
-  static openOrCreate(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null, freshness?: 'current' | 'recent' | undefined | null): Promise<Repository>
+  static create(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, Credentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
+  static open(storage: JsStorage, config?: RepositoryConfig | undefined | null, authorizeVirtualChunkAccess?: Record<string, Credentials | undefined | null> | undefined | null, freshness?: 'current' | 'recent' | undefined | null): Promise<Repository>
+  static openOrCreate(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, Credentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null, freshness?: 'current' | 'recent' | undefined | null): Promise<Repository>
   static exists(storage: JsStorage, storageSettings?: StorageSettings | undefined | null): Promise<boolean>
   readonlySession(options?: ReadonlySessionOptions | undefined | null): Promise<JsSession>
   writableSession(branch: string): Promise<JsSession>
@@ -202,7 +202,7 @@ export declare class Repository {
   createBranch(name: string, snapshotId: string): Promise<void>
   listTags(): Promise<Array<string>>
   createTag(name: string, snapshotId: string): Promise<void>
-  lookupManifestFiles(snapshotId: string): Promise<Array<JsManifestFileInfo>>
+  lookupManifestFiles(snapshotId: string): Promise<Array<ManifestFileInfo>>
   lookupBranch(branch: string): Promise<string>
   resetBranch(branch: string, toSnapshotId: string, fromSnapshotId?: string | undefined | null): Promise<void>
   deleteBranch(branch: string): Promise<void>
@@ -429,13 +429,13 @@ export type JsUpdatedChunks = UpdatedChunks
 export type AzureCredentials =
   | { type: 'Anonymous' }
   | { type: 'FromEnv' }
-  | { type: 'Static', field0: AzureStaticCredentials }
+  | { type: 'Static'; field0: AzureStaticCredentials }
 
 /** Azure static credentials */
 export type AzureStaticCredentials =
-  | { type: 'AccessKey', field0: string }
-  | { type: 'SasToken', field0: string }
-  | { type: 'BearerToken', field0: string }
+  | { type: 'AccessKey'; field0: string }
+  | { type: 'SasToken'; field0: string }
+  | { type: 'BearerToken'; field0: string }
 
 /** Caching configuration */
 export interface CachingConfig {
@@ -479,9 +479,9 @@ export interface CompressionConfig {
 /** Credentials for virtual chunk access */
 export type Credentials =
   | { type: 'HttpAccess' }
-  | { type: 'S3', field0: S3Credentials }
-  | { type: 'Gcs', field0: GcsCredentials }
-  | { type: 'Azure', field0: AzureCredentials }
+  | { type: 'S3'; field0: S3Credentials }
+  | { type: 'Gcs'; field0: GcsCredentials }
+  | { type: 'Azure'; field0: AzureCredentials }
 
 export interface DiffOptions {
   fromBranch?: string
@@ -500,7 +500,7 @@ export interface DiffResult {
   updatedGroups: Array<string>
   updatedArrays: Array<string>
   updatedChunks: any
-  movedNodes: Array<JsMovedNode>
+  movedNodes: Array<MovedNode>
 }
 
 export interface FeatureFlag {
@@ -521,14 +521,14 @@ export interface GcsBearerCredential {
 export type GcsCredentials =
   | { type: 'Anonymous' }
   | { type: 'FromEnv' }
-  | { type: 'Static', field0: GcsStaticCredentials }
+  | { type: 'Static'; field0: GcsStaticCredentials }
 
 /** GCS static credentials */
 export type GcsStaticCredentials =
-  | { type: 'ServiceAccount', field0: string }
-  | { type: 'ServiceAccountKey', field0: string }
-  | { type: 'ApplicationCredentials', field0: string }
-  | { type: 'BearerToken', field0: string }
+  | { type: 'ServiceAccount'; field0: string }
+  | { type: 'ServiceAccountKey'; field0: string }
+  | { type: 'ApplicationCredentials'; field0: string }
+  | { type: 'BearerToken'; field0: string }
 
 /** HTTP object store configuration carrying transport options and static auth headers. */
 export interface HttpConfig {
@@ -577,13 +577,13 @@ export interface MovedNode {
 /** Object store configuration for virtual chunk containers */
 export type ObjectStoreConfig =
   | { type: 'InMemory' }
-  | { type: 'LocalFileSystem', field0: string }
-  | { type: 'Http', field0: HttpConfig }
-  | { type: 'S3Compatible', field0: S3Options }
-  | { type: 'S3', field0: S3Options }
-  | { type: 'Gcs', field0: Record<string, string> }
-  | { type: 'Azure', field0: Record<string, string> }
-  | { type: 'Tigris', field0: S3Options }
+  | { type: 'LocalFileSystem'; field0: string }
+  | { type: 'Http'; field0: HttpConfig }
+  | { type: 'S3Compatible'; field0: S3Options }
+  | { type: 'S3'; field0: S3Options }
+  | { type: 'Gcs'; field0: Record<string, string> }
+  | { type: 'Azure'; field0: Record<string, string> }
+  | { type: 'Tigris'; field0: S3Options }
 
 /**
  * Range query matching zarrita's RangeQuery type:
@@ -644,7 +644,7 @@ export interface RepositoryConfig {
 export type S3Credentials =
   | { type: 'FromEnv' }
   | { type: 'Anonymous' }
-  | { type: 'Static', field0: S3StaticCredentials }
+  | { type: 'Static'; field0: S3StaticCredentials }
 
 /** S3 options */
 export interface S3Options {
@@ -806,7 +806,7 @@ export interface VersionOptions {
 export interface VirtualChunkContainer {
   name?: string
   urlPrefix: string
-  store: JsObjectStoreConfig
+  store: ObjectStoreConfig
 }
 
 /** Specification for a virtual chunk reference */
