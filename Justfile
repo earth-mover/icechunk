@@ -347,12 +347,12 @@ check-deps *args:
 
 [group('test')]
 [script]
-[doc("Run all Rust examples (skips limits_chunk_refs, large_manifests, and gc_bench which needs RustFS)")]
+[doc("Run all Rust examples (skips the limits_chunk_refs, large_manifests and merge_batch_bench benchmarks, and gc_bench which needs RustFS)")]
 run-all-examples:
   # Allow failing examples, fix in the future
   set +e
 
-  for example in icechunk/examples/*; do case "$example" in *limits_chunk_refs*|*large_manifests*|*gc_bench*) continue;; esac; cargo run --profile {{profile}} --example "$(basename "${example%.rs}")"; done
+  for example in icechunk/examples/*; do case "$example" in *limits_chunk_refs*|*large_manifests*|*merge_batch_bench*|*gc_bench*) continue;; esac; cargo run --profile {{profile}} --example "$(basename "${example%.rs}")"; done
 
 [group('lint')]
 [doc("Fast Rust pre-commit: format + lint + doctest (~3s)")]
