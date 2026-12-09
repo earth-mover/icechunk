@@ -9,6 +9,12 @@ A curated list of blog posts about Icechunk.
 
 <div class="grid cards" markdown>
 
+-   [![The next generation of Icechunk: from data cubes to data collections](https://earthmover.io/images/blog/covers/icechunk-3-preview.svg){ loading=lazy }](https://www.earthmover.io/blog/icechunk-data-collections-preview)
+
+    **[The next generation of Icechunk: from data cubes to data collections](https://www.earthmover.io/blog/icechunk-data-collections-preview)**
+
+    *December 9, 2026* — An early preview of the next-generation Icechunk specification: data collections, where one repository holds hundreds of millions of arrays, searches them, and becomes its own catalog.
+
 -   [![Fundamentals: What is zero-copy ingest?](https://earthmover.io/images/blog/covers/zero-copy-ingest.png){ loading=lazy }](https://www.earthmover.io/blog/zero-copy-ingest)
 
     **[Fundamentals: What is zero-copy ingest?](https://www.earthmover.io/blog/zero-copy-ingest)**
