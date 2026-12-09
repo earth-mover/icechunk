@@ -4889,8 +4889,9 @@ mod merge_cost {
     }
 
     /// The chunk phase reads ahead for many arrays at once: a merge of arrays both
-    /// sides changed takes far less than one read latency per array.
-    #[tokio_test]
+    /// sides changed takes far less than one read latency per array. The clock is
+    /// paused, so the time measured is the read latencies waited in sequence.
+    #[tokio_test(start_paused = true)]
     async fn chunk_phase_reads_concurrently() -> TestResult {
         let inner = new_in_memory_storage().await?;
         let repo = create_v3_with(&inner, &small_tree_config()).await?;
@@ -4919,7 +4920,7 @@ mod merge_cost {
         let slow: Arc<dyn Storage + Send + Sync> =
             Arc::new(LatencyStorage::new(Arc::clone(&inner), 0, latency));
         let cold = Repository::open(slow).execute().await?;
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         merged(&cold, "dev", "main").await?;
         let took = start.elapsed();
         assert_eq!(state(&repo, "main").await?, want);

@@ -103,6 +103,8 @@ icechunk-macros.workspace = true
 icechunk-s3 = { workspace = true, features = ["test-util"] }
 # fault-injection writes test-only writer features.
 icechunk-format = { workspace = true, features = ["fault-injection"] }
+# test-util pauses the clock: latency tests count read rounds, not CPU speed.
+tokio = { workspace = true, features = ["test-util"] }
 
 assert_fs.workspace = true
 clap.workspace = true
