@@ -49,11 +49,7 @@ class QuietHandler(SimpleHTTPRequestHandler):
 def https_port(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:
     """Serve a new repo at bucket/repo over HTTPS on localhost."""
     root = tmp_path_factory.mktemp("www")
-    # FIXME(ic3): pinned to spec version 2: the plain HTTP server can't list
-    # `repo.d/`, which opening an ic3 repository needs
-    ic.Repository.create(
-        ic.local_filesystem_storage(str(root / "bucket/repo")), spec_version=2
-    )
+    ic.Repository.create(ic.local_filesystem_storage(str(root / "bucket/repo")))
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(TLS_DIR / "server.pem", TLS_DIR / "server.key")

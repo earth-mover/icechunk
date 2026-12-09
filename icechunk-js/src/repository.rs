@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use icechunk::Freshness;
 use icechunk::config::{Credentials, RepositoryConfig};
 use icechunk::diff::Diff;
 use icechunk::feature_flags::FeatureFlag;
@@ -49,6 +50,16 @@ pub(crate) fn convert_spec_version(
     spec_version
         .map(|v| SpecVersionBin::try_from(v as u8).map_err(|e| chain_message(&e)))
         .transpose()
+}
+
+pub(crate) fn parse_freshness(freshness: Option<&str>) -> Result<Freshness, String> {
+    match freshness {
+        None | Some("current") => Ok(Freshness::Current),
+        Some("recent") => Ok(Freshness::Recent),
+        Some(other) => {
+            Err(format!("freshness must be \"current\" or \"recent\", not {other:?}"))
+        }
+    }
 }
 
 pub(crate) fn parse_snapshot_id(id: &str) -> Result<SnapshotId, String> {
@@ -421,12 +432,17 @@ impl JsRepository {
         storage: &JsStorage,
         config: Option<JsRepositoryConfig>,
         authorize_virtual_chunk_access: Option<HashMap<String, Option<JsCredentials>>>,
+        #[napi(ts_arg_type = "'current' | 'recent' | undefined | null")]
+        freshness: Option<String>,
     ) -> napi::Result<JsRepository> {
         let config = convert_config(config).map_err(napi::Error::from_reason)?;
         let creds = convert_credentials(authorize_virtual_chunk_access)
             .map_err(napi::Error::from_reason)?;
+        let freshness =
+            parse_freshness(freshness.as_deref()).map_err(napi::Error::from_reason)?;
         let builder = Repository::open(Arc::clone(&storage.storage))
-            .authorize_virtual_chunk_access(creds);
+            .authorize_virtual_chunk_access(creds)
+            .freshness(freshness);
         let builder = match config {
             Some(c) => builder.config(c),
             None => builder,
@@ -442,15 +458,20 @@ impl JsRepository {
         spec_version: Option<u32>,
         authorize_virtual_chunk_access: Option<HashMap<String, Option<JsCredentials>>>,
         check_clean_root: Option<bool>,
+        #[napi(ts_arg_type = "'current' | 'recent' | undefined | null")]
+        freshness: Option<String>,
     ) -> napi::Result<JsRepository> {
         let config = convert_config(config).map_err(napi::Error::from_reason)?;
         let version =
             convert_spec_version(spec_version).map_err(napi::Error::from_reason)?;
         let creds = convert_credentials(authorize_virtual_chunk_access)
             .map_err(napi::Error::from_reason)?;
+        let freshness =
+            parse_freshness(freshness.as_deref()).map_err(napi::Error::from_reason)?;
         let builder = Repository::open_or_create(Arc::clone(&storage.storage))
             .authorize_virtual_chunk_access(creds)
-            .check_clean_root(check_clean_root.unwrap_or(true));
+            .check_clean_root(check_clean_root.unwrap_or(true))
+            .freshness(freshness);
         let builder = match config {
             Some(c) => builder.config(c),
             None => builder,

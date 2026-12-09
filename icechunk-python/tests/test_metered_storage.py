@@ -16,9 +16,9 @@ def test_metered_storage_counts_a_commit_and_a_cold_read() -> None:
     after_commit = storage.counters()
     assert after_commit[("snapshots", "put")][0] >= 1
     assert after_commit[("catalog", "put")][1] > 0
-    repo_d_puts, repo_d_put_bytes = after_commit[("repo.d", "put")]
-    assert repo_d_puts >= 1
-    assert repo_d_put_bytes == 0
+    recent_puts, recent_put_bytes = after_commit[("recent", "put")]
+    assert recent_puts >= 1
+    assert recent_put_bytes > 0
 
     # A fresh Repository has empty caches: reading goes back to storage.
     cold = ic.Repository.open(storage).readonly_session("main")

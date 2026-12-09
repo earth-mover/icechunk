@@ -25,7 +25,7 @@ use icechunk_storage::{
     Settings, Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo,
     StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
     etag_matches, filter_ids_by_id_prefix, obj_not_found_res, obj_store_error,
-    obj_store_error_res, other_error,
+    other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -1097,10 +1097,21 @@ impl ObjectStorage {
                 let stream = Box::pin(result.into_stream().map_err(obj_store_error));
                 Ok(Some((stream, version)))
             }
-            Err(object_store::Error::NotFound { .. }) => obj_not_found_res(),
             Err(object_store::Error::NotModified { .. }) => Ok(None),
-            Err(err) => obj_store_error_res(err),
+            Err(err) => Err(map_get_error(err)),
         }
+    }
+}
+
+fn map_get_error(err: object_store::Error) -> StorageError {
+    match err {
+        object_store::Error::NotFound { .. } => {
+            StorageError::capture(StorageErrorKind::ObjectNotFound)
+        }
+        err @ object_store::Error::PermissionDenied { .. } => {
+            StorageError::capture(StorageErrorKind::AccessDenied(err.to_string()))
+        }
+        err => obj_store_error(err),
     }
 }
 
@@ -1970,8 +1981,8 @@ mod tests {
     use super::{
         Attribute, Attributes, Bytes, GetOptions, ObjectPath, ObjectStorage,
         PutCondition, PutMode, ReadbackOutcome, Role, Settings, Storage as _,
-        StorageContext, UpdateVersion, VersionInfo, VersionedUpdateResult, WriteHint,
-        is_update_of_missing_object,
+        StorageContext, StorageErrorKind, UpdateVersion, VersionInfo,
+        VersionedUpdateResult, WriteHint, is_update_of_missing_object, map_get_error,
     };
     #[cfg(feature = "http")]
     use super::{NonZeroU16, RetriesSettings, Url};
@@ -2011,6 +2022,32 @@ mod tests {
             source: "changed".into(),
         };
         assert!(!is_update_of_missing_object(&update, &precondition));
+    }
+
+    #[test]
+    fn get_errors_map_to_their_kinds() {
+        let denied = object_store::Error::PermissionDenied {
+            path: "recent".to_string(),
+            source: "forbidden".into(),
+        };
+        let expected = denied.to_string();
+        assert!(matches!(
+            map_get_error(denied).kind,
+            StorageErrorKind::AccessDenied(text) if text == expected
+        ));
+        let missing = object_store::Error::NotFound {
+            path: "recent".to_string(),
+            source: "missing".into(),
+        };
+        assert!(matches!(map_get_error(missing).kind, StorageErrorKind::ObjectNotFound));
+        let unauthenticated = object_store::Error::Unauthenticated {
+            path: "recent".to_string(),
+            source: "no credentials".into(),
+        };
+        assert!(matches!(
+            map_get_error(unauthenticated).kind,
+            StorageErrorKind::ObjectStore(_)
+        ));
     }
 
     /// GC fans listings out per id prefix only where the store lists a prefix

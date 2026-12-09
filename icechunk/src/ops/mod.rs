@@ -73,7 +73,7 @@ pub(crate) async fn ensure_repo_writable(
                 .map_err(GCError::Repository)?;
         }
         SpecVersionBin::V3 => {
-            let info = asset_manager.fetch_repo_info_v3().await?;
+            let info = asset_manager.fetch_current_repo_info_v3().await?;
             asset_manager
                 .ensure_modifiable(&info.data, Modification::Any, Some(&cannot))
                 .await?;

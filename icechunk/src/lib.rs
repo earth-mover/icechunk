@@ -61,7 +61,7 @@ pub mod store;
 pub mod strategies;
 pub mod virtual_chunks;
 
-pub use config::{ObjectStoreConfig, RepositoryConfig};
+pub use config::{Freshness, ObjectStoreConfig, RepositoryConfig};
 pub use repository::Repository;
 pub use storage::Attribution;
 #[cfg(feature = "object-store-fs")]

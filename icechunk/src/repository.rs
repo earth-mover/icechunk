@@ -35,8 +35,8 @@ use crate::{
     Storage,
     asset_manager::{AssetManager, Modification, array_label},
     config::{
-        Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, ManifestPreloadCondition,
-        RepositoryConfig, UndecodableConfig,
+        Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, Freshness,
+        ManifestPreloadCondition, RepositoryConfig, UndecodableConfig,
     },
     diff::{Diff, DiffBuilder},
     display::AncestryGraph,
@@ -628,9 +628,14 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
     ) -> RepositoryResult<bool> {
-        Ok(Self::fetch_spec_version_labelled(storage, settings, Attribution::default())
-            .await?
-            .is_some())
+        Ok(Self::fetch_spec_version_labelled(
+            storage,
+            settings,
+            Attribution::default(),
+            Freshness::Recent,
+        )
+        .await?
+        .is_some())
     }
 
     #[instrument(skip_all)]
@@ -638,24 +643,32 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
     ) -> RepositoryResult<Option<DetectedSpecVersion>> {
-        Self::fetch_spec_version_labelled(storage, settings, Attribution::default()).await
+        Self::fetch_spec_version_labelled(
+            storage,
+            settings,
+            Attribution::default(),
+            Freshness::Current,
+        )
+        .await
     }
 
-    /// [`Repository::fetch_spec_version`] with its requests attributed to `attribution`.
+    /// [`Repository::fetch_spec_version`] with its requests attributed to `attribution`,
+    /// reading an Icechunk 3 repo info per `freshness`.
     async fn fetch_spec_version_labelled(
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
         attribution: Attribution,
+        freshness: Freshness,
     ) -> RepositoryResult<Option<DetectedSpecVersion>> {
         let settings = match settings {
             Some(s) => s,
             None => storage.default_settings().await.inject()?,
         };
 
-        // A marker in `repo.d/` means spec version 3. It is looked for first;
-        // an older repository costs one extra LIST. A failed LIST (credentials
-        // without list permission can still open older repositories) is
-        // reported only if no older repository is found either.
+        // `recent` and `catalog/created` mean spec version 3. They are looked for
+        // first, with one round trip; an older repository costs that round trip. A
+        // failed read (credentials without list permission answer 403 for a missing
+        // object) is reported only if no older repository is found either.
         let mut v3_error = None;
         let v3_am = if refuses_ic3(storage.as_ref()).await? {
             None
@@ -668,7 +681,8 @@ impl Repository {
                     1, // we are only reading, compression doesn't matter
                     DEFAULT_MAX_CONCURRENT_REQUESTS,
                 )
-                .with_attribution(attribution.clone()),
+                .with_attribution(attribution.clone())
+                .with_freshness(freshness),
             )
         };
         if let Some(v3_am) = &v3_am {
@@ -726,14 +740,16 @@ impl Repository {
         let (is_v1, after_v1) = join!(is_v1, after_v1);
         let older = Self::detected_older(is_v1, after_v1);
 
-        // No marker, and `repo` is the object the switch of an upgrade writes. The
-        // switch writes the marker after it, so the marker is looked for once more.
+        // No Icechunk 3 repository, and `repo` is the object the switch of an upgrade
+        // writes. The switch creates the first root after it, so it is looked for
+        // once more.
         if v3_error.is_none()
             && older.as_ref().is_err_and(found_replaced_repo_object)
             && let Some(v3_am) = &v3_am
         {
             let ctx = v3_am.storage_context();
-            return match replaced_repo(v3_am.storage().as_ref(), &ctx).await? {
+            let cap = v3_am.ic3_decoded_cap();
+            return match replaced_repo(v3_am.storage().as_ref(), &ctx, cap).await? {
                 ReplacedRepo::HalfSwitched => {
                     Err(RepositoryErrorKind::UpgradeUnfinished).capture()
                 }
@@ -834,6 +850,7 @@ impl Repository {
             Arc::clone(&storage),
             None,
             Attribution::default(),
+            Freshness::Current,
         )
         .await?;
 
@@ -3483,6 +3500,7 @@ mod tests {
             },
             snapshot::{ArrayShape, DimensionName},
         },
+        ic3::test_utils::{put_recent, recent_bytes},
         migrations::migrate_1_to_2,
         ops::manifests::rewrite_manifests,
         session::{CommitMethod, SessionError, get_chunk},
@@ -5106,9 +5124,10 @@ mod tests {
 
         let ops =
             Vec::from_iter(logging.fetch_operations().into_iter().filter(|(_, key)| {
-                // the `repo.d/` listing: opening looks for spec version 3 first
+                // opening looks for spec version 3 first
                 key != "repo"
-                    && key != "repo.d/"
+                    && key != "recent"
+                    && key != "catalog/created"
                     && key != "config.yaml"
                     && !key.contains("ref.json")
             }));
@@ -6498,5 +6517,72 @@ mod tests {
             alive.load(Ordering::SeqCst),
             "AncestryIteratorV2 freed its RepoInfo before dropping the iterator that borrows from it"
         );
+    }
+
+    /// Creates an Icechunk 3 repository whose `recent` misses its newest version,
+    /// which created the tag `later`. The tip of `main`.
+    async fn stale_recent_repo(
+        storage: &Arc<dyn Storage + Send + Sync>,
+    ) -> Result<SnapshotId, Box<dyn Error>> {
+        let repo = Repository::create(Arc::clone(storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        let tip = session.commit("theirs").execute().await?;
+        let stale = recent_bytes(storage.as_ref()).await?;
+        repo.create_tag("later", &tip).await?;
+        put_recent(storage.as_ref(), stale).await?;
+        Ok(tip)
+    }
+
+    #[tokio_test]
+    async fn recent_mode_writes_are_safe() -> Result<(), Box<dyn Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let theirs = stale_recent_repo(&storage).await?;
+        let repo = Repository::open(Arc::clone(&storage))
+            .freshness(Freshness::Recent)
+            .execute()
+            .await?;
+        assert!(!repo.list_tags().await?.contains("later"));
+        let mut session = repo.writable_session("main").await?;
+        session.add_group("/mine".try_into()?, Bytes::copy_from_slice(b"{}")).await?;
+        let mine = session.commit("mine").execute().await?;
+
+        let current = Repository::open(storage).execute().await?;
+        assert!(current.list_tags().await?.contains("later"));
+        let history: Vec<SnapshotId> = current
+            .ancestry(&VersionInfo::BranchTipRef("main".to_string()))
+            .await?
+            .map_ok(|snap| snap.id)
+            .try_collect()
+            .await?;
+        assert_eq!(history[..2], [mine, theirs]);
+        Ok(())
+    }
+
+    #[cfg(feature = "object-store-fs")]
+    #[tokio_test]
+    async fn freshness_survives_serialization() -> Result<(), Box<dyn Error>> {
+        // in-memory storage doesn't keep its objects across serialization
+        let dir = TempDir::new()?;
+        let storage = crate::new_local_filesystem_storage(dir.path()).await?;
+        stale_recent_repo(&storage).await?;
+        for (freshness, sees_later) in
+            [(Freshness::Recent, false), (Freshness::Current, true)]
+        {
+            let repo = Repository::open(Arc::clone(&storage))
+                .freshness(freshness)
+                .execute()
+                .await?;
+            let repo = Repository::from_bytes(&repo.as_bytes()?)?;
+            assert_eq!(
+                repo.list_tags().await?.contains("later"),
+                sees_later,
+                "{freshness:?}"
+            );
+        }
+        Ok(())
     }
 }

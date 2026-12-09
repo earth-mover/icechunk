@@ -181,6 +181,7 @@ class ErrorKind(StrEnum):
     CLEANUP_DELETES_FAILING = "cleanup-deletes-failing"
     # storage / environment
     OBJECT_NOT_FOUND = "object-not-found"
+    ACCESS_DENIED = "access-denied"
     OBJECT_STORE = "object-store"
     IO = "io"
     STORAGE_CONFIG = "storage-config"

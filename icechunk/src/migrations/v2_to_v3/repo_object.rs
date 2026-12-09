@@ -174,7 +174,7 @@ mod tests {
         };
         assert_eq!(kept.bytes(), info.bytes());
 
-        // neither version opens: `repo` is replaced and no marker exists
+        // neither version opens: `repo` is replaced and no first root exists
         let err = Repository::open(Arc::clone(&storage))
             .execute()
             .await

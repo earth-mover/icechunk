@@ -70,8 +70,7 @@ pub(crate) mod test_utils {
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use chrono::Utc;
-    use futures::{Stream, StreamExt as _, TryStreamExt as _, stream::BoxStream};
+    use futures::{Stream, stream::BoxStream};
 
     use super::{
         pack::{ClosePolicy, TreePolicy},
@@ -84,7 +83,7 @@ pub(crate) mod test_utils {
         format::{
             format_constants::SpecVersionBin,
             v3::{
-                ids::{CATALOG_ROOTS_DIR, CHUNK_REFS_DIR, REPO_D_DIR},
+                ids::{CATALOG_ROOTS_DIR, CHUNK_REFS_DIR, RECENT},
                 page::{
                     ChildRef, LeafOrInternal, ObjectKind, Page, PageId, TreeRootData,
                 },
@@ -123,19 +122,17 @@ pub(crate) mod test_utils {
         pub after: Option<(Req, &'static str)>,
     }
 
-    /// Rewrites the names a LIST returns.
-    type ListHook = Box<dyn FnOnce(Vec<String>) -> Vec<String> + Send>;
-
     /// Records every request with its path, and the repo-info requests in order; counts
-    /// the page reads in flight, each delayed by `read_delay_ms`. Fails requests, rewrites
-    /// LISTs and refuses writes on demand.
+    /// the page reads in flight, each delayed by `read_delay_ms`. Fails requests, hides
+    /// objects from GETs and refuses writes on demand.
     #[derive(Default)]
     pub(crate) struct Recorder {
         repo_info: Mutex<Vec<&'static str>>,
         requests: Mutex<Vec<(Req, String)>>,
         /// With whether a request matching `after` came since the last match.
         faults: Mutex<Vec<(Fault, bool)>>,
-        list_hooks: Mutex<Vec<(String, ListHook)>>,
+        /// Paths whose next GET answers not found.
+        hidden: Mutex<Vec<String>>,
         read_only: AtomicBool,
         pub read_delay_ms: AtomicU64,
         in_flight: AtomicUsize,
@@ -177,16 +174,20 @@ pub(crate) mod test_utils {
             self.faults.lock().expect("poison lock").push((fault, false));
         }
 
-        /// The next LIST of `prefix` returns `hook` of the names it found.
-        pub(crate) fn hook_next_list(
-            &self,
-            prefix: &str,
-            hook: impl FnOnce(Vec<String>) -> Vec<String> + Send + 'static,
-        ) {
-            self.list_hooks
-                .lock()
-                .expect("poison lock")
-                .push((prefix.to_string(), Box::new(hook)));
+        /// The next GET of `path` answers not found.
+        pub(crate) fn hide_next_get(&self, path: &str) {
+            self.hidden.lock().expect("poison lock").push(path.to_string());
+        }
+
+        fn take_hidden(&self, path: &str) -> bool {
+            let mut hidden = self.hidden.lock().expect("poison lock");
+            match hidden.iter().position(|p| p == path) {
+                Some(i) => {
+                    hidden.remove(i);
+                    true
+                }
+                None => false,
+            }
         }
 
         pub(crate) fn set_read_only(&self, read_only: bool) {
@@ -236,20 +237,7 @@ pub(crate) mod test_utils {
             prefix: &str,
         ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
             self.request(Req::List, prefix)?;
-            if prefix == format!("{REPO_D_DIR}/") {
-                self.record("LIST");
-            }
-            let listing = backend.list_objects(ctx, prefix).await?;
-            let hook = {
-                let mut hooks = self.list_hooks.lock().expect("poison lock");
-                hooks.iter().position(|(p, _)| p == prefix).map(|i| hooks.remove(i).1)
-            };
-            let Some(hook) = hook else { return Ok(listing) };
-            let names: Vec<String> = listing.map_ok(|info| info.id).try_collect().await?;
-            let listed = hook(names)
-                .into_iter()
-                .map(|id| Ok(ListInfo { id, created_at: Utc::now(), size_bytes: 0 }));
-            Ok(futures::stream::iter(listed.collect::<Vec<_>>()).boxed())
+            backend.list_objects(ctx, prefix).await
         }
 
         async fn get_object_conditional(
@@ -262,6 +250,12 @@ pub(crate) mod test_utils {
             self.request(Req::Get, path)?;
             if path.starts_with(&format!("{CATALOG_ROOTS_DIR}/")) {
                 self.record("GET");
+            }
+            if path == RECENT {
+                self.record("GET recent");
+            }
+            if self.take_hidden(path) {
+                return Err(StorageError::capture(StorageErrorKind::ObjectNotFound));
             }
             backend.get_object_conditional(ctx, path, previous_version).await
         }
@@ -277,8 +271,8 @@ pub(crate) mod test_utils {
             hint: WriteHint,
         ) -> StorageResult<()> {
             self.request(Req::Put, path)?;
-            if path.starts_with(&format!("{REPO_D_DIR}/")) {
-                self.record("PUT marker");
+            if path == RECENT {
+                self.record("PUT recent");
             }
             if path.starts_with(&format!("{CHUNK_REFS_DIR}/")) {
                 self.chunk_refs_puts.fetch_add(1, Ordering::SeqCst);
@@ -320,9 +314,6 @@ pub(crate) mod test_utils {
             batch: Vec<(String, u64)>,
         ) -> StorageResult<DeleteObjectsResult> {
             self.request(Req::Delete, prefix)?;
-            if prefix == REPO_D_DIR {
-                self.record("DELETE");
-            }
             backend.delete_batch(ctx, prefix, batch).await
         }
 
@@ -357,6 +348,28 @@ pub(crate) mod test_utils {
             Arc::clone(&recorder) as Arc<dyn Intercept>,
         );
         (storage, recorder)
+    }
+
+    /// The bytes of `recent`.
+    pub(crate) async fn recent_bytes(
+        storage: &(dyn Storage + Send + Sync),
+    ) -> Result<Bytes, Box<dyn std::error::Error>> {
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let read = storage.get_object(&ctx, RECENT, None).await?;
+        Ok(crate::asset_manager::async_reader_to_bytes(read, 0).await?)
+    }
+
+    /// Overwrites `recent` with `bytes`, as a writer whose `recent` write lost or
+    /// failed leaves it.
+    pub(crate) async fn put_recent(
+        storage: &(dyn Storage + Send + Sync),
+        bytes: Bytes,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        storage.put_object(&ctx, RECENT, bytes, None, vec![], WriteHint::Atomic).await?;
+        Ok(())
     }
 
     pub(crate) async fn create_v3(

@@ -1559,7 +1559,7 @@ mod tests {
     /// fan-out directories, Icechunk 2 snapshot files directly under `snapshots/`.
     fn is_icechunk_3_key(key: &str) -> bool {
         key.strip_prefix("snapshots/").is_some_and(|name| name.contains('/'))
-            || ["nodes/", "chunk-refs/", "catalog/", "indexes/", "repo.d/"]
+            || ["nodes/", "chunk-refs/", "catalog/", "indexes/", "recent"]
                 .iter()
                 .any(|dir| key.starts_with(dir))
     }

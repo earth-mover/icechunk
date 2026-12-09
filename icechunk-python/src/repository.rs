@@ -12,7 +12,7 @@ use itertools::Itertools as _;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt as _, TryStreamExt as _};
 use icechunk::{
-    Repository,
+    Freshness, Repository,
     config::{Credentials, RepositoryConfig},
     diff::Diff,
     feature_flags::FeatureFlag,
@@ -1691,7 +1691,7 @@ impl PyRepository {
     }
 
     #[classmethod]
-    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, attribution = None))]
+    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, attribution = None, freshness = "current"))]
     fn open(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -1699,7 +1699,9 @@ impl PyRepository {
         config: Option<&PyRepositoryConfig>,
         authorize_virtual_chunk_access: Option<HashMap<String, Option<PyCredentials>>>,
         attribution: Option<PyAttribution>,
+        freshness: &str,
     ) -> PyResult<Self> {
+        let freshness = parse_freshness(freshness)?;
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {
             let repository =
@@ -1713,6 +1715,7 @@ impl PyRepository {
                         map_credentials(authorize_virtual_chunk_access),
                         attribution.map(|a| a.0),
                     )
+                    .freshness(freshness)
                     .execute()
                     .await
                     .map_err(PyIcechunkStoreError::RepositoryError)
@@ -1723,7 +1726,7 @@ impl PyRepository {
     }
 
     #[classmethod]
-    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, attribution = None))]
+    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, attribution = None, freshness = "current"))]
     fn open_async<'py>(
         _cls: &Bound<'py, PyType>,
         py: Python<'py>,
@@ -1731,7 +1734,9 @@ impl PyRepository {
         config: Option<&PyRepositoryConfig>,
         authorize_virtual_chunk_access: Option<HashMap<String, Option<PyCredentials>>>,
         attribution: Option<PyAttribution>,
+        freshness: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let freshness = parse_freshness(freshness)?;
         let config =
             config.map(|c| c.try_into().map_err(PyValueError::new_err)).transpose()?;
         let authorize_virtual_chunk_access =
@@ -1743,6 +1748,7 @@ impl PyRepository {
                 authorize_virtual_chunk_access,
                 attribution.map(|a| a.0),
             )
+            .freshness(freshness)
             .execute()
             .await
             .map_err(PyIcechunkStoreError::RepositoryError)?;
@@ -1751,7 +1757,7 @@ impl PyRepository {
     }
 
     #[classmethod]
-    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, create_version = None, check_clean_root = true, attribution = None))]
+    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, create_version = None, check_clean_root = true, attribution = None, freshness = "current"))]
     #[expect(clippy::too_many_arguments)]
     fn open_or_create(
         _cls: &Bound<'_, PyType>,
@@ -1762,7 +1768,9 @@ impl PyRepository {
         create_version: Option<PySpecVersion>,
         check_clean_root: bool,
         attribution: Option<PyAttribution>,
+        freshness: &str,
     ) -> PyResult<Self> {
+        let freshness = parse_freshness(freshness)?;
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {
             let repository =
@@ -1776,7 +1784,8 @@ impl PyRepository {
                         config,
                         map_credentials(authorize_virtual_chunk_access),
                         attribution.map(|a| a.0),
-                    );
+                    )
+                    .freshness(freshness);
                     Ok::<_, PyErr>(
                         apply_create_options(builder, version, check_clean_root)
                             .execute()
@@ -1790,7 +1799,7 @@ impl PyRepository {
     }
 
     #[classmethod]
-    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, create_version = None, check_clean_root = true, attribution = None))]
+    #[pyo3(signature = (storage, *, config = None, authorize_virtual_chunk_access = None, create_version = None, check_clean_root = true, attribution = None, freshness = "current"))]
     #[expect(clippy::too_many_arguments)]
     fn open_or_create_async<'py>(
         _cls: &Bound<'py, PyType>,
@@ -1801,7 +1810,9 @@ impl PyRepository {
         create_version: Option<PySpecVersion>,
         check_clean_root: bool,
         attribution: Option<PyAttribution>,
+        freshness: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let freshness = parse_freshness(freshness)?;
         let config =
             config.map(|c| c.try_into().map_err(PyValueError::new_err)).transpose()?;
         let authorize_virtual_chunk_access =
@@ -1813,7 +1824,8 @@ impl PyRepository {
                 config,
                 authorize_virtual_chunk_access,
                 attribution.map(|a| a.0),
-            );
+            )
+            .freshness(freshness);
             let repository = apply_create_options(builder, version, check_clean_root)
                 .execute()
                 .await
@@ -3799,6 +3811,16 @@ fn map_credentials(
         cred.into_iter().map(|(name, cred)| (name, cred.map(|c| c.into()))).collect()
     })
     .unwrap_or_default()
+}
+
+fn parse_freshness(value: &str) -> PyResult<Freshness> {
+    match value {
+        "current" => Ok(Freshness::Current),
+        "recent" => Ok(Freshness::Recent),
+        _ => Err(PyValueError::new_err(format!(
+            "freshness must be 'current' or 'recent', not '{value}'"
+        ))),
+    }
 }
 
 fn apply_repo_options<M: Mode>(

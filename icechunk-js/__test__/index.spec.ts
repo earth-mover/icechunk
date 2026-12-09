@@ -127,6 +127,32 @@ test('commit, branches, and tags', async (t) => {
   t.pass()
 })
 
+test('open with recent freshness', async (t) => {
+  const storage = await Storage.newInMemory()
+  const repo = await Repository.create(storage)
+  const session = await repo.writableSession('main')
+  await session.store.set('zarr.json', Buffer.from('{"zarr_format":3,"node_type":"group"}'))
+  const snapshotId = await session.commit('initial commit')
+
+  const recent = await Repository.open(storage, undefined, undefined, 'recent')
+  t.is(await recent.lookupBranch('main'), snapshotId)
+  const current = await Repository.open(storage, undefined, undefined, 'current')
+  t.is(await current.lookupBranch('main'), snapshotId)
+  const openedOrCreated = await Repository.openOrCreate(storage, undefined, undefined, undefined, undefined, 'recent')
+  t.is(await openedOrCreated.lookupBranch('main'), snapshotId)
+})
+
+test('open rejects an unknown freshness', async (t) => {
+  const storage = await Storage.newInMemory()
+  await Repository.create(storage)
+  for (const open of [
+    () => Repository.open(storage, undefined, undefined, 'newest' as 'recent'),
+    () => Repository.openOrCreate(storage, undefined, undefined, undefined, undefined, 'newest' as 'recent'),
+  ]) {
+    await t.throwsAsync(open, { message: /freshness must be "current" or "recent", not "newest"/ })
+  }
+})
+
 test('back-to-back commits and ref updates', async (t) => {
   // the browser build's clock (Date.now()) has millisecond resolution, so these
   // often share a timestamp with the snapshot or repo update before them

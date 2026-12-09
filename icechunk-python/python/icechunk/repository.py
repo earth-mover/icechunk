@@ -244,6 +244,7 @@ class Repository:
         config: RepositoryConfig | None = None,
         authorize_virtual_chunk_access: dict[str, AnyCredential | None] | None = None,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> Self:
         """
         Open an existing Icechunk repository.
@@ -282,6 +283,10 @@ class Repository:
             The array path and chunk coordinates are always added; this adds which
             software is talking to the bucket (``client``), what it is doing
             (``workload``) and on whose behalf (``principal``).
+        freshness : Literal["current", "recent"], optional
+            ``"current"`` (default) reads the current version; ``"recent"`` reads the
+            copy of a recent version in one round trip, possibly stale. Writes are safe in
+            both modes.
 
         Returns
         -------
@@ -295,6 +300,7 @@ class Repository:
                 config=config,
                 authorize_virtual_chunk_access=authorize_virtual_chunk_access,
                 attribution=attribution,
+                freshness=freshness,
             )
         )
 
@@ -305,6 +311,7 @@ class Repository:
         config: RepositoryConfig | None = None,
         authorize_virtual_chunk_access: dict[str, AnyCredential | None] | None = None,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> Self:
         """
         Open an existing Icechunk repository asynchronously.
@@ -343,6 +350,10 @@ class Repository:
             The array path and chunk coordinates are always added; this adds which
             software is talking to the bucket (``client``), what it is doing
             (``workload``) and on whose behalf (``principal``).
+        freshness : Literal["current", "recent"], optional
+            ``"current"`` (default) reads the current version; ``"recent"`` reads the
+            copy of a recent version in one round trip, possibly stale. Writes are safe in
+            both modes.
 
         Returns
         -------
@@ -356,6 +367,7 @@ class Repository:
                 config=config,
                 authorize_virtual_chunk_access=authorize_virtual_chunk_access,
                 attribution=attribution,
+                freshness=freshness,
             )
         )
 
@@ -368,6 +380,7 @@ class Repository:
         create_version: SpecVersion | int | None = None,
         check_clean_root: bool = True,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> Self:
         """
         Open an existing Icechunk repository or create a new one if it does not exist.
@@ -411,6 +424,10 @@ class Repository:
             The array path and chunk coordinates are always added; this adds which
             software is talking to the bucket (``client``), what it is doing
             (``workload``) and on whose behalf (``principal``).
+        freshness : Literal["current", "recent"], optional
+            ``"current"`` (default) reads the current version; ``"recent"`` reads the
+            copy of a recent version in one round trip, possibly stale. Writes are safe in
+            both modes.
 
 
         Returns
@@ -427,6 +444,7 @@ class Repository:
                 create_version=create_version,
                 check_clean_root=check_clean_root,
                 attribution=attribution,
+                freshness=freshness,
             )
         )
 
@@ -439,6 +457,7 @@ class Repository:
         create_version: SpecVersion | int | None = None,
         check_clean_root: bool = True,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> Self:
         """
         Open an existing Icechunk repository or create a new one if it does not exist (async version).
@@ -482,6 +501,10 @@ class Repository:
             The array path and chunk coordinates are always added; this adds which
             software is talking to the bucket (``client``), what it is doing
             (``workload``) and on whose behalf (``principal``).
+        freshness : Literal["current", "recent"], optional
+            ``"current"`` (default) reads the current version; ``"recent"`` reads the
+            copy of a recent version in one round trip, possibly stale. Writes are safe in
+            both modes.
 
         Returns
         -------
@@ -497,6 +520,7 @@ class Repository:
                 create_version=create_version,
                 check_clean_root=check_clean_root,
                 attribution=attribution,
+                freshness=freshness,
             )
         )
 

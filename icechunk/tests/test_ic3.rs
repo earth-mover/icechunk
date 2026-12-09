@@ -21,7 +21,7 @@ use icechunk::{
         },
         v3::{
             ids::{
-                CATALOG_ROOTS_DIR, IndexId, REPO_D_DIR, catalog_root_path, chunk_name,
+                CATALOG_ROOTS_DIR, IndexId, RECENT, catalog_root_path, chunk_name,
                 is_handle, node_generation, snapshot_path,
             },
             keys::node_key,
@@ -62,6 +62,17 @@ pub(crate) async fn create_v3(
         .await?)
 }
 
+/// The bytes of the object at `path`.
+async fn object(
+    storage: &Arc<dyn Storage + Send + Sync>,
+    path: &str,
+) -> Result<Bytes, Box<dyn std::error::Error>> {
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    let read = storage.get_object(&ctx, path, None).await?;
+    Ok(icechunk::asset_manager::async_reader_to_bytes(read, 0).await?)
+}
+
 pub(crate) async fn listed(
     storage: &Arc<dyn Storage + Send + Sync>,
     prefix: &str,
@@ -92,28 +103,25 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
     assert!(Repository::exists(Arc::clone(&storage), None).await?);
 
     // the first version is numbered with the creation time in milliseconds
-    let markers = listed(&storage, REPO_D_DIR).await?;
-    assert_eq!(markers.len(), 1);
-    let n: u64 = markers[0].parse()?;
+    let roots = listed(&storage, CATALOG_ROOTS_DIR).await?;
+    assert_eq!(roots.len(), 1);
+    let n: u64 = roots[0].rsplit('/').next().ok_or("a root name")?.parse()?;
     assert!(n >= before && n <= chrono::Utc::now().timestamp_millis() as u64);
     assert_eq!(
-        listed(&storage, CATALOG_ROOTS_DIR).await?,
+        roots,
         vec![catalog_root_path(n).replacen(&format!("{CATALOG_ROOTS_DIR}/"), "", 1)]
     );
-    let settings = Settings::default();
-    let marker = storage
-        .get_object(
-            &StorageContext::unattributed(&settings),
-            &format!("{REPO_D_DIR}/{n}"),
-            None,
-        )
-        .await?;
-    assert!(icechunk::asset_manager::async_reader_to_bytes(marker, 0).await?.is_empty());
-    // no IC2 repo object, no transaction log
+    // `recent` is a copy of the root
+    assert_eq!(
+        object(&storage, RECENT).await?,
+        object(&storage, &catalog_root_path(n)).await?
+    );
+    // no IC2 repo object, no transaction log, no markers
     assert!(listed(&storage, "transactions").await?.is_empty());
     let all = listed(&storage, "").await?;
     assert!(!all.contains(&"repo".to_string()), "{all:?}");
-    assert!(all.contains(&format!("{REPO_D_DIR}/{n}")), "{all:?}");
+    assert!(all.iter().all(|name| !name.starts_with("repo.d/")), "{all:?}");
+    assert!(all.contains(&RECENT.to_string()), "{all:?}");
     assert!(all.contains(&catalog_root_path(n)), "{all:?}");
     assert!(all.iter().all(|name| !name.starts_with("refs/")), "{all:?}");
 
@@ -149,7 +157,7 @@ async fn create_and_reopen() -> Result<(), Box<dyn std::error::Error>> {
         .check_clean_root(false)
         .execute()
         .await
-        .expect_err("repo.d/ holds a version");
+        .expect_err("the repository exists");
     assert!(matches!(err.kind, RepositoryErrorKind::RepoInfoUpdated), "{err}");
     Ok(())
 }
@@ -224,8 +232,18 @@ async fn changes_keep_every_version() -> Result<(), Box<dyn std::error::Error>> 
     repo.create_tag("t", &main).await?;
     repo.delete_branch("a").await?;
 
-    assert_eq!(listed(&storage, CATALOG_ROOTS_DIR).await?.len(), 5);
-    assert_eq!(listed(&storage, REPO_D_DIR).await?.len(), 2);
+    let roots = listed(&storage, CATALOG_ROOTS_DIR).await?;
+    assert_eq!(roots.len(), 5);
+    let newest = format!(
+        "{CATALOG_ROOTS_DIR}/{}",
+        roots
+            .iter()
+            .max_by_key(|name| {
+                name.rsplit('/').next().and_then(|n| n.parse::<u64>().ok())
+            })
+            .ok_or("a root")?
+    );
+    assert_eq!(object(&storage, RECENT).await?, object(&storage, &newest).await?);
     assert!(listed(&storage, OVERWRITTEN_FILES_PATH).await?.is_empty());
     assert_eq!(repo.list_branches().await?, names(["b", "main"]));
     Ok(())

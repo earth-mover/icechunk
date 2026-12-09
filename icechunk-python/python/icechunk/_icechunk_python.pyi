@@ -2611,6 +2611,7 @@ class PyRepository:
         config: RepositoryConfig | None = None,
         authorize_virtual_chunk_access: dict[str, _AnyCredential | None] | None = None,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @classmethod
     async def open_async(
@@ -2620,6 +2621,7 @@ class PyRepository:
         config: RepositoryConfig | None = None,
         authorize_virtual_chunk_access: dict[str, _AnyCredential | None] | None = None,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @classmethod
     def open_or_create(
@@ -2631,6 +2633,7 @@ class PyRepository:
         create_version: SpecVersion | int | None = None,
         check_clean_root: bool = True,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @classmethod
     async def open_or_create_async(
@@ -2642,6 +2645,7 @@ class PyRepository:
         create_version: SpecVersion | int | None = None,
         check_clean_root: bool = True,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @staticmethod
     def exists(
@@ -3685,7 +3689,7 @@ class MeteredStorage(Storage):
 
     Kinds: ``repo``, ``config``, ``snapshots``, ``nodes``, ``chunk-refs``,
     ``index-base``, ``index-delta``, ``chunks``, ``manifests``, ``transactions``,
-    ``repo.d``, ``other``. Ops: ``get``, ``head``, ``put``, ``list``, ``delete``; only
+    ``recent``, ``other``. Ops: ``get``, ``head``, ``put``, ``list``, ``delete``; only
     ``get`` and ``put`` count bytes. The kind × op counters are lock-free; nothing is
     called in Python per request. Virtual chunk reads go through their containers' own
     clients and are not counted. Wrapping a filesystem storage splits a large ``repo``

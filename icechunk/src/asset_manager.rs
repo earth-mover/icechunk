@@ -47,7 +47,7 @@ use crate::rt::JoinError;
 use crate::storage::GetModifiedResult;
 use crate::{
     RepositoryConfig, Storage, StorageError,
-    config::{CachingConfig, Ic3Config, RepoUpdateRetryConfig},
+    config::{CachingConfig, Freshness, Ic3Config, RepoUpdateRetryConfig},
     format::{
         CHUNKS_FILE_PATH, CONFIG_FILE_PATH, ChunkId, ChunkOffset, IcechunkFormatError,
         IcechunkFormatErrorKind, MANIFESTS_FILE_PATH, ManifestId, OVERWRITTEN_FILES_PATH,
@@ -163,6 +163,8 @@ pub struct AssetManager {
 
     #[serde(default)]
     ic3_config: Ic3Config,
+    #[serde(default)]
+    freshness: Freshness,
     #[serde(default = "default_num_bytes_metadata_pages")]
     num_bytes_metadata_pages: u64,
     #[serde(default = "default_num_bytes_decoded_metadata_pages")]
@@ -205,6 +207,8 @@ struct AssetManagerSerializer {
     attribution: Attribution,
     #[serde(default)]
     ic3_config: Ic3Config,
+    #[serde(default)]
+    freshness: Freshness,
     #[serde(default = "default_num_bytes_metadata_pages")]
     num_bytes_metadata_pages: u64,
     #[serde(default = "default_num_bytes_decoded_metadata_pages")]
@@ -229,6 +233,7 @@ impl From<AssetManagerSerializer> for AssetManager {
         )
         .with_attribution(value.attribution)
         .with_ic3_config(value.ic3_config)
+        .with_freshness(value.freshness)
         .with_metadata_page_cache(
             value.num_bytes_metadata_pages,
             value.num_bytes_decoded_metadata_pages,
@@ -300,6 +305,7 @@ impl AssetManager {
                 default_num_bytes_decoded_metadata_pages(),
             ),
             ic3_config: Ic3Config::default(),
+            freshness: Freshness::default(),
         }
     }
 
@@ -312,6 +318,12 @@ impl AssetManager {
     /// Icechunk 3 writer and operation parameters.
     pub fn with_ic3_config(mut self, config: Ic3Config) -> Self {
         self.ic3_config = config;
+        self
+    }
+
+    /// How far reads of the Icechunk 3 repo info go to find the current version.
+    pub fn with_freshness(mut self, freshness: Freshness) -> Self {
+        self.freshness = freshness;
         self
     }
 
@@ -416,6 +428,7 @@ impl AssetManager {
         )
         .with_attribution(self.attribution.clone())
         .with_ic3_config(self.ic3_config)
+        .with_freshness(self.freshness)
         .with_metadata_page_cache(
             self.num_bytes_metadata_pages,
             self.num_bytes_decoded_metadata_pages,
@@ -1247,15 +1260,27 @@ impl AssetManager {
             .clone())
     }
 
-    fn set_repo_info_v3_cache(&self, version: &Arc<RepoInfoV3>) -> RepositoryResult<()> {
-        if self.use_repo_info_cache {
-            *self
-                .repo_info_v3_cache
-                .write()
-                .map_err(|_| RepositoryErrorKind::PoisonLock)
-                .capture()? = Some(Arc::clone(version));
+    /// Caches `version` unless the cache holds a newer one, which a concurrent read or
+    /// change can leave there. Returns the cached version.
+    fn cache_repo_info_v3(
+        &self,
+        version: Arc<RepoInfoV3>,
+    ) -> RepositoryResult<Arc<RepoInfoV3>> {
+        if !self.use_repo_info_cache {
+            return Ok(version);
         }
-        Ok(())
+        let mut cache = self
+            .repo_info_v3_cache
+            .write()
+            .map_err(|_| RepositoryErrorKind::PoisonLock)
+            .capture()?;
+        match cache.as_ref() {
+            Some(cached) if cached.n >= version.n => Ok(Arc::clone(cached)),
+            _ => {
+                *cache = Some(Arc::clone(&version));
+                Ok(version)
+            }
+        }
     }
 
     /// The repo info this manager read or wrote last, without a request.
@@ -1265,25 +1290,33 @@ impl AssetManager {
         self.cached_repo_info_v3()
     }
 
-    /// The latest version: a LIST, and a GET unless it is the cached one.
+    /// The current version per this manager's [`Freshness`], never older than the
+    /// cached one.
     pub async fn fetch_repo_info_v3(&self) -> RepositoryResult<Arc<RepoInfoV3>> {
-        Ok(self.fetch_repo_info_v3_listed().await?.0)
+        self.fetch_repo_info_v3_with(self.freshness).await
     }
 
-    /// [`Self::fetch_repo_info_v3`] and the markers the LIST returned.
-    async fn fetch_repo_info_v3_listed(
+    /// The current version whatever this manager's [`Freshness`]. Maintenance reads it:
+    /// GC, expiration and the upgrade's cleanup decide what to delete from it, and a
+    /// stale version doesn't reach the newest commits' objects.
+    pub async fn fetch_current_repo_info_v3(&self) -> RepositoryResult<Arc<RepoInfoV3>> {
+        self.fetch_repo_info_v3_with(Freshness::Current).await
+    }
+
+    async fn fetch_repo_info_v3_with(
         &self,
-    ) -> RepositoryResult<(Arc<RepoInfoV3>, Vec<u64>)> {
+        freshness: Freshness,
+    ) -> RepositoryResult<Arc<RepoInfoV3>> {
         let cached = self.cached_repo_info_v3()?;
-        let (latest, listed) = store::fetch_latest(
+        let latest = store::fetch_latest(
             self.storage.as_ref(),
             &self.storage_context(),
             self.ic3_decoded_cap(),
             cached.as_ref(),
+            freshness,
         )
         .await?;
-        self.set_repo_info_v3_cache(&latest)?;
-        Ok((latest, listed))
+        self.cache_repo_info_v3(latest)
     }
 
     pub(crate) async fn create_repo_info_v3(
@@ -1301,6 +1334,7 @@ impl AssetManager {
             &self.storage_context(),
             proposed,
             self.ic3_config.zstd_level(),
+            self.ic3_decoded_cap(),
             |n| {
                 let mut data = edit::initial(snapshot, config, writer_features, now, n)?;
                 data.nonce = rand::rng().random();
@@ -1309,7 +1343,7 @@ impl AssetManager {
         )
         .await?;
         let n = created.n;
-        self.set_repo_info_v3_cache(&Arc::new(created))?;
+        self.cache_repo_info_v3(Arc::new(created))?;
         Ok(store::version_info(n))
     }
 
@@ -1326,7 +1360,7 @@ impl AssetManager {
         let ctx = self.storage_context();
         let decoded_cap = self.ic3_decoded_cap();
         let zstd_level = self.ic3_config.zstd_level();
-        let (mut base, mut known) = self.fetch_repo_info_v3_listed().await?;
+        let mut base = self.fetch_repo_info_v3().await?;
         let mut memo = FlushMemo::default();
         let mut edit_memo = EditMemo::default();
         loop {
@@ -1340,40 +1374,32 @@ impl AssetManager {
                 .n
                 .checked_add(1)
                 .ok_or_else(|| invalid("repo info version numbers are exhausted"))?;
-            // the highest marker this change knows of is never deleted, so `repo.d/`
-            // can't become empty
-            let highest = known.iter().max().copied();
-            let stale: Vec<u64> = known
-                .iter()
-                .copied()
-                .filter(|m| *m < base.n && Some(*m) != highest)
-                .collect();
-            match store::publish(
-                self.storage.as_ref(),
-                &ctx,
-                n,
-                stored,
-                &stale,
-                decoded_cap,
-            )
-            .await?
+            match store::publish(self.storage.as_ref(), &ctx, n, stored, decoded_cap)
+                .await?
             {
                 Published::Won => {
                     let version = Arc::new(RepoInfoV3 { n, data: next });
-                    self.set_repo_info_v3_cache(&version)?;
+                    self.cache_repo_info_v3(Arc::clone(&version))?;
                     return Ok(version);
                 }
                 Published::Lost(winner) => {
-                    known.retain(|m| *m >= base.n);
-                    known.push(n);
-                    self.set_repo_info_v3_cache(&winner)?;
-                    base = winner;
+                    self.cache_repo_info_v3(Arc::clone(&winner))?;
                     let delay = backoff
                         .next()
                         .ok_or(RepositoryErrorKind::RepoUpdateAttemptsLimit(max_attempts))
                         .capture()?;
                     debug!(n, ?delay, "Repo info updated concurrently, retrying...");
                     crate::rt::sleep(delay).await;
+                    // a base far behind, e.g. from a stale `recent`, costs one search
+                    // instead of one lost round per missed version
+                    base = store::find_current(
+                        self.storage.as_ref(),
+                        &ctx,
+                        decoded_cap,
+                        winner,
+                    )
+                    .await?;
+                    self.cache_repo_info_v3(Arc::clone(&base))?;
                 }
             }
         }
@@ -1786,6 +1812,12 @@ const SNAPSHOT_ID_ATTEMPTS: usize = 4;
 /// Readers accept pages up to this decoded size whatever the local writer config.
 const IC3_MIN_READ_CAP: u64 = 16 << 20;
 
+/// The decoded size up to which Icechunk 3 objects are read, with `config`.
+pub(crate) fn ic3_read_cap(config: &Ic3Config) -> usize {
+    let cap = config.decoded_cap_bytes().max(IC3_MIN_READ_CAP);
+    usize::try_from(cap).unwrap_or(usize::MAX)
+}
+
 /// The decode permit of a blocking task, see
 /// [`AssetManager::run_blocking_with_permit`].
 pub(crate) struct DecodePermit {
@@ -1850,8 +1882,7 @@ fn ic3_object_metadata() -> Vec<(String, String)> {
 impl AssetManager {
     /// The largest decoded page a read accepts.
     pub(crate) fn ic3_decoded_cap(&self) -> usize {
-        let cap = self.ic3_config.decoded_cap_bytes().max(IC3_MIN_READ_CAP);
-        usize::try_from(cap).unwrap_or(usize::MAX)
+        ic3_read_cap(&self.ic3_config)
     }
 
     /// Like [`AssetManager::run_blocking`], handing `f` the decode permit so it can
@@ -4066,7 +4097,7 @@ pub(crate) mod catalog_tests {
     use std::{
         error::Error,
         fmt,
-        future::{Future, ready},
+        future::Future,
         num::NonZeroU16,
         pin::Pin,
         sync::{
@@ -4078,20 +4109,20 @@ pub(crate) mod catalog_tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use chrono::{DateTime, SubsecRound as _, Utc};
-    use futures::{StreamExt as _, TryStreamExt as _, stream::BoxStream};
+    use futures::{TryStreamExt as _, stream::BoxStream};
     use icechunk_macros::tokio_test;
 
-    use super::AssetManager;
+    use super::{AssetManager, async_reader_to_bytes};
     use crate::{
-        Storage,
-        config::{CachingConfig, Ic3Config, RepoUpdateRetryConfig},
+        Storage, StorageError,
+        config::{CachingConfig, Freshness, Ic3Config, RepoUpdateRetryConfig},
         format::{
             SnapshotId,
             format_constants::SpecVersionBin,
             repo_info::UpdateType,
             snapshot::SnapshotProperties,
             v3::{
-                ids::{catalog_root_path, new_snapshot_id},
+                ids::{RECENT, catalog_root_path, new_snapshot_id},
                 page::{SnapshotData, SnapshotKind},
             },
         },
@@ -4109,8 +4140,8 @@ pub(crate) mod catalog_tests {
         session::CommitMethod,
         storage::{
             DeleteObjectsResult, GetModifiedResult, ListInfo, PutCondition,
-            RetriesSettings, Settings, StorageContext, StorageResult, VersionInfo,
-            VersionedUpdateResult, WriteHint,
+            RetriesSettings, Settings, StorageContext, StorageErrorKind, StorageResult,
+            VersionInfo, VersionedUpdateResult, WriteHint,
             intercepting::{Intercept, InterceptingStorage},
         },
     };
@@ -4124,14 +4155,15 @@ pub(crate) mod catalog_tests {
         Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
     /// Records the requests in order, runs a rival before the create-only PUTs of
-    /// versions, answers one of them as lost, and hides markers from LISTs.
+    /// versions, answers one of them as lost, and hides roots from GETs.
     #[derive(Default)]
     pub(crate) struct Hooks {
         log: Mutex<Vec<String>>,
         /// With the number of PUTs of versions it still runs before.
         rival: Mutex<Option<(Rival, usize)>>,
         lose_reply: AtomicBool,
-        hide_markers_from: Mutex<Option<u64>>,
+        /// GETs of roots from this version on answer missing until the next create.
+        hide_roots_from: Mutex<Option<u64>>,
     }
 
     impl fmt::Debug for Hooks {
@@ -4155,8 +4187,18 @@ pub(crate) mod catalog_tests {
             self.lose_reply.store(true, Ordering::SeqCst);
         }
 
-        pub(crate) fn hide_markers_from(&self, n: u64) {
-            *self.hide_markers_from.lock().unwrap() = Some(n);
+        /// GETs of roots from version `n` on answer missing until the next create-only
+        /// PUT.
+        pub(crate) fn hide_roots_from(&self, n: u64) {
+            *self.hide_roots_from.lock().unwrap() = Some(n);
+        }
+
+        fn hides(&self, path: &str) -> bool {
+            let root = path.strip_prefix("catalog/roots/").and_then(|rest| {
+                rest.rsplit('/').next().and_then(|name| name.parse::<u64>().ok())
+            });
+            let hidden = *self.hide_roots_from.lock().unwrap();
+            matches!((hidden, root), (Some(from), Some(n)) if n >= from)
         }
 
         fn record(&self, op: String) {
@@ -4183,16 +4225,7 @@ pub(crate) mod catalog_tests {
             prefix: &str,
         ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
             self.record(format!("LIST {prefix}"));
-            let listing = backend.list_objects(ctx, prefix).await?;
-            let hidden = *self.hide_markers_from.lock().unwrap();
-            match (hidden, prefix == "repo.d/") {
-                (Some(from), true) => Ok(listing
-                    .try_filter(move |info| {
-                        ready(info.id.parse::<u64>().is_ok_and(|n| n < from))
-                    })
-                    .boxed()),
-                _ => Ok(listing),
-            }
+            backend.list_objects(ctx, prefix).await
         }
 
         async fn get_object_conditional(
@@ -4203,6 +4236,9 @@ pub(crate) mod catalog_tests {
             previous_version: Option<&VersionInfo>,
         ) -> StorageResult<GetModifiedResult> {
             self.record(format!("GET {path}"));
+            if self.hides(path) {
+                return Err(StorageError::capture(StorageErrorKind::ObjectNotFound));
+            }
             backend.get_object_conditional(ctx, path, previous_version).await
         }
 
@@ -4231,6 +4267,7 @@ pub(crate) mod catalog_tests {
             condition: PutCondition<'_>,
         ) -> StorageResult<VersionedUpdateResult> {
             self.record(format!("CREATE {path}"));
+            self.hide_roots_from.lock().unwrap().take();
             let version = path.starts_with("catalog/roots/");
             if version && let Some(rival) = self.next_rival() {
                 rival().await;
@@ -4323,12 +4360,16 @@ pub(crate) mod catalog_tests {
             self.am.update_repo_info_v3(&RepoUpdateRetryConfig::default(), &edit).await
         }
 
-        pub(crate) async fn markers(&self) -> RepositoryResult<Vec<u64>> {
+        /// The version number in `recent`, if it holds one.
+        pub(crate) async fn recent(&self) -> RepositoryResult<Option<u64>> {
             let settings = Settings::default();
             let ctx = StorageContext::unattributed(&settings);
-            let mut listed = store::list_markers(self.backend.as_ref(), &ctx).await?;
-            listed.sort_unstable();
-            Ok(listed)
+            let cap = self.am.ic3_decoded_cap();
+            match store::fetch_recent(self.backend.as_ref(), &ctx, cap).await? {
+                store::Recent::Found(recent) => Ok(Some(recent.n)),
+                store::Recent::Missing => Ok(None),
+                store::Recent::Denied(err) => Err(err.inject()),
+            }
         }
     }
 
@@ -4433,25 +4474,114 @@ pub(crate) mod catalog_tests {
             ["mine", "theirs"]
         );
 
-        let log = repo.hooks.take();
-        let (n1, n2) = (n0 + 1, n0 + 2);
+        let (n1, n2, n3) = (n0 + 1, n0 + 2, n0 + 3);
         assert_eq!(
-            log[..4],
+            repo.hooks.take(),
             [
-                "LIST repo.d/".to_string(),
+                format!("GET {}", catalog_root_path(n1)),
+                format!("GET {}", catalog_root_path(n2)),
                 format!("CREATE {}", catalog_root_path(n1)),
                 format!("GET {}", catalog_root_path(n1)),
-                format!("PUT repo.d/{n1}"),
+                format!("GET {}", catalog_root_path(n2)),
+                format!("GET {}", catalog_root_path(n3)),
+                format!("CREATE {}", catalog_root_path(n2)),
+                format!("PUT {RECENT}"),
             ]
         );
-        let mut parallel = log[4..6].to_vec();
-        parallel.sort();
-        assert_eq!(
-            parallel,
-            [format!("CREATE {}", catalog_root_path(n2)), "DELETE repo.d".to_string()]
-        );
-        assert_eq!(log[6..], [format!("PUT repo.d/{n2}")]);
-        assert_eq!(repo.markers().await?, [n1, n2]);
+        assert_eq!(repo.recent().await?, Some(n2));
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_lost_race_writes_no_recent() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let n0 = version(&repo.created);
+        let first = repo.first.id();
+        repo.hooks.set_rival(rival_change(repo.rival(), tag("theirs", first)), 1);
+        repo.hooks.take();
+        repo.change(tag("mine", first)).await?;
+
+        let log = repo.hooks.take();
+        let at = |op: String| log.iter().position(|o| *o == op).ok_or(op);
+        let refused = at(format!("CREATE {}", catalog_root_path(n0 + 1)))?;
+        let retried = at(format!("CREATE {}", catalog_root_path(n0 + 2)))?;
+        assert!(refused < retried, "{log:?}");
+        assert!(!log[refused..retried].contains(&format!("PUT {RECENT}")), "{log:?}");
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn recent_holds_the_newest_version() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        for i in 0..3 {
+            repo.change(set_metadata("i", i)).await?;
+        }
+        let latest = repo.latest();
+        assert_eq!(repo.recent().await?, Some(latest.n));
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let recent = repo.backend.get_object(&ctx, RECENT, None).await?;
+        let (_, root) = store::fetch_version(
+            repo.backend.as_ref(),
+            &ctx,
+            latest.n,
+            repo.am.ic3_decoded_cap(),
+        )
+        .await?
+        .ok_or("no root")?;
+        assert_eq!(async_reader_to_bytes(recent, 0).await?, root);
+        Ok(())
+    }
+
+    async fn delete_recent(repo: &Repo) -> TestResult {
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        repo.backend.delete_batch(&ctx, "", vec![(RECENT.into(), 0)]).await?;
+        assert_eq!(repo.recent().await?, None);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_repository_without_recent_opens() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        for i in 0..3 {
+            repo.change(set_metadata("i", i)).await?;
+        }
+        delete_recent(&repo).await?;
+        assert_eq!(repo.rival().fetch_repo_info_v3().await?, repo.latest());
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_repository_with_old_markers_opens() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let n0 = version(&repo.created);
+        for i in 0..2 {
+            repo.change(set_metadata("i", i)).await?;
+        }
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        for n in n0..=n0 + 2 {
+            repo.backend
+                .put_object(
+                    &ctx,
+                    &format!("repo.d/{n}"),
+                    Bytes::new(),
+                    None,
+                    vec![],
+                    WriteHint::Atomic,
+                )
+                .await?;
+        }
+        delete_recent(&repo).await?;
+
+        let rival = repo.rival();
+        assert_eq!(rival.fetch_repo_info_v3().await?, repo.latest());
+        let info = rival
+            .update_repo_info_v3(&RepoUpdateRetryConfig::default(), &set_metadata("i", 2))
+            .await?;
+        assert_eq!(info.n, n0 + 3);
+        assert_eq!(repo.recent().await?, Some(n0 + 3));
         Ok(())
     }
 
@@ -4475,37 +4605,14 @@ pub(crate) mod catalog_tests {
         assert_eq!(seeded.last_seen_repo_info_v3()?, Some(repo.latest()));
         repo.hooks.take();
         assert_eq!(seeded.fetch_repo_info_v3().await?, repo.latest());
-        assert_eq!(repo.hooks.take(), ["LIST repo.d/"]);
-        Ok(())
-    }
-
-    #[tokio_test]
-    async fn the_highest_known_marker_is_never_deleted() -> TestResult {
-        let repo = repo(&Ic3Config::default()).await?;
-        let n0 = version(&repo.created);
-        for i in 0..3 {
-            repo.change(set_metadata("i", i)).await?;
-        }
-        assert_eq!(repo.markers().await?, [n0 + 2, n0 + 3]);
-        let settings = Settings::default();
-        let ctx = StorageContext::unattributed(&settings);
-        for n in [n0, n0 + 1] {
-            repo.backend
-                .put_object(
-                    &ctx,
-                    &store::marker_path(n),
-                    Bytes::new(),
-                    None,
-                    vec![],
-                    WriteHint::Atomic,
-                )
-                .await?;
-        }
-        // the LIST returns n0 and n0 + 1, older than the cached version n0 + 3
-        repo.hooks.hide_markers_from(n0 + 2);
-        let info = repo.change(set_metadata("i", 3)).await?;
-        assert_eq!(info.n, n0 + 4);
-        assert_eq!(repo.markers().await?, [n0 + 1, n0 + 2, n0 + 3, n0 + 4]);
+        let n = repo.latest().n;
+        assert_eq!(
+            repo.hooks.take(),
+            [
+                format!("GET {}", catalog_root_path(n + 1)),
+                format!("GET {}", catalog_root_path(n + 2)),
+            ]
+        );
         Ok(())
     }
 
@@ -4580,7 +4687,7 @@ pub(crate) mod catalog_tests {
         assert!(
             repo.hooks.take().contains(&format!("GET {}", catalog_root_path(n0 + 1)))
         );
-        assert_eq!(repo.markers().await?, [n0, n0 + 1]);
+        assert_eq!(repo.recent().await?, Some(n0 + 1));
         let seen = repo.rival().fetch_repo_info_v3().await?;
         assert_eq!(*seen, *info);
         Ok(())
@@ -4599,26 +4706,16 @@ pub(crate) mod catalog_tests {
                 )
                 .await?;
         }
-        let settings = Settings::default();
-        let ctx = StorageContext::unattributed(&settings);
-        repo.backend
-            .put_object(
-                &ctx,
-                &store::marker_path(n0),
-                Bytes::new(),
-                None,
-                vec![],
-                WriteHint::Atomic,
-            )
-            .await?;
-        repo.hooks.hide_markers_from(n0 + 1);
+        // the manager's search finds nothing above the version it cached
+        repo.hooks.hide_roots_from(n0 + 1);
         repo.hooks.take();
         let info = repo.change(set_metadata("mine", 1)).await?;
         assert_eq!(info.n, n0 + 4);
-        assert_eq!(
-            repo.hooks.take().iter().filter(|op| op.starts_with("LIST")).count(),
-            1
-        );
+        let log = repo.hooks.take();
+        assert!(!log.iter().any(|op| op.starts_with("LIST")), "{log:?}");
+        // the lost create's search finds the rival's versions
+        let creates = log.iter().filter(|op| op.starts_with("CREATE")).count();
+        assert_eq!(creates, 2, "{log:?}");
 
         let ops: Vec<UpdateType> = ops_log(Arc::clone(&repo.am), Arc::clone(&info))
             .map_ok(|(_, op, _)| op)
@@ -4658,24 +4755,235 @@ pub(crate) mod catalog_tests {
         Ok(())
     }
 
-    #[tokio_test]
-    async fn markers_are_tidied_by_the_next_change() -> TestResult {
-        let repo = repo(&Ic3Config::default()).await?;
-        let n0 = version(&repo.created);
-        for i in 0..3 {
-            repo.change(set_metadata("i", i)).await?;
-        }
-        assert_eq!(repo.markers().await?, [n0 + 2, n0 + 3]);
+    /// A new manager reading per `freshness`, whose requests `hooks` sees.
+    fn reader(repo: &Repo, freshness: Freshness) -> AssetManager {
+        let storage: Arc<dyn Storage + Send + Sync> = InterceptingStorage::new(
+            Arc::clone(&repo.backend),
+            Arc::clone(&repo.hooks) as Arc<dyn Intercept>,
+        );
+        AssetManager::new_with_config(
+            storage,
+            Settings::default(),
+            SpecVersionBin::V3,
+            &CachingConfig::default(),
+            3,
+            16,
+            4,
+        )
+        .with_freshness(freshness)
+    }
+
+    /// Points `recent` at version `n`.
+    async fn set_recent(repo: &Repo, n: u64) -> TestResult {
         let settings = Settings::default();
         let ctx = StorageContext::unattributed(&settings);
-        let roots: Vec<String> = repo
-            .backend
-            .list_objects(&ctx, "catalog/roots/")
-            .await?
-            .map_ok(|info| info.id)
-            .try_collect()
+        let (_, stored) = store::fetch_version(
+            repo.backend.as_ref(),
+            &ctx,
+            n,
+            repo.am.ic3_decoded_cap(),
+        )
+        .await?
+        .ok_or("no root")?;
+        store::write_recent(repo.backend.as_ref(), &ctx, stored).await;
+        assert_eq!(repo.recent().await?, Some(n));
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn recent_mode_reads_only_recent() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        for i in 0..2 {
+            repo.change(set_metadata("i", i)).await?;
+        }
+        let reader = reader(&repo, Freshness::Recent);
+        repo.hooks.take();
+        assert_eq!(reader.fetch_repo_info_v3().await?, repo.latest());
+        assert_eq!(
+            repo.hooks.take(),
+            [format!("GET {RECENT}"), "GET catalog/created".into()]
+        );
+
+        repo.change(set_metadata("i", 2)).await?;
+        repo.hooks.take();
+        assert_eq!(reader.fetch_repo_info_v3().await?, repo.latest());
+        assert_eq!(repo.hooks.take(), [format!("GET {RECENT}")]);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn recent_mode_can_be_stale() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let first = child(&repo.am, &repo.first).await?;
+        let older = repo.change(commit(&first, "main", repo.first.id())).await?;
+        let second = child(&repo.am, &first).await?;
+        let newer = repo.change(commit(&second, "main", first.id())).await?;
+        set_recent(&repo, older.n).await?;
+
+        let stale = reader(&repo, Freshness::Recent).fetch_repo_info_v3().await?;
+        assert_eq!(stale, older);
+        assert_eq!(stale.data.branches["main"], *first.id());
+        let current = reader(&repo, Freshness::Current).fetch_repo_info_v3().await?;
+        assert_eq!(current, newer);
+        assert_eq!(current.data.branches["main"], *second.id());
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn recent_mode_never_goes_back() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        for i in 0..2 {
+            repo.change(set_metadata("i", i)).await?;
+        }
+        let reader = reader(&repo, Freshness::Recent);
+        let seen = reader.fetch_repo_info_v3().await?;
+        assert_eq!(seen, repo.latest());
+        set_recent(&repo, seen.n - 1).await?;
+
+        repo.hooks.take();
+        let again = reader.fetch_repo_info_v3().await?;
+        assert!(Arc::ptr_eq(&again, &seen));
+        assert_eq!(repo.hooks.take(), [format!("GET {RECENT}")]);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_clone_for_another_spec_version_keeps_the_freshness() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let manager = reader(&repo, Freshness::Recent);
+        let clone = manager.clone_for_spec_version(SpecVersionBin::V2);
+        assert_eq!(clone.freshness, Freshness::Recent);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn the_cache_never_goes_back() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let manager = Arc::new(reader(&repo, Freshness::Recent));
+        let older = manager.fetch_repo_info_v3().await?;
+        let newer = manager
+            .update_repo_info_v3(&RepoUpdateRetryConfig::default(), &set_metadata("i", 0))
             .await?;
-        assert_eq!(roots.len(), 4, "{roots:?}");
+        assert_eq!(newer.n, older.n + 1);
+
+        // a read that found `older` finishes after the change cached `newer`
+        assert_eq!(manager.cache_repo_info_v3(Arc::clone(&older))?, newer);
+        assert_eq!(manager.last_seen_repo_info_v3()?, Some(Arc::clone(&newer)));
+
+        // so a `recent` that went back doesn't take the reader back
+        set_recent(&repo, older.n).await?;
+        assert_eq!(manager.fetch_repo_info_v3().await?, newer);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_writer_on_a_recent_far_behind_commits_in_two_creates() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let n0 = version(&repo.created);
+        let rival = repo.rival();
+        for i in 0..150 {
+            rival
+                .update_repo_info_v3(
+                    &RepoUpdateRetryConfig::default(),
+                    &set_metadata("theirs", i),
+                )
+                .await?;
+        }
+        set_recent(&repo, n0).await?;
+        let writer = Arc::new(reader(&repo, Freshness::Recent));
+        let retries = RepoUpdateRetryConfig {
+            default: Some(RetriesSettings {
+                max_tries: NonZeroU16::new(3),
+                initial_backoff_ms: Some(1),
+                max_backoff_ms: Some(1),
+            }),
+        };
+        repo.hooks.take();
+        let info = writer.update_repo_info_v3(&retries, &set_metadata("mine", 1)).await?;
+        assert_eq!(info.n, n0 + 151);
+        assert_eq!(info.data.metadata["theirs"], 149);
+        let log = repo.hooks.take();
+        let creates: Vec<&String> =
+            log.iter().filter(|op| op.starts_with("CREATE")).collect();
+        assert_eq!(
+            creates,
+            [
+                &format!("CREATE {}", catalog_root_path(n0 + 1)),
+                &format!("CREATE {}", catalog_root_path(n0 + 151)),
+            ],
+            "{log:?}"
+        );
+        assert_eq!(writer.last_seen_repo_info_v3()?, Some(Arc::clone(&info)));
+        assert_eq!(repo.recent().await?, Some(n0 + 151));
+        Ok(())
+    }
+
+    /// `info`, as returned and as stored in its root, keeps its own number as its
+    /// newest inline op; its whole ops log reads back from it.
+    async fn newest_op_is_its_number(repo: &Repo, info: &Arc<RepoInfoV3>) -> TestResult {
+        assert_eq!(store::version_of(&info.data), Some(info.n));
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let (stored, _) = store::fetch_version(
+            repo.backend.as_ref(),
+            &ctx,
+            info.n,
+            repo.am.ic3_decoded_cap(),
+        )
+        .await?
+        .ok_or("no root")?;
+        assert_eq!(store::version_of(&stored.data), Some(info.n));
+        let log: Vec<_> = ops_log(Arc::clone(&repo.am), stored).try_collect().await?;
+        assert!(!log.is_empty());
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_versions_newest_inline_op_is_its_number() -> TestResult {
+        let repo = repo(&Ic3Config {
+            catalog_ops_low_bytes: Some(100),
+            catalog_ops_high_bytes: Some(200),
+            catalog_ops_leaf_target_bytes: Some(256),
+            catalog_internal_target_bytes: Some(256),
+            catalog_root_budget_bytes: Some(256),
+            ..Ic3Config::default()
+        })
+        .await?;
+        let n0 = version(&repo.created);
+        assert_eq!(repo.latest().n, n0);
+        newest_op_is_its_number(&repo, &repo.latest()).await?;
+
+        let mut flushes = 0;
+        for i in 0..40 {
+            let before = repo.latest();
+            let info = repo.change(set_metadata("i", i)).await?;
+            assert_eq!(info.n, before.n + 1);
+            assert_eq!(repo.latest().n, info.n);
+            newest_op_is_its_number(&repo, &info).await?;
+            newest_op_is_its_number(&repo, &repo.latest()).await?;
+            if info.data.ops_tree != before.data.ops_tree {
+                flushes += 1;
+                assert!(info.data.ops.len() <= before.data.ops.len());
+            }
+        }
+        assert!(flushes >= 3, "{flushes} flushes");
+
+        // a lost race: the rival's version and the retry on top of it
+        repo.hooks.set_rival(rival_change(repo.rival(), set_metadata("theirs", 1)), 1);
+        let before = repo.latest();
+        let info = repo.change(set_metadata("mine", 1)).await?;
+        assert_eq!(info.n, before.n + 2);
+        newest_op_is_its_number(&repo, &info).await?;
+        let rivals = store::fetch_version(
+            repo.backend.as_ref(),
+            &StorageContext::unattributed(&Settings::default()),
+            before.n + 1,
+            repo.am.ic3_decoded_cap(),
+        )
+        .await?
+        .ok_or("no rival root")?
+        .0;
+        newest_op_is_its_number(&repo, &rivals).await?;
         Ok(())
     }
 }

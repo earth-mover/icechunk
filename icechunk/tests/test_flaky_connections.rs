@@ -464,7 +464,8 @@ async fn conditional_put_repro(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 300 bytes: snapshot/transaction PUT responses fit, repo_info doesn't.
     // FIXME(ic3): pinned to spec version 2: the toxic budget is sized for the
-    // spec 2 objects; ic3 creation (repo.d/ version, then a LIST) isn't covered
+    // spec 2 objects; ic3 creation (catalog/created, the first root, then
+    // `recent`) isn't covered
     with_lost_response_harness(
         backend,
         proxy_label,

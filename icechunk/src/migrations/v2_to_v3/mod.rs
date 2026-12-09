@@ -15,7 +15,8 @@ use tracing::info;
 
 use crate::{
     Repository, RepositoryConfig, Storage,
-    asset_manager::AssetManager,
+    asset_manager::{AssetManager, ic3_read_cap},
+    config::Ic3Config,
     format::{
         SnapshotId, format_constants::SpecVersionBin, repo_info::RepoInfo,
         v3::repo_info::Op,
@@ -319,9 +320,9 @@ enum Start {
 enum State {
     #[default]
     Icechunk2,
-    /// `repo` is replaced and there is no marker.
+    /// `repo` is replaced and there is no first root.
     HalfSwitched,
-    /// A marker exists.
+    /// The first root exists.
     Icechunk3,
     Unknown,
 }
@@ -485,7 +486,7 @@ async fn phases(
     result
 }
 
-/// The repo info inside `repo`, when `repo` is the replaced object and no marker
+/// The repo info inside `repo`, when `repo` is the replaced object and no first root
 /// exists: a switch that stopped half way.
 async fn replaced_object(
     storage: &Arc<dyn Storage + Send + Sync>,
@@ -502,7 +503,8 @@ async fn replaced_object(
     let RepoObject::Replaced { info, version } = object else {
         return Ok(None);
     };
-    match store::replaced_repo(storage.as_ref(), &ctx).await.inject()? {
+    let cap = ic3_read_cap(config.map_or(&Ic3Config::default(), RepositoryConfig::ic3));
+    match store::replaced_repo(storage.as_ref(), &ctx, cap).await.inject()? {
         ReplacedRepo::HalfSwitched => Ok(Some((info, version))),
         ReplacedRepo::Switched => Ok(None),
     }
@@ -542,24 +544,25 @@ async fn writable(up: &Upgrade) -> MigrationResult<()> {
 enum Read {
     /// `repo` is an Icechunk 2 repo info.
     Icechunk2(History),
-    /// `repo` is the replaced object and there is no marker.
+    /// `repo` is the replaced object and there is no first root.
     Replaced(History),
-    /// `repo` is the replaced object and a marker exists: another run of the upgrade
-    /// switched the repository.
+    /// `repo` is the replaced object and the first root exists: another run of the
+    /// upgrade switched the repository.
     Switched,
 }
 
-/// Whether a marker exists: the repository is Icechunk 3.
+/// Whether the first root exists: the repository is Icechunk 3.
 async fn switched(up: &Upgrade) -> MigrationResult<bool> {
     let ctx = up.repo.storage_context();
-    let markers = store::list_markers(up.repo.storage().as_ref(), &ctx).await.inject()?;
-    Ok(!markers.is_empty())
+    let cap = up.v3.ic3_decoded_cap();
+    store::first_root_exists(up.repo.storage().as_ref(), &ctx, cap).await.inject()
 }
 
 /// What a replaced `repo` means: see [`store::replaced_repo`].
 async fn after_replace(up: &Upgrade) -> MigrationResult<ReplacedRepo> {
     let ctx = up.repo.storage_context();
-    store::replaced_repo(up.repo.storage().as_ref(), &ctx).await.inject()
+    let cap = up.v3.ic3_decoded_cap();
+    store::replaced_repo(up.repo.storage().as_ref(), &ctx, cap).await.inject()
 }
 
 /// Step 1 of the switch: `repo` and its version token.
@@ -616,7 +619,7 @@ async fn state_now(up: &Upgrade) -> State {
             Err(_) => State::Unknown,
         };
     }
-    // a marker means Icechunk 3, whatever `repo` holds
+    // the first root means Icechunk 3, whatever `repo` holds
     match (switched(up).await, object) {
         (Ok(true), _) => State::Icechunk3,
         (Ok(false), Ok(RepoObject::V2 { .. })) => State::Icechunk2,
@@ -768,7 +771,7 @@ async fn finish_replaced(
     finish_unless_switched(up, history, generations).await
 }
 
-/// A call that finds `repo` replaced and no marker. There is no check: it ran before
+/// A call that finds `repo` replaced and no first root. There is no check: it ran before
 /// `repo` was replaced, and it reads through an Icechunk 2 repository. `switch=False`
 /// doesn't stop it: nobody can open the repository until it is done.
 async fn finish(
@@ -1371,7 +1374,7 @@ mod tests {
         let storage = hooked(Arc::clone(&backend), &hook);
         let repo = repo_with_converging_refs(&storage).await?;
         let refs = refs_of(&repo).await?;
-        // another run replaces `repo` and stops before its marker
+        // another run replaces `repo` and stops before the first root
         let settings = backend.default_settings().await?;
         hook.arm(move || {
             Box::pin(async move {

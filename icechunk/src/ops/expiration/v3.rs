@@ -62,7 +62,7 @@ async fn one_attempt(
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
 ) -> GCResult<ExpireResult> {
     info!("Expiration started");
-    let info = asset_manager.fetch_repo_info_v3().await?;
+    let info = asset_manager.fetch_current_repo_info_v3().await?;
     let data = &info.data;
     check_delete_flags(&asset_manager, data, older_than, expired_branches, expired_tags)
         .await?;
@@ -207,13 +207,17 @@ mod tests {
 
     use crate::{
         Repository, Storage,
+        config::Freshness,
         format::{
             IcechunkFormatErrorKind, Path, SnapshotId, format_constants::SpecVersionBin,
             repo_info::UpdateType,
         },
-        ic3::catalog::{
-            edit::{EditMemo, RepoEdit, apply},
-            store::{self, Published},
+        ic3::{
+            catalog::{
+                edit::{EditMemo, RepoEdit, apply},
+                store::{self, Published},
+            },
+            test_utils::{put_recent, recent_bytes},
         },
         new_in_memory_storage,
         ops::{
@@ -324,6 +328,37 @@ mod tests {
     }
 
     #[tokio_test]
+    async fn a_stale_recent_doesnt_hide_newer_commits_from_expiration() -> TestResult {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let a = commit_group(&repo, "main", "a").await?;
+        let b = commit_group(&repo, "main", "b").await?;
+        let stale = recent_bytes(storage.as_ref()).await?;
+        let c = commit_group(&repo, "main", "c").await?;
+        put_recent(storage.as_ref(), stale).await?;
+        let recent = Repository::open(Arc::clone(&storage))
+            .freshness(Freshness::Recent)
+            .execute()
+            .await?;
+        assert_eq!(recent.lookup_branch("main").await?, b);
+        let cutoff = now_between_commits().await;
+
+        // not through `ops::expiration`, whose checks read the current version first
+        let ignore = ExpiredRefAction::Ignore;
+        let am = Arc::clone(recent.asset_manager());
+        let result = super::expire(am, cutoff, ignore, ignore, None).await?;
+        assert_eq!(result.released_snapshots, set(&[&a, &b]));
+        assert_eq!(result.edited_snapshots, set(&[&c]));
+        let current = Repository::open(storage).execute().await?;
+        let main = VersionInfo::BranchTipRef("main".to_string());
+        assert_eq!(messages(&current, main).await?, ["c", INITIAL]);
+        Ok(())
+    }
+
+    #[tokio_test]
     async fn refs_on_expired_snapshots_are_kept_or_deleted() -> TestResult {
         let repo = new_repo().await?;
         let a = commit_group(&repo, "main", "a").await?;
@@ -424,7 +459,6 @@ mod tests {
             &am.storage_context(),
             base.n + 1,
             stored,
-            &[],
             am.ic3_decoded_cap(),
         )
         .await?;

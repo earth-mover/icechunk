@@ -1,5 +1,8 @@
 import test from 'ava'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 
+import { fetchStorageBackend } from '../fetch-storage-backend.mjs'
 import { Repository, Storage, wasmBindgen } from './binding'
 import type { StorageVersionInfo } from './binding'
 
@@ -30,7 +33,12 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0 } = {}) {
     })
   }
   let nextEtag = 0
-  const missing = (path: string) => new Error(`ObjectNotFound: ${path}`)
+  // with `denyMissing`, a missing key is denied, as S3/GCS answer a reader that can't list
+  let denied = false
+  const denyMissing = () => {
+    denied = true
+  }
+  const missing = (path: string) => new Error(`${denied ? 'AccessDenied' : 'ObjectNotFound'}: ${path}`)
   const write = (path: string, data: Uint8Array) => {
     const etag = `"${++nextEtag}"`
     objects.set(path, { data: new Uint8Array(data), etag, modified: new Date() })
@@ -109,7 +117,47 @@ function memoryBackend({ raceUpdates = false, writeDelayMs = 0 } = {}) {
     },
   }
   const storage = () => Storage.newCustom(backend as unknown as Parameters<typeof Storage.newCustom>[0])
-  return { storage, stats, objects }
+  return { storage, stats, objects, denyMissing }
+}
+
+/** A spec version 3 repository with one commit on `main`, and that commit. */
+async function committedRepo(backend: ReturnType<typeof memoryBackend>) {
+  const repo = await Repository.create(backend.storage(), undefined, 3)
+  const session = await repo.writableSession('main')
+  await session.store.set('zarr.json', GROUP)
+  return session.commit('one')
+}
+
+/**
+ * Serves `objects` over HTTP as a bucket that grants reads but not listing:
+ * a missing key, or a listing, is 403.
+ */
+async function withNoListBucket(
+  objects: ReturnType<typeof memoryBackend>['objects'],
+  fn: (baseUrl: string) => Promise<void>,
+) {
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    const object = url.pathname.startsWith('/repo/') ? objects.get(url.pathname.slice('/repo/'.length)) : undefined
+    if (!object) {
+      res.writeHead(403)
+      res.end()
+      return
+    }
+    const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '')
+    const start = range ? Number(range[1]) : 0
+    const end = range?.[2] ? Number(range[2]) + 1 : object.data.length
+    res.writeHead(range ? 206 : 200, { ETag: object.etag, 'Last-Modified': object.modified.toUTCString() })
+    res.end(req.method === 'HEAD' ? undefined : object.data.slice(start, end))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  try {
+    await fn(`http://127.0.0.1:${port}/repo`)
+  } finally {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
 }
 
 test('writes, commits and reopens through a JS storage', async (t) => {
@@ -130,6 +178,28 @@ test('writes, commits and reopens through a JS storage', async (t) => {
     ancestry.map((s) => s.message),
     ['from JS storage', 'Repository initialized'],
   )
+})
+
+test('a JS storage that denies missing keys opens a spec version 3 repository', async (t) => {
+  const backend = memoryBackend()
+  const snapshot = await committedRepo(backend)
+  backend.denyMissing()
+  const reopened = await Repository.open(backend.storage())
+  t.is(await reopened.lookupBranch('main'), snapshot)
+})
+
+test('fetch storage opens a spec version 3 repository in a bucket that denies listing', async (t) => {
+  const backend = memoryBackend()
+  const snapshot = await committedRepo(backend)
+  await withNoListBucket(backend.objects, async (baseUrl) => {
+    const storage = Storage.newCustom(
+      fetchStorageBackend(baseUrl) as unknown as Parameters<typeof Storage.newCustom>[0],
+    )
+    const repo = await Repository.open(storage)
+    t.is(await repo.lookupBranch('main'), snapshot)
+    const readonly = await repo.readonlySession({ branch: 'main' })
+    t.deepEqual(await readonly.store.get('zarr.json'), GROUP)
+  })
 })
 
 test('a commit on a stale session is a conflict, and rebasing resolves it', async (t) => {

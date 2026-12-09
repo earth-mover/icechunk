@@ -1,5 +1,4 @@
 import asyncio
-import shutil
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -682,11 +681,15 @@ Arrays deleted:
 
 
 async def test_async_iterators_read_storage_on_first_anext(tmp_path: Path) -> None:
-    repo = await ic.Repository.create_async(
-        storage=ic.local_filesystem_storage(str(tmp_path))
-    )
-    # spec version 3 keeps the repo info in `repo.d/`
-    shutil.rmtree(tmp_path / "repo.d")
+    storage = ic.local_filesystem_storage(str(tmp_path))
+    repo = await ic.Repository.create_async(storage=storage)
+    # another writer's change, whose repo info root then fails to decode
+    other = await ic.Repository.open_async(storage=storage)
+    main = await other.lookup_branch_async("main")
+    await other.create_tag_async("t", snapshot_id=main)
+    roots = (tmp_path / "catalog" / "roots").glob("*/*/*")
+    newest = max(roots, key=lambda root: int(root.name))
+    newest.write_bytes(b"not a repo info")
 
     ops = repo.ops_log_async()
     ancestry = repo.async_ancestry(branch="main")

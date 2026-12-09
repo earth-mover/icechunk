@@ -38,6 +38,8 @@ use crate::sealed;
 pub enum StorageErrorKind {
     #[error("object not found")]
     ObjectNotFound,
+    #[error("access denied: {0}")]
+    AccessDenied(String),
     #[error("bad object store prefix {0:?}")]
     BadPrefix(OsString),
     #[error("object store error {0}")]

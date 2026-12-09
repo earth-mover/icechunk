@@ -23,10 +23,11 @@ pub const CHUNK_REFS_DIR: &str = "chunk-refs";
 pub const INDEX_BASE_DIR: &str = "indexes/base";
 pub const INDEX_DELTA_DIR: &str = "indexes/delta";
 pub const CHUNKS_DIR: &str = "chunks";
-pub const REPO_D_DIR: &str = "repo.d";
 pub const CATALOG_ROOTS_DIR: &str = "catalog/roots";
 /// Holds the repository's first version number, in canonical decimal.
 pub const CATALOG_CREATED: &str = "catalog/created";
+/// A copy of a recent root.
+pub const RECENT: &str = "recent";
 pub const CATALOG_SNAPSHOTS_DIR: &str = "catalog/snapshots";
 pub const CATALOG_OPS_DIR: &str = "catalog/ops";
 

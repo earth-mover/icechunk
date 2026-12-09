@@ -193,8 +193,8 @@ export declare class Repository {
    */
   setVirtualChunkStorage(urlPrefix: string, storage: JsStorage): Promise<void>
   static create(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
-  static open(storage: JsStorage, config?: RepositoryConfig | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null): Promise<Repository>
-  static openOrCreate(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null): Promise<Repository>
+  static open(storage: JsStorage, config?: RepositoryConfig | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, freshness?: 'current' | 'recent' | undefined | null): Promise<Repository>
+  static openOrCreate(storage: JsStorage, config?: RepositoryConfig | undefined | null, specVersion?: number | undefined | null, authorizeVirtualChunkAccess?: Record<string, JsCredentials | undefined | null> | undefined | null, checkCleanRoot?: boolean | undefined | null, freshness?: 'current' | 'recent' | undefined | null): Promise<Repository>
   static exists(storage: JsStorage, storageSettings?: StorageSettings | undefined | null): Promise<boolean>
   readonlySession(options?: ReadonlySessionOptions | undefined | null): Promise<JsSession>
   writableSession(branch: string): Promise<JsSession>

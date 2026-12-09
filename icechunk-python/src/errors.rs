@@ -204,6 +204,7 @@ pub(crate) mod codes {
         CLEANUP_DELETES_FAILING => "cleanup-deletes-failing",
         // storage / environment
         OBJECT_NOT_FOUND => "object-not-found",
+        ACCESS_DENIED => "access-denied",
         OBJECT_STORE => "object-store",
         IO => "io",
         STORAGE_CONFIG => "storage-config",
@@ -489,6 +490,7 @@ fn classify_storage(kind: &StorageErrorKind) -> Classified {
     // StorageErrorKind is exhaustive: a new variant here is a compile error.
     match kind {
         K::ObjectNotFound => class("StorageError", codes::OBJECT_NOT_FOUND),
+        K::AccessDenied(_) => class("StorageError", codes::ACCESS_DENIED),
         K::BadPrefix(_) => class("InvalidInputError", codes::BAD_PREFIX),
         K::ObjectStore(_) => class("StorageError", codes::OBJECT_STORE),
         K::IOError(_) => class("StorageError", codes::IO),

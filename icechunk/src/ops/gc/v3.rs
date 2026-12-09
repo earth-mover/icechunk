@@ -146,7 +146,7 @@ async fn one_attempt(
         None
     };
 
-    let info = asset_manager.fetch_repo_info_v3().await?;
+    let info = asset_manager.fetch_current_repo_info_v3().await?;
     let mut entries = Entries::default();
     {
         let mut scan = pin!(all_entries(Arc::clone(asset_manager), &info.data));
@@ -395,9 +395,9 @@ mod tests {
     use super::*;
     use crate::{
         Repository, Storage,
-        config::Ic3Config,
+        config::{Freshness, Ic3Config},
         format::{
-            ChunkId, ChunkIndices, IcechunkFormatErrorKind, Path,
+            ByteRange, ChunkId, ChunkIndices, IcechunkFormatErrorKind, Path,
             format_constants::SpecVersionBin,
             manifest::{ChunkPayload, ChunkRef, NativeChunkRef},
             repo_info::UpdateType,
@@ -411,7 +411,7 @@ mod tests {
                 },
             },
         },
-        ic3::test_utils::create_v3,
+        ic3::test_utils::{create_v3, put_recent, recent_bytes},
         new_in_memory_storage,
         ops::{
             deleter::{
@@ -420,7 +420,8 @@ mod tests {
             },
             gc::garbage_collect,
         },
-        session::Session,
+        repository::VersionInfo,
+        session::{Session, get_chunk},
         storage::{ListInfo, Settings, StorageContext, WriteHint},
     };
 
@@ -983,6 +984,44 @@ mod tests {
             (again.snapshots_deleted, again.pages_deleted, again.chunks_deleted),
             (0, 0, 0)
         );
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_stale_recent_doesnt_make_gc_delete_newer_commits() -> TestResult {
+        let g = garbage().await?;
+        let stale = recent_bytes(g.storage.as_ref()).await?;
+        let newest = commit_chunk(&g.repo, "main", 5).await?;
+        put_recent(g.storage.as_ref(), stale).await?;
+        let recent = Repository::open(Arc::clone(&g.storage))
+            .freshness(Freshness::Recent)
+            .execute()
+            .await?;
+        assert_eq!(recent.lookup_branch("main").await?, g.b);
+
+        // everything unreachable is old enough to go; not through `ops::gc`, whose
+        // checks read the current version first
+        let future = Utc::now() + chrono::Duration::hours(1);
+        let config = delete_all(future, false);
+        super::garbage_collect(recent.asset_manager(), &config, None).await?;
+
+        let left = stored(&g.storage).await?;
+        let limits = MarkLimits { pages_in_flight: 8, snapshots_in_flight: 2 };
+        let live = vec![g.first.clone(), g.a.clone(), g.b.clone(), newest.clone()];
+        let marked = mark(&cold_manager(&g.storage), live, true, limits).await?;
+        assert_eq!(left.snapshots, 4);
+        assert_eq!(left.pages, marked.pages.len() as u64);
+        // rows 0..4 of `a`, row 3 of `b` and row 5 of `newest`
+        assert_eq!(left.chunks, 6);
+
+        let current = Repository::open(Arc::clone(&g.storage)).execute().await?;
+        assert_eq!(current.lookup_branch("main").await?, newest);
+        let session =
+            current.readonly_session(&VersionInfo::BranchTipRef("main".into())).await?;
+        let reader = session
+            .get_chunk_reader(&arr(), &ChunkIndices(vec![5]), &ByteRange::ALL)
+            .await?;
+        assert_eq!(get_chunk(reader).await?, Some(Bytes::from(vec![7u8; 1024])));
         Ok(())
     }
 

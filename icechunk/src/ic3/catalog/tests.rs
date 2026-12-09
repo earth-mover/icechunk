@@ -11,11 +11,11 @@ use crate::{
     Repository, RepositoryConfig, Storage,
     config::Ic3Config,
     format::{
-        IcechunkFormatErrorKind, SnapshotId,
+        SnapshotId,
         format_constants::SpecVersionBin,
         repo_info::{MergeBase, UpdateType},
         snapshot::SnapshotInfo,
-        v3::{V3Error, ids::catalog_root_path},
+        v3::ids::catalog_root_path,
     },
     ic3::test_utils::{Fault, Recorder, Req, create_v3, recorded_storage},
     new_in_memory_storage,
@@ -110,6 +110,17 @@ fn new_commit(id: &SnapshotId) -> UpdateType {
 }
 
 /// The names under `prefix` with their sizes.
+/// The version number in `recent`, if it holds one.
+async fn recent(storage: &Shared) -> Result<Option<u64>, Box<dyn Error>> {
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    match store::fetch_recent(storage.as_ref(), &ctx, 1 << 20).await? {
+        store::Recent::Found(recent) => Ok(Some(recent.n)),
+        store::Recent::Missing => Ok(None),
+        store::Recent::Denied(err) => Err(err.into()),
+    }
+}
+
 async fn objects(
     storage: &Shared,
     prefix: &str,
@@ -352,26 +363,20 @@ async fn a_crash_before_the_version() -> TestResult {
 }
 
 #[tokio_test]
-async fn a_crash_before_the_marker() -> TestResult {
+async fn a_failed_recent_write_is_ignored() -> TestResult {
     let (repo, storage, recorder, ids) = repo_with(3).await?;
-    recorder.arm(Fault { req: Req::Put, prefix: "repo.d/", after: None });
-    let err =
-        commit(&repo, "main", "unacknowledged").await.expect_err("the marker PUT fails");
-    assert!(is_injected(err.as_ref()), "{err}");
-    assert_eq!(reopen(&storage).await?.lookup_branch("main").await?, ids[3]);
+    let before = repo.asset_manager().last_seen_repo_info_v3()?.ok_or("no version")?.n;
+    recorder.arm(Fault { req: Req::Put, prefix: "recent", after: None });
+    recorder.take_requests();
+    let tip = commit(&repo, "main", "unpublished").await?;
+    assert!(recorder.take_requests().contains(&(Req::Put, "recent".to_string())));
+    assert_eq!(recent(&storage).await?, Some(before));
 
-    repo.create_tag("after", &ids[3]).await?;
     let reopened = reopen(&storage).await?;
-    let tip = reopened.lookup_branch("main").await?;
-    assert_eq!(
-        ancestry_ids(&reopened, &main_tip()).await?[..2],
-        [tip.clone(), ids[3].clone()]
-    );
-    assert_eq!(reopened.lookup_tag("after").await?, ids[3]);
-    assert_eq!(
-        ops(&reopened).await?[..2],
-        [UpdateType::TagCreatedUpdate { name: "after".to_string() }, new_commit(&tip)]
-    );
+    let latest =
+        reopened.asset_manager().last_seen_repo_info_v3()?.ok_or("no version")?;
+    assert_eq!(latest.n, before + 1);
+    assert_eq!(ancestry_ids(&reopened, &main_tip()).await?[..2], [tip, ids[3].clone()]);
     Ok(())
 }
 
@@ -415,13 +420,20 @@ async fn a_slow_writer_cannot_rewrite_history() -> TestResult {
     for i in 1..=3 {
         theirs.push(commit(&b, "main", &format!("theirs {i}")).await?);
     }
-    // A's LIST is stale: it shows what A saw when it opened
-    recorder.hook_next_list("repo.d/", move |_| vec![seen.to_string()]);
+    // A's search is stale: it finds nothing above what A saw when it opened
+    recorder.hide_next_get(&catalog_root_path(seen + 1));
+    recorder.hide_next_get(&catalog_root_path(seen + 2));
     recorder.take_requests();
     a.create_tag("slow", &ids[3]).await?;
-    let lists =
-        recorder.take_requests().into_iter().filter(|(req, _)| *req == Req::List).count();
-    assert_eq!(lists, 1);
+    let requests = recorder.take_requests();
+    assert!(!requests.iter().any(|(req, _)| *req == Req::List), "{requests:?}");
+    let creates: Vec<_> = requests
+        .iter()
+        .filter(|(req, path)| *req == Req::Create && path.starts_with("catalog/roots/"))
+        .map(|(_, path)| path.clone())
+        .collect();
+    // the lost create's search finds B's versions
+    assert_eq!(creates, [seen + 1, seen + 4].map(catalog_root_path));
 
     let reopened = reopen(&storage).await?;
     assert_eq!(reopened.lookup_tag("slow").await?, ids[3]);
@@ -466,10 +478,10 @@ async fn a_late_creator_cannot_root_a_second_history() -> TestResult {
     let created = repo.asset_manager().fetch_repo_info_v3().await?.n;
     tokio::time::sleep(Duration::from_millis(3)).await;
 
-    // a rival creator whose LIST of repo.d/ came before A's marker
+    // a rival creator whose check for a first root came before A's reservation
     let rival = reopen(&storage).await?;
     let first = rival.asset_manager().write_initial_snapshot_v3().await?;
-    recorder.hook_next_list("repo.d/", |_| Vec::new());
+    recorder.hide_next_get("catalog/created");
     recorder.take_requests();
     let err = rival
         .asset_manager()
@@ -551,7 +563,7 @@ async fn a_creation_after_a_crash_uses_the_reserved_number() -> TestResult {
 }
 
 #[tokio_test]
-async fn versions_stay_and_markers_dont() -> TestResult {
+async fn versions_stay_and_recent_holds_the_newest() -> TestResult {
     let (repo, storage, _, ids) = repo_with(5).await?;
     repo.create_branch("b", &ids[1]).await?;
     repo.create_tag("t", &ids[2]).await?;
@@ -559,14 +571,14 @@ async fn versions_stay_and_markers_dont() -> TestResult {
     repo.delete_tag("t").await?;
     commit(&repo, "main", "commit 6").await?;
     assert_eq!(objects(&storage, "catalog/roots/").await?.len(), 11);
-    let markers = objects(&storage, "repo.d/").await?;
-    assert_eq!(markers.len(), 2, "{markers:?}");
-    assert!(markers.iter().all(|(_, size)| *size == 0), "{markers:?}");
+    let latest = repo.asset_manager().last_seen_repo_info_v3()?.ok_or("no version")?;
+    assert_eq!(recent(&storage).await?, Some(latest.n));
+    assert!(objects(&storage, "repo.d/").await?.is_empty());
     Ok(())
 }
 
 #[tokio_test]
-async fn an_alpha_repository_is_refused() -> TestResult {
+async fn an_alpha_repository_doesnt_open() -> TestResult {
     let storage = new_in_memory_storage().await?;
     let settings = Settings::default();
     let ctx = StorageContext::unattributed(&settings);
@@ -580,13 +592,9 @@ async fn an_alpha_repository_is_refused() -> TestResult {
             WriteHint::Atomic,
         )
         .await?;
+    // markers are ignored: without `recent` or `catalog/created` there is no repository
     let err = Repository::open(storage).execute().await.expect_err("an alpha repository");
-    match &err.kind {
-        RepositoryErrorKind::FormatError(IcechunkFormatErrorKind::V3(
-            V3Error::Malformed(m),
-        )) => assert!(m.contains(&catalog_root_path(1_700_000_000_000)), "{m}"),
-        _ => return Err(format!("expected a malformed repository: {err}").into()),
-    }
+    assert!(matches!(err.kind, RepositoryErrorKind::RepositoryDoesntExist), "{err}");
     Ok(())
 }
 

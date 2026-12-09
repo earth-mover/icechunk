@@ -464,6 +464,7 @@ See the [object_store ClientConfigKey documentation](https://docs.rs/object_stor
 
 - HTTP storage does not support write operations. Attempting to commit changes to a repository opened with HTTP storage will fail.
 - The HTTP server must serve the repository files as static content at the expected paths.
+- For an Icechunk 3 repository, a server or CDN can cache the objects under `catalog/roots/` indefinitely. Give `recent` a short cache lifetime and don't cache "not found" answers, or readers see new commits late.
 
 ### Redirect Storage
 

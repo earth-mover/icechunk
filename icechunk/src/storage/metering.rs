@@ -72,7 +72,7 @@ pub enum ObjectKind {
     Chunks,
     Manifests,
     Transactions,
-    RepoD,
+    Recent,
     Catalog,
     Other,
 }
@@ -89,7 +89,7 @@ impl ObjectKind {
         Self::Chunks,
         Self::Manifests,
         Self::Transactions,
-        Self::RepoD,
+        Self::Recent,
         Self::Catalog,
         Self::Other,
     ];
@@ -107,7 +107,7 @@ impl ObjectKind {
             (Some("chunks"), _) => Self::Chunks,
             (Some("manifests"), _) => Self::Manifests,
             (Some("transactions"), _) => Self::Transactions,
-            (Some("repo.d"), _) => Self::RepoD,
+            (Some("recent"), None) => Self::Recent,
             (Some("catalog"), _) => Self::Catalog,
             _ => Self::Other,
         }
@@ -125,7 +125,7 @@ impl ObjectKind {
             Self::Chunks => "chunks",
             Self::Manifests => "manifests",
             Self::Transactions => "transactions",
-            Self::RepoD => "repo.d",
+            Self::Recent => "recent",
             Self::Catalog => "catalog",
             Self::Other => "other",
         }
@@ -725,7 +725,7 @@ mod tests {
             SNAPSHOTS_FILE_PATH, TRANSACTION_LOGS_FILE_PATH,
             v3::ids::{
                 CATALOG_OPS_DIR, CATALOG_SNAPSHOTS_DIR, CHUNK_REFS_DIR, INDEX_BASE_DIR,
-                INDEX_DELTA_DIR, NODES_DIR, REPO_D_DIR, catalog_root_path,
+                INDEX_DELTA_DIR, NODES_DIR, RECENT, catalog_root_path,
             },
         };
         let cases = [
@@ -739,7 +739,8 @@ mod tests {
             (format!("{CHUNKS_FILE_PATH}/x"), ObjectKind::Chunks),
             (format!("{MANIFESTS_FILE_PATH}/x"), ObjectKind::Manifests),
             (format!("{TRANSACTION_LOGS_FILE_PATH}/x"), ObjectKind::Transactions),
-            (format!("{REPO_D_DIR}/stage.1"), ObjectKind::RepoD),
+            (RECENT.to_string(), ObjectKind::Recent),
+            ("recent/x".to_string(), ObjectKind::Other),
             (catalog_root_path(7), ObjectKind::Catalog),
             (format!("{CATALOG_SNAPSHOTS_DIR}/ab/cd/x"), ObjectKind::Catalog),
             (format!("{CATALOG_OPS_DIR}/ab/cd/x"), ObjectKind::Catalog),

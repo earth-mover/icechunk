@@ -1,4 +1,4 @@
-//! The switch: replacing `repo`, then writing the Icechunk 3 repo info and its marker.
+//! The switch: replacing `repo`, then writing the Icechunk 3 repo info and `recent`.
 
 use chrono::{DateTime, SubsecRound as _, Utc};
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
@@ -24,7 +24,7 @@ pub(crate) enum Switched {
     Done {
         #[cfg_attr(
             not(test),
-            expect(dead_code, reason = "the tests check the marker written")
+            expect(dead_code, reason = "the tests check the version written")
         )]
         n0: u64,
     },
@@ -77,12 +77,14 @@ async fn prepare(
     Ok(Prepared { converted, n0, now, info })
 }
 
-/// Step 7: reserves the first version number, writes that version and its marker.
-/// Does nothing if a marker exists: another run of the upgrade finished the switch.
+/// Step 7: reserves the first version number, creates that version's root and writes
+/// `recent`. Does nothing if the first root exists: another run of the upgrade finished
+/// the switch.
 async fn publish(up: &Upgrade, prepared: Prepared) -> MigrationResult<u64> {
     let storage = up.v3.storage().as_ref();
     let ctx = up.v3.storage_context();
-    if !store::list_markers(storage, &ctx).await.inject()?.is_empty() {
+    let cap = up.v3.ic3_decoded_cap();
+    if store::first_root_exists(storage, &ctx, cap).await.inject()? {
         return Ok(prepared.n0);
     }
     let n0 = store::reserve_first(storage, &ctx, prepared.n0).await.inject()?;
@@ -95,10 +97,12 @@ async fn publish(up: &Upgrade, prepared: Prepared) -> MigrationResult<u64> {
     let stored =
         store::encode_version(&info, up.v3.ic3_config().zstd_level()).inject()?;
     // `Some`: an earlier attempt wrote version `n0` from this replaced `repo` object
-    // and stopped before its marker. That version stands.
-    let _earlier_attempt =
-        store::claim_version(storage, &ctx, n0, stored).await.inject()?;
-    store::write_marker(storage, &ctx, n0).await.inject()?;
+    // and stopped before `recent`. That version stands.
+    let root = store::claim_version(storage, &ctx, n0, stored.clone())
+        .await
+        .inject()?
+        .unwrap_or(stored);
+    store::write_recent(storage, &ctx, root).await;
     Ok(n0)
 }
 
@@ -357,9 +361,15 @@ mod tests {
         matches!(req, Req::Put | Req::Create)
     }
 
-    async fn markers(up: &Upgrade) -> TestResult<Vec<u64>> {
+    /// The version number in `recent`, if it holds one.
+    async fn recent(up: &Upgrade) -> TestResult<Option<u64>> {
         let ctx = up.v3.storage_context();
-        Ok(store::list_markers(up.v3.storage().as_ref(), &ctx).await?)
+        let cap = up.v3.ic3_decoded_cap();
+        match store::fetch_recent(up.v3.storage().as_ref(), &ctx, cap).await? {
+            store::Recent::Found(recent) => Ok(Some(recent.n)),
+            store::Recent::Missing => Ok(None),
+            store::Recent::Denied(err) => Err(err.into()),
+        }
     }
 
     async fn done(up: &Upgrade, history: &History) -> TestResult<u64> {
@@ -388,7 +398,7 @@ mod tests {
 
         let n0 = done(&up, &history).await?;
 
-        // pages, then `repo`, then the first version number, the version, the marker
+        // pages, then `repo`, then the first version number, the version, `recent`
         let writes: Vec<(Req, String)> = recorder
             .take_requests()
             .into_iter()
@@ -405,11 +415,11 @@ mod tests {
         assert!(first(Req::Put, "catalog/ops/")? < replaced);
         let created = first(Req::Create, "catalog/created")?;
         let version = first(Req::Create, "catalog/roots/")?;
-        let marker = first(Req::Put, "repo.d/")?;
-        assert!(replaced < created && created < version && version < marker);
-        assert_eq!(writes.len(), marker + 1);
+        let recent_put = first(Req::Put, "recent")?;
+        assert!(replaced < created && created < version && version < recent_put);
+        assert_eq!(writes.len(), recent_put + 1);
 
-        assert_eq!(markers(&up).await?, vec![n0]);
+        assert_eq!(recent(&up).await?, Some(n0));
         let ctx = up.v2.storage_context();
         assert!(matches!(
             read_repo_object(storage.as_ref(), &ctx).await?,
@@ -432,7 +442,6 @@ mod tests {
             (Req::Create, "repo"),
             (Req::Create, "catalog/created"),
             (Req::Create, "catalog/roots/"),
-            (Req::Put, "repo.d/"),
         ];
         for (req, prefix) in faults {
             let (storage, recorder) = recorded_storage().await;
@@ -445,7 +454,7 @@ mod tests {
 
             recorder.arm(Fault { req, prefix, after: None });
             assert!(switch(&up, &history, &generations).await.is_err(), "{prefix}");
-            assert!(markers(&up).await?.is_empty(), "{prefix}");
+            assert_eq!(recent(&up).await?, None, "{prefix}");
 
             // the second run, as the upgrade does it
             let ctx = up.v2.storage_context();
@@ -467,11 +476,10 @@ mod tests {
                 RepoObject::Missing => return Err("`repo` is gone".into()),
             };
             // `repo` is replaced exactly when the failure came after step 6
-            let after_step_6 =
-                matches!(prefix, "catalog/created" | "catalog/roots/" | "repo.d/");
+            let after_step_6 = matches!(prefix, "catalog/created" | "catalog/roots/");
             assert_eq!(was_replaced, after_step_6, "{prefix}");
 
-            assert_eq!(markers(&up).await?, vec![n0], "{prefix}");
+            assert_eq!(recent(&up).await?, Some(n0), "{prefix}");
             let upgraded = Repository::open(Arc::clone(&storage)).execute().await?;
             assert_eq!(upgraded.spec_version(), SpecVersionBin::V3, "{prefix}");
             assert_eq!(refs_of(&upgraded).await?, refs, "{prefix}");
@@ -482,6 +490,22 @@ mod tests {
             );
             assert_eq!(log[1..], ops[..], "{prefix}");
         }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_failed_recent_write_still_switches() -> TestResult {
+        let (storage, recorder) = recorded_storage().await;
+        let up = upgrade_on(&storage, tiny_catalog(), UpgradeOptions::new(false)).await?;
+        let refs = refs_of(&up.repo).await?;
+        let history = History::read(&up).await?;
+
+        recorder.arm(Fault { req: Req::Put, prefix: "recent", after: None });
+        done(&up, &history).await?;
+        assert_eq!(recent(&up).await?, None);
+        let upgraded = Repository::open(Arc::clone(&storage)).execute().await?;
+        assert_eq!(upgraded.spec_version(), SpecVersionBin::V3);
+        assert_eq!(refs_of(&upgraded).await?, refs);
         Ok(())
     }
 
@@ -497,7 +521,7 @@ mod tests {
         let late = up.repo.lookup_branch("main").await?;
 
         assert!(matches!(switch(&up, &history, &generations).await?, Switched::Retry));
-        assert!(markers(&up).await?.is_empty());
+        assert_eq!(recent(&up).await?, None);
         let still_v2 = Repository::open(Arc::clone(&storage)).execute().await?;
         assert_eq!(still_v2.spec_version(), SpecVersionBin::V2);
         assert_eq!(still_v2.lookup_branch("main").await?, late);
@@ -591,7 +615,7 @@ mod tests {
         rival.arm(1, raw_repo_object(&up).await?);
         assert!(matches!(switch(&up, &history, &generations).await?, Switched::Retry));
         // nothing of step 7 was written
-        assert!(markers(&up).await?.is_empty());
+        assert_eq!(recent(&up).await?, None);
         let ctx = up.v3.storage_context();
         assert_eq!(store::reserved_first(storage.as_ref(), &ctx).await?, None);
         let still_v2 = Repository::open(Arc::clone(&storage)).execute().await?;
@@ -651,6 +675,59 @@ mod tests {
         let text = err.kind.to_string();
         assert!(text.contains("stopped half way"), "{text}");
         assert!(!text.contains("still a working Icechunk 2 repository"), "{text}");
+        Ok(())
+    }
+
+    /// Root `n0` as stored keeps `n0` as its newest inline op, and its whole ops log
+    /// (the Icechunk 2 ops below it) reads back from it.
+    async fn first_version_is_keyed_n0(up: &Upgrade, n0: u64) -> TestResult {
+        let ctx = up.v3.storage_context();
+        let (info, _) = store::fetch_version(
+            up.v3.storage().as_ref(),
+            &ctx,
+            n0,
+            up.v3.ic3_decoded_cap(),
+        )
+        .await?
+        .ok_or("no root")?;
+        assert_eq!(info.n, n0);
+        assert_eq!(store::version_of(&info.data), Some(n0));
+        assert_eq!(info.data.ops.keys().copied().collect::<Vec<_>>(), [n0]);
+        let log: Vec<_> = futures::TryStreamExt::try_collect(
+            crate::ic3::catalog::ops::ops_log(Arc::clone(&up.v3), info),
+        )
+        .await?;
+        assert!(log.len() > 1, "{} ops", log.len());
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn the_first_version_is_keyed_by_its_number() -> TestResult {
+        let (storage, _recorder) = recorded_storage().await;
+        let up = upgrade_on(&storage, tiny_catalog(), UpgradeOptions::new(false)).await?;
+        let history = History::read(&up).await?;
+        let n0 = done(&up, &history).await?;
+        first_version_is_keyed_n0(&up, n0).await?;
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_first_version_reserved_by_another_attempt_is_keyed_by_it() -> TestResult {
+        let (storage, _recorder) = recorded_storage().await;
+        let up = upgrade_on(&storage, tiny_catalog(), UpgradeOptions::new(false)).await?;
+        let history = History::read(&up).await?;
+        let prepared = super::prepare(&up, &history, &generations_of(&history)).await?;
+        let proposed = prepared.n0;
+        // another attempt reserves a different number between steps 5 and 7
+        let ctx = up.v3.storage_context();
+        let other = proposed + 1000;
+        assert_eq!(
+            store::reserve_first(up.v3.storage().as_ref(), &ctx, other).await?,
+            other
+        );
+        let n0 = super::publish(&up, prepared).await?;
+        assert_eq!(n0, other);
+        first_version_is_keyed_n0(&up, n0).await?;
         Ok(())
     }
 }

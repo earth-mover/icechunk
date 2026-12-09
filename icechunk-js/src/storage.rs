@@ -63,12 +63,16 @@ pub(crate) fn other_storage_error(s: impl Into<String>) -> StorageError {
     icechunk_storage::other_error(s)
 }
 
-/// Map a JS callback error to the appropriate StorageError.
-/// If the error message contains "ObjectNotFound", return ObjectNotFound.
+/// Map a JS callback error to the appropriate StorageError: an error whose message
+/// contains "ObjectNotFound" is `ObjectNotFound`, "AccessDenied" is `AccessDenied`.
 pub(crate) fn js_storage_error(context: &str, e: impl std::fmt::Display) -> StorageError {
     let msg = e.to_string();
     if msg.contains("ObjectNotFound") {
         StorageError::capture(icechunk_storage::StorageErrorKind::ObjectNotFound)
+    } else if msg.contains("AccessDenied") {
+        StorageError::capture(icechunk_storage::StorageErrorKind::AccessDenied(format!(
+            "{context}: {msg}"
+        )))
     } else {
         other_storage_error(format!("{context}: {msg}"))
     }

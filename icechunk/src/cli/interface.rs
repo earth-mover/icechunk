@@ -1071,10 +1071,10 @@ mod tests {
 
         repo_create(&init_cmd, &config).await.unwrap();
 
-        let repo = path.join("repo.d");
+        let recent = path.join("recent");
         let snapshots = path.join("snapshots");
 
-        assert!(repo.is_dir());
+        assert!(recent.is_file());
         assert!(snapshots.is_dir());
 
         let mut snapshots_contents = read_dir(snapshots).unwrap();
@@ -1573,6 +1573,11 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
         assert_eq!(repository.spec_version(), SpecVersionBin::V2);
     }
 
+    fn remove_icechunk_3_roots(temp: &assert_fs::TempDir) {
+        std::fs::remove_dir_all(temp.path().join("catalog/roots")).unwrap();
+        std::fs::remove_file(temp.path().join("recent")).unwrap();
+    }
+
     #[tokio_test]
     async fn test_repo_upgrade_finishes_a_half_done_switch() {
         let temp = assert_fs::TempDir::new().unwrap();
@@ -1580,8 +1585,8 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
         let args = upgrade_args(&repo_alias);
         repo_upgrade(&repo_alias, &config, quick(&args), Vec::new()).await.unwrap();
 
-        // the state of a crash after `repo` was replaced and before the marker
-        std::fs::remove_dir_all(temp.path().join("repo.d")).unwrap();
+        // the state of a crash after `repo` was replaced and before the first root
+        remove_icechunk_3_roots(&temp);
         let err = open_repository(&repo_alias, &config).await.err().unwrap();
         assert!(format!("{err:#}").contains("stopped half way"), "{err:#}");
 
@@ -1677,8 +1682,8 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
         let (repo_alias, config, _) = setup_v2_repo(&temp).await;
         let args = upgrade_args(&repo_alias);
         repo_upgrade(&repo_alias, &config, quick(&args), Vec::new()).await.unwrap();
-        // the state of a crash after `repo` was replaced and before the marker
-        std::fs::remove_dir_all(temp.path().join("repo.d")).unwrap();
+        // the state of a crash after `repo` was replaced and before the first root
+        remove_icechunk_3_roots(&temp);
 
         let cli = IcechunkCLI::try_parse_from([
             "icechunk",

@@ -602,14 +602,19 @@ async def test_upgrade_the_test_repository_on_local_filesystem(
     assert after == before
 
 
+def remove_icechunk_3_roots(root: pathlib.Path) -> None:
+    shutil.rmtree(root / "catalog" / "roots")
+    (root / "recent").unlink()
+
+
 def test_finish_a_half_done_switch_from_the_storage(tmp_path: pathlib.Path) -> None:
     storage = ic.local_filesystem_storage(str(tmp_path))
     repo = make_v2_repo(storage)
     before = read_history(repo)
     ic.upgrade_icechunk_repository(repo, dry_run=False, no_other_writers=True)
 
-    # the state of a crash after `repo` was replaced and before the marker
-    shutil.rmtree(tmp_path / "repo.d")
+    # the state of a crash after `repo` was replaced and before the first root
+    remove_icechunk_3_roots(tmp_path)
     with pytest.raises(ic.IcechunkError, match="stopped half way") as excinfo:
         ic.Repository.open(storage)
     assert excinfo.value.kind == ic.ErrorKind.UPGRADE_UNFINISHED
@@ -633,8 +638,8 @@ def test_running_the_upgrade_again_finishes_a_half_done_switch(
     before = read_history(repo)
     again = ic.Repository.open(storage)
     ic.upgrade_icechunk_repository(repo, dry_run=False, no_other_writers=True)
-    # the state of a crash after `repo` was replaced and before the marker
-    shutil.rmtree(tmp_path / "repo.d")
+    # the state of a crash after `repo` was replaced and before the first root
+    remove_icechunk_3_roots(tmp_path)
 
     # the same call, with a Repository object opened before the switch
     upgraded = ic.upgrade_icechunk_repository(again, dry_run=False, no_other_writers=True)

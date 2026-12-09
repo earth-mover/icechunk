@@ -336,7 +336,7 @@ async fn only_on_the_icechunk_2_side(
         .collect::<IcechunkResult<Vec<SnapshotId>>>()
         .inject()?;
     let asset_manager = repo.asset_manager();
-    let v3 = asset_manager.fetch_repo_info_v3().await.inject()?;
+    let v3 = asset_manager.fetch_current_repo_info_v3().await.inject()?;
     let mut table = SnapshotTable::new(Arc::clone(asset_manager), &v3.data);
     let mut missing = Vec::new();
     for id in ids {

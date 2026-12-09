@@ -770,6 +770,18 @@ impl RepoUpdateRetryConfig {
     }
 }
 
+/// How far reading the repo info goes to find the current version. Runtime only:
+/// not persisted in the repository.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Freshness {
+    /// The current version, at the time of the read.
+    #[default]
+    Current,
+    /// The copy in `recent`: one round trip, possibly stale. Writes stay safe.
+    Recent,
+}
+
 /// Configuration options for a repository.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RepositoryConfig {
