@@ -575,7 +575,7 @@ pub fn filter_ids_by_id_prefix<'a>(
 
 /// Implementations are free to assume files are never overwritten.
 #[crate::maybe_send_async_trait]
-#[typetag::serde(tag = "type")]
+#[cfg_attr(feature = "storage-serde", typetag::serde(tag = "type"))]
 pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
     /// Return structured metadata about this storage backend for display/repr.
     fn storage_info(&self) -> StorageInfo;
@@ -805,6 +805,33 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         Ok(res)
     }
 }
+
+/// Serde impls for a `typetag` trait object built without the `storage-serde` feature: they
+/// fail at runtime, so types holding the trait object keep their derives while nothing
+/// registers the implementations at startup.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! unserializable_trait_object {
+    ($($dyn_ty:ty),+ $(,)?) => {$(
+        impl ::serde::Serialize for $dyn_ty {
+            fn serialize<S: ::serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(<S::Error as ::serde::ser::Error>::custom(concat!(
+                    "serializing `", stringify!($dyn_ty), "` needs the `storage-serde` feature"
+                )))
+            }
+        }
+        impl<'de> ::serde::Deserialize<'de> for Box<$dyn_ty> {
+            fn deserialize<D: ::serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+                Err(<D::Error as ::serde::de::Error>::custom(concat!(
+                    "deserializing `", stringify!($dyn_ty), "` needs the `storage-serde` feature"
+                )))
+            }
+        }
+    )+};
+}
+
+#[cfg(not(feature = "storage-serde"))]
+unserializable_trait_object!(dyn Storage, dyn Storage + Send + Sync);
 
 /// Split an object request into multiple byte range requests
 ///

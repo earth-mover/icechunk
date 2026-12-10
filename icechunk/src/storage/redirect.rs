@@ -332,7 +332,7 @@ impl std::fmt::Display for RedirectStorage {
 }
 
 #[icechunk_storage::maybe_send_async_trait]
-#[typetag::serde]
+#[cfg_attr(feature = "storage-serde", typetag::serde)]
 impl Storage for RedirectStorage {
     fn storage_info(&self) -> StorageInfo {
         StorageInfo {

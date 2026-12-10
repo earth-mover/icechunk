@@ -60,7 +60,7 @@ impl fmt::Display for LoggingStorage {
 impl sealed::Sealed for LoggingStorage {}
 
 #[icechunk_storage::maybe_send_async_trait]
-#[typetag::serde]
+#[cfg_attr(feature = "storage-serde", typetag::serde)]
 impl Storage for LoggingStorage {
     fn storage_info(&self) -> StorageInfo {
         self.backend.storage_info()

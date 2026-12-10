@@ -33,6 +33,11 @@ tracing.workspace = true
 typetag.workspace = true
 url.workspace = true
 
+[features]
+# `Storage` trait objects (de)serialize through `typetag`. Off, nothing registers
+# storages at startup, so unused backends and `erased_serde` drop out of the binary.
+storage-serde = []
+
 [dev-dependencies]
 tempfile.workspace = true
 
