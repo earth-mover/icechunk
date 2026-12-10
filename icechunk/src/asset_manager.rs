@@ -4080,7 +4080,7 @@ mod test {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
         let record = NodeRecord {
             key: node_key(&Path::new("/a")?),
-            id: NodeId::new([1; 16]),
+            id: NodeId::new([1; 20]),
             doc: split_doc(br#"{"zarr_format":3,"node_type":"group"}"#)?,
             body: RecordBody::Group,
         };

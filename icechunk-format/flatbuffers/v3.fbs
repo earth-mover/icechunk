@@ -9,8 +9,8 @@
 namespace ic3;
 
 struct ObjectId12 { bytes: [ubyte:12]; }
-struct NodeId16 { bytes: [ubyte:16]; }
-struct IndexId16 { bytes: [ubyte:16]; }
+struct NodeId20 { bytes: [ubyte:20]; }
+struct IndexId20 { bytes: [ubyte:20]; }
 struct WriterId16 { bytes: [ubyte:16]; }
 
 enum SnapshotKind : ubyte { Commit = 0, Maintenance = 1 }
@@ -71,13 +71,13 @@ table Location { url: string (required); etag: string; last_modified: uint = nul
 
 table NodeLeaf {
   keys: Keys (required);     // (parent, name) node keys
-  node_ids: [NodeId16];      // per record
+  node_ids: [NodeId20];      // per record
   types: [ubyte];            // per record: 0 group, 1 array
   fields: Fields (required); // per record: zarr.json
   // Per array record, in record order, varints unless noted: ndim; per dimension
   // dim_length and num_chunks; dimension names (presence byte, count, per name 0 for
   // "not specified" or 1 + its UTF-8 length followed by the bytes); key order
-  // (presence byte, ndim dimension indexes); refs stamp (presence byte, 12 bytes);
+  // (presence byte, ndim dimension indexes); refs stamp (presence byte, 16 bytes);
   // placement byte (0 in tree, 1 dense, 2 sparse); for dense and sparse the block in
   // `refs`; for sparse the ref count and ndim coordinates per ref, ascending in key
   // order.
@@ -121,7 +121,7 @@ table TreeRoot {
 }
 
 table IndexDef {
-  id: IndexId16 (required);
+  id: IndexId20 (required);
   name: string (required);
   kind: string (required);         // "btree"
   kind_version: ubyte;             // 1 for btree; 0 is invalid

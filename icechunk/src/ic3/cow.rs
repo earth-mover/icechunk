@@ -1751,7 +1751,7 @@ mod tests {
         fn snapshot(root: TreeRootData) -> SnapshotV3 {
             snapshot(|data| {
                 let def = IndexDefData {
-                    id: IndexId([1; 16]),
+                    id: IndexId([1; 20]),
                     name: "i".to_string(),
                     kind: BTREE_KIND.to_string(),
                     kind_version: BTREE_KIND_VERSION,
@@ -2371,7 +2371,7 @@ mod tests {
         let path = Path::new("/a")?;
         let record = NodeRecord {
             key: node_key(&path),
-            id: NodeId::new([1; 16]),
+            id: NodeId::new([1; 20]),
             doc: split_doc(br#"{"zarr_format":3}"#)?,
             body: RecordBody::Group,
         };

@@ -128,30 +128,33 @@ pub type AttributesId = ObjectId<12, AttributesTag>;
 
 /// The internal id of an array or group.
 ///
-/// Icechunk 2 ids are 8 random bytes stored in bytes 8..16, with bytes 0..8
+/// Icechunk 2 ids are 8 random bytes stored in bytes 12..20, with bytes 0..12
 /// zero. Icechunk 3 ids are described in [`v3::ids`].
-pub type NodeId = ObjectId<16, NodeTag>;
+pub type NodeId = ObjectId<{ v3::ids::NODE_ID_LEN }, NodeTag>;
+
+/// Where an Icechunk 2 id's 8 bytes start in a [`NodeId`].
+const V2_ID_START: usize = v3::ids::NODE_ID_LEN - 8;
 
 impl NodeId {
-    /// An IC2 node id: 8 random bytes in bytes 8..16, bytes 0..8 zero.
+    /// An IC2 node id: 8 random bytes in bytes 12..20, bytes 0..12 zero.
     // A 1e-9 conflict probability requires 2^17.55 ~ 200k nodes
     pub fn random_v2() -> Self {
-        let mut buf = [0u8; 16];
-        rng().fill(&mut buf[8..]);
+        let mut buf = [0u8; v3::ids::NODE_ID_LEN];
+        rng().fill(&mut buf[V2_ID_START..]);
         Self::new(buf)
     }
 
     /// The id an IC2 file stores as `bytes`.
     pub fn from_v2_bytes(bytes: [u8; 8]) -> Self {
-        let mut buf = [0u8; 16];
-        buf[8..].copy_from_slice(&bytes);
+        let mut buf = [0u8; v3::ids::NODE_ID_LEN];
+        buf[V2_ID_START..].copy_from_slice(&bytes);
         Self::new(buf)
     }
 
     /// The 8 bytes an IC2 file stores for this id, or `None` if it is not an
     /// IC2 id.
     pub fn v2_bytes(&self) -> Option<[u8; 8]> {
-        let (high, low) = self.0.split_at(8);
+        let (high, low) = self.0.split_at(V2_ID_START);
         if high.iter().any(|b| *b != 0) {
             return None;
         }
@@ -1217,8 +1220,8 @@ mod tests {
         #[icechunk_macros::test]
         fn v2_ids_keep_their_stored_bytes() -> IcechunkResult<()> {
             let id = NodeId::random_v2();
-            assert_eq!(&id.0[0..8], &[0; 8]);
-            let stored: [u8; 8] = id.0[8..16].try_into().unwrap();
+            assert_eq!(&id.0[0..12], &[0; 12]);
+            let stored: [u8; 8] = id.0[12..20].try_into().unwrap();
             assert_eq!(id.v2_bytes(), Some(stored));
             assert_eq!(NodeId::from_v2_bytes(stored), id);
 
@@ -1242,7 +1245,7 @@ mod tests {
             assert_eq!(id.to_display_string().len(), 13);
             let handle = new_handle();
             assert_eq!(handle.to_display_string(), handle.to_string());
-            assert_eq!(handle.to_display_string().len(), 26);
+            assert_eq!(handle.to_display_string().len(), 32);
         }
 
         #[icechunk_macros::test]

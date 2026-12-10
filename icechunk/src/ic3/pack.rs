@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn pages_take_few_builds_however_they_compress()
     -> Result<(), Box<dyn std::error::Error>> {
-        let id = NodeId::new([7; 16]);
+        let id = NodeId::new([7; 20]);
         // Virtual refs into one file per 96 refs: stored at a few percent of the estimate.
         let virtual_refs = (0..120_000u32)
             .map(|i| {

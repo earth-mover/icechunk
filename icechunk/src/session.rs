@@ -916,8 +916,8 @@ impl Session {
     /// snapshot that wrote it is not in history.
     ///
     /// Every detached snapshot on the same base gets the same generation, so their
-    /// node ids and commit stamps differ only in their random 56-bit salt; collisions
-    /// are negligible at the expected task counts.
+    /// node ids and commit stamps differ only in their random 88-bit salt: the odds
+    /// of a collision are about n²/2⁸⁹ for n snapshots, 1.6e-9 at a billion.
     pub async fn write_detached(
         &mut self,
         message: &str,
@@ -934,6 +934,16 @@ impl Session {
             builder = builder.properties(p);
         }
         builder.execute().await
+    }
+
+    /// [`Session::write_detached`] with `salt` as its commit stamp's salt.
+    #[cfg(test)]
+    pub(crate) async fn write_detached_with_salt(
+        &mut self,
+        message: &str,
+        salt: u128,
+    ) -> SessionResult<SnapshotId> {
+        ic3::commit::FIXED_SALT.scope(salt, self.write_detached(message, None)).await
     }
 
     /// Returns true if this is a fork session (writable, not attached to a branch).

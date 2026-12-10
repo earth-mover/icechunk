@@ -17,7 +17,7 @@ use super::{
     V3Error, V3Result,
     fckey::{FcKeyWriter, FcKeys, RESTART_INTERVAL},
     fields::{FieldsSection, FieldsSlices, FieldsView, FieldsWriter},
-    ids::{IndexId, WriterId},
+    ids::{IndexId, NODE_ID_LEN, WriterId},
     record::{
         ArrayMeta, MetaEntry, NodeRecord, Placement, RecordBody, RecordRefs, TYPE_ARRAY,
         TYPE_GROUP, check_array_meta, get_array_meta, grid_len, put_array_meta,
@@ -353,7 +353,7 @@ fn write_node_leaf<'a>(
     let mut types = Vec::with_capacity(records.len());
     let (mut meta, mut meta_ends) = (Vec::new(), Vec::new());
     for r in records {
-        node_ids.push(fb::NodeId16(r.id.0));
+        node_ids.push(fb::NodeId20(r.id.0));
         fields.push_record(&r.doc);
         let RecordBody::Array(m) = &r.body else {
             types.push(TYPE_GROUP);
@@ -811,7 +811,7 @@ fn parse_node_leaf(base: &[u8], l: fb::NodeLeaf<'_>) -> V3Result<PageCols> {
     let array_meta_ends = u32s(l.array_meta_ends());
     let refs = parse_refs(base, l.refs(), l.writers(), l.locations())?;
     let records = fields.record_ends.len();
-    if node_ids.len() != 16 * n || types.len() != n || records != n {
+    if node_ids.len() != NODE_ID_LEN * n || types.len() != n || records != n {
         return Err(malformed(format!(
             "node leaf of {n} keys, {} node id bytes, {} types, {records} documents",
             node_ids.len(),
@@ -1126,8 +1126,10 @@ impl<'a> PageRef<'a> {
             return Err(wrong_kind(self.cols.kind, "node record"));
         };
         self.check_index(i)?;
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&self.bytes(&n.node_ids)[16 * i..16 * (i + 1)]);
+        let mut id = [0u8; NODE_ID_LEN];
+        id.copy_from_slice(
+            &self.bytes(&n.node_ids)[NODE_ID_LEN * i..NODE_ID_LEN * (i + 1)],
+        );
         let doc = self.fields_view(&n.fields).doc(i)?;
         let body = match self.bytes(&n.types)[i] {
             TYPE_GROUP => RecordBody::Group,
@@ -1545,7 +1547,7 @@ fn write_index_def<'a>(
         return Err(V3Error::Invalid(format!("index {:?}: kind version 0", d.name)));
     }
     let args = fb::IndexDefArgs {
-        id: Some(&fb::IndexId16(d.id.0)),
+        id: Some(&fb::IndexId20(d.id.0)),
         name: Some(fbb.create_string(&d.name)),
         kind: Some(fbb.create_string(&d.kind)),
         kind_version: d.kind_version,
@@ -1915,7 +1917,7 @@ mod tests {
     fn record(path: &str, id: u8, json: &str, body: RecordBody) -> NodeRecord {
         NodeRecord {
             key: node_key(&Path::new(path).unwrap()),
-            id: NodeId::new([id; 16]),
+            id: NodeId::new([id; NODE_ID_LEN]),
             doc: split_doc(json.as_bytes()).unwrap(),
             body,
         }
@@ -2032,7 +2034,7 @@ mod tests {
     }
 
     fn chunk_refs(n: u32) -> Vec<(Vec<u8>, ChunkPayload)> {
-        let id = NodeId::new([7; 16]);
+        let id = NodeId::new([7; NODE_ID_LEN]);
         (0..n)
             .map(|i| {
                 let payload = match i % 3 {
@@ -2062,9 +2064,9 @@ mod tests {
     }
 
     const CHUNK_REFS_LEAF_SHA256: &str =
-        "f1baa15dd3cad194aa42f3a488ec9966f08861e0a63d0fe00480ca40a685bb73";
+        "909122204eaac15f6424d7f1d59a7298dadd991cc465ec878c1c005fa5cb8acc";
     const NODE_LEAF_SHA256: &str =
-        "e9c116f4aceb0f13a8c1a9c585f860942706de6882bf4034719f9355df25ad04";
+        "d480a2687eb7e745dc419543347aaa2f8c352cf9e4e59beea14adbf217017797";
 
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest as _, Sha256};
@@ -2241,7 +2243,7 @@ mod tests {
 
     /// Like `chunk_refs`, with every fourth ref an Icechunk 2 chunk.
     fn chunk_refs_with_v2(n: u32) -> Vec<(Vec<u8>, ChunkPayload)> {
-        let id = NodeId::new([7; 16]);
+        let id = NodeId::new([7; NODE_ID_LEN]);
         (0..n)
             .map(|i| {
                 let payload = match i % 4 {
@@ -2645,7 +2647,7 @@ mod tests {
         let chunk_refs =
             write_tree_root(&mut fbb, &s.chunk_refs, ObjectKind::ChunkRefsLeaf).unwrap();
         let def_args = fb::IndexDefArgs {
-            id: Some(&fb::IndexId16([1; 16])),
+            id: Some(&fb::IndexId20([1; NODE_ID_LEN])),
             name: Some(fbb.create_string("x")),
             kind: Some(fbb.create_string(kind)),
             kind_version,
@@ -2786,7 +2788,7 @@ mod tests {
     fn stored_kind_version_0_is_malformed() {
         let mut fbb = FlatBufferBuilder::new();
         let args = fb::IndexDefArgs {
-            id: Some(&fb::IndexId16(index_id(1).0)),
+            id: Some(&fb::IndexId20(index_id(1).0)),
             name: Some(fbb.create_string("i")),
             kind: Some(fbb.create_string(BTREE_KIND)),
             kind_version: 0,

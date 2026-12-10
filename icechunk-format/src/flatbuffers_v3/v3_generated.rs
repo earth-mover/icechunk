@@ -383,43 +383,43 @@ pub mod ic_3 {
         }
     }
 
-    // struct NodeId16, aligned to 1
+    // struct NodeId20, aligned to 1
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq)]
-    pub struct NodeId16(pub [u8; 16]);
-    impl Default for NodeId16 {
+    pub struct NodeId20(pub [u8; 20]);
+    impl Default for NodeId20 {
         fn default() -> Self {
-            Self([0; 16])
+            Self([0; 20])
         }
     }
-    impl ::core::fmt::Debug for NodeId16 {
+    impl ::core::fmt::Debug for NodeId20 {
         fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-            f.debug_struct("NodeId16").field("bytes", &self.bytes()).finish()
+            f.debug_struct("NodeId20").field("bytes", &self.bytes()).finish()
         }
     }
 
-    impl ::flatbuffers::SimpleToVerifyInSlice for NodeId16 {}
-    impl<'a> ::flatbuffers::Follow<'a> for NodeId16 {
-        type Inner = &'a NodeId16;
+    impl ::flatbuffers::SimpleToVerifyInSlice for NodeId20 {}
+    impl<'a> ::flatbuffers::Follow<'a> for NodeId20 {
+        type Inner = &'a NodeId20;
         #[inline]
         unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            unsafe { <&'a NodeId16>::follow(buf, loc) }
+            unsafe { <&'a NodeId20>::follow(buf, loc) }
         }
     }
-    impl<'a> ::flatbuffers::Follow<'a> for &'a NodeId16 {
-        type Inner = &'a NodeId16;
+    impl<'a> ::flatbuffers::Follow<'a> for &'a NodeId20 {
+        type Inner = &'a NodeId20;
         #[inline]
         unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            unsafe { ::flatbuffers::follow_cast_ref::<NodeId16>(buf, loc) }
+            unsafe { ::flatbuffers::follow_cast_ref::<NodeId20>(buf, loc) }
         }
     }
-    impl<'b> ::flatbuffers::Push for NodeId16 {
-        type Output = NodeId16;
+    impl<'b> ::flatbuffers::Push for NodeId20 {
+        type Output = NodeId20;
         #[inline]
         unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
             let src = unsafe {
                 ::core::slice::from_raw_parts(
-                    self as *const NodeId16 as *const u8,
+                    self as *const NodeId20 as *const u8,
                     <Self as ::flatbuffers::Push>::size(),
                 )
             };
@@ -431,7 +431,7 @@ pub mod ic_3 {
         }
     }
 
-    impl<'a> ::flatbuffers::Verifiable for NodeId16 {
+    impl<'a> ::flatbuffers::Verifiable for NodeId20 {
         #[inline]
         fn run_verifier(
             v: &mut ::flatbuffers::Verifier,
@@ -441,15 +441,15 @@ pub mod ic_3 {
         }
     }
 
-    impl<'a> NodeId16 {
+    impl<'a> NodeId20 {
         #[allow(clippy::too_many_arguments)]
-        pub fn new(bytes: &[u8; 16]) -> Self {
-            let mut s = Self([0; 16]);
+        pub fn new(bytes: &[u8; 20]) -> Self {
+            let mut s = Self([0; 20]);
             s.set_bytes(bytes);
             s
         }
 
-        pub fn bytes(&'a self) -> ::flatbuffers::Array<'a, u8, 16> {
+        pub fn bytes(&'a self) -> ::flatbuffers::Array<'a, u8, 20> {
             // Safety:
             // Created from a valid Table for this object
             // Which contains a valid array in this slot
@@ -457,7 +457,7 @@ pub mod ic_3 {
             unsafe { ::flatbuffers::Array::follow(&self.0, 0) }
         }
 
-        pub fn set_bytes(&mut self, items: &[u8; 16]) {
+        pub fn set_bytes(&mut self, items: &[u8; 20]) {
             // Safety:
             // Created from a valid Table for this object
             // Which contains a valid array in this slot
@@ -465,43 +465,43 @@ pub mod ic_3 {
         }
     }
 
-    // struct IndexId16, aligned to 1
+    // struct IndexId20, aligned to 1
     #[repr(transparent)]
     #[derive(Clone, Copy, PartialEq)]
-    pub struct IndexId16(pub [u8; 16]);
-    impl Default for IndexId16 {
+    pub struct IndexId20(pub [u8; 20]);
+    impl Default for IndexId20 {
         fn default() -> Self {
-            Self([0; 16])
+            Self([0; 20])
         }
     }
-    impl ::core::fmt::Debug for IndexId16 {
+    impl ::core::fmt::Debug for IndexId20 {
         fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-            f.debug_struct("IndexId16").field("bytes", &self.bytes()).finish()
+            f.debug_struct("IndexId20").field("bytes", &self.bytes()).finish()
         }
     }
 
-    impl ::flatbuffers::SimpleToVerifyInSlice for IndexId16 {}
-    impl<'a> ::flatbuffers::Follow<'a> for IndexId16 {
-        type Inner = &'a IndexId16;
+    impl ::flatbuffers::SimpleToVerifyInSlice for IndexId20 {}
+    impl<'a> ::flatbuffers::Follow<'a> for IndexId20 {
+        type Inner = &'a IndexId20;
         #[inline]
         unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            unsafe { <&'a IndexId16>::follow(buf, loc) }
+            unsafe { <&'a IndexId20>::follow(buf, loc) }
         }
     }
-    impl<'a> ::flatbuffers::Follow<'a> for &'a IndexId16 {
-        type Inner = &'a IndexId16;
+    impl<'a> ::flatbuffers::Follow<'a> for &'a IndexId20 {
+        type Inner = &'a IndexId20;
         #[inline]
         unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
-            unsafe { ::flatbuffers::follow_cast_ref::<IndexId16>(buf, loc) }
+            unsafe { ::flatbuffers::follow_cast_ref::<IndexId20>(buf, loc) }
         }
     }
-    impl<'b> ::flatbuffers::Push for IndexId16 {
-        type Output = IndexId16;
+    impl<'b> ::flatbuffers::Push for IndexId20 {
+        type Output = IndexId20;
         #[inline]
         unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
             let src = unsafe {
                 ::core::slice::from_raw_parts(
-                    self as *const IndexId16 as *const u8,
+                    self as *const IndexId20 as *const u8,
                     <Self as ::flatbuffers::Push>::size(),
                 )
             };
@@ -513,7 +513,7 @@ pub mod ic_3 {
         }
     }
 
-    impl<'a> ::flatbuffers::Verifiable for IndexId16 {
+    impl<'a> ::flatbuffers::Verifiable for IndexId20 {
         #[inline]
         fn run_verifier(
             v: &mut ::flatbuffers::Verifier,
@@ -523,15 +523,15 @@ pub mod ic_3 {
         }
     }
 
-    impl<'a> IndexId16 {
+    impl<'a> IndexId20 {
         #[allow(clippy::too_many_arguments)]
-        pub fn new(bytes: &[u8; 16]) -> Self {
-            let mut s = Self([0; 16]);
+        pub fn new(bytes: &[u8; 20]) -> Self {
+            let mut s = Self([0; 20]);
             s.set_bytes(bytes);
             s
         }
 
-        pub fn bytes(&'a self) -> ::flatbuffers::Array<'a, u8, 16> {
+        pub fn bytes(&'a self) -> ::flatbuffers::Array<'a, u8, 20> {
             // Safety:
             // Created from a valid Table for this object
             // Which contains a valid array in this slot
@@ -539,7 +539,7 @@ pub mod ic_3 {
             unsafe { ::flatbuffers::Array::follow(&self.0, 0) }
         }
 
-        pub fn set_bytes(&mut self, items: &[u8; 16]) {
+        pub fn set_bytes(&mut self, items: &[u8; 20]) {
             // Safety:
             // Created from a valid Table for this object
             // Which contains a valid array in this slot
@@ -2001,13 +2001,13 @@ pub mod ic_3 {
             }
         }
         #[inline]
-        pub fn node_ids(&self) -> Option<::flatbuffers::Vector<'a, NodeId16>> {
+        pub fn node_ids(&self) -> Option<::flatbuffers::Vector<'a, NodeId20>> {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
             unsafe {
                 self._tab.get::<::flatbuffers::ForwardsUOffset<
-                    ::flatbuffers::Vector<'a, NodeId16>,
+                    ::flatbuffers::Vector<'a, NodeId20>,
                 >>(NodeLeaf::VT_NODE_IDS, None)
             }
         }
@@ -2109,7 +2109,7 @@ pub mod ic_3 {
         ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
             v.visit_table(pos)?
      .visit_field::<::flatbuffers::ForwardsUOffset<Keys>>("keys", Self::VT_KEYS, true)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, NodeId16>>>("node_ids", Self::VT_NODE_IDS, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, NodeId20>>>("node_ids", Self::VT_NODE_IDS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("types", Self::VT_TYPES, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<Fields>>("fields", Self::VT_FIELDS, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("array_meta", Self::VT_ARRAY_META, false)?
@@ -2124,7 +2124,7 @@ pub mod ic_3 {
     pub struct NodeLeafArgs<'a> {
         pub keys: Option<::flatbuffers::WIPOffset<Keys<'a>>>,
         pub node_ids:
-            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, NodeId16>>>,
+            Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, NodeId20>>>,
         pub types: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
         pub fields: Option<::flatbuffers::WIPOffset<Fields<'a>>>,
         pub array_meta: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
@@ -2171,7 +2171,7 @@ pub mod ic_3 {
         #[inline]
         pub fn add_node_ids(
             &mut self,
-            node_ids: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, NodeId16>>,
+            node_ids: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b, NodeId20>>,
         ) {
             self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
                 NodeLeaf::VT_NODE_IDS,
@@ -3310,11 +3310,11 @@ pub mod ic_3 {
         }
 
         #[inline]
-        pub fn id(&self) -> &'a IndexId16 {
+        pub fn id(&self) -> &'a IndexId20 {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
-            unsafe { self._tab.get::<IndexId16>(IndexDef::VT_ID, None).unwrap() }
+            unsafe { self._tab.get::<IndexId20>(IndexDef::VT_ID, None).unwrap() }
         }
         #[inline]
         pub fn name(&self) -> &'a str {
@@ -3368,7 +3368,7 @@ pub mod ic_3 {
             pos: usize,
         ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
             v.visit_table(pos)?
-     .visit_field::<IndexId16>("id", Self::VT_ID, true)?
+     .visit_field::<IndexId20>("id", Self::VT_ID, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("name", Self::VT_NAME, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("kind", Self::VT_KIND, true)?
      .visit_field::<u8>("kind_version", Self::VT_KIND_VERSION, false)?
@@ -3378,7 +3378,7 @@ pub mod ic_3 {
         }
     }
     pub struct IndexDefArgs<'a> {
-        pub id: Option<&'a IndexId16>,
+        pub id: Option<&'a IndexId20>,
         pub name: Option<::flatbuffers::WIPOffset<&'a str>>,
         pub kind: Option<::flatbuffers::WIPOffset<&'a str>>,
         pub kind_version: u8,
@@ -3403,8 +3403,8 @@ pub mod ic_3 {
     }
     impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> IndexDefBuilder<'a, 'b, A> {
         #[inline]
-        pub fn add_id(&mut self, id: &IndexId16) {
-            self.fbb_.push_slot_always::<&IndexId16>(IndexDef::VT_ID, id);
+        pub fn add_id(&mut self, id: &IndexId20) {
+            self.fbb_.push_slot_always::<&IndexId20>(IndexDef::VT_ID, id);
         }
         #[inline]
         pub fn add_name(&mut self, name: ::flatbuffers::WIPOffset<&'b str>) {

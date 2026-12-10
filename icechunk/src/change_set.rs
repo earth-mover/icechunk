@@ -1603,7 +1603,7 @@ mod tests {
         cs.update_group(&existing, &pathify("/e"), Bytes::from_static(b"{}")).unwrap();
         cs.track_updated_path(&existing, &pathify("/e")).unwrap();
 
-        let (g, a) = (NodeId::new([1; 16]), NodeId::new([2; 16]));
+        let (g, a) = (NodeId::new([1; 20]), NodeId::new([2; 20]));
         cs.replace_node_ids(&[(group, g.clone()), (array.clone(), a.clone())].into());
         assert_eq!(cs.get_group(&pathify("/g")).map(|(id, _)| id), Some(&g));
         assert_eq!(cs.get_array(&pathify("/g/a")).map(|(id, _)| id), Some(&a));

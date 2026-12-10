@@ -73,6 +73,21 @@ pub struct CommitResult {
     pub assigned: HashMap<NodeId, NodeId>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The salt of every commit stamp `write_snapshot` draws in this task, so tests
+    /// can make two snapshots' stamps collide.
+    pub(crate) static FIXED_SALT: u128;
+}
+
+fn commit_stamp(generation: u64) -> RepositoryResult<CommitStamp> {
+    #[cfg(test)]
+    if let Ok(salt) = FIXED_SALT.try_with(|salt| *salt) {
+        return CommitStamp::new(generation, salt).or_repo();
+    }
+    CommitStamp::random(generation).or_repo()
+}
+
 /// Writes the pages and the snapshot of a commit on `req.base`; the repo info is
 /// left to the caller.
 pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResult> {
@@ -81,7 +96,7 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
 
     let base = am.fetch_snapshot_v3(base).await.inject()?;
     ensure_indexes_supported(&base)?;
-    let stamp = CommitStamp::random(base.data.generation).or_repo().inject()?;
+    let stamp = commit_stamp(base.data.generation).inject()?;
     let generation = base
         .data
         .generation

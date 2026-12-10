@@ -21,8 +21,8 @@ use icechunk::{
         },
         v3::{
             ids::{
-                CATALOG_ROOTS_DIR, IndexId, RECENT, catalog_root_path, chunk_name,
-                is_handle, node_generation, snapshot_path,
+                CATALOG_ROOTS_DIR, IndexId, RECENT, STAMP_LEN, catalog_root_path,
+                chunk_name, is_handle, node_generation, snapshot_path, stamp_bytes,
             },
             keys::node_key,
             page::{
@@ -427,8 +427,8 @@ async fn metadata_commits() -> Result<(), Box<dyn std::error::Error>> {
     committed.sort_by_key(|n| node_key(&n.path));
     for (i, node) in committed.iter().enumerate() {
         assert_eq!(node_generation(&node.id), base_generation);
-        assert_eq!(node.id.0[..12], committed[0].id.0[..12]);
-        assert_eq!(node.id.0[12..], (i as u32).to_be_bytes());
+        assert_eq!(stamp_bytes(&node.id), stamp_bytes(&committed[0].id));
+        assert_eq!(node.id.0[STAMP_LEN..], (i as u32).to_be_bytes());
     }
     assert_nodes(&reader, &committed).await?;
     assert_eq!(
