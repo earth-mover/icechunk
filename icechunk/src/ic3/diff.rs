@@ -958,7 +958,7 @@ mod tests {
             .map(|i| {
                 Ok(NodeRecord {
                     key: node_key(&Path::new(&format!("/g{i:06}"))?),
-                    id: NodeId::new([1; 16]),
+                    id: NodeId::new([1; 20]),
                     doc: split_doc(br#"{"zarr_format":3}"#)?,
                     body: RecordBody::Group,
                 })
@@ -993,7 +993,7 @@ mod tests {
     fn group_record(i: u32, doc: &str) -> TestResult<NodeRecord> {
         Ok(NodeRecord {
             key: node_key(&Path::new(&format!("/g{i:06}"))?),
-            id: NodeId::new([1; 16]),
+            id: NodeId::new([1; 20]),
             doc: split_doc(doc.as_bytes())?,
             body: RecordBody::Group,
         })

@@ -845,7 +845,7 @@ mod tests {
         };
         let mut data: SnapshotData = SnapshotV3::initial();
         let def = IndexDefData {
-            id: IndexId([1; 16]),
+            id: IndexId([1; 20]),
             name: "i".to_string(),
             kind: BTREE_KIND.to_string(),
             kind_version: BTREE_KIND_VERSION,
@@ -1015,7 +1015,7 @@ mod tests {
                 let json = format!(r#"{{"zarr_format":3,"attributes":{{"i":{i}}}}}"#);
                 NodeRecord {
                     key: node_key(&path),
-                    id: NodeId::new([(i % 251) as u8; 16]),
+                    id: NodeId::new([(i % 251) as u8; 20]),
                     doc: split_doc(json.as_bytes()).unwrap(),
                     body,
                 }
@@ -1024,7 +1024,7 @@ mod tests {
         records.sort_by(|a, b| a.key.cmp(&b.key));
         let refs: Vec<(Key, ChunkPayload)> = (0u32..3_000)
             .map(|i| {
-                let id = NodeId::new([(i / 100) as u8; 16]);
+                let id = NodeId::new([(i / 100) as u8; 20]);
                 let key = chunk_refs_key(&id, &[i % 100 / 10, i % 10], None).unwrap();
                 let payload = match i % 4 {
                     0 => ChunkPayload::Inline(bytes::Bytes::from(vec![i as u8; 5])),

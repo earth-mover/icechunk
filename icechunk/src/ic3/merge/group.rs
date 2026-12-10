@@ -305,7 +305,7 @@ mod tests {
             ChunkIndices, format_constants::SpecVersionBin, snapshot::ArrayShape,
             v3::page::SnapshotData,
         },
-        ic3::{merge::batch::SkipConflicting, test_utils::walk_tree},
+        ic3::{logical, merge::batch::SkipConflicting, test_utils::walk_tree},
         new_in_memory_storage,
     };
 
@@ -597,6 +597,71 @@ mod tests {
         assert!(walked.leaves.iter().any(|id| source_leaves.contains(id)));
         // one snapshot for the group: one at a time grows the generation per source
         assert_eq!(tip.data.generation, top + 1);
+        Ok(())
+    }
+
+    /// Two detached snapshots whose commit stamps collide give their new arrays one
+    /// id: a batch refuses to copy the second one's refs into the range the first's
+    /// took, grouped or one at a time.
+    #[tokio::test]
+    async fn colliding_stamps_are_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let config = RepositoryConfig {
+            ic3: Some(Ic3Config {
+                in_record_refs_max_bytes: Some(64),
+                ..Ic3Config::default()
+            }),
+            ..RepositoryConfig::default()
+        };
+        let repo = Repository::create(new_in_memory_storage().await?)
+            .spec_version(SpecVersionBin::V3)
+            .config(config)
+            .execute()
+            .await?;
+        let meta = br#"{"zarr_format":3,"node_type":"array","shape":[50],
+            "data_type":"int32",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0,"codecs":[{"name":"bytes"}],"attributes":{}}"#;
+        let mut s = repo.writable_session("main").await?;
+        let group = br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#;
+        s.add_group(Path::root(), Bytes::from_static(group)).await?;
+        let base = s.commit("base").execute().await?;
+        let am = repo.asset_manager();
+
+        let mut sources = Vec::new();
+        let mut ids = Vec::new();
+        for p in ["/a", "/b"] {
+            let path = Path::new(p)?;
+            let mut s = repo.detached_session(&base).await?;
+            let shape = ArrayShape::new([(50, 50)]).ok_or("shape")?;
+            s.add_array(path.clone(), shape, None, Bytes::from_static(meta)).await?;
+            for i in 0..50 {
+                s.set_chunk_ref(path.clone(), ChunkIndices(vec![i]), Some(inline(i)))
+                    .await?;
+            }
+            let id = s.write_detached_with_salt("task", 1 << 40).await?;
+            let snap = am.fetch_snapshot_v3(&id).await?;
+            let rec = crate::ic3::read::existing_record(am, &snap, &path)
+                .await?
+                .ok_or("the new array")?;
+            assert!(logical::in_tree(&rec));
+            ids.push(rec.id);
+            sources.push(id);
+        }
+        assert_eq!(ids[0], ids[1]);
+
+        let (policy, opts) = (&SkipConflicting, Default::default);
+        let refused = [
+            repo.merge_batch("main", &base, &sources, policy, opts()).await,
+            repo.merge_batch_one_at_a_time("main", &base, &sources, policy, opts()).await,
+        ];
+        for res in refused {
+            let err = res.err().ok_or("a refused batch")?;
+            assert!(
+                err.to_string().contains("the tree holds keys in its range"),
+                "{err}"
+            );
+        }
         Ok(())
     }
 }

@@ -35,7 +35,7 @@ use crate::{
         manifest::ChunkPayload,
         snapshot::ArrayShape,
         v3::{
-            ids::{CommitStamp, node_generation},
+            ids::{CommitStamp, node_generation, stamp_bytes},
             keys::{chunk_refs_key, chunk_refs_range, path_from_node_key},
             page::TreeRootData,
             record::{ArrayMeta, NodeRecord, RecordBody, RecordRefs},
@@ -594,11 +594,6 @@ fn copied_whole<'c>(created: &'c [NodeId], plan: &Planned) -> Option<&'c NodeId>
     created.binary_search(&s.id).ok().and_then(|i| created.get(i))
 }
 
-/// The commit stamp an id starts with.
-fn stamp_of(id: &NodeId) -> &[u8] {
-    &id.0[..12]
-}
-
 /// Marks the plans that copy a created array whole as `InRun` and returns the key
 /// range of each run of consecutive such arrays in `created`. A run has one commit
 /// stamp: target ids of another stamp may sort between two stamps' ids. A run copies
@@ -615,7 +610,7 @@ pub(super) fn plan_runs(
         .collect();
     let runs = created
         .split(|id| !copied.contains_key(id))
-        .flat_map(|ids| ids.chunk_by(|a, b| stamp_of(a) == stamp_of(b)))
+        .flat_map(|ids| ids.chunk_by(|a, b| stamp_bytes(a) == stamp_bytes(b)))
         .filter_map(|run| {
             Some((chunk_refs_range(run.first()?).0, chunk_refs_range(run.last()?).1))
         })

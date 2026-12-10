@@ -13,9 +13,14 @@ use crate::{NodeId, SnapshotId};
 pub const HANDLE_GENERATION: u64 = (1 << 40) - 1;
 pub const MAX_GENERATION: u64 = HANDLE_GENERATION - 1;
 
-const SALT_MASK: u64 = (1 << 56) - 1;
-/// The three salt bytes that follow the generation in a stamp.
-const SALT_TOP_MASK: u64 = SALT_MASK & !0xFFFF_FFFF;
+/// The bytes of a [`CommitStamp`].
+pub const STAMP_LEN: usize = 16;
+/// The bytes of a node id or an index id: a stamp and a u32 counter.
+pub const NODE_ID_LEN: usize = STAMP_LEN + 4;
+
+const SALT_MASK: u128 = (1 << 88) - 1;
+/// The seven salt bytes that follow the generation in a stamp.
+const SALT_TOP_MASK: u128 = SALT_MASK & !0xFFFF_FFFF;
 
 pub const SNAPSHOTS_DIR: &str = "snapshots";
 pub const NODES_DIR: &str = "nodes";
@@ -31,28 +36,28 @@ pub const RECENT: &str = "recent";
 pub const CATALOG_SNAPSHOTS_DIR: &str = "catalog/snapshots";
 pub const CATALOG_OPS_DIR: &str = "catalog/ops";
 
-/// One commit attempt: generation (40 bits) ‖ salt (56 bits), big-endian.
+/// One commit attempt: generation (40 bits) ‖ salt (88 bits), big-endian.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
-pub struct CommitStamp(pub [u8; 12]);
+pub struct CommitStamp(pub [u8; STAMP_LEN]);
 
 impl CommitStamp {
-    /// Fails if `generation` exceeds [`MAX_GENERATION`]; `salt` is masked to 56 bits.
-    pub fn new(generation: u64, salt: u64) -> V3Result<Self> {
+    /// Fails if `generation` exceeds [`MAX_GENERATION`]; `salt` is masked to 88 bits.
+    pub fn new(generation: u64, salt: u128) -> V3Result<Self> {
         if generation > MAX_GENERATION {
             return Err(V3Error::Invalid(format!(
                 "generation {generation} exceeds the maximum {MAX_GENERATION}"
             )));
         }
-        let mut buf = [0u8; 12];
+        let mut buf = [0u8; STAMP_LEN];
         buf[0..5].copy_from_slice(&generation.to_be_bytes()[3..8]);
-        buf[5..12].copy_from_slice(&(salt & SALT_MASK).to_be_bytes()[1..8]);
+        buf[5..16].copy_from_slice(&(salt & SALT_MASK).to_be_bytes()[5..16]);
         Ok(Self(buf))
     }
 
-    /// A stamp with a random salt whose top three bytes are not all zero. Stamps
-    /// with those three bytes zero belong to converted Icechunk 2 nodes
+    /// A stamp with a random salt whose top seven bytes are not all zero. Stamps
+    /// with those seven bytes zero belong to converted Icechunk 2 nodes
     /// ([`converted_node_id`]).
     pub fn random(generation: u64) -> V3Result<Self> {
         Self::new(generation, native_salt(|| rng().random()))
@@ -62,15 +67,15 @@ impl CommitStamp {
         generation_of(&self.0)
     }
 
-    pub fn salt(&self) -> u64 {
-        let mut buf = [0u8; 8];
-        buf[1..8].copy_from_slice(&self.0[5..12]);
-        u64::from_be_bytes(buf)
+    pub fn salt(&self) -> u128 {
+        let mut buf = [0u8; 16];
+        buf[5..16].copy_from_slice(&self.0[5..16]);
+        u128::from_be_bytes(buf)
     }
 }
 
-/// The first salt `draw` gives whose top three bytes are not all zero.
-fn native_salt(mut draw: impl FnMut() -> u64) -> u64 {
+/// The first salt `draw` gives whose top seven bytes are not all zero.
+fn native_salt(mut draw: impl FnMut() -> u128) -> u128 {
     loop {
         let salt = draw() & SALT_MASK;
         if salt & SALT_TOP_MASK != 0 {
@@ -92,7 +97,7 @@ pub fn node_id(stamp: &CommitStamp, index: u32) -> NodeId {
 
 /// A random id whose generation field is [`HANDLE_GENERATION`].
 pub fn new_handle() -> NodeId {
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; NODE_ID_LEN];
     rng().fill(&mut buf[..]);
     buf[0..5].copy_from_slice(&HANDLE_GENERATION.to_be_bytes()[3..8]);
     NodeId::new(buf)
@@ -106,47 +111,52 @@ pub fn node_generation(id: &NodeId) -> u64 {
     generation_of(&id.0)
 }
 
-/// The id of a node converted from Icechunk 2: `generation ‖ 00 00 00 ‖ v2`.
+/// The id of a node converted from Icechunk 2: `generation ‖ 7 zero bytes ‖ v2`.
 pub fn converted_node_id(generation: u64, v2: [u8; 8]) -> V3Result<NodeId> {
     let [a, b, c, d, e, f, g, h] = v2;
-    let salt = u64::from(u32::from_be_bytes([a, b, c, d]));
+    let salt = u128::from(u32::from_be_bytes([a, b, c, d]));
     Ok(node_id(&CommitStamp::new(generation, salt)?, u32::from_be_bytes([e, f, g, h])))
 }
 
 /// The Icechunk 2 id inside a converted node id; `None` for a native id or a handle.
 pub fn v2_node_id_of(id: &NodeId) -> Option<[u8; 8]> {
-    if is_handle(id) || id.0[5..8] != [0; 3] {
+    if is_handle(id) || id.0[5..12] != [0; 7] {
         return None;
     }
     let mut v2 = [0u8; 8];
-    v2.copy_from_slice(&id.0[8..16]);
+    v2.copy_from_slice(&id.0[12..20]);
     Some(v2)
 }
 
-/// The refs stamp of an array in a converted snapshot: `generation ‖` the first 7
+/// The refs stamp of an array in a converted snapshot: `generation ‖` the first 11
 /// bytes of SHA-256 of the snapshot id.
 pub fn converted_refs_stamp(
     generation: u64,
     snapshot: &SnapshotId,
 ) -> V3Result<CommitStamp> {
     let digest = Sha256::digest(snapshot.0);
-    let mut salt = [0u8; 8];
-    salt[1..8].copy_from_slice(&digest[0..7]);
-    CommitStamp::new(generation, u64::from_be_bytes(salt))
+    let mut salt = [0u8; 16];
+    salt[5..16].copy_from_slice(&digest[0..11]);
+    CommitStamp::new(generation, u128::from_be_bytes(salt))
 }
 
-fn stamp_and_counter(stamp: &CommitStamp, counter: u32) -> [u8; 16] {
-    let mut buf = [0u8; 16];
-    buf[0..12].copy_from_slice(&stamp.0);
-    buf[12..16].copy_from_slice(&counter.to_be_bytes());
+fn stamp_and_counter(stamp: &CommitStamp, counter: u32) -> [u8; NODE_ID_LEN] {
+    let mut buf = [0u8; NODE_ID_LEN];
+    buf[0..STAMP_LEN].copy_from_slice(&stamp.0);
+    buf[STAMP_LEN..].copy_from_slice(&counter.to_be_bytes());
     buf
+}
+
+/// The commit stamp a node id starts with.
+pub fn stamp_bytes(id: &NodeId) -> &[u8] {
+    &id.0[..STAMP_LEN]
 }
 
 /// `stamp ‖ counter` (u32 big-endian) over the indexes one commit creates.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
-pub struct IndexId(pub [u8; 16]);
+pub struct IndexId(pub [u8; NODE_ID_LEN]);
 
 impl IndexId {
     pub fn new(stamp: &CommitStamp, counter: u32) -> Self {
@@ -255,16 +265,17 @@ mod tests {
 
     #[test]
     fn node_id_round_trips_its_fields() -> V3Result<()> {
-        let (generation, salt) = (0x12_3456_789A, 0x00AB_CDEF_0123_4567);
+        let (generation, salt) = (0x12_3456_789A, 0x00AB_CDEF_0123_4567_89AB_CDEF);
         let stamp = CommitStamp::new(generation, salt)?;
         assert_eq!(stamp.generation(), generation);
         assert_eq!(stamp.salt(), salt);
 
         let id = node_id(&stamp, 0xDEAD_BEEF);
         assert_eq!(node_generation(&id), generation);
-        assert_eq!(&id.0[0..12], &stamp.0);
+        assert_eq!(&id.0[0..16], &stamp.0);
+        assert_eq!(stamp_bytes(&id), &stamp.0);
         assert_eq!(
-            u32::from_be_bytes([id.0[12], id.0[13], id.0[14], id.0[15]]),
+            u32::from_be_bytes([id.0[16], id.0[17], id.0[18], id.0[19]]),
             0xDEAD_BEEF
         );
 
@@ -277,8 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn salt_is_masked_to_56_bits() -> V3Result<()> {
-        let stamp = CommitStamp::new(MAX_GENERATION, u64::MAX)?;
+    fn salt_is_masked_to_88_bits() -> V3Result<()> {
+        let stamp = CommitStamp::new(MAX_GENERATION, u128::MAX)?;
         assert_eq!(stamp.generation(), MAX_GENERATION);
         assert_eq!(stamp.salt(), SALT_MASK);
         Ok(())
@@ -303,8 +314,8 @@ mod tests {
         assert_eq!(
             id.0,
             [
-                0x12, 0x34, 0x56, 0x78, 0x9A, 0, 0, 0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
-                0xA6, 0xA7, 0xA8
+                0x12, 0x34, 0x56, 0x78, 0x9A, 0, 0, 0, 0, 0, 0, 0, 0xA1, 0xA2, 0xA3,
+                0xA4, 0xA5, 0xA6, 0xA7, 0xA8
             ]
         );
         assert_eq!(node_generation(&id), 0x12_3456_789A);
@@ -330,9 +341,9 @@ mod tests {
         for _ in 0..1000 {
             assert_eq!(v2_node_id_of(&node_id(&CommitStamp::random(7)?, 3)), None);
         }
-        // a handle, even one whose bytes 5..8 are zero
+        // a handle, even one whose bytes 5..12 are zero
         let mut handle = new_handle().0;
-        handle[5..8].fill(0);
+        handle[5..12].fill(0);
         assert_eq!(v2_node_id_of(&NodeId::new(handle)), None);
         // the smallest salt a native stamp may have, and the largest it may not
         assert_eq!(v2_node_id_of(&node_id(&CommitStamp::new(7, 1 << 32)?, 0)), None);
@@ -343,16 +354,15 @@ mod tests {
     }
 
     #[test]
-    fn native_salts_never_start_with_three_zero_bytes() -> V3Result<()> {
-        // drawn again: 0, the largest salt with three zero top bytes, and a value
+    fn native_salts_never_start_with_seven_zero_bytes() -> V3Result<()> {
+        // drawn again: 0, the largest salt with seven zero top bytes, and a value
         // that has bits only above the salt and in its low bytes
-        let mut draws =
-            [0u64, 0xFFFF_FFFF, 0xFF00_0000_0000_0001, 1 << 32, 5].into_iter();
-        assert_eq!(native_salt(|| draws.next().unwrap_or(u64::MAX)), 1 << 32);
+        let mut draws = [0u128, 0xFFFF_FFFF, 0xFF << 120 | 1, 1 << 32, 5].into_iter();
+        assert_eq!(native_salt(|| draws.next().unwrap_or(u128::MAX)), 1 << 32);
         assert_eq!(draws.next(), Some(5));
-        assert_eq!(native_salt(|| u64::MAX), SALT_MASK);
+        assert_eq!(native_salt(|| u128::MAX), SALT_MASK);
         for _ in 0..1000 {
-            assert_ne!(CommitStamp::random(3)?.0[5..8], [0; 3]);
+            assert_ne!(CommitStamp::random(3)?.0[5..12], [0; 7]);
         }
         Ok(())
     }
@@ -362,7 +372,7 @@ mod tests {
         let snapshot = SnapshotId::new([7; 12]);
         let stamp = converted_refs_stamp(9, &snapshot)?;
         assert_eq!(stamp.generation(), 9);
-        assert_eq!(&stamp.0[5..12], &Sha256::digest([7u8; 12])[0..7]);
+        assert_eq!(&stamp.0[5..16], &Sha256::digest([7u8; 12])[0..11]);
         assert_eq!(converted_refs_stamp(9, &snapshot)?, stamp);
         assert_ne!(converted_refs_stamp(9, &SnapshotId::new([8; 12]))?, stamp);
         assert_ne!(converted_refs_stamp(10, &snapshot)?, stamp);
@@ -374,8 +384,8 @@ mod tests {
     fn index_id_layout() -> V3Result<()> {
         let stamp = CommitStamp::new(7, 9)?;
         let id = IndexId::new(&stamp, 3);
-        assert_eq!(&id.0[0..12], &stamp.0);
-        assert_eq!(&id.0[12..16], &3u32.to_be_bytes());
+        assert_eq!(&id.0[0..16], &stamp.0);
+        assert_eq!(&id.0[16..20], &3u32.to_be_bytes());
         Ok(())
     }
 
