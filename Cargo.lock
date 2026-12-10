@@ -2329,6 +2329,7 @@ dependencies = [
  "icechunk-storage",
  "icechunk-types",
  "object_store",
+ "percent-encoding",
  "rand 0.10.4",
  "rmp-serde",
  "serde",
