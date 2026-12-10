@@ -12,7 +12,7 @@ use async_stream::try_stream;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     future::ready,
-    ops::RangeBounds as _,
+    ops::{Bound, RangeBounds as _},
     sync::Arc,
 };
 
@@ -1887,6 +1887,7 @@ impl Repository {
         {
             return;
         }
+        let preload_if = preload_config.preload_if().compile();
         crate::rt::spawn(async move {
             let mut loaded_manifests: HashSet<ManifestId> = HashSet::new();
             let mut loaded_refs: u32 = 0;
@@ -1915,8 +1916,7 @@ impl Repository {
                                             .flatten()
                                             && loaded_refs + manifest_info.num_chunk_refs
                                                 <= preload_config.max_total_refs()
-                                            && preload_config
-                                                .preload_if()
+                                            && preload_if
                                                 .matches(&node.path, &manifest_info)
                                         {
                                             let size_bytes = manifest_info.size_bytes;
@@ -2009,30 +2009,60 @@ impl AncestryIteratorV2 {
 
 impl ManifestPreloadCondition {
     pub fn matches(&self, path: &Path, info: &ManifestFileInfo) -> bool {
+        self.compile().matches(path, info)
+    }
+
+    pub fn compile(&self) -> PreloadMatcher {
         match self {
             ManifestPreloadCondition::Or(vec) => {
-                vec.iter().any(|c| c.matches(path, info))
+                PreloadMatcher::Or(vec.iter().map(Self::compile).collect())
             }
             ManifestPreloadCondition::And(vec) => {
-                vec.iter().all(|c| c.matches(path, info))
+                PreloadMatcher::And(vec.iter().map(Self::compile).collect())
             }
-            // TODO: precompile the regex
-            ManifestPreloadCondition::PathMatches { regex } => Regex::new(regex)
-                .map(|regex| regex.is_match(path.to_string().as_bytes()))
-                .unwrap_or(false),
-            // TODO: precompile the regex
-            ManifestPreloadCondition::NameMatches { regex } => Regex::new(regex)
-                .map(|regex| {
-                    path.name()
-                        .map(|name| regex.is_match(name.as_bytes()))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false),
+            ManifestPreloadCondition::PathMatches { regex } => {
+                PreloadMatcher::PathMatches(Regex::new(regex).ok())
+            }
+            ManifestPreloadCondition::NameMatches { regex } => {
+                PreloadMatcher::NameMatches(Regex::new(regex).ok())
+            }
             ManifestPreloadCondition::NumRefs { from, to } => {
+                PreloadMatcher::NumRefs(*from, *to)
+            }
+            ManifestPreloadCondition::True => PreloadMatcher::Constant(true),
+            ManifestPreloadCondition::False => PreloadMatcher::Constant(false),
+        }
+    }
+}
+
+/// Preload checks every manifest of up to `max_arrays_to_scan` arrays. A regex compile
+/// for each check blocks the runtime for about a second on a repo with split manifests.
+#[derive(Debug)]
+pub enum PreloadMatcher {
+    Or(Vec<PreloadMatcher>),
+    And(Vec<PreloadMatcher>),
+    PathMatches(Option<Regex>),
+    NameMatches(Option<Regex>),
+    NumRefs(Bound<u32>, Bound<u32>),
+    Constant(bool),
+}
+
+impl PreloadMatcher {
+    pub fn matches(&self, path: &Path, info: &ManifestFileInfo) -> bool {
+        match self {
+            PreloadMatcher::Or(vec) => vec.iter().any(|m| m.matches(path, info)),
+            PreloadMatcher::And(vec) => vec.iter().all(|m| m.matches(path, info)),
+            PreloadMatcher::PathMatches(regex) => regex
+                .as_ref()
+                .is_some_and(|regex| regex.is_match(path.to_string().as_bytes())),
+            PreloadMatcher::NameMatches(regex) => regex
+                .as_ref()
+                .zip(path.name())
+                .is_some_and(|(regex, name)| regex.is_match(name.as_bytes())),
+            PreloadMatcher::NumRefs(from, to) => {
                 (*from, *to).contains(&info.num_chunk_refs)
             }
-            ManifestPreloadCondition::True => true,
-            ManifestPreloadCondition::False => false,
+            PreloadMatcher::Constant(value) => *value,
         }
     }
 }
