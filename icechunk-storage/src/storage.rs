@@ -841,6 +841,15 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         path: &str,
     ) -> StorageResult<DateTime<Utc>>;
 
+    /// The storage's clock, from the `Date` header of a HEAD of `path`, which
+    /// should exist (a 404 carries the time too, but shows as an error in the
+    /// storage's logs). `None` if the storage doesn't report a time.
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>>;
+
     /// Read the object at `path`, skipping the download if the caller already
     /// has its current version.
     ///
@@ -1013,6 +1022,11 @@ pub fn split_in_multiple_equal_requests(
     .map(|(_, range)| range)
 }
 
+/// The time in an HTTP `Date` header, or `None` if it isn't one.
+pub fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value).ok().map(|date| date.with_timezone(&Utc))
+}
+
 pub fn strip_quotes(s: &str) -> &str {
     s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s)
 }
@@ -1027,10 +1041,19 @@ pub fn etag_matches(expected: &ETag, actual: Option<&str>) -> StorageResult<bool
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use chrono::{TimeZone as _, Utc};
     use futures::executor::block_on;
 
     use super::*;
+
+    #[test]
+    fn parse_http_date_reads_imf_fixdate() {
+        assert_eq!(
+            parse_http_date("Thu, 10 Dec 2026 13:04:05 GMT"),
+            Some(Utc.with_ymd_and_hms(2026, 12, 10, 13, 4, 5).unwrap())
+        );
+        assert_eq!(parse_http_date("yesterday"), None);
+    }
 
     fn listing(ids: &[&str]) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
         let infos: Vec<_> = ids

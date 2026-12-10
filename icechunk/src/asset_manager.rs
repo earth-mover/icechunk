@@ -41,8 +41,10 @@ use tokio::{
 };
 use tracing::{Instrument as _, debug, instrument, trace, warn};
 
+use crate::clock_drift::{ClockDrift, check_clock_drift};
 use crate::compat::MaybeSend;
 use crate::format::repo_info::RepoAvailability;
+use crate::format::v3::ids::CATALOG_CREATED;
 use crate::rt::JoinError;
 use crate::storage::GetModifiedResult;
 use crate::{
@@ -2066,8 +2068,42 @@ impl AssetManager {
 
     /// Writes a new snapshot. If its id is taken by a different snapshot it is written
     /// under a new id. Returns the stored snapshot: use its id.
+    ///
+    /// Fails, possibly after writing the snapshot, if the local clock, which timed the
+    /// snapshot, is far from the storage's: see [`Self::check_clock_drift`].
     #[instrument(skip_all, fields(id = %snap.id))]
     pub async fn write_snapshot_v3(
+        &self,
+        snap: &SnapshotData,
+    ) -> RepositoryResult<Arc<SnapshotV3>> {
+        let (written, ()) = futures::future::try_join(
+            self.write_snapshot_v3_unchecked(snap),
+            self.check_clock_drift(),
+        )
+        .await?;
+        Ok(written)
+    }
+
+    /// Errs with [`RepositoryErrorKind::ClockDrift`] if the local clock is more than
+    /// [`MAX_CLOCK_DRIFT`](crate::clock_drift::MAX_CLOCK_DRIFT) from the storage's.
+    /// Passes, with a warning, if the storage reports no time.
+    pub async fn check_clock_drift(&self) -> RepositoryResult<()> {
+        let ctx = self.storage_context();
+        // an object every repository of this version has, so the HEAD finds it
+        let path = if self.spec_version >= SpecVersionBin::V3 {
+            CATALOG_CREATED
+        } else {
+            REPO_INFO_FILE_PATH
+        };
+        match check_clock_drift(self.storage.as_ref(), &ctx, path).await.inject()? {
+            Some(ClockDrift { local, storage }) => {
+                Err(RepositoryErrorKind::ClockDrift { local, storage }).capture()
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn write_snapshot_v3_unchecked(
         &self,
         snap: &SnapshotData,
     ) -> RepositoryResult<Arc<SnapshotV3>> {

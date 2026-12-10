@@ -208,6 +208,18 @@ impl Storage for LoggingStorage {
         self.backend.get_object_last_modified(ctx, path).await
     }
 
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.fetch_log
+            .lock()
+            .expect("poison lock")
+            .push(("server_time".to_string(), path.to_string()));
+        self.backend.server_time(ctx, path).await
+    }
+
     async fn get_object_conditional(
         &self,
         ctx: &StorageContext<'_>,

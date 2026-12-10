@@ -22,6 +22,7 @@ use aws_sdk_s3::{
         RuntimeComponents, StalledStreamProtectionConfig,
         interceptors::{
             BeforeDeserializationInterceptorContextMut,
+            BeforeDeserializationInterceptorContextRef,
             BeforeTransmitInterceptorContextMut,
         },
     },
@@ -50,6 +51,7 @@ use icechunk_storage::{
     StorageErrorKind, StorageInfo, StorageResult, StorageWriterFeatures, Timeout,
     VersionInfo, VersionedUpdateResult, WriteHint, etag_matches, filter_ids_by_id_prefix,
     obj_not_found_res, obj_store_error, obj_store_error_res, other_error,
+    parse_http_date,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -215,6 +217,29 @@ pub fn attribution_override_for(fragment: String) -> Builder {
 
 fn attribution_override(ctx: &StorageContext<'_>) -> Builder {
     attribution_override_for(ctx.attribution.user_agent_fragment())
+}
+
+/// Keeps the time in the `Date` header of the last response, whatever its status.
+#[derive(Debug)]
+struct ServerDateInterceptor(Arc<std::sync::Mutex<Option<DateTime<Utc>>>>);
+
+impl Intercept for ServerDateInterceptor {
+    fn name(&self) -> &'static str {
+        "IcechunkServerDate"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let date = context.response().headers().get("date").and_then(parse_http_date);
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = date;
+        }
+        Ok(())
+    }
 }
 
 /// Strips `x-amz-checksum-*` headers from HTTP 304 (Not Modified) responses.
@@ -1575,6 +1600,40 @@ impl Storage for S3Storage {
             .map_err(|_| other_error("Invalid metadata timestamp".to_string()))?;
 
         Ok(res)
+    }
+
+    #[instrument(skip(self, ctx))]
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        let layout = self.layout(ctx).await?;
+        let date = Arc::new(std::sync::Mutex::new(None));
+        let mut req = self
+            .get_client(ctx.settings)
+            .await
+            .head_object()
+            .bucket(self.bucket.clone())
+            .key(self.key_for(layout, path));
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+        let res = req
+            .customize()
+            .config_override(
+                attribution_override(ctx)
+                    .interceptor(ServerDateInterceptor(Arc::clone(&date))),
+            )
+            .send()
+            .await;
+        match res {
+            // a response of any status, 404 and 403 included, carries the date
+            Ok(_) => {}
+            Err(err) if err.raw_response().is_some() => {}
+            Err(err) => return Err(err).capture_box(),
+        }
+        Ok(date.lock().map_or(None, |date| *date))
     }
 
     #[instrument(skip(self, ctx))]

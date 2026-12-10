@@ -479,6 +479,14 @@ impl Storage for RedirectStorage {
         self.backend().await?.get_object_last_modified(ctx, path).await
     }
 
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.backend().await?.server_time(ctx, path).await
+    }
+
     async fn get_object_conditional(
         &self,
         ctx: &StorageContext<'_>,

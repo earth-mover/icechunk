@@ -165,8 +165,6 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
 /// Now, truncated to µs, but strictly after every snapshot of `after`: see
 /// [`timestamp_after`].
 pub(super) fn flushed_after(after: &[&SnapshotV3]) -> DateTime<Utc> {
-    // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
-    // store's clock) not implemented.
     let now = Utc::now().trunc_subsecs(6);
     after
         .iter()

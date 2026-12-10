@@ -425,6 +425,9 @@ pub async fn garbage_collect(
         info!("No action requested");
         return Ok(GCSummary::default());
     }
+    // the deletes compare object creation times, on the storage's clock, with
+    // cutoffs on the local clock
+    asset_manager.check_clock_drift().await?;
     warn_on_low_fd_limit(config.peak_concurrent_requests(), "Garbage collection");
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
         return v3::garbage_collect(&asset_manager, config, repo_update_retries).await;

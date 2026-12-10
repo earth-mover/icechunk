@@ -746,6 +746,14 @@ impl Storage for FilesystemStorage {
         blocking(move || last_modified(&path).map_err(io_error)).await
     }
 
+    async fn server_time(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        Ok(None)
+    }
+
     /// On `repo`, the version is the current version's hash as the etag and
     /// its number as the generation, and `OnLatestVersion` means the current
     /// version is `previous_version` or an older one than it: a listing can
