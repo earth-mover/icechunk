@@ -589,8 +589,9 @@ impl PySession {
         let other = Arc::clone(&other.0);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut session = session.write().await;
+            // release the read lock before the write lock: other can be this session
             let other = other.read().await.deref().clone();
+            let mut session = session.write().await;
             session.merge(other).await.map_err(PyIcechunkStoreError::SessionError)?;
             Ok(())
         })

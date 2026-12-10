@@ -1,3 +1,4 @@
+import asyncio
 import pickle
 import tempfile
 import time
@@ -154,6 +155,25 @@ async def test_fork_chain(any_spec_version: int | None, fs_backend: str) -> None
             ).groups()
         )
         assert groups == {"starter", "coordinator", "worker0", "worker1"}
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_fork_merge_into_itself(
+    use_async: bool, any_spec_version: int | None
+) -> None:
+    # merge_async must not wait on its own session lock
+    repo = Repository.create(in_memory_storage(), spec_version=any_spec_version)
+    session = repo.writable_session("main")
+    zarr.create_group(session.store)
+    session.commit("init")
+    fork = repo.writable_session("main").fork()
+    zarr.create_group(fork.store, path="/foo")
+
+    if use_async:
+        await asyncio.wait_for(fork.merge_async(fork), timeout=10)
+    else:
+        fork.merge(fork)
+    assert "foo" in dict(zarr.open_group(fork.store, mode="r").groups())
 
 
 @pytest.mark.parametrize(
