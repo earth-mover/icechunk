@@ -41,8 +41,8 @@ BUCKET = os.environ.get("S3_BUCKET", "testbucket")
 REGION = os.environ.get("S3_REGION", "us-east-1")
 # Only the signer knows these
 S3_CREDS = Credentials(
-    os.environ.get("S3_ACCESS_KEY", "test123"),
-    os.environ.get("S3_SECRET_KEY", "test123"),
+    os.environ.get("S3_ACCESS_KEY", "test1234"),
+    os.environ.get("S3_SECRET_KEY", "test1234"),
 )
 TOKEN = "catalog-token"
 # Tokens issued by the mock token endpoint (/token) that the signer accepts
