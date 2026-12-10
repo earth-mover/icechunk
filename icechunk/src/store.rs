@@ -155,7 +155,7 @@ impl Store {
 
     #[instrument(skip_all)]
     pub async fn as_bytes(&self) -> StoreResult<Bytes> {
-        let session = self.session.write().await;
+        let session = self.session.read().await;
         let bytes = rmp_serde::to_vec(session.deref()).map_err(Box::new).capture()?;
         Ok(Bytes::from(bytes))
     }
@@ -2546,6 +2546,21 @@ mod tests {
         assert!(!writer.is_finished(), "the writer stopped before the lists ended");
         writer.abort();
         res.expect("list deadlocked with a concurrent writer")?;
+        Ok(())
+    }
+
+    /// An open chunk iterator holds a session read guard. Serialization must not wait for it.
+    #[tokio::test]
+    async fn test_as_bytes_with_held_read_guard() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let repo = create_memory_store_repository().await;
+        let ds = repo.writable_session("main").await?;
+        let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
+        let session = store.session();
+        let _guard = session.read().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.as_bytes())
+            .await
+            .expect("as_bytes waited for a held read guard")?;
         Ok(())
     }
 
