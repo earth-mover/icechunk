@@ -513,6 +513,20 @@ impl Storage for MeteringStorage {
         self.backend.get_object_last_modified(ctx, path).await
     }
 
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        let time = self.backend.server_time(ctx, path).await?;
+        // a storage without a clock makes no request
+        if time.is_some() {
+            self.meter.request("server_time");
+            self.meter.count(ObjectKind::of_key(path), OpClass::Head);
+        }
+        Ok(time)
+    }
+
     async fn get_object_conditional(
         &self,
         ctx: &StorageContext<'_>,

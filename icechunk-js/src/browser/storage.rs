@@ -370,6 +370,14 @@ impl Storage for JsCallbackStorage {
         })
     }
 
+    async fn server_time(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        Ok(None)
+    }
+
     async fn get_object_conditional(
         &self,
         _ctx: &StorageContext<'_>,

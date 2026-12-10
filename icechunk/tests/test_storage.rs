@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use icechunk::{
     ObjectStorage, Repository, RepositoryConfig, Storage,
@@ -303,6 +303,37 @@ async fn async_read_to_bytes(
     let mut data = Vec::with_capacity(1_024);
     read.read_to_end(&mut data).await?;
     Ok(data)
+}
+
+#[tokio_test]
+async fn test_server_time() -> Result<(), Box<dyn std::error::Error>> {
+    with_storage(Permission::Modify, |name, storage| async move {
+        let settings = with_storage_settings(&storage).await?;
+        let ctx = attributed(&settings);
+        storage
+            .put_object(&ctx, "present", Bytes::new(), None, vec![], WriteHint::NewObject)
+            .await?;
+        // a 404 carries the time too
+        for path in ["present", "missing"] {
+            let before = Utc::now();
+            let time = storage.server_time(&ctx, path).await?;
+            let after = Utc::now();
+            match name {
+                "in_memory" | "local_filesystem" | "filesystem" => assert_eq!(time, None),
+                _ => {
+                    let time =
+                        time.ok_or(format!("{name} reported no time for {path}"))?;
+                    let slack = TimeDelta::minutes(1);
+                    assert!(
+                        time > before - slack && time < after + slack,
+                        "{name} {path}: {time}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tokio_test]
@@ -2064,6 +2095,7 @@ async fn test_http_storage() -> Result<(), Box<dyn std::error::Error>> {
 
         let lm = storage.get_object_last_modified(&ctx, "repo").await?;
         assert!(lm < Utc::now());
+        assert!(storage.server_time(&ctx, "repo").await?.is_some());
     }
 
     // stop the server

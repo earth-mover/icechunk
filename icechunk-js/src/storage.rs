@@ -709,6 +709,14 @@ impl Storage for JsCallbackStorage {
             .map_err(|e| js_storage_error("JS getObjectLastModified failed", e))
     }
 
+    async fn server_time(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _path: &str,
+    ) -> StorageResult<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(None)
+    }
+
     async fn get_object_conditional(
         &self,
         _ctx: &StorageContext<'_>,

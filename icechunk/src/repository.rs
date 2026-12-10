@@ -207,6 +207,10 @@ pub enum RepositoryErrorKind {
     Ref(#[from] RefErrorKind),
     #[error("snapshot not found: `{id}`")]
     SnapshotNotFound { id: SnapshotId },
+    #[error(
+        "the machine's clock has drifted from the object store's, please fix it: local clock: `{local}`, object store clock: `{storage}`"
+    )]
+    ClockDrift { local: DateTime<Utc>, storage: DateTime<Utc> },
     #[error("branch {branch} does not have a snapshots before or at {at}")]
     InvalidAsOfSpec { branch: String, at: DateTime<Utc> },
     #[error("invalid snapshot id: `{0}`")]
@@ -381,6 +385,7 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         K::AcquireError(_)
         | K::IOError(_)
         | K::PoisonLock
+        | K::ClockDrift { .. }
         | K::Ref(_)
         | K::InvalidAsOfSpec { .. }
         | K::InvalidSnapshotId(_)

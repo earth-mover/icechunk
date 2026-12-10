@@ -23,6 +23,15 @@ type Backend<'a> = &'a (dyn Storage + Send + Sync);
 /// The calls tests intercept. Each one defaults to forwarding to `backend`.
 #[async_trait]
 pub(crate) trait Intercept: fmt::Debug + Send + Sync {
+    async fn server_time(
+        &self,
+        backend: Backend<'_>,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        backend.server_time(ctx, path).await
+    }
+
     async fn can_write(&self, backend: Backend<'_>) -> StorageResult<bool> {
         backend.can_write().await
     }
@@ -319,6 +328,14 @@ impl Storage for InterceptingStorage {
         path: &str,
     ) -> StorageResult<DateTime<Utc>> {
         self.backend.get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.intercept.server_time(self.backend.as_ref(), ctx, path).await
     }
 
     async fn get_object_conditional(

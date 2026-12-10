@@ -217,6 +217,15 @@ impl Storage for JsYieldStorage {
         self.backend().get_object_last_modified(ctx, path).await
     }
 
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        yield_to_js().await;
+        self.backend().server_time(ctx, path).await
+    }
+
     async fn get_object_conditional(
         &self,
         ctx: &StorageContext<'_>,

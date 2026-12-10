@@ -388,6 +388,7 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
         K::SnapshotNotFound { .. } => {
             class("SnapshotNotFoundError", codes::SNAPSHOT_NOT_FOUND)
         }
+        K::ClockDrift { .. } => class("FormatError", codes::SNAPSHOT_TIMESTAMP),
         K::InvalidAsOfSpec { .. } => {
             class("SnapshotNotFoundError", codes::NO_SNAPSHOT_AT_TIME)
         }

@@ -954,6 +954,49 @@ impl Storage for ObjectStorage {
         Ok(res.meta.last_modified)
     }
 
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
+    #[instrument(skip(self, ctx))]
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        if !self.backend.reports_server_time() {
+            return Ok(None);
+        }
+        let server_date = attribution::ServerDate::default();
+        let mut extensions = request_extensions(ctx);
+        extensions.insert(server_date.clone());
+        let opts = GetOptions { head: true, extensions, ..Default::default() };
+        let res = self
+            .get_client(ctx.settings, Role::Read)
+            .await?
+            .get_opts(&self.prefixed_path(path), opts)
+            .await;
+        // a response of any status, 404 and 403 included, carries the date
+        match res {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(server_date.get()),
+            Err(err) => match server_date.get() {
+                Some(date) => Ok(Some(date)),
+                None => Err(Box::new(err)).capture_box(),
+            },
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "s3",
+        feature = "gcs",
+        feature = "azure",
+        feature = "http"
+    )))]
+    async fn server_time(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        Ok(None)
+    }
+
     #[instrument(skip(self, ctx))]
     async fn get_object_conditional(
         &self,
@@ -1175,6 +1218,12 @@ pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
     fn create_location_if_needed(&self) -> Result<(), StorageError> {
         Ok(())
     }
+
+    /// Whether responses carry the server's time in a `Date` header. `false` for
+    /// the backends that make no HTTP requests.
+    fn reports_server_time(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1188,6 +1237,10 @@ impl Display for InMemoryObjectStoreBackend {
 
 #[typetag::serde(name = "in_memory_object_store_provider")]
 impl ObjectStoreBackend for InMemoryObjectStoreBackend {
+    fn reports_server_time(&self) -> bool {
+        false
+    }
+
     fn storage_info(&self) -> StorageInfo {
         StorageInfo { backend_type: "in-memory", fields: vec![] }
     }
@@ -1242,6 +1295,10 @@ impl Display for LocalFileSystemObjectStoreBackend {
 #[cfg(feature = "fs")]
 #[typetag::serde(name = "local_file_system_object_store_provider")]
 impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
+    fn reports_server_time(&self) -> bool {
+        false
+    }
+
     fn storage_info(&self) -> StorageInfo {
         StorageInfo {
             backend_type: "local filesystem",

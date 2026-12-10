@@ -39,6 +39,7 @@ extern crate shuttle_tokio as tokio;
 pub mod asset_manager;
 pub mod change_set;
 pub mod cli;
+pub mod clock_drift;
 pub mod compat;
 pub mod config;
 pub mod conflicts;
