@@ -43,6 +43,7 @@ aws-smithy-runtime = "1.11.3"
 # floor for BehaviorVersion::v2026_11_17, which aws-config 1.13.2 does not require
 aws-smithy-runtime-api = { version = "1.22.0", features = ["client"] }
 aws-smithy-types = "1.9.5"
+aws-sigv4 = "1.6.5"
 aws-smithy-types-convert = { version = "0.62.0", features = ["convert-chrono", "convert-streams"] }
 backon = "1.6.0"
 base32 = "0.5.1"
@@ -98,6 +99,7 @@ test-strategy = "0.4.5"
 thiserror = "2.0.18"
 tokio = "1.52.3"
 tokio-util = { version = "0.7.18", features = ["io-util"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = "0.1.44"
 tracing-chrome = "0.7"
 tracing-error = "0.2.1"

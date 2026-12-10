@@ -521,6 +521,52 @@ mod tests {
     }
 
     #[tokio_test]
+    async fn conditional_and_range_headers_reach_the_signer_and_s3() {
+        let (http, log) = transport(signs, s3_ok);
+        let client = client(http, static_token());
+        client
+            .get_object()
+            .bucket("bucket")
+            .key("repo/chunks/a")
+            .range("bytes=2-4")
+            .if_none_match("etag-1")
+            .send()
+            .await
+            .unwrap();
+        client
+            .put_object()
+            .bucket("bucket")
+            .key("repo/refs/main")
+            .if_match("etag-2")
+            .body(b"ref".to_vec().into())
+            .send()
+            .await
+            .unwrap();
+        client
+            .put_object()
+            .bucket("bucket")
+            .key("repo/refs/new")
+            .if_none_match("*")
+            .body(b"ref".to_vec().into())
+            .send()
+            .await
+            .unwrap();
+
+        let log = log.lock().unwrap();
+        // (request, header, value): the GET, then the two PUTs.
+        let expected = [
+            (0, "range", "bytes=2-4"),
+            (0, "if-none-match", "etag-1"),
+            (1, "if-match", "etag-2"),
+            (2, "if-none-match", "*"),
+        ];
+        for (i, name, value) in expected {
+            assert_eq!(log.signer[i].json()["headers"][name], json!([value]), "{name}");
+            assert_eq!(log.s3[i].header(name), Some(value), "{name}");
+        }
+    }
+
+    #[tokio_test]
     async fn signs_every_retry_afresh() {
         fn fails_once(n: usize, _: &Seen) -> (u16, String) {
             if n == 0 {
