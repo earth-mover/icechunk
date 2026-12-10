@@ -184,8 +184,9 @@ def test_query_values(granules: Granules) -> None:
     )
     with pytest.raises(ic.IcechunkError):
         session.query(ic.Eq("cloud", "not a number"))
-    with pytest.raises(ic.IcechunkError):
+    with pytest.raises(ic.InvalidInputError, match="unknown index") as excinfo:
         session.query(ic.Eq("unknown", 1))
+    assert excinfo.value.kind == ic.ErrorKind.INVALID_QUERY
     with pytest.raises(ValueError):
         session.query(ic.Eq("tile", "T01"), output="nope")  # type: ignore[call-overload]
 
@@ -307,11 +308,32 @@ def test_missing_values(repo: ic.Repository) -> None:
     assert session.query(ic.Missing("version"), output="count") == 0
 
 
+def test_strict_index_violation_is_invalid_input(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    session.create_index("version", "int64", "/version", strict=True)
+    session.commit("index")
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, path="g", mode="a").attrs["version"] = "three"
+    with pytest.raises(ic.InvalidInputError, match="strict index") as excinfo:
+        session.commit("not an int")
+    assert excinfo.value.kind == ic.ErrorKind.STRICT_INDEX_VIOLATION
+
+
+def test_undecodable_index_definition_is_invalid_input(repo: ic.Repository) -> None:
+    session = repo.writable_session("main")
+    with pytest.raises(ic.InvalidInputError) as excinfo:
+        session.create_index("bad", "int64", "/x", where={"whree": 1})
+    assert excinfo.value.kind == ic.ErrorKind.INVALID_INDEX_OPERATION
+
+
 def test_index_missing_needs_where(repo: ic.Repository) -> None:
     session = repo.writable_session("main")
-    with pytest.raises(ic.IcechunkError):
+    with pytest.raises(
+        ic.InvalidInputError, match="index_missing needs a where"
+    ) as excinfo:
         session.create_index("version", "int64", "/version", index_missing=True)
         session.commit("no where", allow_empty=True)
+    assert excinfo.value.kind == ic.ErrorKind.INVALID_INDEX_OPERATION
 
 
 def test_unknown_kind_is_rejected(repo: ic.Repository) -> None:
@@ -450,6 +472,9 @@ def test_compaction_keeps_answers(granules: Granules) -> None:
     assert repo.compact_indexes("main", scope="top_tier") is None
     with pytest.raises(ValueError):
         repo.compact_indexes("main", scope="lower")  # type: ignore[arg-type]
+    with pytest.raises(ic.InvalidInputError, match="unknown index") as excinfo:
+        repo.compact_indexes("main", indexes=["nope"])
+    assert excinfo.value.kind == ic.ErrorKind.INVALID_INDEX_OPERATION
     commits = 0
     # default Ic3Config: 10 deltas per tier, 3 tiers, so the top tier needs ~100 commits
     while top_tier(repo.readonly_session("main").index_stats()) < 2:
@@ -558,8 +583,9 @@ async def test_async_variants(granules: Granules) -> None:
 def test_index_operations_need_v3() -> None:
     repo = ic.Repository.create(ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")
-    with pytest.raises(ic.IcechunkError):
+    with pytest.raises(ic.FormatError, match="spec version 2") as excinfo:
         session.create_index("x", "int64", "/x")
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION
     with pytest.raises(ic.IcechunkError):
         session.list_indexes()
     with pytest.raises(ic.IcechunkError):

@@ -37,6 +37,7 @@ class SerialParallelStateMachine(RuleBasedStateMachine):
     """
 
     backend = "local_filesystem"
+    spec_version: int | None = None
 
     def __init__(self) -> None:
         super().__init__()
@@ -45,7 +46,7 @@ class SerialParallelStateMachine(RuleBasedStateMachine):
         ic.set_logs_filter(log_filter)
 
         # FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
-        spec_version = 2 if self.backend == "filesystem" else None
+        spec_version = 2 if self.backend == "filesystem" else self.spec_version
         self.storage = fs_storage(self.backend, tempfile.mkdtemp(), spec_version)
         self.repo = ic.Repository.create(self.storage, spec_version=spec_version)
         self.repo.create_branch("parallel", self.repo.lookup_branch("main"))
@@ -236,7 +237,12 @@ class FilesystemSerialParallelStateMachine(SerialParallelStateMachine):
     backend = "filesystem"
 
 
+class SpecV2SerialParallelStateMachine(SerialParallelStateMachine):
+    spec_version = 2
+
+
 VersionControlTest = SerialParallelStateMachine.TestCase
+SpecV2VersionControlTest = SpecV2SerialParallelStateMachine.TestCase
 FilesystemVersionControlTest = pytest.mark.skipif(
     sys.platform == "win32", reason="FilesystemStorage is Unix-only"
 )(FilesystemSerialParallelStateMachine.TestCase)

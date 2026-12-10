@@ -1516,6 +1516,8 @@ mod tests {
     use rstest_reuse::{self, *};
     use tempfile::TempDir;
 
+    use crate::test_utils::v2_and_v3;
+
     prop_compose! {
         fn array_metadata()
         (shape in vec(any::<u64>(), 1..4),
@@ -1560,13 +1562,6 @@ mod tests {
     async fn create_memory_store_repository(spec_version: SpecVersionBin) -> Repository {
         create_memory_store_repository_with_spec(Some(spec_version)).await
     }
-
-    /// The tests that run on both spec versions 2 and 3.
-    #[template]
-    #[rstest]
-    #[case::v2(SpecVersionBin::V2)]
-    #[case::v3(SpecVersionBin::V3)]
-    fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
 
     /// Metadata documents are equal: as bytes in spec version 2, as JSON values in
     /// spec version 3, which stores them normalized.
@@ -3107,8 +3102,9 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn test_serialize() {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn test_serialize(#[case] spec_version: SpecVersionBin) {
         let repo_dir = TempDir::new().expect("could not create temp dir");
         let storage = Arc::new(
             ObjectStorage::new_local_filesystem(repo_dir.path())
@@ -3116,7 +3112,11 @@ mod tests {
                 .expect("could not create storage"),
         );
 
-        let repo = Repository::create(storage).execute().await.unwrap();
+        let repo = Repository::create(storage)
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await.unwrap()));
         let store = Store::from_session(Arc::clone(&ds)).await;
         store

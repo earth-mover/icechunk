@@ -130,7 +130,10 @@ pub type AttributesId = ObjectId<12, AttributesTag>;
 ///
 /// Icechunk 2 ids are 8 random bytes stored in bytes 12..20, with bytes 0..12
 /// zero. Icechunk 3 ids are described in [`v3::ids`].
-pub type NodeId = ObjectId<{ v3::ids::NODE_ID_LEN }, NodeTag>;
+// A literal, not `{ v3::ids::NODE_ID_LEN }`: rustc 1.95 ICEs ("broken MIR")
+// relating the unevaluated anon const in closure captures.
+pub type NodeId = ObjectId<20, NodeTag>;
+const _: () = assert!(v3::ids::NODE_ID_LEN == 20);
 
 /// Where an Icechunk 2 id's 8 bytes start in a [`NodeId`].
 const V2_ID_START: usize = v3::ids::NODE_ID_LEN - 8;

@@ -427,10 +427,12 @@ pub(crate) async fn merge_named(
 ) -> Result<Option<String>, PyIcechunkStoreError> {
     // before resolving `source`: an unknown name must not hide the refusal
     if repository.spec_version() < SpecVersionBin::V3 {
-        return Err(RepositoryError::capture(RepositoryErrorKind::Unsupported(format!(
-            "merge on a spec version {} repository",
-            repository.spec_version() as u8
-        )))
+        return Err(RepositoryError::capture(
+            RepositoryErrorKind::RequiresSpecVersion3 {
+                operation: "merge".to_string(),
+                version: repository.spec_version() as u8,
+            },
+        )
         .into());
     }
     let version = repository.version_named(source).await?;

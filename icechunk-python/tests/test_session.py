@@ -209,8 +209,8 @@ async def test_chunk_type(
     assert await session.chunk_type_async("/air_temp", [0, 3]) == ChunkType.uninitialized
 
 
-def test_session_mode() -> None:
-    repo = Repository.create(storage=in_memory_storage())
+def test_session_mode(spec_version: int | None) -> None:
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
 
     # writable session
     writable = repo.writable_session("main")
@@ -549,7 +549,7 @@ async def test_repo_status_readonly_blocks_rearrange_session_async(
     await repo.garbage_collect_async(datetime.now(UTC))
 
 
-def test_open_doesnt_create_dir(fs_backend: str) -> None:
+def test_open_doesnt_create_dir(fs_backend: str, spec_version: int | None) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         missing = Path(tmpdir) / "should_not_exist"
         present = Path(tmpdir) / "present"
@@ -558,8 +558,6 @@ def test_open_doesnt_create_dir(fs_backend: str) -> None:
             Repository.open(fs_storage(fs_backend, str(missing)))
         assert not missing.exists()
 
-        # FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
-        spec_version = 2 if fs_backend == "filesystem" else None
         Repository.create(
             fs_storage(fs_backend, str(present), spec_version), spec_version=spec_version
         )

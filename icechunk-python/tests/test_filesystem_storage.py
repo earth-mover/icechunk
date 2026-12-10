@@ -18,6 +18,7 @@ from icechunk import (
     ErrorKind,
     FilesystemStorage,
     FormatError,
+    IcechunkError,
     ReadOnlyError,
     RepoAvailability,
     Repository,
@@ -34,6 +35,18 @@ from icechunk import (
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="FilesystemStorage is Unix-only"
 )
+
+
+# FIXME(ic3): replace with real tests once filesystem storage supports spec version 3
+def test_filesystem_storage_unsupported_in_ic3(tmp_path: Path) -> None:
+    storage = filesystem_storage(str(tmp_path))
+    with pytest.raises(
+        IcechunkError, match="filesystem storage is not supported in ic3"
+    ) as excinfo:
+        Repository.create(storage, spec_version=3)
+    assert isinstance(excinfo.value, FormatError)
+    assert excinfo.value.kind == ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION
+    assert not Repository.exists(storage)
 
 
 def write_array(repo: Repository) -> None:

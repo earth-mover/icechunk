@@ -280,6 +280,12 @@ pub enum RepositoryErrorKind {
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
     #[error(
+        "{operation} needs a spec version 3 repository, this one is spec version {version}"
+    )]
+    RequiresSpecVersion3 { operation: String, version: u8 },
+    #[error(transparent)]
+    InvalidInput(ic3::InvalidInput),
+    #[error(
         "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
     )]
     UnsupportedIndex { name: String, kind: Box<str>, kind_version: u8, reason: Box<str> },
@@ -377,6 +383,8 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::ConflictingPathNotFound(_)
         | K::Other(_)
         | K::Unsupported(_)
+        | K::RequiresSpecVersion3 { .. }
+        | K::InvalidInput(_)
         | K::UnsupportedIndex { .. }
         | K::MergeFailed { .. }
         | K::MergeIndexConflict { .. }
@@ -465,6 +473,16 @@ pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
     Err(ic3_unsupported_error(operation))
 }
 
+pub(crate) fn requires_spec_version_3<T>(
+    operation: &str,
+    version: SpecVersionBin,
+) -> RepositoryResult<T> {
+    Err(RepositoryError::capture(RepositoryErrorKind::RequiresSpecVersion3 {
+        operation: operation.to_string(),
+        version: version as u8,
+    }))
+}
+
 /// A session-level error of a repository operation; kinds without a repository
 /// counterpart become `Other`.
 pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError {
@@ -477,6 +495,10 @@ pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError 
         SessionErrorKind::Unsupported(operation) => {
             RepositoryErrorKind::Unsupported(operation)
         }
+        SessionErrorKind::RequiresSpecVersion3 { operation, version } => {
+            RepositoryErrorKind::RequiresSpecVersion3 { operation, version }
+        }
+        SessionErrorKind::InvalidInput(input) => RepositoryErrorKind::InvalidInput(input),
         SessionErrorKind::UnsupportedIndex { name, kind, kind_version, reason } => {
             RepositoryErrorKind::UnsupportedIndex { name, kind, kind_version, reason }
         }
@@ -2310,11 +2332,7 @@ impl Repository {
         to: &VersionInfo,
     ) -> SessionResult<LazyDiff> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "diff_lazy on a spec version {} repository",
-                self.spec_version as u8
-            ))
-            .inject();
+            return requires_spec_version_3("diff_lazy", self.spec_version).inject();
         }
         let info = self.repo_info_v3().await.inject()?;
         let (from, to) = futures::try_join!(
@@ -2420,10 +2438,7 @@ impl Repository {
         snapshot_id: &SnapshotId,
     ) -> RepositoryResult<Session> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "detached sessions on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("detached sessions", self.spec_version);
         }
         self.raise_if_cant_write("Cannot create detached session").await?;
         let info =
@@ -2465,10 +2480,7 @@ impl Repository {
         indexes: Option<&[&str]>,
     ) -> RepositoryResult<Option<SnapshotId>> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "compact_indexes on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("compact_indexes", self.spec_version);
         }
         self.raise_if_cant_write("Cannot compact indexes").await?;
         let info = self.fail_unless_modifiable_v3("Cannot compact indexes").await?;
@@ -2521,10 +2533,7 @@ impl Repository {
         options: MergeOptions,
     ) -> RepositoryResult<MergeOutcome> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "merge on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("merge", self.spec_version);
         }
         self.raise_if_cant_write("Cannot merge").await?;
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
@@ -2762,10 +2771,7 @@ impl Repository {
         strategy: BatchStrategy,
     ) -> RepositoryResult<BatchOutcome> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "merge_batch on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("merge_batch", self.spec_version);
         }
         self.raise_if_cant_write("Cannot merge").await?;
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
@@ -3510,7 +3516,9 @@ mod tests {
         ops::manifests::rewrite_manifests,
         session::{CommitMethod, SessionError, get_chunk},
         storage::new_in_memory_storage,
-        test_utils::spec_version_cases,
+        test_utils::{
+            group_zarr_json, ic2_spec_version_cases, spec_version_cases, v2_and_v3,
+        },
     };
 
     use super::*;
@@ -3837,7 +3845,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_resize_rewrites_manifests(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -3851,7 +3859,7 @@ mod tests {
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
 
         let array_path: Path = "/array".to_string().try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();
@@ -4024,7 +4032,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn tests_manifest_rewriting_simple(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4168,7 +4176,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn tests_manifest_splitting_simple(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4444,7 +4452,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_manifest_splitting_complex_writes(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4869,7 +4877,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_commits_with_conflicting_manifest_splits(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4989,7 +4997,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     /// Writes four arrays to a repo, checks preloading of the manifests
     ///
     /// Three of the arrays have a preload name. But on of them (time) is larger
@@ -5187,8 +5195,11 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn creation_in_non_empty_directory_fails() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn creation_in_non_empty_directory_fails(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
@@ -5198,8 +5209,17 @@ mod tests {
                 .await
                 .expect("Creating local storage failed");
 
-        Repository::create(Arc::clone(&storage)).execute().await?;
-        assert!(Repository::create(Arc::clone(&storage)).execute().await.is_err());
+        Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
+        assert!(
+            Repository::create(Arc::clone(&storage))
+                .spec_version(spec_version)
+                .execute()
+                .await
+                .is_err()
+        );
 
         let inner_path: PathBuf =
             [repo_dir.path().to_string_lossy().into_owned().as_str(), "snapshots"]
@@ -5210,7 +5230,13 @@ mod tests {
                 .await
                 .expect("Creating local storage failed");
 
-        assert!(Repository::create(Arc::clone(&storage)).execute().await.is_err());
+        assert!(
+            Repository::create(Arc::clone(&storage))
+                .spec_version(spec_version)
+                .execute()
+                .await
+                .is_err()
+        );
 
         Ok(())
     }
@@ -5240,8 +5266,11 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn open_doesnt_create_dir() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn open_doesnt_create_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
@@ -5264,16 +5293,25 @@ mod tests {
             new_local_filesystem_storage(&present)
                 .await
                 .expect("Creating local storage failed");
-        Repository::create(Arc::clone(&storage)).execute().await?;
+        Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         assert!(present.exists());
 
         Ok(())
     }
 
-    #[tokio::test]
-    async fn set_metadata() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn set_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         assert_eq!(repo.get_metadata().await?, Default::default());
 
         let meta =
@@ -5283,10 +5321,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn update_metadata() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn update_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
 
         let meta =
             [("foo".to_string(), "bar".into()), ("number".to_string(), 42.into())].into();
@@ -5562,15 +5606,17 @@ mod tests {
 
     #[cfg(feature = "object-store-fs")]
     #[tokio_test]
-    async fn test_concurrent_distributer_writers_with_base_state()
-    -> Result<(), Box<dyn Error>> {
+    #[apply(v2_and_v3)]
+    async fn test_concurrent_distributer_writers_with_base_state(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
         let storage: Arc<dyn Storage + Send + Sync> =
             new_local_filesystem_storage(repo_dir.path()).await?;
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
 

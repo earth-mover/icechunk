@@ -13,6 +13,14 @@ use icechunk::{
     storage::new_in_memory_storage,
 };
 use icechunk_macros::tokio_test;
+use rstest::rstest;
+use rstest_reuse::{self, *};
+
+#[template]
+#[rstest]
+#[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
+fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
 use pretty_assertions::assert_eq;
 use rand::{RngExt as _, rng};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -32,9 +40,12 @@ use crate::common::{
 const N: usize = 20;
 
 #[tokio_test]
-async fn test_concurrency_in_memory() -> Result<(), Box<dyn std::error::Error>> {
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_memory(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    do_test_concurrency(storage, SpecVersionBin::current()).await
+    do_test_concurrency(storage, spec_version).await
 }
 
 #[cfg(all(feature = "fs", unix))]
@@ -48,29 +59,41 @@ async fn test_concurrency_in_filesystem() -> Result<(), Box<dyn std::error::Erro
 
 #[tokio_test]
 #[ignore = "needs credentials from env"]
-async fn test_concurrency_in_r2() -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("test_concurrency_{}", Utc::now().timestamp_millis());
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_r2(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix =
+        format!("test_concurrency_{spec_version:?}_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_r2_integration_storage(prefix)?;
-    do_test_concurrency(storage, SpecVersionBin::current()).await
+    do_test_concurrency(storage, spec_version).await
 }
 
 #[tokio_test]
 #[ignore = "needs credentials from env"]
-async fn test_concurrency_in_aws() -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("test_concurrency_{}", Utc::now().timestamp_millis());
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_aws(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix =
+        format!("test_concurrency_{spec_version:?}_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_aws_integration_storage(prefix)?;
-    do_test_concurrency(storage, SpecVersionBin::current()).await
+    do_test_concurrency(storage, spec_version).await
 }
 
 #[tokio_test]
 #[ignore = "needs credentials from env"]
-async fn test_concurrency_in_tigris() -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("test_concurrency_{}", Utc::now().timestamp_millis());
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_tigris(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix =
+        format!("test_concurrency_{spec_version:?}_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_tigris_integration_storage(prefix)?;
-    do_test_concurrency(storage, SpecVersionBin::current()).await
+    do_test_concurrency(storage, spec_version).await
 }
 
 /// Whichever creator's repo info lands, its initial `flushed_at` is the

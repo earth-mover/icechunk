@@ -98,7 +98,44 @@ pub(crate) mod test_utils {
     #[rstest]
     #[case::v1(SpecVersionBin::V1)]
     #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
     pub fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
+
+    /// Tests of Icechunk 2 internals (manifests, tx logs, `Session::rebase`) not in V3.
+    #[template]
+    #[rstest]
+    #[case::v1(SpecVersionBin::V1)]
+    #[case::v2(SpecVersionBin::V2)]
+    pub fn ic2_spec_version_cases(#[case] spec_version: SpecVersionBin) {}
+
+    /// The tests that run on both spec versions 2 and 3.
+    #[template]
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    pub fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
+
+    /// A minimal group `zarr.json`, compact with sorted keys as spec version 3 stores
+    /// it, so it reads back byte-identical in every spec version.
+    pub(crate) fn group_zarr_json() -> Bytes {
+        Bytes::from_static(br#"{"attributes":{},"node_type":"group","zarr_format":3}"#)
+    }
+
+    /// A minimal array `zarr.json`, in the same form as [`group_zarr_json`].
+    pub(crate) fn array_zarr_json() -> Bytes {
+        Bytes::from_static(br#"{"attributes":{},"node_type":"array","zarr_format":3}"#)
+    }
+
+    /// A `zarr.json` of `node_type` with attribute `"tag": tag`, for tests that need
+    /// distinct documents; same form as [`group_zarr_json`].
+    pub(crate) fn tagged_zarr_json(node_type: &str, tag: &str) -> Bytes {
+        let (node_type, tag) =
+            (serde_json::Value::from(node_type), serde_json::Value::from(tag));
+        format!(
+            r#"{{"attributes":{{"tag":{tag}}},"node_type":{node_type},"zarr_format":3}}"#
+        )
+        .into()
+    }
 
     /// A V2 repo whose history is `INITIAL -> c0 -> .. -> c4` on `main`, with a
     /// tag at `c2` and both a tag and a branch at `c4`, so the ancestries of

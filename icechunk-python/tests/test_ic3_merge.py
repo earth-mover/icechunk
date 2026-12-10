@@ -836,9 +836,11 @@ def test_merge_needs_spec_version_3() -> None:
     with pytest.raises(ic.IcechunkError, match="spec version 2"):
         repo.merge("dev", into="main")
     # the refusal comes before the source is looked up
-    with pytest.raises(ic.IcechunkError, match="spec version 2") as excinfo:
+    with pytest.raises(
+        ic.FormatError, match="needs a spec version 3 repository"
+    ) as excinfo:
         repo.merge("nope", into="main")
-    assert not isinstance(excinfo.value, ic.RefNotFoundError)
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION
 
 
 def test_merge_on_local_filesystem_storage(tmp_path: Path) -> None:

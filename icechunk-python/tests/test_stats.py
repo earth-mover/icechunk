@@ -67,6 +67,17 @@ async def test_total_chunks_storage_async(any_spec_version: int | None) -> None:
         assert await repo.total_chunks_storage_async() == 100 * 4
 
 
+# FIXME(ic3): replace with real tests once chunk_storage_stats supports spec version 3
+def test_chunk_storage_stats_unsupported_in_ic3() -> None:
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=3)
+    with pytest.raises(
+        ic.IcechunkError, match="chunk storage stats is not supported in ic3"
+    ) as excinfo:
+        repo.chunk_storage_stats()
+    assert isinstance(excinfo.value, ic.FormatError)
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION
+
+
 @pytest.mark.parametrize(
     "dir, spec_version",
     [("./tests/data/test-repo-v2", 2), ("./tests/data/test-repo-v1", 1)],

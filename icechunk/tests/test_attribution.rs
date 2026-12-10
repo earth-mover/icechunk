@@ -24,6 +24,14 @@ use icechunk::{
     virtual_chunks::VirtualChunkContainer,
 };
 use icechunk_macros::tokio_test;
+use rstest::rstest;
+use rstest_reuse::{self, *};
+
+#[template]
+#[rstest]
+#[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
+fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
 
 fn s3_options(store: &FakeStore) -> S3Options {
     S3Options::default()
@@ -257,9 +265,12 @@ async fn attributed_repo(store: &FakeStore, spec_version: SpecVersionBin) -> Rep
 }
 
 #[tokio_test]
-async fn repository_keeps_attribution_across_serialization() {
+#[apply(v2_and_v3)]
+async fn repository_keeps_attribution_across_serialization(
+    #[case] spec_version: SpecVersionBin,
+) {
     let store = FakeStore::start().await;
-    let repo = attributed_repo(&store, SpecVersionBin::current()).await;
+    let repo = attributed_repo(&store, spec_version).await;
     assert_eq!(repo.attribution(), &attribution());
     let repo = Repository::from_bytes(&repo.as_bytes().unwrap()).unwrap();
     assert_eq!(repo.attribution(), &attribution());
@@ -339,6 +350,7 @@ async fn read_virtual_chunk(
     container: VirtualChunkContainer,
     credentials: Option<Credentials>,
     location: &str,
+    spec_version: SpecVersionBin,
 ) -> String {
     let prefix = container.url_prefix().to_string();
     let mut config =
@@ -346,6 +358,7 @@ async fn read_virtual_chunk(
     config.set_virtual_chunk_container(container).unwrap();
     let repo = Repository::create(native_s3(store))
         .config(config)
+        .spec_version(spec_version)
         .authorize_virtual_chunk_access(HashMap::from([(prefix, credentials)]))
         .check_clean_root(false)
         .attribution(attribution())
@@ -410,7 +423,8 @@ async fn read_virtual_chunk(
 }
 
 #[tokio_test]
-async fn virtual_chunk_reads_carry_attribution() {
+#[apply(v2_and_v3)]
+async fn virtual_chunk_reads_carry_attribution(#[case] spec_version: SpecVersionBin) {
     let store = FakeStore::start().await;
     // the virtual bucket lives on the same fake store, under another bucket name
     let container = VirtualChunkContainer::new(
@@ -424,6 +438,7 @@ async fn virtual_chunk_reads_carry_attribution() {
         container,
         credentials,
         "s3://virtual-bucket/some/file.nc",
+        spec_version,
     )
     .await;
     assert!(ua.starts_with("aws-sdk-rust/"), "{ua}");
@@ -435,7 +450,11 @@ async fn virtual_chunk_reads_carry_attribution() {
 
 /// Reads the virtual chunk through an HTTP container, which `object_store`
 /// serves, with `opts` added to the container's client options.
-async fn read_http_virtual_chunk(store: &FakeStore, opts: &[(&str, &str)]) -> String {
+async fn read_http_virtual_chunk(
+    store: &FakeStore,
+    opts: &[(&str, &str)],
+    spec_version: SpecVersionBin,
+) -> String {
     let prefix = format!("{}/virtual-bucket/", store.endpoint());
     let opts = [("allow_http", "true")]
         .iter()
@@ -447,23 +466,37 @@ async fn read_http_virtual_chunk(store: &FakeStore, opts: &[(&str, &str)]) -> St
         ObjectStoreConfig::Http(HttpConfig { opts, headers: HashMap::new() }),
     )
     .unwrap();
-    read_virtual_chunk(store, container, None, &format!("{prefix}some/file.nc")).await
+    read_virtual_chunk(
+        store,
+        container,
+        None,
+        &format!("{prefix}some/file.nc"),
+        spec_version,
+    )
+    .await
 }
 
 /// HTTP containers are read through `object_store`, whose header is exactly
 /// the fragment.
 #[tokio_test]
-async fn object_store_virtual_chunk_reads_carry_attribution() {
+#[apply(v2_and_v3)]
+async fn object_store_virtual_chunk_reads_carry_attribution(
+    #[case] spec_version: SpecVersionBin,
+) {
     let store = FakeStore::start().await;
-    let ua = read_http_virtual_chunk(&store, &[]).await;
+    let ua = read_http_virtual_chunk(&store, &[], spec_version).await;
     assert_eq!(ua, fragment("workload=wl; principal=me; array=g/temp; chunk=0/1"));
 }
 
 /// A user agent configured on an `object_store` client prefixes the fragment.
 #[tokio_test]
-async fn object_store_user_agent_option_prefixes_attribution() {
+#[apply(v2_and_v3)]
+async fn object_store_user_agent_option_prefixes_attribution(
+    #[case] spec_version: SpecVersionBin,
+) {
     let store = FakeStore::start().await;
-    let ua = read_http_virtual_chunk(&store, &[("user_agent", "myapp/2")]).await;
+    let ua =
+        read_http_virtual_chunk(&store, &[("user_agent", "myapp/2")], spec_version).await;
     assert_eq!(
         ua,
         format!(

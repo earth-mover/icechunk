@@ -276,6 +276,12 @@ pub enum SessionErrorKind {
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
     #[error(
+        "{operation} needs a spec version 3 repository, this one is spec version {version}"
+    )]
+    RequiresSpecVersion3 { operation: String, version: u8 },
+    #[error(transparent)]
+    InvalidInput(ic3::InvalidInput),
+    #[error(
         "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
     )]
     UnsupportedIndex { name: String, kind: Box<str>, kind_version: u8, reason: Box<str> },
@@ -286,6 +292,16 @@ pub type SessionResult<T> = Result<T, SessionError>;
 
 fn unsupported_in_ic3<T>(operation: &str) -> SessionResult<T> {
     Err(SessionError::capture(SessionErrorKind::Unsupported(operation.to_string())))
+}
+
+fn requires_spec_version_3<T>(
+    operation: &str,
+    version: SpecVersionBin,
+) -> SessionResult<T> {
+    Err(SessionError::capture(SessionErrorKind::RequiresSpecVersion3 {
+        operation: operation.to_string(),
+        version: version as u8,
+    }))
 }
 
 /// The id of a node the session creates: IC3 nodes get a session-local handle
@@ -978,10 +994,13 @@ impl Session {
 
     /// Spec version 3 stores metadata as fields of a JSON object (`zarr.json`).
     fn check_metadata(&self, path: &Path, user_data: &[u8]) -> SessionResult<()> {
-        if self.spec_version() >= SpecVersionBin::V3 {
-            split_doc(user_data)
-                .map_err(|e| ic3::invalid(format!("metadata of {path}: {e}")))
-                .inject()?;
+        if self.spec_version() >= SpecVersionBin::V3
+            && let Err(e) = split_doc(user_data)
+        {
+            return ic3::invalid_input(ic3::InvalidInput::Metadata {
+                path: path.clone(),
+                message: e.to_string(),
+            });
         }
         Ok(())
     }
@@ -1680,10 +1699,10 @@ impl Session {
         refs: impl IntoIterator<Item = (ChunkIndices, NativeChunkRef)>,
     ) -> SessionResult<()> {
         if self.spec_version() < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "set_native_refs_unchecked on a spec version {} repository",
-                self.spec_version() as u8
-            ));
+            return requires_spec_version_3(
+                "set_native_refs_unchecked",
+                self.spec_version(),
+            );
         }
         let node = self.get_array(path).await?;
         for (coord, r) in refs {
@@ -2076,10 +2095,7 @@ impl Session {
 
     fn require_indexes(&self, operation: &str) -> SessionResult<()> {
         if self.spec_version() < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "{operation} on a spec version {} repository",
-                self.spec_version() as u8
-            ));
+            return requires_spec_version_3(operation, self.spec_version());
         }
         Ok(())
     }
@@ -4899,7 +4915,10 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     use tokio::sync::Barrier;
 
-    use crate::test_utils::spec_version_cases;
+    use crate::test_utils::{
+        array_zarr_json, group_zarr_json, ic2_spec_version_cases, spec_version_cases,
+        tagged_zarr_json, v2_and_v3,
+    };
 
     async fn assert_manifest_count(
         asset_manager: &Arc<AssetManager>,
@@ -5222,7 +5241,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let mut repo = create_memory_store_repository(spec_version).await;
         let mut ds = repo.writable_session("main").await?;
-        ds.add_group(Path::root(), Bytes::new()).await?;
+        ds.add_group(Path::root(), group_zarr_json()).await?;
         let snapshot = ds.commit("commit 1").max_concurrent_nodes(8).execute().await?;
 
         // Verify that the first commit has no metadata
@@ -5238,7 +5257,7 @@ mod tests {
         repo.set_default_commit_metadata(default_metadata.clone());
 
         let mut ds = repo.writable_session("main").await?;
-        ds.add_group("/group".try_into().unwrap(), Bytes::new()).await?;
+        ds.add_group("/group".try_into().unwrap(), group_zarr_json()).await?;
         let snapshot = ds.commit("commit 2").max_concurrent_nodes(8).execute().await?;
 
         let v = VersionInfo::SnapshotId(snapshot.clone());
@@ -5251,7 +5270,7 @@ mod tests {
         metadata.insert("author".to_string(), "Jane Doe".to_string().into());
         metadata.insert("id".to_string(), "ideded".to_string().into());
         let mut ds = repo.writable_session("main").await?;
-        ds.add_group("/group2".try_into().unwrap(), Bytes::new()).await?;
+        ds.add_group("/group2".try_into().unwrap(), group_zarr_json()).await?;
         let snapshot = ds
             .commit("commit")
             .max_concurrent_nodes(8)
@@ -5272,7 +5291,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_repository_with_splits_and_resizes(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -5301,7 +5320,7 @@ mod tests {
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
 
         let array_path: Path = "/array".to_string().try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();
@@ -5724,7 +5743,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_repository_with_updates_and_writes(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -5752,7 +5771,7 @@ mod tests {
         let diff = ds.status().await?;
         assert!(diff.is_empty());
 
-        let user_data = Bytes::copy_from_slice(b"foo");
+        let user_data = tagged_zarr_json("group", "foo");
         // add a new array and retrieve its node
         ds.add_group(Path::root(), user_data.clone()).await?;
         let diff = ds.status().await?;
@@ -5777,7 +5796,7 @@ mod tests {
               if path == Path::root() && user_data == actual_user_data && node_data == NodeData::Group
         ));
 
-        let user_data2 = Bytes::copy_from_slice(b"bar");
+        let user_data2 = tagged_zarr_json("group", "bar");
         ds.add_group("/group".try_into().unwrap(), user_data2.clone()).await?;
         let _snapshot_id = ds
             .commit("commit")
@@ -5801,7 +5820,7 @@ mod tests {
 
         let shape = ArrayShape::new([(1, 1), (1, 1), (2, 2)]).unwrap();
         let dimension_names = Some(vec!["x".into(), "y".into(), "z".into()]);
-        let array_user_data = Bytes::copy_from_slice(b"array");
+        let array_user_data = tagged_zarr_json("array", "array");
 
         let new_array_path: Path = "/group/array1".try_into().unwrap();
         ds.add_array(
@@ -5940,7 +5959,7 @@ mod tests {
 
         let new_shape = ArrayShape::new([(1, 1), (1, 1), (1, 1)]).unwrap();
         let new_dimension_names = Some(vec!["X".into(), "X".into(), "Z".into()]);
-        let new_user_data = Bytes::copy_from_slice(b"new data");
+        let new_user_data = tagged_zarr_json("array", "new data");
         // we change zarr metadata
         ds.update_array(
             &new_array_path.clone(),
@@ -6094,8 +6113,8 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let repository = create_memory_store_repository(spec_version).await;
         let mut ds = repository.writable_session("main").await?;
-        ds.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        ds.add_group("/1".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        ds.add_group(Path::root(), group_zarr_json()).await?;
+        ds.add_group("/1".try_into().unwrap(), group_zarr_json()).await?;
         ds.delete_group("/1".try_into().unwrap()).await?;
         assert_eq!(ds.list_nodes(&Path::root()).await?.count(), 1);
         ds.commit("commit").max_concurrent_nodes(8).execute().await?;
@@ -6116,8 +6135,8 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let repository = create_memory_store_repository(spec_version).await;
         let mut ds = repository.writable_session("main").await?;
-        ds.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        ds.add_group("/1".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        ds.add_group(Path::root(), group_zarr_json()).await?;
+        ds.add_group("/1".try_into().unwrap(), group_zarr_json()).await?;
         ds.commit("commit").max_concurrent_nodes(8).execute().await?;
 
         let mut ds = repository.writable_session("main").await?;
@@ -6135,7 +6154,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let repository = create_memory_store_repository(spec_version).await;
         let mut ds = repository.writable_session("main").await?;
-        ds.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        ds.add_group(Path::root(), group_zarr_json()).await?;
         ds.commit("commit").max_concurrent_nodes(8).execute().await?;
 
         let mut ds = repository.writable_session("main").await?;
@@ -6154,7 +6173,7 @@ mod tests {
     async fn test_delete_children(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
-        let def = Bytes::copy_from_slice(b"");
+        let def = group_zarr_json();
         let repository = create_memory_store_repository(spec_version).await;
         let mut ds = repository.writable_session("main").await?;
         ds.add_group(Path::root(), def.clone()).await?;
@@ -6187,7 +6206,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let repository = create_memory_store_repository(spec_version).await;
         let mut ds = repository.writable_session("main").await?;
-        let def = Bytes::copy_from_slice(b"");
+        let def = group_zarr_json();
         ds.add_group(Path::root(), def.clone()).await?;
         ds.add_group("/a".try_into().unwrap(), def.clone()).await?;
         ds.add_group("/b".try_into().unwrap(), def.clone()).await?;
@@ -6210,7 +6229,7 @@ mod tests {
         let repo =
             Repository::create(storage).spec_version(spec_version).execute().await?;
         let mut ds = repo.writable_session("main").await?;
-        let def = Bytes::copy_from_slice(b"");
+        let def = group_zarr_json();
 
         // add a new array and retrieve its node
         ds.add_group(Path::root(), def.clone()).await?;
@@ -6223,7 +6242,7 @@ mod tests {
             new_array_path.clone(),
             shape.clone(),
             dimension_names.clone(),
-            def.clone(),
+            array_zarr_json(),
         )
         .await?;
         // we 3 chunks
@@ -6275,7 +6294,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_manifests_shrink(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -6304,7 +6323,7 @@ mod tests {
         );
 
         let mut ds = repo.writable_session("main").await?;
-        let def = Bytes::copy_from_slice(b"");
+        let def = group_zarr_json();
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 5)]).unwrap();
         let dimension_names = Some(vec!["t".into()]);
@@ -6313,10 +6332,20 @@ mod tests {
         let a1path: Path = "/array1".try_into()?;
         let a2path: Path = "/array2".try_into()?;
 
-        ds.add_array(a1path.clone(), shape.clone(), dimension_names.clone(), def.clone())
-            .await?;
-        ds.add_array(a2path.clone(), shape.clone(), dimension_names.clone(), def.clone())
-            .await?;
+        ds.add_array(
+            a1path.clone(),
+            shape.clone(),
+            dimension_names.clone(),
+            array_zarr_json(),
+        )
+        .await?;
+        ds.add_array(
+            a2path.clone(),
+            shape.clone(),
+            dimension_names.clone(),
+            array_zarr_json(),
+        )
+        .await?;
 
         let _ = ds.commit("first commit").max_concurrent_nodes(8).execute().await?;
 
@@ -6507,7 +6536,7 @@ mod tests {
         let repo = create_memory_store_repository(spec_version).await;
         let mut ds = repo.writable_session("main").await?;
 
-        let def = Bytes::copy_from_slice(b"");
+        let def = group_zarr_json();
 
         // add a new array and retrieve its node
         ds.add_group(Path::root(), def.clone()).await?;
@@ -6542,7 +6571,7 @@ mod tests {
             new_array_path.clone(),
             shape.clone(),
             dimension_names.clone(),
-            def.clone(),
+            array_zarr_json(),
         )
         .await?;
         ds.set_chunk_ref(
@@ -6573,8 +6602,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_amend() -> Result<(), Box<dyn Error>> {
-        let repo = create_memory_store_repository(SpecVersionBin::current()).await;
+    #[apply(v2_and_v3)]
+    async fn test_amend(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
 
         let mut session = repo.writable_session("main").await?;
         session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
@@ -6983,7 +7015,7 @@ mod tests {
 
     /// Integration test that `fetch_snapshot_info` correctly identifies initial vs non-initial.
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_fetch_snapshot_info_is_initial(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -7009,7 +7041,7 @@ mod tests {
 
     /// Test that the initial snapshot has an empty transaction log that can be fetched.
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_initial_snapshot_has_empty_transaction_log(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -7070,7 +7102,7 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let repo = create_memory_store_repository(spec_version).await;
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
         let snap1 = session.commit("make root").max_concurrent_nodes(8).execute().await?;
 
         let mut session = repo.writable_session("main").await?;
@@ -7121,7 +7153,7 @@ mod tests {
         let mut ds1 = repository.writable_session("main").await?;
         let mut ds2 = repository.writable_session("main").await?;
 
-        let def = Bytes::copy_from_slice(b"");
+        let def = group_zarr_json();
         ds1.add_group("/a".try_into().unwrap(), def.clone()).await?;
         ds2.add_group("/b".try_into().unwrap(), def.clone()).await?;
 
@@ -7368,11 +7400,11 @@ mod tests {
         let mut ds = repo.writable_session("main").await?;
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 3)]).unwrap();
-        ds.add_group(Path::root(), Bytes::new()).await?;
+        ds.add_group(Path::root(), group_zarr_json()).await?;
 
         let apath: Path = "/array1".try_into()?;
 
-        ds.add_array(apath.clone(), shape, None, Bytes::new()).await?;
+        ds.add_array(apath.clone(), shape, None, array_zarr_json()).await?;
 
         ds.commit("first commit").max_concurrent_nodes(8).execute().await?;
 
@@ -7434,9 +7466,9 @@ mod tests {
         let mut ds = repo.writable_session("main").await?;
 
         let shape = ArrayShape::new(vec![(5, 3), (5, 3)]).unwrap();
-        ds.add_group(Path::root(), Bytes::new()).await?;
+        ds.add_group(Path::root(), group_zarr_json()).await?;
         let apath: Path = "/array1".try_into()?;
-        ds.add_array(apath.clone(), shape, None, Bytes::new()).await?;
+        ds.add_array(apath.clone(), shape, None, array_zarr_json()).await?;
 
         // no valid chunk is zero bytes long however it is stored
         let zero_length = [
@@ -7497,7 +7529,7 @@ mod tests {
             .await?;
         let mut session = repo.writable_session("main").await?;
         let shape = ArrayShape::new(vec![(20, 10)]).unwrap();
-        session.add_group(Path::root(), Bytes::new()).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
         let apath: Path = "/array".try_into()?;
         // reindexing requires metadata that declares a regular chunk grid
         let user_data = Bytes::copy_from_slice(
@@ -7547,7 +7579,7 @@ mod tests {
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::new()).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
 
         // 3 elements in 2 chunks of sizes 1 and 2
         let rectilinear_meta = Bytes::copy_from_slice(
@@ -7626,7 +7658,7 @@ mod tests {
         // metadata that doesn't parse as zarr array metadata fails safely
         let opath: Path = "/opaque".try_into()?;
         let shape = ArrayShape::new(vec![(4, 2)]).unwrap();
-        session.add_array(opath.clone(), shape, None, Bytes::new()).await?;
+        session.add_array(opath.clone(), shape, None, array_zarr_json()).await?;
         expect_rejected(session.shift_array(&opath, &[1]).await, &opath, "unknown");
 
         Ok(())
@@ -7639,10 +7671,10 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let repository = create_memory_store_repository(spec_version).await;
         let mut session = repository.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
 
         let path: Path = "/array".try_into().unwrap();
-        session.add_array(path.clone(), basic_shape(), None, Bytes::new()).await?;
+        session.add_array(path.clone(), basic_shape(), None, array_zarr_json()).await?;
         session
             .set_chunk_ref(
                 path.clone(),
@@ -7987,7 +8019,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_rebase_without_fast_forward(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -7995,10 +8027,11 @@ mod tests {
 
         let mut ds = repo.writable_session("main").await?;
 
-        ds.add_group("/".try_into().unwrap(), user_data()).await?;
+        ds.add_group("/".try_into().unwrap(), group_zarr_json()).await?;
 
         let new_array_path: Path = "/array".try_into().unwrap();
-        ds.add_array(new_array_path.clone(), basic_shape(), None, user_data()).await?;
+        ds.add_array(new_array_path.clone(), basic_shape(), None, array_zarr_json())
+            .await?;
         ds.commit("create array").max_concurrent_nodes(8).execute().await?;
 
         // one writer sets chunks
@@ -8058,7 +8091,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_rebase_fast_forwarding_over_chunk_writes(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -8066,9 +8099,10 @@ mod tests {
 
         let mut ds = repo.writable_session("main").await?;
 
-        ds.add_group("/".try_into().unwrap(), user_data()).await?;
+        ds.add_group("/".try_into().unwrap(), group_zarr_json()).await?;
         let new_array_path: Path = "/array".try_into().unwrap();
-        ds.add_array(new_array_path.clone(), basic_shape(), None, user_data()).await?;
+        ds.add_array(new_array_path.clone(), basic_shape(), None, array_zarr_json())
+            .await?;
         let _array_created_snap =
             ds.commit("create array").max_concurrent_nodes(8).execute().await?;
 
@@ -8089,7 +8123,8 @@ mod tests {
         .await?;
 
         let new_array_2_path: Path = "/array_2".try_into().unwrap();
-        ds1.add_array(new_array_2_path.clone(), basic_shape(), None, user_data()).await?;
+        ds1.add_array(new_array_2_path.clone(), basic_shape(), None, array_zarr_json())
+            .await?;
         ds1.set_chunk_ref(
             new_array_2_path.clone(),
             ChunkIndices(vec![0]),
@@ -8524,7 +8559,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     /// Tests `commit_rebasing` retries the proper number of times when there are conflicts
     async fn test_commit_rebasing_attempts(
         #[case] spec_version: SpecVersionBin,
@@ -8532,7 +8567,12 @@ mod tests {
         let repo = Arc::new(create_memory_store_repository(spec_version).await);
         let mut session = repo.writable_session("main").await?;
         session
-            .add_array("/array".try_into().unwrap(), basic_shape(), None, Bytes::new())
+            .add_array(
+                "/array".try_into().unwrap(),
+                basic_shape(),
+                None,
+                array_zarr_json(),
+            )
             .await?;
         session.commit("create array").max_concurrent_nodes(8).execute().await?;
 
@@ -8708,7 +8748,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn commit_after_parent_from_the_same_clock_tick(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -9032,7 +9072,8 @@ mod tests {
             }
         }
 
-        struct TestRepository {
+        /// `SPEC_VERSION` is the repository's `SpecVersionBin` as a number.
+        struct TestRepository<const SPEC_VERSION: u8> {
             session: Session,
             runtime: Runtime,
         }
@@ -9052,7 +9093,7 @@ mod tests {
             }
         }
 
-        impl StateMachineTest for TestRepository {
+        impl<const SPEC_VERSION: u8> StateMachineTest for TestRepository<SPEC_VERSION> {
             type SystemUnderTest = Self;
             type Reference = RepositoryStateMachine;
 
@@ -9060,8 +9101,8 @@ mod tests {
                 _ref_state: &<Self::Reference as ReferenceStateMachine>::State,
             ) -> Self::SystemUnderTest {
                 let session = Runtime::new().unwrap().block_on(async {
-                    let repo =
-                        create_memory_store_repository(SpecVersionBin::current()).await;
+                    let spec_version = SpecVersionBin::try_from(SPEC_VERSION).unwrap();
+                    let repo = create_memory_store_repository(spec_version).await;
                     repo.writable_session("main").await.unwrap()
                 });
                 TestRepository { session, runtime: Runtime::new().unwrap() }
@@ -9133,7 +9174,7 @@ mod tests {
         })]
 
         #[icechunk_macros::test]
-        fn run_repository_state_machine_test(
+        fn run_repository_state_machine_test_v2(
             // This is a macro's keyword - only `sequential` is currently supported.
             sequential
             // The number of transitions to be generated for each case. This can
@@ -9142,8 +9183,11 @@ mod tests {
             // Macro's boilerplate to separate the following identifier.
             =>
             // The name of the type that implements `StateMachineTest`.
-            TestRepository
+            TestRepository<2>
         );
+
+        #[icechunk_macros::test]
+        fn run_repository_state_machine_test_v3(sequential 1..20 => TestRepository<3>);
         }
     }
 }

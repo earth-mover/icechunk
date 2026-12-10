@@ -2107,7 +2107,7 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
     ] {
         assert!(matches!(
             result.map_err(|e| e.kind),
-            Err(SessionErrorKind::Unsupported(_))
+            Err(SessionErrorKind::RequiresSpecVersion3 { version: 2, .. })
         ));
     }
     Ok(())
@@ -2575,7 +2575,10 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
         .execute()
         .await?;
     let err = v2.compact_indexes("main", ALL, None).await.expect_err("unsupported");
-    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err.kind, RepositoryErrorKind::RequiresSpecVersion3 { version: 2, .. }),
+        "{err}"
+    );
     Ok(())
 }
 

@@ -28,7 +28,7 @@ use super::{
     },
 };
 use crate::{
-    NodeId, SnapshotId,
+    IcechunkFormatErrorKind, NodeId, SnapshotId,
     envelope::binary_file_header,
     flatbuffers_v3::ic_3 as fb,
     format_constants::{
@@ -105,10 +105,14 @@ pub fn decode_object(
     bytes: &[u8],
     decoded_cap: usize,
 ) -> V3Result<Vec<u8>> {
-    let header =
-        parse_file_header(bytes).map_err(|e| malformed(format!("header: {e}")))?;
+    let header = parse_file_header(bytes).map_err(|e| match e.kind() {
+        IcechunkFormatErrorKind::InvalidSpecVersion { found, .. } => {
+            V3Error::UnsupportedSpecVersion { found: *found }
+        }
+        _ => malformed(format!("header: {e}")),
+    })?;
     if header.spec_version != SpecVersionBin::V3 {
-        return Err(malformed(format!("spec version {}", header.spec_version)));
+        return Err(V3Error::UnsupportedSpecVersion { found: header.spec_version as u8 });
     }
     if header.file_type != expected.file_type() {
         return Err(malformed(format!(
@@ -2171,6 +2175,21 @@ mod tests {
         assert_eq!(FileTypeBin::try_from(13), Ok(FileTypeBin::V3RecordLeaf));
         assert_eq!(decode_object(ObjectKind::RecordLeaf, &object, CAP).unwrap(), payload);
         assert!(decode_object(ObjectKind::BTreeDeltaLeaf, &object, CAP).is_err());
+    }
+
+    #[test]
+    fn objects_of_another_spec_version_are_unsupported() {
+        use crate::format_constants::ICECHUNK_SPEC_VERSION_OFFSET;
+        let payload = build_leaf(&LeafEntries::Record(records())).unwrap();
+        let object = encode_object(ObjectKind::RecordLeaf, &payload, 3).unwrap();
+        for found in [1u8, 2, 9] {
+            let mut altered = object.clone();
+            altered[ICECHUNK_SPEC_VERSION_OFFSET] = found;
+            assert_eq!(
+                decode_object(ObjectKind::RecordLeaf, &altered, CAP),
+                Err(V3Error::UnsupportedSpecVersion { found })
+            );
+        }
     }
 
     fn children(n: u8) -> Vec<ChildRef> {

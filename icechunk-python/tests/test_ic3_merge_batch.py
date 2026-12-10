@@ -343,7 +343,9 @@ def test_policy_pickles() -> None:
 def test_needs_spec_version_3() -> None:
     repo = ic.Repository.create(ic.in_memory_storage(), spec_version=2)
     base = repo.lookup_branch("main")
-    with pytest.raises(ic.IcechunkError):
+    with pytest.raises(ic.FormatError, match="spec version 2") as excinfo:
         repo.detached_session(base)
-    with pytest.raises(ic.IcechunkError):
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION
+    with pytest.raises(ic.FormatError, match="spec version 2") as excinfo:
         repo.merge_batch("main", base, [], policy=ic.BatchConflictPolicy.Abort)
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION

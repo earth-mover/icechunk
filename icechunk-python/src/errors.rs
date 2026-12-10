@@ -3,8 +3,12 @@ use icechunk::{
     format::{
         IcechunkFormatError, IcechunkFormatErrorKind,
         manifest::{VirtualReferenceError, VirtualReferenceErrorKind},
+        v3::V3Error,
     },
-    ic3::merge::resolver::{UnresolvedConflict, moves_description},
+    ic3::{
+        InvalidInput,
+        merge::resolver::{UnresolvedConflict, moves_description},
+    },
     migrations::{MigrationError, MigrationErrorKind},
     ops::{gc::GCError, manifests::ManifestOpsError},
     refs::RefErrorKind,
@@ -152,6 +156,9 @@ pub(crate) mod codes {
         INVALID_BYTE_RANGE => "invalid-byte-range",
         INVALID_COMMIT_CONFIGURATION => "invalid-commit-configuration",
         INVALID_ARRAY_METADATA => "invalid-array-metadata",
+        INVALID_QUERY => "invalid-query",
+        INVALID_INDEX_OPERATION => "invalid-index-operation",
+        STRICT_INDEX_VIOLATION => "strict-index-violation",
         INVALID_FEATURE_FLAG => "invalid-feature-flag",
         INVALID_VIRTUAL_REF => "invalid-virtual-ref",
         INVALID_CREDENTIALS => "invalid-credentials",
@@ -223,6 +230,7 @@ pub(crate) mod codes {
         INVALID_FILE_FORMAT => "invalid-file-format",
         UNSUPPORTED_SPEC_VERSION => "unsupported-spec-version",
         UNSUPPORTED_OPERATION_FOR_VERSION => "unsupported-operation-for-version",
+        UNSUPPORTED_INDEX => "unsupported-index",
         SNAPSHOT_TIMESTAMP => "snapshot-timestamp",
         DUPLICATE_SNAPSHOT_ID => "duplicate-snapshot-id",
         // internal
@@ -343,6 +351,11 @@ fn classify_session(kind: &SessionErrorKind) -> Classified {
             conflicts: conflicts.clone(),
         },
         K::RebaseNotAvailableInIc3 => general(codes::REBASE_NOT_AVAILABLE),
+        K::InvalidInput(input) => classify_invalid_input(input),
+        K::Unsupported(_) | K::RequiresSpecVersion3 { .. } => {
+            class("FormatError", codes::UNSUPPORTED_OPERATION_FOR_VERSION)
+        }
+        K::UnsupportedIndex { .. } => class("FormatError", codes::UNSUPPORTED_INDEX),
         K::MissingPrunedAncestorTxLog { .. } => {
             class("SessionStateError", codes::REBASE_TX_LOG_PRUNED)
         }
@@ -443,6 +456,11 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
         K::BadRepoVersion { .. } | K::StorageRefusesIc1 => {
             class("FormatError", codes::UNSUPPORTED_SPEC_VERSION)
         }
+        K::Unsupported(_) | K::RequiresSpecVersion3 { .. } => {
+            class("FormatError", codes::UNSUPPORTED_OPERATION_FOR_VERSION)
+        }
+        K::UnsupportedIndex { .. } => class("FormatError", codes::UNSUPPORTED_INDEX),
+        K::InvalidInput(input) => classify_invalid_input(input),
         K::UpgradeUnfinished => class("SessionStateError", codes::UPGRADE_UNFINISHED),
         K::PoisonLock => class("InternalError", codes::POISON_LOCK),
         K::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
@@ -567,9 +585,12 @@ fn classify_format(kind: &IcechunkFormatErrorKind) -> Classified {
         | K::MissingLocationCompressionDictionary
         | K::MissingRequiredField(_)
         | K::MalformedRepoInfo(_) => class("FormatError", codes::INVALID_FILE_FORMAT),
-        K::InvalidSpecVersion { .. } | K::InvalidRepoInfoSpecVersion { .. } => {
+        K::InvalidSpecVersion { .. }
+        | K::InvalidRepoInfoSpecVersion { .. }
+        | K::V3(V3Error::UnsupportedSpecVersion { .. }) => {
             class("FormatError", codes::UNSUPPORTED_SPEC_VERSION)
         }
+        K::V3(V3Error::Malformed(_)) => class("FormatError", codes::INVALID_FILE_FORMAT),
         K::UnsupportedOperationForVersion { .. } => {
             class("FormatError", codes::UNSUPPORTED_OPERATION_FOR_VERSION)
         }
@@ -598,6 +619,19 @@ fn classify_format(kind: &IcechunkFormatErrorKind) -> Classified {
             class("InternalError", codes::UNKNOWN)
         }
         _ => general(codes::UNKNOWN),
+    }
+}
+
+fn classify_invalid_input(input: &InvalidInput) -> Classified {
+    match input {
+        InvalidInput::Metadata { .. } => class("InvalidInputError", codes::BAD_METADATA),
+        InvalidInput::Query(_) => class("InvalidInputError", codes::INVALID_QUERY),
+        InvalidInput::IndexOperation(_) => {
+            class("InvalidInputError", codes::INVALID_INDEX_OPERATION)
+        }
+        InvalidInput::StrictIndex(_) => {
+            class("InvalidInputError", codes::STRICT_INDEX_VIOLATION)
+        }
     }
 }
 

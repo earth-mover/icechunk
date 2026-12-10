@@ -18,15 +18,16 @@ use super::{
     index::{
         IndexDefinition, IndexOp, btree_data,
         delta::{DeltaEntry, delta_entries, merge_newest_wins, tier_plan, write_delta},
-        ensure_indexes_supported, invalid_def,
+        ensure_indexes_supported,
         maintain::{IndexOrigin, build_indexes_except, def_entries, plan_index_ops},
     },
-    invalid,
+    invalid, malformed,
     pack::TreePolicy,
     read::{self, in_grid, key_order_coords, record_refs},
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
 };
+use crate::ic3::{InvalidInput, invalid_input};
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
@@ -259,13 +260,18 @@ impl IndexPlan {
                 IndexOrigin::Created(n) => Ok((IndexId::new(stamp, n), def, None)),
             })
             .collect::<SessionResult<Vec<_>>>()?;
+        // adopted definitions come from a stored snapshot, not from the caller
         for (id, def) in adopted {
-            def.validate()?;
+            if let Err(e) = def.validate() {
+                return Err(malformed(format!("the adopted index {:?}: {e}", def.name)))
+                    .inject();
+            }
             if defs.iter().any(|(i, d, _)| i == id || d.name == def.name) {
-                return invalid_def(format!(
+                return Err(invalid(format!(
                     "the adopted index {:?} ({id:?}) collides with an existing one",
                     def.name
-                ));
+                )))
+                .inject();
             }
             defs.push((*id, def.clone(), None));
         }
@@ -829,7 +835,12 @@ pub(super) fn in_key_order(
 }
 
 fn parse_doc(path: &Path, user_data: &[u8]) -> SessionResult<Doc> {
-    split_doc(user_data).map_err(|e| invalid(format!("metadata of {path}: {e}"))).inject()
+    split_doc(user_data).or_else(|e| {
+        invalid_input(InvalidInput::Metadata {
+            path: path.clone(),
+            message: e.to_string(),
+        })
+    })
 }
 
 /// An update of the record of node `id` at `path`; `replace` returns `None` when the

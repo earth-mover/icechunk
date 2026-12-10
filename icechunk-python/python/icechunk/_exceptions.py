@@ -129,6 +129,9 @@ class ErrorKind(StrEnum):
     INVALID_BYTE_RANGE = "invalid-byte-range"
     INVALID_COMMIT_CONFIGURATION = "invalid-commit-configuration"
     INVALID_ARRAY_METADATA = "invalid-array-metadata"
+    INVALID_QUERY = "invalid-query"
+    INVALID_INDEX_OPERATION = "invalid-index-operation"
+    STRICT_INDEX_VIOLATION = "strict-index-violation"
     INVALID_FEATURE_FLAG = "invalid-feature-flag"
     INVALID_VIRTUAL_REF = "invalid-virtual-ref"
     INVALID_CREDENTIALS = "invalid-credentials"
@@ -200,6 +203,7 @@ class ErrorKind(StrEnum):
     INVALID_FILE_FORMAT = "invalid-file-format"
     UNSUPPORTED_SPEC_VERSION = "unsupported-spec-version"
     UNSUPPORTED_OPERATION_FOR_VERSION = "unsupported-operation-for-version"
+    UNSUPPORTED_INDEX = "unsupported-index"
     SNAPSHOT_TIMESTAMP = "snapshot-timestamp"
     DUPLICATE_SNAPSHOT_ID = "duplicate-snapshot-id"
     # internal

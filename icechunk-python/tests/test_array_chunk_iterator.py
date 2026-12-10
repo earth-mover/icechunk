@@ -35,12 +35,13 @@ def _drain(async_iter: AsyncIterator[Any]) -> list[Any]:
     return asyncio.run(_collect())
 
 
-def _mixed_repo() -> icechunk.Repository:
+def _mixed_repo(spec_version: int | None) -> icechunk.Repository:
     """A repo with virtual, inline, and (forced) native chunks on /a (shape=2x2x2)."""
     config = icechunk.RepositoryConfig.default()
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=config,
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     store = session.store
@@ -69,9 +70,11 @@ def _mixed_repo() -> icechunk.Repository:
     return repo
 
 
-def test_iterator_yields_columnar_batch_for_mixed_payloads() -> None:
+def test_iterator_yields_columnar_batch_for_mixed_payloads(
+    spec_version: int | None,
+) -> None:
     """Shape/dtype contract + per-row values for a virtual+inline mix."""
-    repo = _mixed_repo()
+    repo = _mixed_repo(spec_version)
     session = repo.readonly_session(branch="main")
     (batch,) = _drain(session.store.array_chunk_iterator("a", batch_size=100))
     coords, kinds, paths, offsets, lengths, inlined = batch
@@ -105,13 +108,14 @@ def test_iterator_yields_columnar_batch_for_mixed_payloads() -> None:
     assert virt_i not in inlined
 
 
-def test_iterator_native_chunk_returns_bare_id() -> None:
+def test_iterator_native_chunk_returns_bare_id(spec_version: int | None) -> None:
     """Native (managed) chunk paths come back as bare chunk_ids — no prefix."""
     config = icechunk.RepositoryConfig.default()
     config.inline_chunk_threshold_bytes = 0  # force native
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=config,
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     import zarr
@@ -135,12 +139,13 @@ def test_iterator_native_chunk_returns_bare_id() -> None:
     assert inlined == {}
 
 
-def test_iterator_batches_split_at_batch_size() -> None:
+def test_iterator_batches_split_at_batch_size(spec_version: int | None) -> None:
     """Many chunks crossing batch_size boundary are split across yields."""
     config = icechunk.RepositoryConfig.default()
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=config,
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     import zarr
