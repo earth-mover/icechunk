@@ -21,7 +21,7 @@ use crate::{
     },
     ic3::{
         snapshot::TreeSel,
-        test_utils::{create_v3, recorded_storage},
+        test_utils::{Req, create_v3, recorded_storage},
         tree::TreeReader,
     },
     repository::{MergeOptions, VersionInfo},
@@ -39,25 +39,33 @@ fn group_meta() -> Bytes {
     Bytes::from_static(br#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#)
 }
 
-/// Open and a read-only session: the open's LIST and GET, then the session's
-/// LIST finds no newer version.
+/// Open and a read-only session: the open GETs `recent` alongside `catalog/created`,
+/// then the two roots above `recent`; the session GETs the two roots above the version
+/// the open found. No LIST.
 #[tokio_test]
 async fn open_and_readonly_session_round_trips() -> Result<(), Box<dyn std::error::Error>>
 {
     let (storage, recorder) = recorded_storage().await;
     create_v3(&storage, &Ic3Config::default()).await?;
     recorder.take();
+    recorder.take_requests();
 
     let repo = Repository::open(Arc::clone(&storage)).execute().await?;
-    assert_eq!(recorder.take(), ["LIST", "GET"]);
+    assert_eq!(recorder.take(), ["GET recent", "GET", "GET"]);
+    let requests = recorder.take_requests();
+    let recent = (Req::Get, "recent".to_string());
+    let at = requests.iter().position(|r| *r == recent).ok_or("no GET of recent")?;
+    assert_eq!(requests[at + 1], (Req::Get, "catalog/created".to_string()));
     repo.readonly_session(&main_tip()).await?;
-    assert_eq!(recorder.take(), ["LIST"]);
+    assert_eq!(recorder.take(), ["GET", "GET"]);
+    let requests = recorder.take_requests();
+    assert!(!requests.iter().any(|(req, _)| *req == Req::List), "{requests:?}");
     Ok(())
 }
 
-/// A writable session lists `repo.d/` once; a commit lists for its base, creates
-/// the next version, deletes the stale markers alongside, and writes its marker.
-/// Nothing runs after the commit returns.
+/// A writable session GETs the two roots above its version; a commit GETs them for its
+/// base, creates the next root, then writes `recent`. Nothing runs after the commit
+/// returns.
 #[tokio_test]
 async fn writable_session_and_commit_round_trips()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -65,25 +73,17 @@ async fn writable_session_and_commit_round_trips()
     create_v3(&storage, &Ic3Config::default()).await?;
     let repo = Repository::open(Arc::clone(&storage)).execute().await?;
     recorder.take();
+    recorder.take_requests();
 
-    let mut session = repo.writable_session("main").await?;
-    assert_eq!(recorder.take(), ["LIST"]);
-    session.add_group(path("/"), group_meta()).await?;
-    session.commit("first").execute().await?;
-    // only the creation's marker exists: none is stale
-    assert_eq!(recorder.take(), ["LIST", "PUT", "PUT marker"]);
-
-    let mut session = repo.writable_session("main").await?;
-    assert_eq!(recorder.take(), ["LIST"]);
-    session.add_group(path("/g"), group_meta()).await?;
-    session.commit("second").execute().await?;
-    let second = recorder.take();
-    assert_eq!(second.len(), 4, "{second:?}");
-    assert_eq!(second[0], "LIST");
-    let mut middle = second[1..3].to_vec();
-    middle.sort();
-    assert_eq!(middle, ["DELETE", "PUT"], "{second:?}");
-    assert_eq!(second[3], "PUT marker");
+    for group in ["/", "/g"] {
+        let mut session = repo.writable_session("main").await?;
+        assert_eq!(recorder.take(), ["GET", "GET"]);
+        session.add_group(path(group), group_meta()).await?;
+        session.commit(group).execute().await?;
+        assert_eq!(recorder.take(), ["GET", "GET", "PUT", "PUT recent"]);
+    }
+    let requests = recorder.take_requests();
+    assert!(!requests.iter().any(|(req, _)| *req == Req::List), "{requests:?}");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(recorder.take().is_empty());

@@ -24,7 +24,7 @@ use super::{
     },
     refs::{
         LocationEntry, PackedRefsSection, PackedRefsSlices, PackedRefsView,
-        PackedRefsWriter,
+        PackedRefsWriter, StoredChunk,
     },
 };
 use crate::{
@@ -202,13 +202,15 @@ impl LeafEntries {
         self.len() == 0
     }
 
-    /// Calls `f` with the writer and sequence number of every native chunk ref of a
-    /// leaf embedded in a tree root.
-    pub fn for_each_native_ref(&self, mut f: impl FnMut(&WriterId, u64)) {
-        let mut native = |payload: &ChunkPayload| {
-            if let ChunkPayload::Native(r) = payload {
-                f(&r.writer, r.seq);
+    /// Calls `f` with every chunk object the refs of a leaf embedded in a tree root
+    /// point at: native chunks and Icechunk 2 chunks.
+    pub fn for_each_stored_chunk(&self, mut f: impl FnMut(StoredChunk<'_>)) {
+        let mut stored = |payload: &ChunkPayload| match payload {
+            ChunkPayload::Native(r) => {
+                f(StoredChunk::Native { writer: &r.writer, seq: r.seq });
             }
+            ChunkPayload::Ref(r) => f(StoredChunk::V2(r.id.clone())),
+            _ => {}
         };
         match self {
             LeafEntries::Node(records) => {
@@ -216,15 +218,15 @@ impl LeafEntries {
                     let RecordBody::Array(meta) = &record.body else { continue };
                     match &meta.refs {
                         RecordRefs::InTree => {}
-                        RecordRefs::Dense(refs) => refs.iter().for_each(&mut native),
+                        RecordRefs::Dense(refs) => refs.iter().for_each(&mut stored),
                         RecordRefs::Sparse(refs) => {
-                            refs.iter().for_each(|(_, payload)| native(payload));
+                            refs.iter().for_each(|(_, payload)| stored(payload));
                         }
                     }
                 }
             }
             LeafEntries::ChunkRefs(refs) => {
-                refs.iter().for_each(|(_, payload)| native(payload));
+                refs.iter().for_each(|(_, payload)| stored(payload));
             }
             LeafEntries::BTree(_)
             | LeafEntries::BTreeDelta(_)
@@ -311,6 +313,10 @@ fn write_refs<'a>(
         lengths: Some(fbb.create_vector(&s.lengths)),
         payload_ends: Some(fbb.create_vector(&s.payload_ends)),
         payloads: Some(fbb.create_vector(&s.payloads)),
+        v2_chunk_pos: (!s.v2_chunk_pos.is_empty())
+            .then(|| fbb.create_vector(&s.v2_chunk_pos)),
+        v2_chunk_ids: (!s.v2_chunk_ids.is_empty())
+            .then(|| fbb.create_vector(&s.v2_chunk_ids)),
     };
     let refs = fb::PackedRefs::create(fbb, &args);
     let writers: Vec<fb::WriterId16> =
@@ -631,6 +637,8 @@ struct RefsCols {
     lengths: Range<usize>,
     payload_ends: Vec<u32>,
     payloads: Range<usize>,
+    v2_chunk_pos: Vec<u32>,
+    v2_chunk_ids: Range<usize>,
     writer_table: Vec<WriterId>,
     location_table: Vec<LocationEntry>,
 }
@@ -742,6 +750,7 @@ fn parse_refs<'a>(
 ) -> V3Result<RefsCols> {
     let block_pos = u32s(r.block_pos());
     let payload_ends = u32s(r.payload_ends());
+    let v2_chunk_pos = u32s(r.v2_chunk_pos());
     let writer_table: Vec<WriterId> =
         writers.map(|w| w.iter().map(|w| WriterId(w.0)).collect()).unwrap_or_default();
     let location_table = locations
@@ -757,6 +766,7 @@ fn parse_refs<'a>(
         bytes_of(r.lengths()),
         bytes_of(r.payloads()),
     );
+    let v2_chunk_ids = bytes_of(r.v2_chunk_ids());
     PackedRefsView::new(PackedRefsSlices {
         block_pos: &block_pos,
         kinds,
@@ -768,6 +778,8 @@ fn parse_refs<'a>(
         lengths,
         payload_ends: &payload_ends,
         payloads,
+        v2_chunk_pos: &v2_chunk_pos,
+        v2_chunk_ids,
         writer_table: &writer_table,
         location_table: &location_table,
     })?;
@@ -782,6 +794,8 @@ fn parse_refs<'a>(
         lengths: span(base, lengths)?,
         payload_ends,
         payloads: span(base, payloads)?,
+        v2_chunk_pos,
+        v2_chunk_ids: span(base, v2_chunk_ids)?,
         writer_table,
         location_table,
     })
@@ -971,6 +985,8 @@ fn refs_view<'a>(buf: &'a [u8], r: &'a RefsCols) -> PackedRefsView<'a> {
         lengths: b(&r.lengths),
         payload_ends: &r.payload_ends,
         payloads: b(&r.payloads),
+        v2_chunk_pos: &r.v2_chunk_pos,
+        v2_chunk_ids: b(&r.v2_chunk_ids),
         writer_table: &r.writer_table,
         location_table: &r.location_table,
     })
@@ -1402,13 +1418,14 @@ impl Page {
         self.r().entries()
     }
 
-    /// Calls `f` with the writer and sequence number of every native chunk ref the
-    /// page holds: a node leaf's refs stored in records, or a chunk-refs leaf's.
-    pub fn for_each_native_ref(&self, f: impl FnMut(&WriterId, u64)) -> V3Result<()> {
+    /// Calls `f` with every chunk object the page's refs point at, native chunks and
+    /// Icechunk 2 chunks: a node leaf's refs stored in records, or a chunk-refs
+    /// leaf's.
+    pub fn for_each_stored_chunk(&self, f: impl FnMut(StoredChunk<'_>)) -> V3Result<()> {
         match &self.cols.body {
-            Body::Node(n) => self.r().refs_view(&n.refs).for_each_native(f),
-            Body::ChunkRefs(refs) => self.r().refs_view(refs).for_each_native(f),
-            _ => Err(wrong_kind(self.cols.kind, "native refs")),
+            Body::Node(n) => self.r().refs_view(&n.refs).for_each_stored(f),
+            Body::ChunkRefs(refs) => self.r().refs_view(refs).for_each_stored(f),
+            _ => Err(wrong_kind(self.cols.kind, "chunk refs")),
         }
     }
 
@@ -1857,9 +1874,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        Path,
+        ChunkId, Path,
         manifest::{
-            NativeChunkRef, SecondsSinceEpoch, VirtualChunkLocation, VirtualChunkRef,
+            ChunkRef, NativeChunkRef, SecondsSinceEpoch, VirtualChunkLocation,
+            VirtualChunkRef,
         },
         snapshot::{ArrayShape, DimensionName},
         v3::{
@@ -2043,6 +2061,26 @@ mod tests {
         assert!(page.chunk_refs_in(30..41).is_err());
     }
 
+    const CHUNK_REFS_LEAF_SHA256: &str =
+        "f1baa15dd3cad194aa42f3a488ec9966f08861e0a63d0fe00480ca40a685bb73";
+    const NODE_LEAF_SHA256: &str =
+        "e9c116f4aceb0f13a8c1a9c585f860942706de6882bf4034719f9355df25ad04";
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Leaves without Icechunk 2 chunk refs have the bytes the writer made before
+    /// `PackedRefs` got `v2_chunk_pos` and `v2_chunk_ids`.
+    #[test]
+    fn leaves_without_v2_chunks_keep_their_bytes() {
+        let refs = build_leaf(&LeafEntries::ChunkRefs(chunk_refs(40))).unwrap();
+        let nodes = build_leaf(&LeafEntries::Node(node_records())).unwrap();
+        assert_eq!(sha256_hex(&refs), CHUNK_REFS_LEAF_SHA256);
+        assert_eq!(sha256_hex(&nodes), NODE_LEAF_SHA256);
+    }
+
     #[test]
     fn btree_and_btree_delta_leaves_round_trip() {
         let keys: Vec<Vec<u8>> = (0..37u32).map(|i| i.to_be_bytes().to_vec()).collect();
@@ -2147,13 +2185,21 @@ mod tests {
 
     fn natives_of(entries: &LeafEntries) -> Vec<(WriterId, u64)> {
         let mut out = Vec::new();
-        entries.for_each_native_ref(|writer, seq| out.push((*writer, seq)));
+        entries.for_each_stored_chunk(|chunk| {
+            if let StoredChunk::Native { writer, seq } = chunk {
+                out.push((*writer, seq));
+            }
+        });
         out
     }
 
     fn natives_in(page: &Page) -> V3Result<Vec<(WriterId, u64)>> {
         let mut out = Vec::new();
-        page.for_each_native_ref(|writer, seq| out.push((*writer, seq)))?;
+        page.for_each_stored_chunk(|chunk| {
+            if let StoredChunk::Native { writer, seq } = chunk {
+                out.push((*writer, seq));
+            }
+        })?;
         Ok(out)
     }
 
@@ -2183,6 +2229,128 @@ mod tests {
         let btree = LeafEntries::BTree(vec![]);
         assert!(natives_of(&btree).is_empty());
         assert!(natives_in(&round_trip(&btree)).is_err());
+    }
+
+    fn v2_chunk(i: u32) -> ChunkPayload {
+        ChunkPayload::Ref(ChunkRef {
+            id: ChunkId::new([i as u8; 12]),
+            offset: u64::from(i) * 7,
+            length: 1000 + u64::from(i),
+        })
+    }
+
+    /// Like `chunk_refs`, with every fourth ref an Icechunk 2 chunk.
+    fn chunk_refs_with_v2(n: u32) -> Vec<(Vec<u8>, ChunkPayload)> {
+        let id = NodeId::new([7; 16]);
+        (0..n)
+            .map(|i| {
+                let payload = match i % 4 {
+                    0 => native(i.into()),
+                    1 => virt(u64::from(i) * 50, None),
+                    2 => inline(b"inline"),
+                    _ => v2_chunk(i),
+                };
+                (chunk_refs_key(&id, &[i / 8, i % 8], None).unwrap(), payload)
+            })
+            .collect()
+    }
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Stored {
+        Native(WriterId, u64),
+        V2(ChunkId),
+    }
+
+    fn owned(chunk: StoredChunk<'_>) -> Stored {
+        match chunk {
+            StoredChunk::Native { writer, seq } => Stored::Native(*writer, seq),
+            StoredChunk::V2(id) => Stored::V2(id),
+        }
+    }
+
+    fn stored_of(entries: &LeafEntries) -> Vec<Stored> {
+        let mut out = Vec::new();
+        entries.for_each_stored_chunk(|chunk| out.push(owned(chunk)));
+        out
+    }
+
+    fn stored_in(page: &Page) -> V3Result<Vec<Stored>> {
+        let mut out = Vec::new();
+        page.for_each_stored_chunk(|chunk| out.push(owned(chunk)))?;
+        Ok(out)
+    }
+
+    #[test]
+    fn v2_chunk_refs_round_trip_in_leaves() {
+        // a chunk-refs leaf: three blocks, the four kinds in each
+        let entries = chunk_refs_with_v2(40);
+        let leaf = LeafEntries::ChunkRefs(entries.clone());
+        let page = round_trip(&leaf);
+        for (i, (_, p)) in entries.iter().enumerate() {
+            assert_eq!(&page.chunk_ref(i).unwrap(), p);
+        }
+        for range in [0..40, 3..16, 15..17, 17..39] {
+            assert_eq!(page.chunk_refs_in(range.clone()).unwrap(), entries[range]);
+        }
+        let expected: Vec<Stored> = (0..40u32)
+            .filter_map(|i| match i % 4 {
+                0 => Some(Stored::Native(WriterId([i as u8 % 3; 16]), i.into())),
+                3 => Some(Stored::V2(ChunkId::new([i as u8; 12]))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored_of(&leaf), expected);
+        assert_eq!(stored_in(&page).unwrap(), expected);
+        // the native walk skips the Icechunk 2 chunks
+        let natives: Vec<_> = (0..40u64)
+            .step_by(4)
+            .map(|seq| (WriterId([seq as u8 % 3; 16]), seq))
+            .collect();
+        assert_eq!(natives_of(&leaf), natives);
+        assert_eq!(natives_in(&page).unwrap(), natives);
+
+        // a leaf of Icechunk 2 chunks only
+        let only: Vec<_> =
+            entries.iter().map(|(k, _)| k.clone()).zip((0..).map(v2_chunk)).collect();
+        let page = round_trip(&LeafEntries::ChunkRefs(only));
+        assert_eq!(stored_in(&page).unwrap().len(), 40);
+        assert!(natives_in(&page).unwrap().is_empty());
+
+        // a node leaf: refs stored in records, dense and sparse
+        let mut records = node_records();
+        for record in &mut records {
+            let RecordBody::Array(meta) = &mut record.body else { continue };
+            match &mut meta.refs {
+                RecordRefs::Dense(refs) => {
+                    refs[0] = v2_chunk(1);
+                    refs[4] = v2_chunk(2);
+                }
+                RecordRefs::Sparse(refs) => refs[1].1 = v2_chunk(3),
+                RecordRefs::InTree => {}
+            }
+        }
+        let nodes = LeafEntries::Node(records);
+        let page = round_trip(&nodes);
+        // dense: v2 1, native 1, v2 2. sparse: native 5, v2 3, native 6
+        let mut expected = vec![
+            Stored::V2(ChunkId::new([1; 12])),
+            Stored::Native(WriterId([1; 16]), 1),
+            Stored::V2(ChunkId::new([2; 12])),
+            Stored::Native(WriterId([2; 16]), 5),
+            Stored::V2(ChunkId::new([3; 12])),
+            Stored::Native(WriterId([0; 16]), 6),
+        ];
+        expected.sort();
+        let (mut embedded, mut stored) = (stored_of(&nodes), stored_in(&page).unwrap());
+        embedded.sort();
+        stored.sort();
+        assert_eq!(embedded, expected);
+        assert_eq!(stored, expected);
+
+        // index leaves hold no chunk refs
+        let btree = LeafEntries::BTree(vec![]);
+        assert!(stored_of(&btree).is_empty());
+        assert!(stored_in(&round_trip(&btree)).is_err());
     }
 
     #[test]

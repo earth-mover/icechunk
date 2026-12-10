@@ -2438,7 +2438,7 @@ async fn test_write_headers_reach_s3_compatible_storage()
 -> Result<(), Box<dyn std::error::Error>> {
     // (label, endpoint, access_key, secret_key); these are the root credentials
     // of each local emulator and have full access to `testbucket`.
-    let emulators = [("rustfs", "http://localhost:4200", "test123", "test123")];
+    let emulators = [("rustfs", "http://localhost:4200", "test1234", "test1234")];
 
     for (name, endpoint, access_key_id, secret_access_key) in emulators {
         let options = S3Options::default()
@@ -2580,8 +2580,8 @@ async fn test_invalid_native_s3_header_errors_not_panics()
         .with_allow_http(true)
         .with_force_path_style(true);
     let credentials = S3Credentials::Static(S3StaticCredentials {
-        access_key_id: "test123".into(),
-        secret_access_key: "test123".into(),
+        access_key_id: "test1234".into(),
+        secret_access_key: "test1234".into(),
         session_token: None,
         expires_after: None,
     });

@@ -1008,7 +1008,7 @@ impl<S: PageSource> PageSource for Slice<'_, S> {
 }
 
 /// Packs `src` into pages, then rebalances them; none for an empty `src`.
-fn pack_rebalanced<S: PageSource>(
+pub(crate) fn pack_rebalanced<S: PageSource>(
     src: &S,
     policy: ClosePolicy,
     min_entries: usize,

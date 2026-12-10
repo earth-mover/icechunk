@@ -114,8 +114,8 @@ async fn storage_at(location: &Location) -> BenchResult<DynStorage> {
             "testbucket".to_string(),
             Some(prefix.clone()),
             Some(S3Credentials::Static(S3StaticCredentials {
-                access_key_id: "test123".to_string(),
-                secret_access_key: "test123".to_string(),
+                access_key_id: "test1234".to_string(),
+                secret_access_key: "test1234".to_string(),
                 session_token: None,
                 expires_after: None,
             })),

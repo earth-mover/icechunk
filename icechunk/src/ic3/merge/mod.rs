@@ -19,8 +19,8 @@ use std::{
 
 use futures::{StreamExt as _, stream, try_join};
 
+pub(crate) use self::chunks::RefsBatcher;
 use self::{
-    chunks::RefsBatcher,
     indexes::IndexMerge,
     nodes::{Classified, REFS_COMPARISONS},
     resolve::Resolving,

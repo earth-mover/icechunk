@@ -264,3 +264,8 @@ test('indexes need a spec version 3 repository', async (t) => {
   await t.throwsAsync(session.createIndex({ name: 'x', valueType: 'int64', selector: '/x' }))
   await t.throwsAsync(session.query({ eq: { index: 'x', value: 1 } }))
 })
+
+test('spec version 3 settings round-trip through the repository config', async (t) => {
+  const repo = await Repository.create(await Storage.newInMemory(), { ic3: { root_budget_bytes: 4096 } }, 3)
+  t.is(repo.config.ic3?.root_budget_bytes, 4096)
+})

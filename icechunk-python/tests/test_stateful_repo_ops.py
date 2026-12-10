@@ -138,6 +138,13 @@ class MetadataChangedUpdateModel(UpdateModel):
 
 
 @dataclass(eq=False)
+class FeatureFlagChangedUpdateModel(UpdateModel):
+    ictype = ic.UpdateType.FeatureFlagChanged
+    id: int
+    new_value: bool | None
+
+
+@dataclass(eq=False)
 class GCRanUpdateModel(UpdateModel):
     ictype = ic.UpdateType.GCRan
 
@@ -264,6 +271,12 @@ class Model:
 
         self.ops_log: list[UpdateModel] = []
         self.migrated: bool = False
+        # An upgrade to spec version 3 converted the snapshots and didn't switch: GC
+        # and expiration are disabled, and the metadata holds their earlier values.
+        self.upgrade_converted: bool = False
+        # The repository was upgraded to spec version 3 and still has its Icechunk 2
+        # files: `delete_icechunk_2_files` hasn't run.
+        self.icechunk_2_files: bool = False
 
         # a tag once created, can never be recreated even after expiration
         self.created_tags: set[str] = set()
@@ -322,6 +335,32 @@ class Model:
             # V1 does not pair every snapshot with a tx log, so the file
             # invariants exempt everything that predates the migration.
             self.v1_era_snapshots = set(self.commits)
+
+    def convert_for_icechunk_3(self, gc_flag: int, expiration_flag: int) -> None:
+        """An upgrade to spec version 3 that converted the snapshots. The first one
+        saves the two flags in the metadata, then disables them."""
+        if not self.upgrade_converted:
+            self.ops_log += [
+                MetadataChangedUpdateModel(),
+                FeatureFlagChangedUpdateModel(gc_flag, False),
+                FeatureFlagChangedUpdateModel(expiration_flag, False),
+            ]
+        self.upgrade_converted = True
+
+    def switch_to_icechunk_3(self, parents: dict[str, str | None]) -> None:
+        """The switch. Every snapshot of the repo info has a spec version 3 object
+        with the same id and parent; flags and metadata are as before the upgrade."""
+        self.upgrade_converted = False
+        self.ops_log.append(RepoMigratedUpdateModel(2, 3))
+        self.spec_version = 3
+        for snap_id, parent_id in parents.items():
+            self.commits[snap_id].parent_id = parent_id
+        # Icechunk 2 snapshot files no repo info entry lists get no spec version 3
+        # object, and spec version 3 GC never deletes Icechunk 2 snapshot files.
+        self.ondisk_snaps = dict(self.commits)
+        # spec version 3 has no transaction logs
+        self.pruned_ancestor_tx_logs = {}
+        self.icechunk_2_files = True
 
     @property
     def has_commits(self) -> bool:
@@ -987,6 +1026,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.model.delete_doc(path)
 
     @precondition(lambda self: self.model.spec_version >= 2)
+    # replacing the metadata would drop the flag values a converting upgrade keeps there
+    @precondition(lambda self: not self.model.upgrade_converted)
     @rule(meta=simple_attrs)
     def set_metadata(self, meta: dict[str, Any]) -> None:
         note(f"setting metadata {meta!r}")
@@ -1013,6 +1054,85 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         self.model.upgrade(dry_run)
         if not dry_run:
             assert self.repo.spec_version == 2
+
+    @rule(
+        dry_run=st.booleans(),
+        switch=st.booleans(),
+        check=st.sampled_from(["tips", "all", "none"]),
+    )
+    @precondition(lambda self: self.model.spec_version == 2)
+    def upgrade_to_spec_version_3(
+        self, dry_run: bool, switch: bool, check: Literal["tips", "all", "none"]
+    ) -> None:
+        note(f"upgrading to spec version 3 {dry_run=!r} {switch=!r} {check=!r}")
+        flag_ids = {flag.name: flag.id for flag in self.repo.feature_flags()}
+        parents = {
+            snap_id: self.repo.lookup_snapshot(snap_id).parent_id
+            for snap_id in self.model.commits
+        }
+        ops_before = [(op.kind, op.updated_at) for op in self.repo.ops_log()]
+        was_converted = self.model.upgrade_converted
+
+        self.repo = icechunk.upgrade_icechunk_repository(
+            self.repo, dry_run=dry_run, switch=switch, check=check
+        )
+        # uncommitted changes went with the old repository object
+        branch = (
+            self.model.branch
+            if self.model.branch in self.model.branch_heads
+            else DEFAULT_BRANCH
+        )
+        self.session = self.repo.writable_session(branch)
+        self.model.checkout_branch(branch)
+
+        if dry_run:
+            assert self.repo.spec_version == 2
+            assert [(op.kind, op.updated_at) for op in self.repo.ops_log()] == ops_before
+            return
+        self.model.convert_for_icechunk_3(
+            flag_ids["garbage_collection"], flag_ids["expiration"]
+        )
+        if not switch:
+            assert self.repo.spec_version == 2
+            disabled = {flag.name for flag in self.repo.disabled_feature_flags()}
+            assert {"garbage_collection", "expiration"} <= disabled
+            return
+
+        assert self.repo.spec_version == 3
+        assert {
+            snap_id: self.repo.lookup_snapshot(snap_id).parent_id for snap_id in parents
+        } == parents
+        # the whole Icechunk 2 ops log, under what the upgrade added
+        ops_after = [(op.kind, op.updated_at) for op in self.repo.ops_log()]
+        added = 1 if was_converted else 4
+        assert len(ops_after) == len(ops_before) + added
+        assert ops_after[added:] == ops_before
+        self.model.switch_to_icechunk_3(parents)
+
+    @rule(dry_run=st.booleans())
+    @precondition(lambda self: self.model.icechunk_2_files)
+    def delete_icechunk_2_files(self, dry_run: bool) -> None:
+        assert self.storage is not None
+        before = {obj.key for obj in self.storage.list_objects_metadata()}
+        icechunk_2 = {
+            key
+            for key in before
+            if key.startswith(("manifests/", "transactions/", "overwritten/", "refs/"))
+            or key == "config.yaml"
+            or (key.startswith("snapshots/") and key.count("/") == 1)
+        }
+        note(f"deleting {len(icechunk_2)} Icechunk 2 files {dry_run=!r}")
+
+        report = icechunk.delete_icechunk_2_files(self.repo, dry_run=dry_run)
+
+        after = {obj.key for obj in self.storage.list_objects_metadata()}
+        assert report.failed == 0
+        assert report.objects == len(icechunk_2)
+        if dry_run:
+            assert after == before
+        else:
+            assert after == before - icechunk_2
+            self.model.icechunk_2_files = False
 
     @rule(data=st.data())
     def reopen_repository(self, data: st.DataObject) -> None:
@@ -1264,6 +1384,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.model.delete_tag(tag)
 
     @precondition(lambda self: bool(self.model.commits))
+    # disabled between an upgrade's conversion and its switch
+    @precondition(lambda self: not self.model.upgrade_converted)
     @rule(
         data=st.data(),
         delete_expired_branches=st.sampled_from([True, True, True, False]),
@@ -1362,15 +1484,24 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.maybe_checkout_branch(branch)
 
     @precondition(lambda self: bool(self.model.commit_times))
+    # disabled between an upgrade's conversion and its switch
+    @precondition(lambda self: not self.model.upgrade_converted)
     @rule(data=st.data())
     def garbage_collect(self, data: st.DataObject) -> None:
         assert self.storage is not None
         older_than = draw_older_than(data, self.storage, self.repo)
         note(f"running garbage_collect for {older_than=!r}")
+
+        def counted(key: str) -> bool:
+            # spec version 3 objects fan out as `xx/yy/<id>` under the prefix; the
+            # flat keys are Icechunk 2 files an upgrade keeps, with the same ids
+            return self.model.spec_version < 3 or key.count("/") == 2
+
         # Capture snapshot created_at before Rust GC deletes files
         created_at_by_id = {
             obj.key.rsplit("/", 1)[-1]: obj.created_at
             for obj in self.storage.list_objects_metadata(prefix="snapshots")
+            if counted(obj.key)
         }
         summary = self.repo.garbage_collect(older_than)
         note(f"actual GC result {summary=!r}")
@@ -1383,6 +1514,7 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             stored = {
                 obj.key.rsplit("/", 1)[-1]
                 for obj in self.storage.list_objects_metadata(prefix="snapshots")
+                if counted(obj.key)
             }
             assert stored == set(self.model.ondisk_snaps), (
                 f"only stored={stored - set(self.model.ondisk_snaps)}, "
@@ -1502,7 +1634,12 @@ class VersionControlStateMachine(RuleBasedStateMachine):
 
         assert info["spec_version"] == expected
         assert set(info["deleted_tags"]) == self.model.deleted_tags
-        assert info["metadata"] == self.model.metadata
+        metadata = dict(info["metadata"])
+        if self.model.upgrade_converted:
+            # the earlier values of the two flags, kept until the switch
+            assert "icechunk_upgrade" in metadata
+            del metadata["icechunk_upgrade"]
+        assert metadata == self.model.metadata
 
         # the remaining fields (snapshots, branches, tags, ops_log) are checked by the other invariants
 
@@ -1526,7 +1663,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         if self.model.spec_version >= 3:
             # Spec version 3 snapshot keys fan out (`snapshots/xx/yy/<id>`) and
             # there are no transaction logs.
-            snapshot_ids = {p.rsplit("/", 1)[-1] for p in snapshots}
+            # The flat keys are Icechunk 2 files an upgrade keeps; they don't count.
+            snapshot_ids = {p.rsplit("/", 1)[-1] for p in snapshots if p.count("/") == 2}
             refs = [("branch", b) for b in self.repo.list_branches()] + [
                 ("tag", t) for t in self.repo.list_tags()
             ]
@@ -1599,7 +1737,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
                 assert snapshots - {INITIAL_SNAPSHOT} == transactions
 
         if self.model.spec_version >= 3:
-            assert not any(p.startswith("overwritten/") for p in paths)
+            if not self.model.icechunk_2_files:
+                assert not any(p.startswith("overwritten/") for p in paths)
         elif self.model.spec_version >= 2:
             ops = list(self.repo.ops_log())
             backups = set(

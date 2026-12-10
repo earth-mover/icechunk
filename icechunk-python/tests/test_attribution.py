@@ -161,8 +161,8 @@ def test_requests_carry_attribution(fake_store: HTTPServer) -> None:
     )
     config = ic.RepositoryConfig.default()
     config.inline_chunk_threshold_bytes = 0
-    # FIXME(ic3): pinned to spec version 2: the fake store lists nothing, and
-    # ic3 finds its repo info version by listing `repo.d/`
+    # FIXME(ic3): pinned to spec version 2: this checks the attribution of
+    # manifest writes, and ic3 writes no manifests
     repo = ic.Repository.create(
         storage,
         config=config,

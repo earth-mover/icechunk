@@ -441,6 +441,7 @@ mod tests {
                 parent_id: Some(tip.id().clone()),
                 merge_source: None,
                 merged_ancestors: Vec::new(),
+                history_may_be_missing: false,
                 flushed_at: at,
                 generation: snap.data.generation,
                 message: snap.data.message.clone(),

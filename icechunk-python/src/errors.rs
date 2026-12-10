@@ -102,6 +102,7 @@ pub(crate) mod codes {
         // branch merges
         MERGE_CONFLICTS_UNRESOLVED => "merge-conflicts-unresolved",
         MERGE_BASE_AMBIGUOUS => "merge-base-ambiguous",
+        MERGE_HISTORY_MISSING => "merge-history-missing",
         MERGE_INDEX_CONFLICT => "merge-index-conflict",
         INVALID_MERGE_RESOLUTION => "invalid-merge-resolution",
         MERGE_RESOLVER_FAILED => "merge-resolver-failed",
@@ -183,8 +184,27 @@ pub(crate) mod codes {
         TAG_ERROR => "tag-error",
         INVALID_REPOSITORY_MIGRATION => "invalid-repository-migration",
         LAYOUT_CONVERSION_IN_PROGRESS => "layout-conversion-in-progress",
+        UPGRADE_UNFINISHED => "upgrade-unfinished",
+        UPGRADE_UNSUPPORTED_STORAGE => "upgrade-unsupported-storage",
+        UPGRADE_ALREADY_UPGRADED => "upgrade-already-upgraded",
+        UPGRADE_INVALID_NODE_METADATA => "upgrade-invalid-node-metadata",
+        UPGRADE_STALE_CONVERSION => "upgrade-stale-conversion",
+        UPGRADE_MISSING_OBJECT => "upgrade-missing-object",
+        UPGRADE_DAMAGED_SNAPSHOT => "upgrade-damaged-snapshot",
+        UPGRADE_CHECK_MISMATCH => "upgrade-check-mismatch",
+        UPGRADE_ALREADY_SWITCHED => "upgrade-already-switched",
+        UPGRADE_CONDITIONAL_WRITES_DISABLED => "upgrade-conditional-writes-disabled",
+        UPGRADE_OTHER_WRITER => "upgrade-other-writer",
+        UPGRADE_WRITE_AFTER_SWITCH => "upgrade-write-after-switch",
+        UPGRADE_METADATA_UPDATES_DISABLED => "upgrade-metadata-updates-disabled",
+        UPGRADE_INVALID_METADATA => "upgrade-invalid-metadata",
+        UPGRADE_MISSING_OPS_LOG => "upgrade-missing-ops-log",
+        UPGRADE_DISCARD_FAILED => "upgrade-discard-failed",
+        NOT_UPGRADED => "not-upgraded",
+        CLEANUP_DELETES_FAILING => "cleanup-deletes-failing",
         // storage / environment
         OBJECT_NOT_FOUND => "object-not-found",
+        ACCESS_DENIED => "access-denied",
         OBJECT_STORE => "object-store",
         IO => "io",
         STORAGE_CONFIG => "storage-config",
@@ -422,6 +442,7 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
         K::BadRepoVersion { .. } | K::StorageRefusesIc1 => {
             class("FormatError", codes::UNSUPPORTED_SPEC_VERSION)
         }
+        K::UpgradeUnfinished => class("SessionStateError", codes::UPGRADE_UNFINISHED),
         K::PoisonLock => class("InternalError", codes::POISON_LOCK),
         K::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
             Classified::MergeFailed {
@@ -451,6 +472,7 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
         // the message names the source
         K::MergeBatchSourceFailed { kind, .. } => classify_repository(kind),
         K::MergeBaseAmbiguous { .. } => general(codes::MERGE_BASE_AMBIGUOUS),
+        K::MergeHistoryMissing { .. } => general(codes::MERGE_HISTORY_MISSING),
         K::MergeIndexConflict { .. } => general(codes::MERGE_INDEX_CONFLICT),
         K::InvalidMergeResolution { .. } => general(codes::INVALID_MERGE_RESOLUTION),
         K::MergeResolverError(_) => general(codes::MERGE_RESOLVER_FAILED),
@@ -468,6 +490,7 @@ fn classify_storage(kind: &StorageErrorKind) -> Classified {
     // StorageErrorKind is exhaustive: a new variant here is a compile error.
     match kind {
         K::ObjectNotFound => class("StorageError", codes::OBJECT_NOT_FOUND),
+        K::AccessDenied(_) => class("StorageError", codes::ACCESS_DENIED),
         K::BadPrefix(_) => class("InvalidInputError", codes::BAD_PREFIX),
         K::ObjectStore(_) => class("StorageError", codes::OBJECT_STORE),
         K::IOError(_) => class("StorageError", codes::IO),
@@ -656,7 +679,46 @@ fn classify_migration(kind: &MigrationErrorKind) -> Classified {
         K::InvalidRepositoryMigration { .. } => {
             class("SessionStateError", codes::INVALID_REPOSITORY_MIGRATION)
         }
-        K::ReadonlyRepo => class("ReadOnlyError", codes::READ_ONLY_STORAGE),
+        K::UnsupportedStorage => {
+            class("SessionStateError", codes::UPGRADE_UNSUPPORTED_STORAGE)
+        }
+        K::AlreadyUpgraded => class("SessionStateError", codes::UPGRADE_ALREADY_UPGRADED),
+        K::InvalidNodeMetadata { .. } => {
+            class("FormatError", codes::UPGRADE_INVALID_NODE_METADATA)
+        }
+        K::StaleConversion { .. } => {
+            class("SessionStateError", codes::UPGRADE_STALE_CONVERSION)
+        }
+        K::MissingObject { .. } => class("StorageError", codes::UPGRADE_MISSING_OBJECT),
+        K::DamagedSnapshot { .. } => {
+            class("StorageError", codes::UPGRADE_DAMAGED_SNAPSHOT)
+        }
+        K::CheckMismatch { .. } => class("InternalError", codes::UPGRADE_CHECK_MISMATCH),
+        K::AlreadySwitched => class("SessionStateError", codes::UPGRADE_ALREADY_SWITCHED),
+        K::ConditionalWritesDisabled => {
+            class("SessionStateError", codes::UPGRADE_CONDITIONAL_WRITES_DISABLED)
+        }
+        K::OtherWriter => class("SessionStateError", codes::UPGRADE_OTHER_WRITER),
+        K::WriteAfterSwitch { .. } => {
+            class("SessionStateError", codes::UPGRADE_WRITE_AFTER_SWITCH)
+        }
+        K::MetadataUpdatesDisabled => {
+            class("SessionStateError", codes::UPGRADE_METADATA_UPDATES_DISABLED)
+        }
+        K::InvalidUpgradeMetadata { .. } => {
+            class("SessionStateError", codes::UPGRADE_INVALID_METADATA)
+        }
+        K::MissingOpsLog { .. } => {
+            class("SessionStateError", codes::UPGRADE_MISSING_OPS_LOG)
+        }
+        K::DiscardFailed { .. } => class("StorageError", codes::UPGRADE_DISCARD_FAILED),
+        K::NotUpgraded => class("SessionStateError", codes::NOT_UPGRADED),
+        K::CleanupDeletesFailing { .. } => {
+            class("StorageError", codes::CLEANUP_DELETES_FAILING)
+        }
+        K::ReadonlyRepo
+        | K::UpgradeStorageReadOnly { .. }
+        | K::CleanupStorageReadOnly => class("ReadOnlyError", codes::READ_ONLY_STORAGE),
         K::Unknown => class("InternalError", codes::UNKNOWN),
         _ => general(codes::UNKNOWN),
     }

@@ -21,6 +21,17 @@ repo = icechunk.Repository.create(storage)
 repo = icechunk.Repository.open(storage)
 ```
 
+### Open a Recent Version in One Round Trip
+
+By default, opening an Icechunk 3 repository reads its current version, which takes two round trips to storage.
+With `freshness="recent"`, it reads a copy of a recent version in one round trip.
+That version can be stale, so new commits may not show yet; writing is still safe.
+Icechunk 2 repositories ignore this option.
+
+```python
+repo = icechunk.Repository.open(storage, freshness="recent")
+```
+
 ### Specify Custom Config when Opening a Repo
 
 There are many configuration options available to control the behavior of the repository and the storage backend.

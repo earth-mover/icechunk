@@ -20,7 +20,7 @@ use crate::repository::{
     JsCompactIndexesOptions, JsCredentials, JsDiffOptions, JsFeatureFlag,
     JsManifestFileInfo, JsRepository, JsSnapshotInfo, JsVersionOptions,
     ReadonlySessionOptions, convert_config, convert_credentials, convert_spec_version,
-    diff_versions, parse_snapshot_id, readonly_session_version,
+    diff_versions, parse_freshness, parse_snapshot_id, readonly_session_version,
     version_options_to_version_info,
 };
 use crate::session::JsSession;
@@ -91,6 +91,7 @@ impl JsRepository {
             spec_version,
             authorize_virtual_chunk_access,
             check_clean_root,
+            None,
             false,
         ))
     }
@@ -99,12 +100,15 @@ impl JsRepository {
         storage: &JsStorage,
         config: JsValue,
         authorize_virtual_chunk_access: JsValue,
+        freshness: Option<String>,
     ) -> Promise {
         let storage = Arc::clone(&storage.storage);
         spawn(async move {
-            let builder = Repository::open(storage).authorize_virtual_chunk_access(
-                credentials(authorize_virtual_chunk_access)?,
-            );
+            let builder = Repository::open(storage)
+                .authorize_virtual_chunk_access(credentials(
+                    authorize_virtual_chunk_access,
+                )?)
+                .freshness(parse_freshness(freshness.as_deref()).map_err(js_error)?);
             let builder = match self::config(config)? {
                 Some(c) => builder.config(c),
                 None => builder,
@@ -120,6 +124,7 @@ impl JsRepository {
         spec_version: Option<u32>,
         authorize_virtual_chunk_access: JsValue,
         check_clean_root: Option<bool>,
+        freshness: Option<String>,
     ) -> Promise {
         spawn(create_or_open(
             Arc::clone(&storage.storage),
@@ -127,6 +132,7 @@ impl JsRepository {
             spec_version,
             authorize_virtual_chunk_access,
             check_clean_root,
+            freshness,
             true,
         ))
     }
@@ -418,17 +424,20 @@ async fn create_or_open(
     spec_version: Option<u32>,
     authorize_virtual_chunk_access: JsValue,
     check_clean_root: Option<bool>,
+    freshness: Option<String>,
     open_existing: bool,
 ) -> JsResult<JsValue> {
     let config = self::config(config)?;
     let version = convert_spec_version(spec_version).map_err(js_error)?;
     let creds = credentials(authorize_virtual_chunk_access)?;
     let check_clean_root = check_clean_root.unwrap_or(true);
+    let freshness = parse_freshness(freshness.as_deref()).map_err(js_error)?;
     macro_rules! build {
         ($builder:expr) => {{
             let builder = $builder
                 .authorize_virtual_chunk_access(creds)
-                .check_clean_root(check_clean_root);
+                .check_clean_root(check_clean_root)
+                .freshness(freshness);
             let builder = match config {
                 Some(c) => builder.config(c),
                 None => builder,

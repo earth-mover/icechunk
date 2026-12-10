@@ -25,7 +25,7 @@ use aws_sdk_s3::{
             BeforeTransmitInterceptorContextMut,
         },
     },
-    error::{BoxError, SdkError},
+    error::{BoxError, DisplayErrorContext, SdkError},
     operation::{copy_object::CopyObjectError, put_object::PutObjectError},
     primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart, Delete, Object, ObjectIdentifier},
@@ -594,6 +594,18 @@ fn is_if_match_on_missing_key(
 ) -> bool {
     matches!(conditional, Some(Conditional::IfMatch(_)))
         && (code == "NoSuchKey" || (code.is_empty() && status == Some(404)))
+}
+
+fn is_access_denied(status: Option<u16>) -> bool {
+    status == Some(403)
+}
+
+/// The SDK error's `Display` alone says only "service error"; keep its whole
+/// chain (code, message, request id).
+fn access_denied_error(err: impl std::error::Error) -> StorageError {
+    StorageError::capture(StorageErrorKind::AccessDenied(
+        DisplayErrorContext(err).to_string(),
+    ))
 }
 
 /// Identify a retryable error: any 5xx, HTTP 429, or an S3 code that means "try again"
@@ -1708,6 +1720,13 @@ impl S3Storage {
                     {
                         Ok(None)
                     }
+                    // a bare 403 may not parse into a service error
+                    _ if is_access_denied(
+                        sdk_err.raw_response().map(|x| x.status().as_u16()),
+                    ) =>
+                    {
+                        Err(access_denied_error(&sdk_err))
+                    }
                     _ => obj_store_error_res(sdk_err),
                 }
             }
@@ -2370,6 +2389,39 @@ mod tests {
         assert!(!is_if_match_on_missing_key(if_match, Some(403), "AccessDenied"));
         for conditional in [None, Some(Conditional::IfNoneMatch)] {
             assert!(!is_if_match_on_missing_key(conditional, Some(404), "NoSuchKey"));
+        }
+    }
+
+    #[test]
+    fn access_denied_status() {
+        assert!(is_access_denied(Some(403)));
+        for status in [None, Some(401), Some(404), Some(412)] {
+            assert!(!is_access_denied(status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn access_denied_keeps_the_sdk_error_text() {
+        use aws_sdk_s3::{
+            error::ErrorMetadata, operation::get_object::GetObjectError,
+            primitives::SdkBody,
+        };
+        use aws_smithy_runtime_api::http::{Response, StatusCode};
+
+        let meta = ErrorMetadata::builder()
+            .code("AccessDenied")
+            .message("Access Denied")
+            .custom("aws_request_id", "REQ123")
+            .build();
+        let err = SdkError::service_error(
+            GetObjectError::generic(meta),
+            Response::new(StatusCode::try_from(403).unwrap(), SdkBody::empty()),
+        );
+        let StorageErrorKind::AccessDenied(text) = access_denied_error(&err).kind else {
+            panic!("expected AccessDenied");
+        };
+        for part in ["AccessDenied", "Access Denied", "REQ123"] {
+            assert!(text.contains(part), "{part} missing from {text}");
         }
     }
 

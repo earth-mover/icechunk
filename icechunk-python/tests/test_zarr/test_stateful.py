@@ -41,6 +41,17 @@ from zarr.testing.strategies import node_names, orthogonal_indices
 
 PROTOTYPE = default_buffer_prototype()
 
+# zarr's `attrs` strategy without lone surrogates: Python's json writes them as
+# `\udXXX` escapes, and spec version 3 rejects such zarr.json as invalid Unicode.
+attribute_text = st.characters(exclude_categories=["Cs"])
+attribute_keys = st.text(attribute_text, min_size=1)
+attribute_values = st.recursive(
+    st.none() | st.booleans() | st.text(attribute_text, max_size=5),
+    lambda children: st.lists(children) | st.dictionaries(attribute_keys, children),
+    max_leaves=3,
+)
+attributes = st.none() | st.dictionaries(attribute_keys, attribute_values)
+
 # zarr >= 3.3 draws the array on the model store and *recreates* it in the store
 # under test, dropping the sharding codec the strategy may have drawn (see
 # `add_array` below). Older zarr builds the same array in both stores, and its
@@ -202,6 +213,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
                     array_names=st.just(name),
                     zarr_formats=st.just(3),
                     compressors=st.just(BytesCodec()),
+                    attrs=attributes,
                     open_mode="a",
                 ),
                 label="generated array",
@@ -375,6 +387,24 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             self.model.spec_version = 2
             if "array.rectilinear_chunks" in zarr.config:
                 zarr.config.set({"array.rectilinear_chunks": True})
+
+    @rule(dry_run=st.booleans(), convert_first=st.booleans())
+    @precondition(lambda self: self.model.spec_version == 2)
+    @precondition(lambda self: not self.store.session.has_uncommitted_changes)
+    def upgrade_to_spec_version_3(self, dry_run: bool, convert_first: bool) -> None:
+        """Upgrade repository from spec version 2 to version 3."""
+        note(f"upgrading to spec version 3 {dry_run=!r} {convert_first=!r}")
+        if convert_first and not dry_run:
+            # the call stops before the switch; the next one converts nothing new
+            self.repo = self.ic.upgrade_icechunk_repository(
+                self.repo, dry_run=False, switch=False
+            )
+            assert self.repo.spec_version == 2
+        self.repo = self.ic.upgrade_icechunk_repository(self.repo, dry_run=dry_run)
+        self.store = self.repo.writable_session("main").store
+        if not dry_run:
+            assert self.repo.spec_version == 3
+            self.model.spec_version = 3
 
     @rule(data=st.data(), num_moves=st.integers(min_value=1, max_value=5))
     @precondition(lambda self: self.model.spec_version >= 2)

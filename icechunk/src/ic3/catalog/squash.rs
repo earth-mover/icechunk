@@ -25,11 +25,16 @@ pub(crate) struct Entries {
     /// By scan position; few entries have one.
     merge_source: Vec<(u32, SnapshotId)>,
     merged: Vec<(u32, Vec<SnapshotId>)>,
+    /// Scan positions of the entries marked `history_may_be_missing`; few are.
+    marked: Vec<u32>,
     seed: Vec<bool>,
 }
 
 impl Entries {
     pub(crate) fn push(&mut self, id: SnapshotId, entry: &SnapshotEntry, seed: bool) {
+        if entry.history_may_be_missing {
+            self.marked.push(self.ids.len() as u32);
+        }
         self.push_links(
             id,
             entry.generation,
@@ -70,7 +75,8 @@ impl Entries {
     /// row. `Malformed` for a snapshot with two entries, a link without an entry and
     /// a link that doesn't go to a lower generation.
     pub(crate) fn resolve(self) -> RepositoryResult<(Graph, Vec<bool>)> {
-        let Entries { ids, generation, parent, merge_source, merged, seed } = self;
+        let Entries { ids, generation, parent, merge_source, merged, marked, seed } =
+            self;
         let n = ids.len();
         if n >= NONE as usize {
             return Err(invalid(format!("{n} snapshot entries")));
@@ -92,6 +98,10 @@ impl Entries {
             order.iter().map(|p| generation[*p as usize]).collect();
         let sorted_seed: Vec<bool> = order.iter().map(|p| seed[*p as usize]).collect();
         drop((generation, seed, order));
+        let mut sorted_marked = vec![false; n];
+        for position in &marked {
+            sorted_marked[row[*position as usize] as usize] = true;
+        }
 
         let link = |from: u32, to: &SnapshotId| -> RepositoryResult<u32> {
             let source = &sorted_ids[from as usize];
@@ -136,6 +146,7 @@ impl Entries {
             parent: parent_rows,
             merge_source: source_rows,
             merged: merged_rows,
+            marked: sorted_marked,
         };
         Ok((graph, sorted_seed))
     }
@@ -152,6 +163,8 @@ pub(crate) struct Graph {
     merge_source: Vec<u32>,
     /// Ascending rows.
     merged: HashMap<u32, Vec<u32>>,
+    /// Per row, whether the entry is marked `history_may_be_missing`.
+    marked: Vec<bool>,
 }
 
 impl Graph {
@@ -201,13 +214,16 @@ impl Graph {
     }
 }
 
-/// The links expiration gives a kept snapshot.
+/// The links expiration gives a kept snapshot, and its mark.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewLinks {
     pub(crate) parent_id: Option<SnapshotId>,
     pub(crate) merge_source: Option<SnapshotId>,
     /// Ascending.
     pub(crate) merged_ancestors: Vec<SnapshotId>,
+    /// The entry's mark after the expiration: it had it, or the mark of a released
+    /// snapshot reaches it over released snapshots alone.
+    pub(crate) history_may_be_missing: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -367,14 +383,21 @@ pub(crate) fn squash(graph: &Graph, seed: &[bool]) -> RepositoryResult<Squashed>
     }
     drop((first, more));
 
-    // the nearest kept snapshot on each parent chain, oldest generation first
+    // oldest generation first: the nearest kept snapshot on each parent chain, and
+    // whether the mark of a released snapshot reaches the row over released
+    // snapshots alone
     let mut nearest = vec![NONE; n];
+    let mut missing = vec![false; n];
     for &v in order.iter().rev() {
-        let parent = graph.parent[v as usize];
+        let row = v as usize;
+        let parent = graph.parent[row];
         if parent != NONE {
-            nearest[v as usize] =
+            nearest[row] =
                 if kept[parent as usize] { parent } else { nearest[parent as usize] };
         }
+        let through_released =
+            graph.links(v).any(|u| !kept[u as usize] && missing[u as usize]);
+        missing[row] = through_released || (!kept[row] && graph.marked[row]);
     }
     drop(order);
 
@@ -397,9 +420,11 @@ pub(crate) fn squash(graph: &Graph, seed: &[bool]) -> RepositoryResult<Squashed>
             .collect();
         merged.sort_unstable();
         let old_merged = graph.merged.get(&v).map_or(&[][..], Vec::as_slice);
+        let mark = graph.marked[row] || missing[row];
         if parent != graph.parent[row]
             || source.unwrap_or(NONE) != graph.merge_source[row]
             || merged != old_merged
+            || mark != graph.marked[row]
         {
             let id_of = |r: u32| graph.ids[r as usize].clone();
             edited.push((
@@ -408,6 +433,7 @@ pub(crate) fn squash(graph: &Graph, seed: &[bool]) -> RepositoryResult<Squashed>
                     parent_id: (parent != NONE).then(|| id_of(parent)),
                     merge_source: source.map(id_of),
                     merged_ancestors: merged.into_iter().map(id_of).collect(),
+                    history_may_be_missing: mark,
                 },
             ));
         }
@@ -497,6 +523,7 @@ pub(crate) mod tests {
             parent_id: parent.map(id),
             merge_source: merge.map(id),
             merged_ancestors: ids(merged),
+            history_may_be_missing: false,
         }
     }
 
@@ -511,6 +538,239 @@ pub(crate) mod tests {
 
     fn merge(parent: usize, source: usize) -> (Option<usize>, Option<usize>, Vec<usize>) {
         (Some(parent), Some(source), Vec::new())
+    }
+
+    fn marked_links(
+        parent: Option<usize>,
+        merge: Option<usize>,
+        merged: &[usize],
+    ) -> NewLinks {
+        NewLinks { history_may_be_missing: true, ..links(parent, merge, merged) }
+    }
+
+    /// Like `graph_of`, through `Entries::push`, with the snapshots at `marked`
+    /// marked `history_may_be_missing`.
+    fn marked_graph_of(
+        shape: &Shape,
+        seeds: &[usize],
+        marked: &[usize],
+    ) -> (Graph, Vec<bool>) {
+        let generation = generations(shape);
+        let mut entries = Entries::default();
+        for (i, (p, m, extra)) in shape.iter().enumerate() {
+            let entry = SnapshotEntry {
+                parent_id: p.map(id),
+                merge_source: m.map(id),
+                merged_ancestors: ids(extra),
+                history_may_be_missing: marked.contains(&i),
+                flushed_at: at(0),
+                generation: generation[i],
+                message: String::new(),
+                metadata: SnapshotProperties::new(),
+            };
+            entries.push(id(i), &entry, seeds.contains(&i));
+        }
+        entries.resolve().expect("a valid history")
+    }
+
+    fn squashed_marked(shape: &Shape, seeds: &[usize], marked: &[usize]) -> Squashed {
+        let (graph, seed) = marked_graph_of(shape, seeds, marked);
+        squash(&graph, &seed).expect("a plan")
+    }
+
+    /// The position of `id(i)`.
+    fn position_of(id: &SnapshotId) -> usize {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&id.0[4..12]);
+        u64::from_be_bytes(bytes) as usize
+    }
+
+    #[test]
+    fn a_released_mark_moves_to_the_kept_snapshot_above_it() {
+        let chain: Shape = (0..5usize).map(|i| plain(i.checked_sub(1))).collect();
+        let s = squashed_marked(&chain, &[0, 4], &[2]);
+        assert_eq!(s.released, ids(&[1, 2, 3]));
+        assert_eq!(s.edited, vec![(id(4), marked_links(Some(0), None, &[]))]);
+
+        // a kept marked snapshot keeps its mark and hands it to nothing
+        let s = squashed_marked(&chain, &[0, 4], &[0]);
+        assert_eq!(s.edited, vec![(id(4), links(Some(0), None, &[]))]);
+        let s = squashed_marked(&chain, &[0, 4], &[4]);
+        assert_eq!(s.edited, vec![(id(4), marked_links(Some(0), None, &[]))]);
+        // nothing released, nothing edited
+        let s = squashed_marked(&chain, &[0, 1, 2, 3, 4], &[2]);
+        assert!(s.released.is_empty() && s.edited.is_empty());
+    }
+
+    #[test]
+    fn a_released_run_marks_only_the_kept_snapshot_right_above_it() {
+        // 0 ← 1 ← 2 ← 3 ← 4 ← 5 ← 6, kept 0, 3 and 6
+        let chain: Shape = (0..7usize).map(|i| plain(i.checked_sub(1))).collect();
+        let s = squashed_marked(&chain, &[0, 3, 6], &[1]);
+        assert_eq!(s.released, ids(&[1, 2, 4, 5]));
+        // 6 reaches the mark through 3, which has it now
+        assert_eq!(
+            s.edited,
+            vec![
+                (id(3), marked_links(Some(0), None, &[])),
+                (id(6), links(Some(3), None, &[]))
+            ]
+        );
+        let s = squashed_marked(&chain, &[0, 3, 6], &[5]);
+        assert_eq!(
+            s.edited,
+            vec![
+                (id(3), links(Some(0), None, &[])),
+                (id(6), marked_links(Some(3), None, &[]))
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_follow_merges() {
+        // main: 0 ← 1 ← 2 ← 4 ← 5; dev: 1 ← 3 ← 6; 4 merges 3 into main
+        let shape: Shape = vec![
+            plain(None),
+            plain(Some(0)),
+            plain(Some(1)),
+            plain(Some(1)),
+            merge(2, 3),
+            plain(Some(4)),
+            plain(Some(3)),
+        ];
+        // on main only: through the released merge commit 4
+        for marked in [2, 4] {
+            let s = squashed_marked(&shape, &[0, 5, 6], &[marked]);
+            assert_eq!(s.released, ids(&[1, 2, 4]));
+            assert_eq!(
+                s.edited,
+                vec![
+                    (id(3), links(Some(0), None, &[])),
+                    (id(5), marked_links(Some(0), None, &[3]))
+                ],
+                "marked {marked}"
+            );
+        }
+        // below the fork: both sides; 6 reaches it through 3
+        let s = squashed_marked(&shape, &[0, 5, 6], &[1]);
+        assert_eq!(
+            s.edited,
+            vec![
+                (id(3), marked_links(Some(0), None, &[])),
+                (id(5), marked_links(Some(0), None, &[3]))
+            ]
+        );
+    }
+
+    #[test]
+    fn re_attached_branches_keep_their_marks() {
+        // as the upgrade leaves two branches Icechunk 2 expiration re-attached to
+        // the initial snapshot: 0 ← 1 ← 2 and 0 ← 3 ← 4, with 1 and 3 marked
+        let shape: Shape = vec![
+            plain(None),
+            plain(Some(0)),
+            plain(Some(1)),
+            plain(Some(0)),
+            plain(Some(3)),
+        ];
+        let s = squashed_marked(&shape, &[0, 2, 4], &[1, 3]);
+        assert_eq!(s.released, ids(&[1, 3]));
+        assert_eq!(
+            s.edited,
+            vec![
+                (id(2), marked_links(Some(0), None, &[])),
+                (id(4), marked_links(Some(0), None, &[]))
+            ]
+        );
+        let s = squashed_marked(&shape, &[0, 2, 4], &[1]);
+        assert_eq!(
+            s.edited,
+            vec![
+                (id(2), marked_links(Some(0), None, &[])),
+                (id(4), links(Some(0), None, &[]))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_marked_merge_base_keeps_its_mark() {
+        // main: 0 ← 1 ← 2 ← 3; a branch: 1 ← 4 ← 5; 1 is kept as their merge base
+        let shape: Shape = vec![
+            plain(None),
+            plain(Some(0)),
+            plain(Some(1)),
+            plain(Some(2)),
+            plain(Some(1)),
+            plain(Some(4)),
+        ];
+        let s = squashed_marked(&shape, &[0, 3, 5], &[1]);
+        assert_eq!(s.released, ids(&[2, 4]));
+        assert_eq!(
+            s.edited,
+            vec![(id(3), links(Some(1), None, &[])), (id(5), links(Some(1), None, &[]))]
+        );
+    }
+
+    /// Every kept snapshot reaches a marked snapshot over its links after the
+    /// expiration exactly when it did before, and no mark is removed.
+    #[test]
+    fn kept_snapshots_reach_a_mark_as_before() {
+        for seed in 0..200 {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let n = rng.random_range(1..=24);
+            let shape = random_shape(&mut rng, n);
+            let mut seeds: Vec<usize> = (1..n).filter(|_| rng.random_bool(0.3)).collect();
+            seeds.push(0);
+            let marked: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.15)).collect();
+            let context =
+                format!("seed {seed}, seeds {seeds:?}, marked {marked:?} in {shape:?}");
+            let plan = squashed_marked(&shape, &seeds, &marked);
+            let released: BTreeSet<usize> =
+                plan.released.iter().map(position_of).collect();
+            let edited: BTreeMap<usize, &NewLinks> =
+                plan.edited.iter().map(|(id, l)| (position_of(id), l)).collect();
+
+            // the links and marks the plan leaves to the kept snapshots
+            let mut left: BTreeMap<usize, (Vec<usize>, bool)> = BTreeMap::new();
+            for v in (0..n).filter(|v| !released.contains(v)) {
+                let was_marked = marked.contains(&v);
+                let (links, mark) = match edited.get(&v) {
+                    Some(l) => (
+                        l.parent_id
+                            .iter()
+                            .chain(&l.merge_source)
+                            .chain(&l.merged_ancestors)
+                            .map(position_of)
+                            .collect(),
+                        l.history_may_be_missing,
+                    ),
+                    None => {
+                        let (p, m, extra) = &shape[v];
+                        (p.iter().chain(m).chain(extra).copied().collect(), was_marked)
+                    }
+                };
+                assert!(mark || !was_marked, "{v} lost its mark: {context}");
+                left.insert(v, (links, mark));
+            }
+
+            let anc = ancestors(&shape);
+            for v in left.keys() {
+                let before = anc[*v].iter().any(|a| marked.contains(a));
+                let mut stack = vec![*v];
+                let mut seen = BTreeSet::from([*v]);
+                let mut after = false;
+                while let Some(u) = stack.pop() {
+                    let (links, mark) = &left[&u];
+                    after |= *mark;
+                    for l in links {
+                        if seen.insert(*l) {
+                            stack.push(*l);
+                        }
+                    }
+                }
+                assert_eq!(after, before, "reach of a mark from {v}: {context}");
+            }
+        }
     }
 
     #[test]
@@ -809,6 +1069,7 @@ pub(crate) mod tests {
                     parent_id: p.map(|p| id(names[p])),
                     merge_source: m.map(|m| id(names[m])),
                     merged_ancestors: extra.iter().map(|e| id(names[*e])).collect(),
+                    history_may_be_missing: false,
                     flushed_at: at(0),
                     generation: generation[i],
                     message: String::new(),

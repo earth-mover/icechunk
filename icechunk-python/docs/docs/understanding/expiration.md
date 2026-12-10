@@ -136,7 +136,9 @@ what was deleted, but also what wasn't:
   surviving object is never left pointing at something that was deleted. Those
   phases are simply picked up by the next run.
   In spec version 3 repositories the phases are snapshots, then pages
-  (`pages_deleted`) and chunks.
+  (`pages_deleted`) and chunks. In a repository upgraded from Icechunk 2, the
+  chunks phase also deletes the chunks Icechunk 2 wrote that no snapshot
+  references any more, and `chunks_deleted` counts both kinds.
 - `throttled_batches` counts delete requests the store asked us to slow down.
   Each was retried after a pause; none of them is a failure.
 

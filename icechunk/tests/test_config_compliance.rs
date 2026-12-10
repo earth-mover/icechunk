@@ -15,7 +15,7 @@ use icechunk::{
         repo_info::UpdateType,
         snapshot::ArrayShape,
         v3::{
-            ids::{REPO_D_DIR, catalog_root_path},
+            ids::{RECENT, catalog_root_path},
             page::{ObjectKind, encode_object},
             repo_info::{Op, encode_repo_info},
         },
@@ -105,7 +105,7 @@ async fn repo_with_later_configuration(
 }
 
 /// Writes `config` as the stored configuration, as another library would: the next
-/// version of the repo info, then its marker.
+/// version of the repo info, then `recent`.
 async fn write_stored_config(repo: &Repository, config: &Value) -> TestResult {
     let am = repo.asset_manager();
     let latest = am.fetch_repo_info_v3().await?;
@@ -120,14 +120,15 @@ async fn write_stored_config(repo: &Repository, config: &Value) -> TestResult {
             update_type: UpdateType::ConfigChangedUpdate,
         },
     );
-    let stored = encode_object(ObjectKind::RepoInfo, &encode_repo_info(&next)?, 3)?;
+    let stored: Bytes =
+        encode_object(ObjectKind::RepoInfo, &encode_repo_info(&next)?, 3)?.into();
     let ctx = am.storage_context();
     let put = am
         .storage()
         .put_object_conditional(
             &ctx,
             &catalog_root_path(n),
-            stored.into(),
+            stored.clone(),
             None,
             vec![],
             PutCondition::Create,
@@ -135,14 +136,7 @@ async fn write_stored_config(repo: &Repository, config: &Value) -> TestResult {
         .await?;
     assert!(matches!(put, VersionedUpdateResult::Updated { .. }), "{put:?}");
     am.storage()
-        .put_object(
-            &ctx,
-            &format!("{REPO_D_DIR}/{n}"),
-            Bytes::new(),
-            None,
-            vec![],
-            WriteHint::Atomic,
-        )
+        .put_object(&ctx, RECENT, stored, None, vec![], WriteHint::Atomic)
         .await?;
     Ok(())
 }

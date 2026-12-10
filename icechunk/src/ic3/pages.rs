@@ -135,7 +135,7 @@ mod tests {
     use super::PageDir;
     use crate::{
         Storage,
-        asset_manager::AssetManager,
+        asset_manager::{AssetManager, ConvertedWrite},
         format::{
             Path,
             format_constants::SpecVersionBin,
@@ -330,6 +330,48 @@ mod tests {
             reader.fetch_snapshot_v3(second.id()).await?.data,
             SnapshotData { id: second.id().clone(), ..other }
         );
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_converted_snapshot_never_gets_another_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let storage = Arc::new(MeteringStorage::new(new_in_memory_storage().await?));
+        let data = time_ordered()?;
+
+        let created = manager(&storage, (1 << 20, 1 << 20))
+            .write_converted_snapshot_v3(&data)
+            .await?;
+        let ConvertedWrite::Created = created else {
+            return Err("the first write creates the object".into());
+        };
+        assert_eq!(
+            manager(&storage, (0, 0)).fetch_snapshot_v3(&data.id).await?.data,
+            data
+        );
+        assert_eq!(stored_snapshots(&storage).await?.len(), 1);
+
+        // the same snapshot again, from a manager that has nothing cached
+        let ConvertedWrite::Exists(again) =
+            manager(&storage, (0, 0)).write_converted_snapshot_v3(&data).await?
+        else {
+            return Err("the id is taken".into());
+        };
+        assert_eq!(again.data, data);
+        assert_eq!(stored_snapshots(&storage).await?.len(), 1);
+
+        // another snapshot under the same id: the stored one comes back and nothing
+        // is written
+        let other = SnapshotData { message: "another".to_string(), ..data.clone() };
+        let found = manager(&storage, (0, 0)).write_converted_snapshot_v3(&other).await?;
+        let ConvertedWrite::Exists(stored) = found else {
+            return Err("the id is taken".into());
+        };
+        assert_eq!(stored.id(), &data.id);
+        assert_eq!(stored.data, data);
+        assert_eq!(stored_snapshots(&storage).await?.len(), 1);
+        let reader = manager(&storage, (0, 0));
+        assert_eq!(reader.fetch_snapshot_v3(&data.id).await?.data, data);
         Ok(())
     }
 

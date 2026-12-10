@@ -62,7 +62,7 @@ async fn one_attempt(
     repo_update_retries: Option<&RepoUpdateRetryConfig>,
 ) -> GCResult<ExpireResult> {
     info!("Expiration started");
-    let info = asset_manager.fetch_repo_info_v3().await?;
+    let info = asset_manager.fetch_current_repo_info_v3().await?;
     let data = &info.data;
     check_delete_flags(&asset_manager, data, older_than, expired_branches, expired_tags)
         .await?;
@@ -201,15 +201,23 @@ mod tests {
     use std::{collections::HashSet, sync::Arc, time::Duration};
 
     use bytes::Bytes;
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, SubsecRound as _, Utc};
     use futures::TryStreamExt as _;
     use icechunk_macros::tokio_test;
 
     use crate::{
         Repository, Storage,
+        config::Freshness,
         format::{
             IcechunkFormatErrorKind, Path, SnapshotId, format_constants::SpecVersionBin,
             repo_info::UpdateType,
+        },
+        ic3::{
+            catalog::{
+                edit::{EditMemo, RepoEdit, apply},
+                store::{self, Published},
+            },
+            test_utils::{put_recent, recent_bytes},
         },
         new_in_memory_storage,
         ops::{
@@ -217,7 +225,7 @@ mod tests {
             expiration::{ExpireResult, ExpiredRefAction, expire},
         },
         refs::Ref,
-        repository::{RepositoryErrorKind, VersionInfo},
+        repository::{MergeOptions, MergeOutcome, RepositoryErrorKind, VersionInfo},
     };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -320,6 +328,37 @@ mod tests {
     }
 
     #[tokio_test]
+    async fn a_stale_recent_doesnt_hide_newer_commits_from_expiration() -> TestResult {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let a = commit_group(&repo, "main", "a").await?;
+        let b = commit_group(&repo, "main", "b").await?;
+        let stale = recent_bytes(storage.as_ref()).await?;
+        let c = commit_group(&repo, "main", "c").await?;
+        put_recent(storage.as_ref(), stale).await?;
+        let recent = Repository::open(Arc::clone(&storage))
+            .freshness(Freshness::Recent)
+            .execute()
+            .await?;
+        assert_eq!(recent.lookup_branch("main").await?, b);
+        let cutoff = now_between_commits().await;
+
+        // not through `ops::expiration`, whose checks read the current version first
+        let ignore = ExpiredRefAction::Ignore;
+        let am = Arc::clone(recent.asset_manager());
+        let result = super::expire(am, cutoff, ignore, ignore, None).await?;
+        assert_eq!(result.released_snapshots, set(&[&a, &b]));
+        assert_eq!(result.edited_snapshots, set(&[&c]));
+        let current = Repository::open(storage).execute().await?;
+        let main = VersionInfo::BranchTipRef("main".to_string());
+        assert_eq!(messages(&current, main).await?, ["c", INITIAL]);
+        Ok(())
+    }
+
+    #[tokio_test]
     async fn refs_on_expired_snapshots_are_kept_or_deleted() -> TestResult {
         let repo = new_repo().await?;
         let a = commit_group(&repo, "main", "a").await?;
@@ -394,6 +433,97 @@ mod tests {
         let tip = |name: &str| VersionInfo::BranchTipRef(name.to_string());
         assert_eq!(messages(&repo, tip("main")).await?, ["e", "b", INITIAL]);
         assert_eq!(messages(&repo, tip("dev")).await?, ["f", "b", INITIAL]);
+        Ok(())
+    }
+
+    /// Publishes the next version of the repo info with the entries of `ids` marked,
+    /// as the upgrade leaves them, without running an upgrade.
+    async fn mark_history_missing(repo: &Repository, ids: &[&SnapshotId]) -> TestResult {
+        let am = repo.asset_manager();
+        let base = am.fetch_repo_info_v3().await?;
+        let edit = RepoEdit::SetMetadata {
+            metadata: [("marked".to_string(), true.into())].into(),
+            merge: true,
+        };
+        let now = Utc::now().trunc_subsecs(6);
+        let mut next = apply(am, &base, &edit, now, &mut EditMemo::default()).await?;
+        for id in ids {
+            next.snapshots
+                .get_mut(*id)
+                .ok_or("an entry in the repo info")?
+                .history_may_be_missing = true;
+        }
+        let stored = store::encode_version(&next, 3)?;
+        let published = store::publish(
+            repo.storage().as_ref(),
+            &am.storage_context(),
+            base.n + 1,
+            stored,
+            am.ic3_decoded_cap(),
+        )
+        .await?;
+        assert!(matches!(published, Published::Won));
+        Ok(())
+    }
+
+    /// Two branches attached to the initial snapshot, `a ← b` on main and
+    /// `c ← d` on dev, both expired, then `e` on main and `f` on dev.
+    async fn re_attached_branches(
+        mark: bool,
+    ) -> TestResult<(Repository, SnapshotId, [SnapshotId; 6], DateTime<Utc>)> {
+        let repo = new_repo().await?;
+        let initial = repo.lookup_branch("main").await?;
+        repo.create_branch("dev", &initial).await?;
+        let a = commit_group(&repo, "main", "a").await?;
+        let b = commit_group(&repo, "main", "b").await?;
+        let c = commit_group(&repo, "dev", "c").await?;
+        let d = commit_group(&repo, "dev", "d").await?;
+        if mark {
+            mark_history_missing(&repo, &[&a, &c]).await?;
+        }
+        let cutoff = now_between_commits().await;
+        let e = commit_group(&repo, "main", "e").await?;
+        let f = commit_group(&repo, "dev", "f").await?;
+        Ok((repo, initial, [a, b, c, d, e, f], cutoff))
+    }
+
+    #[tokio_test]
+    async fn the_history_mark_survives_expiration() -> TestResult {
+        let ignore = ExpiredRefAction::Ignore;
+        let dev = VersionInfo::BranchTipRef("dev".to_string());
+
+        let (repo, initial, [a, b, c, d, e, f], cutoff) =
+            re_attached_branches(true).await?;
+        let result = run(&repo, cutoff, ignore, ignore).await?;
+        assert_eq!(result.released_snapshots, set(&[&a, &b, &c, &d]));
+        assert_eq!(result.edited_snapshots, set(&[&e, &f]));
+        let info = repo.asset_manager().fetch_repo_info_v3().await?;
+        for kept in [&e, &f] {
+            let entry = info.data.snapshots.get(kept).ok_or("a kept entry")?;
+            assert_eq!(entry.parent_id.as_ref(), Some(&initial), "{kept}");
+            assert!(entry.history_may_be_missing, "{kept}");
+        }
+        let root = info.data.snapshots.get(&initial).ok_or("the initial entry")?;
+        assert!(!root.history_may_be_missing);
+        let err = repo
+            .merge(&dev, "main", MergeOptions::default())
+            .await
+            .err()
+            .ok_or("the merge must be refused")?;
+        assert!(
+            matches!(err.kind, RepositoryErrorKind::MergeHistoryMissing { .. }),
+            "{err}"
+        );
+
+        // the same history without marks merges
+        let (repo, _, [a, b, c, d, e, f], cutoff) = re_attached_branches(false).await?;
+        let result = run(&repo, cutoff, ignore, ignore).await?;
+        assert_eq!(result.released_snapshots, set(&[&a, &b, &c, &d]));
+        assert_eq!(result.edited_snapshots, set(&[&e, &f]));
+        assert!(matches!(
+            repo.merge(&dev, "main", MergeOptions::default()).await?,
+            MergeOutcome::Merged(_)
+        ));
         Ok(())
     }
 

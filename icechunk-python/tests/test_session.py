@@ -18,7 +18,6 @@ from icechunk import (
     RepositoryConfig,
     RepoStatus,
     SessionMode,
-    StorageError,
     UpdateType,
     VirtualChunkContainer,
     VirtualChunkSpec,
@@ -289,11 +288,6 @@ def test_repository_open_no_list_bucket(any_spec_version: int | None) -> None:
     session.commit("tag and branch")
 
     # Opening the repo with a storage without ListBucket permissions
-    if repo.spec_version >= 3:
-        # spec version 3 finds the current repo info version by listing `repo.d/`
-        with pytest.raises(StorageError, match="Access Denied"):
-            Repository.open(storage=readonly_storage, config=config)
-        return
     repo = Repository.open(storage=readonly_storage, config=config)
     if any_spec_version:
         assert repo.spec_version == any_spec_version

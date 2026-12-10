@@ -1,5 +1,5 @@
-//! The mark of garbage collection on spec version 3: the pages and the native chunks
-//! that the trees of a set of snapshots reach.
+//! The mark of garbage collection on spec version 3: the pages, the native chunks and
+//! the Icechunk 2 chunks that the trees of a set of snapshots reach.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,10 +12,11 @@ use roaring::RoaringTreemap;
 use crate::{
     asset_manager::AssetManager,
     format::{
-        SnapshotId,
+        ChunkId, SnapshotId,
         v3::{
             ids::WriterId,
             page::{LeafOrInternal, ObjectKind, Page, PageId, TreeRootData},
+            refs::StoredChunk,
         },
     },
     ic3::{
@@ -25,6 +26,7 @@ use crate::{
         pages::PageDir,
         snapshot::{SnapshotV3, TreeSel},
     },
+    ops::sharded_set::ChunkIdSet,
     repository::{RepositoryResult, session_to_repository_error},
 };
 
@@ -59,6 +61,18 @@ pub(crate) struct Marked {
     pub(crate) pages: HashSet<PageId>,
     /// Empty when the mark didn't read leaves.
     pub(crate) chunks: RetainedChunks,
+    /// The chunks Icechunk 2 wrote that the trees reference. Empty when the mark
+    /// didn't read leaves, and in a repository that was never upgraded.
+    pub(crate) v2_chunks: ChunkIdSet,
+}
+
+/// Sorts one stored chunk of a leaf: a native one goes to `chunks`, the id of an
+/// Icechunk 2 one to `v2`.
+fn retain(chunks: &mut RetainedChunks, v2: &mut Vec<ChunkId>, chunk: StoredChunk<'_>) {
+    match chunk {
+        StoredChunk::Native { writer, seq } => chunks.insert(writer, seq),
+        StoredChunk::V2(id) => v2.push(id),
+    }
 }
 
 /// A page to fetch.
@@ -95,6 +109,14 @@ impl Walk {
         }
     }
 
+    /// The Icechunk 2 chunks of one leaf. Nothing to do in a repository that was
+    /// never upgraded.
+    fn retain_v2(&mut self, ids: Vec<ChunkId>) {
+        if !ids.is_empty() {
+            self.marked.v2_chunks.extend(ids);
+        }
+    }
+
     fn root(&mut self, tree: TreeSel, root: &TreeRootData) -> RepositoryResult<()> {
         let (dir, leaf_kind) = (tree.dir(), tree.leaf_kind());
         match &root.root {
@@ -102,8 +124,10 @@ impl Walk {
                 if root.height == 0 && entries.kind() == leaf_kind =>
             {
                 if self.read_leaves {
+                    let mut v2 = Vec::new();
                     let chunks = &mut self.marked.chunks;
-                    entries.for_each_native_ref(|writer, seq| chunks.insert(writer, seq));
+                    entries.for_each_stored_chunk(|chunk| retain(chunks, &mut v2, chunk));
+                    self.retain_v2(v2);
                 }
                 Ok(())
             }
@@ -139,10 +163,12 @@ impl Walk {
 
     fn page(&mut self, job: &Job, page: &Page) -> RepositoryResult<()> {
         if job.level == 0 {
+            let mut v2 = Vec::new();
             let chunks = &mut self.marked.chunks;
-            return page
-                .for_each_native_ref(|writer, seq| chunks.insert(writer, seq))
-                .or_repo();
+            page.for_each_stored_chunk(|chunk| retain(chunks, &mut v2, chunk))
+                .or_repo()?;
+            self.retain_v2(v2);
+            return Ok(());
         }
         if page.level() != job.level {
             return Err(malformed(format!(
@@ -167,8 +193,8 @@ async fn fetch(am: &AssetManager, job: Job) -> RepositoryResult<(Job, Arc<Page>)
 
 /// Walks the node tree, the chunk-refs tree and every index tree of `snapshots`.
 /// Internal pages are always read. Node and chunk-refs leaves are read only with
-/// `read_leaves`, to collect native chunk refs. Index leaves are never read. A page
-/// is read once, however many trees share it.
+/// `read_leaves`, to collect the refs to native chunks and to Icechunk 2 chunks.
+/// Index leaves are never read. A page is read once, however many trees share it.
 ///
 /// Fails on a missing or malformed snapshot or page, and with `UnsupportedIndex` on
 /// an index whose data this client did not decode.
@@ -222,9 +248,9 @@ mod tests {
         Repository, Storage,
         config::Ic3Config,
         format::{
-            ChunkIndices, Path,
+            ChunkId, ChunkIndices, Path,
             format_constants::SpecVersionBin,
-            manifest::{ChunkPayload, NativeChunkRef},
+            manifest::{ChunkPayload, ChunkRef, NativeChunkRef},
             snapshot::ArrayShape,
             v3::ids::{CHUNK_REFS_DIR, INDEX_BASE_DIR, INDEX_DELTA_DIR, NODES_DIR},
         },
@@ -294,6 +320,19 @@ mod tests {
             offset: 0,
             length: 4,
         });
+        session.set_chunk_ref(path(p), ChunkIndices(vec![row]), Some(payload)).await?;
+        Ok(())
+    }
+
+    fn v2_id(n: u32) -> ChunkId {
+        let mut bytes = [0xA5; 12];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        ChunkId::new(bytes)
+    }
+
+    /// A ref to the Icechunk 2 chunk `v2_id(n)`. No chunk object is written.
+    async fn set_v2(session: &mut Session, p: &str, row: u32, n: u32) -> TestResult {
+        let payload = ChunkPayload::Ref(ChunkRef { id: v2_id(n), offset: 0, length: 4 });
         session.set_chunk_ref(path(p), ChunkIndices(vec![row]), Some(payload)).await?;
         Ok(())
     }
@@ -392,6 +431,54 @@ mod tests {
         assert!(!newer.chunks.contains(&WRITER, 0));
         assert!(newer.chunks.contains(&WRITER, u64::from(ROWS)));
         assert_eq!(newer.chunks.len(), u64::from(ROWS) + 4);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_mark_collects_icechunk_2_chunks() -> TestResult {
+        let (storage, recorder) = recorded_storage().await;
+        let repo = create_v3(&storage, &small_pages()).await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), group(&json!({}))).await?;
+        add_array(&mut session, "/v2big", ROWS).await?;
+        add_array(&mut session, "/mixed", 4).await?;
+        for row in 0..ROWS {
+            set_v2(&mut session, "/v2big", row, row).await?;
+        }
+        for row in 0..2 {
+            set_v2(&mut session, "/mixed", row, 1_000_000 + row).await?;
+        }
+        for row in 2..4 {
+            set(&mut session, "/mixed", row, u64::from(row)).await?;
+        }
+        let commit = session.commit("refs").execute().await?;
+        let snap = repo.asset_manager().fetch_snapshot_v3(&commit).await?;
+        // `/v2big`'s refs are in chunk-refs leaves, read as pages
+        assert!(snap.data.chunk_refs.height >= 1, "{}", snap.data.chunk_refs.height);
+        // `/mixed`'s refs are in its record, in the embedded root leaf
+        assert_eq!(snap.data.nodes.height, 0);
+
+        let cold = cold_manager(&storage);
+        recorder.take_requests();
+        let marked = mark(&cold, vec![commit.clone()], true, limits()).await?;
+        let gets = page_gets(&recorder);
+        assert_eq!(marked.pages.len() as u64, pages_of(&snap));
+        assert_eq!(gets.len(), marked.pages.len(), "a page was read twice");
+
+        assert_eq!(marked.v2_chunks.len() as u64, u64::from(ROWS) + 2);
+        assert!(marked.v2_chunks.contains(&v2_id(0)));
+        assert!(marked.v2_chunks.contains(&v2_id(ROWS - 1)));
+        assert!(marked.v2_chunks.contains(&v2_id(1_000_001)));
+        assert!(!marked.v2_chunks.contains(&v2_id(ROWS)));
+        // the native refs next to them are still found
+        assert_eq!(marked.chunks.len(), 2);
+        assert!(marked.chunks.contains(&WRITER, 2) && marked.chunks.contains(&WRITER, 3));
+
+        // without the leaves no chunk of either kind is known
+        let unread = mark(&cold_manager(&storage), vec![commit], false, limits()).await?;
+        assert_eq!(unread.pages, marked.pages);
+        assert!(unread.v2_chunks.is_empty());
+        assert_eq!(unread.chunks.len(), 0);
         Ok(())
     }
 

@@ -681,7 +681,7 @@ impl PyMergeConflictResolver {
 }
 
 /// The exception with its traceback, as Python prints it.
-fn error_text(py: Python<'_>, error: &PyErr) -> String {
+pub(crate) fn error_text(py: Python<'_>, error: &PyErr) -> String {
     let formatted = py
         .import("traceback")
         .and_then(|tb| tb.call_method1("format_exception", (error.value(py),)))
