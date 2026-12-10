@@ -1,5 +1,16 @@
 # Changelog
 
+## Python Icechunk Library 2.4.2
+
+### Fixes
+
+- Three hangs are fixed ([#2624](https://github.com/earth-mover/icechunk/pull/2624)):
+  - A pickle of an `IcechunkStore` while another thread lists a group. For example, dask `tokenize` pickles the store.
+  - A pickle of an `IcechunkStore` inside a `Session.chunk_coordinates` loop.
+  - `Session.merge_async` of a session into itself.
+- `icechunk-js`: back-to-back commits, branch updates and tag updates no longer fail in the browser build. The browser clock has a resolution of 1 ms, so two operations in the same millisecond got the same timestamp and failed the order check ([#2596](https://github.com/earth-mover/icechunk/pull/2596)).
+- A latent memory-safety bug in `Repository.ancestry` on spec version 2 repositories is fixed. It caused no known crash ([#2606](https://github.com/earth-mover/icechunk/pull/2606)).
+
 ## Python Icechunk Library 2.4.1
 
 No changes to the Python library. This release ships a fix for the `icechunk-js` npm package.
