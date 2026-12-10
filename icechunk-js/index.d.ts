@@ -636,6 +636,12 @@ export interface RepositoryConfig {
    * The object is deserialized using serde, matching the Rust ManifestConfig structure.
    */
   manifest?: any
+  /**
+   * Spec version 3 settings, passed as a JSON-compatible object.
+   * The object is deserialized using serde, matching the Rust Ic3Config structure
+   * (snake_case keys), e.g. `{ root_budget_bytes: 4096 }`.
+   */
+  ic3?: any
   /** Virtual chunk containers configuration */
   virtualChunkContainers?: Record<string, VirtualChunkContainer>
 }
