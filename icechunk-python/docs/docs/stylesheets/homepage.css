@@ -7,6 +7,55 @@
   position: relative;
 }
 
+/* Announcement banner: a pill in the header's blue, like the language pill.
+   Material's link color is unreadable on blue, so links are white. */
+.md-banner {
+  background-color: var(--md-primary-fg-color);
+  color: var(--md-primary-bg-color);
+}
+
+.md-banner__inner {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  width: fit-content;
+  max-width: min(64rem, calc(100% - 1.6rem));
+  margin: 0.4rem auto 0;
+  padding: 0.25rem 0.6rem 0.25rem 1.25rem;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.18);
+  font-size: 0.75rem;
+}
+
+.md-banner .banner {
+  flex: 1;
+}
+
+@media screen and (max-width: 60em) {
+  .md-banner__inner {
+    border-radius: 0.8rem;
+  }
+}
+
+.md-banner .md-banner__inner .banner a {
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.md-banner .md-banner__inner .banner a:hover,
+.md-banner .md-banner__inner .banner a:focus {
+  text-decoration-thickness: 2px;
+}
+
+/* Material floats the close button; in the flex row it goes last instead. */
+.md-banner__button {
+  order: 1;
+  float: none;
+  margin: 0;
+}
+
 /* Remove spacing, as we cannot hide it completely */
 .md-main__inner {
   margin: 0;
