@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     config::{PointName, WorkerId},
     layout::{RunRoot, SUPERVISOR_SLOT, is_valid_slot, is_valid_tag},
+    plants::Plants,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,17 +42,24 @@ pub enum Record {
         id: Uuid,
         result: OpResult,
     },
-    /// Storage mode: an attempt that failed reading or backing up `repo`,
-    /// before its intent.
+    /// Storage mode: an attempt or a read that failed finding the current root,
+    /// before any intent.
     Failure {
         t_ms: i64,
         message: String,
     },
-    /// A doubtful outcome a commit resolved, named as in
-    /// [`observed_name`](crate::faults::observed_name).
-    Observed {
+    /// Storage mode: a writer found the history forked, before any intent.
+    Corrupted {
         t_ms: i64,
-        what: String,
+        message: String,
+    },
+    /// Storage mode: the storage's answer to a create-only write of the root of
+    /// intent `id`: whether it created it. The attempt's verdict comes from the
+    /// confirm after it.
+    CreateAnswer {
+        t_ms: i64,
+        id: Uuid,
+        created: bool,
     },
     /// A `Kill` is written before the kill.
     Fault {
@@ -72,12 +80,17 @@ pub enum Record {
         slot: String,
         incarnation: u32,
     },
-    /// The first version of `repo.d` that `init` created: `n` must lie in
-    /// `[t_before_ms, t_after_ms]`.
-    InitVersion {
+    /// Storage mode's reader: a search for the current root that began at
+    /// `t_start_ms` found root `n`, holding `intent`. `recent` is the root `recent`
+    /// named, if the search read it and it parsed. `dropped`: the root the reader
+    /// had read before is no longer in the history, so `n` may be older.
+    Read {
+        t_ms: i64,
+        t_start_ms: i64,
+        recent: Option<u64>,
         n: u64,
-        t_before_ms: i64,
-        t_after_ms: i64,
+        intent: Uuid,
+        dropped: bool,
     },
     /// The status toggler held the status `ReadOnly`: its change returned at
     /// `t_ack_ms` having made the version `version`, `None` if the current
@@ -90,22 +103,26 @@ pub enum Record {
         t_end_ms: i64,
         current: String,
     },
-    /// The conversion scenario's converter: its conversion returned
-    /// `NothingToConvert`, logged as an `Ack` right after this.
-    NothingToConvert {
+    /// The GC worker, before a GC: what it planted, see [`crate::plants`].
+    Planted {
         t_ms: i64,
+        #[serde(flatten)]
+        plants: Plants,
+    },
+    /// The GC worker: the storage's leftovers that its acknowledged GC `id` swept.
+    Swept {
+        t_ms: i64,
+        id: Uuid,
+        leftovers: u64,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Op {
-    /// Storage mode; `base` and `new` are etags, `backup` the path, relative
-    /// to `overwritten/`, of the attempt's backup of `base`.
-    Cas {
-        base: String,
-        new: String,
-        backup: String,
+    /// Storage mode: creates catalog root `n`, built on root `n - 1`.
+    Create {
+        n: u64,
     },
     BranchCommit {
         branch: String,
@@ -137,21 +154,6 @@ pub enum Op {
     SetStatus {
         availability: Availability,
     },
-    /// The conversion scenario's converter: an `Ack` is `Converted`, or
-    /// `NothingToConvert` after a [`Record::NothingToConvert`].
-    Convert {
-        direction: Direction,
-    },
-}
-
-/// The direction of a conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    /// `convert_to_filesystem_layout()`.
-    FromObjectStore,
-    /// `convert_to_object_store_layout()`.
-    ToObjectStore,
 }
 
 /// The repository statuses the status toggler sets.
@@ -172,13 +174,21 @@ pub enum OpResult {
     Error {
         message: String,
     },
-    /// The repository's status refused the operation.
-    ReadOnly {
+    /// The update may have been applied (`UpdateOutcomeUnknown`): a failure, but no
+    /// violation when it landed.
+    OutcomeUnknown {
         message: String,
     },
-    /// The current version lacks the layout's writer feature: a conversion
-    /// to the object store layout was interrupted.
-    ConversionInProgress {
+    /// The update didn't land and won't (`UpdateNotApplied`).
+    NotApplied {
+        message: String,
+    },
+    /// The catalog's history forks (`CatalogCorrupted`).
+    CatalogCorrupted {
+        message: String,
+    },
+    /// The repository's status refused the operation.
+    ReadOnly {
         message: String,
     },
 }
@@ -193,10 +203,26 @@ impl OpResult {
         }
     }
 
-    /// The repository's status or layout refused the operation before it
-    /// changed anything, unless an earlier attempt's reply was lost.
+    /// The repository's status refused the operation before it changed anything,
+    /// unless an earlier attempt's reply was lost.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Self::ReadOnly { .. } | Self::ConversionInProgress { .. })
+        matches!(self, Self::ReadOnly { .. })
+    }
+
+    /// Known not to have landed: a conflict, a refusal or "not applied".
+    pub fn is_definite_failure(&self) -> bool {
+        matches!(self, Self::Conflict | Self::NotApplied { .. }) || self.is_refusal()
+    }
+
+    /// The message of a failure other than a conflict or a refusal.
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Error { message }
+            | Self::OutcomeUnknown { message }
+            | Self::NotApplied { message }
+            | Self::CatalogCorrupted { message } => Some(message),
+            Self::Ack { .. } | Self::Conflict | Self::ReadOnly { .. } => None,
+        }
     }
 }
 
@@ -379,11 +405,7 @@ mod tests {
         let outcome = |result| Record::Outcome { t_ms: 3, id, result };
         vec![
             Record::Start { t_ms: 1, host, slot: slot.clone(), incarnation: 4, pid: 77 },
-            op(Op::Cas {
-                base: "aa".to_owned(),
-                new: "bb".to_owned(),
-                backup: "repo.1.X".to_owned(),
-            }),
+            op(Op::Create { n: 7 }),
             op(Op::BranchCommit { branch: "w.h-1.3".to_owned() }),
             op(Op::MainCommit),
             op(Op::Tag { name: format!("t-{id}"), snapshot: "SNAP".to_owned() }),
@@ -394,31 +416,50 @@ mod tests {
             outcome(OpResult::Ack { snapshot: None }),
             outcome(OpResult::Conflict),
             outcome(OpResult::Error { message: "boom\nline".to_owned() }),
+            outcome(OpResult::OutcomeUnknown { message: "maybe".to_owned() }),
+            outcome(OpResult::NotApplied { message: "no".to_owned() }),
+            outcome(OpResult::CatalogCorrupted { message: "fork".to_owned() }),
             Record::Fault {
                 t_ms: 4,
                 action: FaultAction::Kill,
-                point: PointName::Linked,
+                point: PointName::Placed,
             },
             Record::Fault {
                 t_ms: 4,
                 action: FaultAction::Pause,
-                point: PointName::BeforeRename,
+                point: PointName::NamesSynced,
             },
             Record::Fault {
                 t_ms: 4,
                 action: FaultAction::Sabotage,
-                point: PointName::BeforeTidyUp,
+                point: PointName::Confirmed,
             },
+            Record::Corrupted { t_ms: 4, message: "fork".to_owned() },
+            Record::CreateAnswer { t_ms: 4, id, created: false },
             Record::Spawn { t_ms: 5, slot: slot.clone(), incarnation: 5, pid: 78 },
             Record::ExternalKill { t_ms: 6, slot, incarnation: 5 },
-            Record::InitVersion { n: 10, t_before_ms: 9, t_after_ms: 11 },
+            Record::Read {
+                t_ms: 7,
+                t_start_ms: 6,
+                recent: Some(9),
+                n: 10,
+                intent: id,
+                dropped: false,
+            },
+            Record::Read {
+                t_ms: 7,
+                t_start_ms: 7,
+                recent: None,
+                n: 10,
+                intent: Uuid::nil(),
+                dropped: true,
+            },
             op(Op::Expire { older_than_ms: 12 }),
             op(Op::DeleteTag { name: format!("t-{id}") }),
             op(Op::DeleteBranch { branch: "w.h-1.3".to_owned() }),
             op(Op::SetStatus { availability: Availability::ReadOnly }),
             op(Op::SetStatus { availability: Availability::Online }),
             outcome(OpResult::ReadOnly { message: "held".to_owned() }),
-            outcome(OpResult::ConversionInProgress { message: "rerun".to_owned() }),
             Record::ReadOnlyHeld {
                 t_ack_ms: 13,
                 version: Some("ee".to_owned()),
@@ -431,9 +472,16 @@ mod tests {
                 t_end_ms: 14,
                 current: "ff".to_owned(),
             },
-            op(Op::Convert { direction: Direction::FromObjectStore }),
-            op(Op::Convert { direction: Direction::ToObjectStore }),
-            Record::NothingToConvert { t_ms: 18 },
+            Record::Planted {
+                t_ms: 15,
+                plants: Plants {
+                    aged: vec!["chunks/AB/CD/stress-plant.staging.x".to_owned()],
+                    young: vec!["stress-plant.staging.y".to_owned()],
+                    canaries: vec!["catalog/roots/AB/CD/stress-canary.z".to_owned()],
+                    listed: vec![],
+                },
+            },
+            Record::Swept { t_ms: 16, id, leftovers: 3 },
         ]
     }
 
@@ -571,15 +619,36 @@ mod tests {
         let message = || "m".to_owned();
         assert_eq!(OpResult::Ack { snapshot }.landed(), Some(Some("SNAP")));
         assert_eq!(OpResult::Ack { snapshot: None }.landed(), Some(None));
-        for refused in [
-            OpResult::ReadOnly { message: message() },
-            OpResult::ConversionInProgress { message: message() },
-        ] {
-            assert!(refused.is_refusal(), "{refused:?}");
-            assert_eq!(refused.landed(), None, "{refused:?}");
-        }
+        let refused = OpResult::ReadOnly { message: message() };
+        assert!(refused.is_refusal() && refused.landed().is_none());
         for failed in [OpResult::Conflict, OpResult::Error { message: message() }] {
             assert!(!failed.is_refusal() && failed.landed().is_none(), "{failed:?}");
+        }
+        let definite = [
+            OpResult::Conflict,
+            OpResult::NotApplied { message: message() },
+            OpResult::ReadOnly { message: message() },
+        ];
+        let indefinite = [
+            OpResult::Ack { snapshot: None },
+            OpResult::Error { message: message() },
+            OpResult::OutcomeUnknown { message: message() },
+            OpResult::CatalogCorrupted { message: message() },
+        ];
+        assert!(definite.iter().all(OpResult::is_definite_failure));
+        assert!(!indefinite.iter().any(OpResult::is_definite_failure));
+        for errored in [
+            OpResult::Error { message: message() },
+            OpResult::OutcomeUnknown { message: message() },
+            OpResult::NotApplied { message: message() },
+            OpResult::CatalogCorrupted { message: message() },
+        ] {
+            assert_eq!(errored.error_message(), Some("m"), "{errored:?}");
+        }
+        for other in
+            [OpResult::Ack { snapshot: None }, OpResult::Conflict, refused.clone()]
+        {
+            assert_eq!(other.error_message(), None, "{other:?}");
         }
     }
 

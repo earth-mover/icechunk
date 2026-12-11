@@ -12,7 +12,10 @@ use std::{
 use chrono::{DateTime, TimeZone as _, Utc};
 use flate2::read::GzDecoder;
 use icechunk_fs_stress::{
-    bundle::{BUNDLE_JSON, Bundle, BundleInfo, STORAGE_LISTING, default_output_name},
+    bundle::{
+        BUNDLE_JSON, BUNDLED_ROOT_BYTES, Bundle, BundleInfo, OmittedRoot,
+        STORAGE_LISTING, default_output_name,
+    },
     env_info::Build,
 };
 
@@ -43,11 +46,15 @@ fn run_root(root: &Path, passed: Option<bool>) {
     }
 }
 
+/// The data directories of an Icechunk 3 repository, which no bundle holds.
+const DATA_DIRS: [&str; 5] = ["chunks", "chunk-refs", "indexes", "nodes", "snapshots"];
+
 fn storage_root(storage: &Path) {
-    write(&storage.join("repo"), "repo info");
-    write(&storage.join("repo.d/v1"), "version 1");
-    write(&storage.join("repo.d/nested/v0"), "version 0");
-    for dir in ["chunks", "manifests", "snapshots", "transactions", "overwritten"] {
+    write(&storage.join("recent"), "root 8");
+    write(&storage.join("catalog/created"), "7");
+    write(&storage.join("catalog/roots/AB/CD/8"), "root 8");
+    write(&storage.join("catalog/snapshots/EF/GH/P1"), "page");
+    for dir in DATA_DIRS {
         write(&storage.join(dir).join("ABC"), "data");
     }
 }
@@ -135,14 +142,15 @@ fn a_passed_run_is_bundled_without_its_storage() {
             created_at: now(),
             command_line: command_line(),
             passed: true,
-            repo_info_from: vec![],
+            catalog_from: vec![],
+            omitted_roots: vec![],
             skipped: vec![],
         }
     );
 }
 
 #[test]
-fn a_failed_run_adds_its_repo_info_and_a_storage_listing() {
+fn a_failed_run_adds_its_catalog_and_a_storage_listing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("run");
     run_root(&root, Some(false));
@@ -158,21 +166,30 @@ fn a_failed_run_adds_its_repo_info_and_a_storage_listing() {
         [
             BUNDLE_JSON,
             "storage/",
-            "storage/repo",
-            "storage/repo.d/",
-            "storage/repo.d/nested/",
-            "storage/repo.d/nested/v0",
-            "storage/repo.d/v1",
+            "storage/catalog/",
+            "storage/catalog/created",
+            "storage/catalog/roots/",
+            "storage/catalog/roots/AB/",
+            "storage/catalog/roots/AB/CD/",
+            "storage/catalog/roots/AB/CD/8",
+            "storage/catalog/snapshots/",
+            "storage/catalog/snapshots/EF/",
+            "storage/catalog/snapshots/EF/GH/",
+            "storage/catalog/snapshots/EF/GH/P1",
+            "storage/recent",
             STORAGE_LISTING,
         ]
         .map(|name| format!("{top}/{name}")),
     );
     assert_eq!(names, expected);
-    assert_eq!(contents(&files, &format!("{top}/storage/repo")), "repo info");
-    assert_eq!(contents(&files, &format!("{top}/storage/repo.d/v1")), "version 1");
+    assert_eq!(contents(&files, &format!("{top}/storage/recent")), "root 8");
+    assert_eq!(
+        contents(&files, &format!("{top}/storage/catalog/roots/AB/CD/8")),
+        "root 8"
+    );
     let info = info(&files, top);
     assert!(!info.passed);
-    assert_eq!(info.repo_info_from, ["storage"]);
+    assert_eq!(info.catalog_from, ["storage"]);
 
     let listing = contents(&files, &format!("{top}/{STORAGE_LISTING}"));
     let lines: Vec<&str> = listing.lines().skip(1).collect();
@@ -181,21 +198,27 @@ fn a_failed_run_adds_its_repo_info_and_a_storage_listing() {
     assert_eq!(
         paths,
         [
+            "catalog/",
+            "catalog/created",
+            "catalog/roots/",
+            "catalog/roots/AB/",
+            "catalog/roots/AB/CD/",
+            "catalog/roots/AB/CD/8",
+            "catalog/snapshots/",
+            "catalog/snapshots/EF/",
+            "catalog/snapshots/EF/GH/",
+            "catalog/snapshots/EF/GH/P1",
+            "chunk-refs/",
+            "chunk-refs/ABC",
             "chunks/",
             "chunks/ABC",
-            "manifests/",
-            "manifests/ABC",
-            "overwritten/",
-            "overwritten/ABC",
-            "repo",
-            "repo.d/",
-            "repo.d/nested/",
-            "repo.d/nested/v0",
-            "repo.d/v1",
+            "indexes/",
+            "indexes/ABC",
+            "nodes/",
+            "nodes/ABC",
+            "recent",
             "snapshots/",
             "snapshots/ABC",
-            "transactions/",
-            "transactions/ABC",
         ]
     );
     let chunk = lines.iter().find(|line| line.ends_with(" chunks/ABC")).unwrap();
@@ -209,6 +232,91 @@ fn a_failed_run_adds_its_repo_info_and_a_storage_listing() {
     assert!(
         lines.iter().any(|line| line.starts_with("d ") && line.ends_with(" chunks/"))
     );
+}
+
+/// A failed run root whose repository has `roots` catalog roots, numbered from 9
+/// in fan-out directories as Icechunk's, root `n` `size(n)` bytes long (sparse).
+/// Returns the bundle's entries and the roots' paths below the storage root.
+fn bundled_roots(
+    roots: u64,
+    size: impl Fn(u64) -> u64,
+) -> (BTreeSet<String>, Vec<(String, String)>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("run");
+    run_root(&root, Some(false));
+    let storage = root.join("storage");
+    storage_root(&storage);
+    // the order is by number only, not by directory
+    let path = |n: u64| format!("catalog/roots/{:02}/{:02}/{n}", n % 7, n % 13);
+    let paths: Vec<String> = (9..9 + roots).map(path).collect();
+    for (n, path) in (9..).zip(&paths) {
+        let file = storage.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(file).unwrap().set_len(size(n)).unwrap();
+    }
+    let output = dir.path().join("results.tar.gz");
+    let (names, files) = bundle(&root, &output);
+    // no directory holds only omitted roots
+    let dirs = names
+        .iter()
+        .filter(|name| name.contains("catalog/roots/") && name.ends_with('/'));
+    for dir in dirs {
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with(dir.as_str()) && !name.ends_with('/')),
+            "{dir}"
+        );
+    }
+    assert!(names.contains("results/storage/catalog/created"), "{names:?}");
+    assert!(names.contains("results/storage/recent"), "{names:?}");
+    assert!(names.contains("results/storage/catalog/snapshots/EF/GH/P1"), "{names:?}");
+    (names, files, paths)
+}
+
+fn bundled_root_files(names: &BTreeSet<String>) -> BTreeSet<String> {
+    names
+        .iter()
+        .filter(|name| name.contains("catalog/roots/") && !name.ends_with('/'))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn many_small_catalog_roots_are_all_bundled() {
+    let (names, files, paths) = bundled_roots(3000, |_| 1500);
+    let expected: BTreeSet<_> = paths
+        .iter()
+        .map(|path| format!("results/storage/{path}"))
+        .chain(["results/storage/catalog/roots/AB/CD/8".to_owned()])
+        .collect();
+    assert_eq!(bundled_root_files(&names), expected);
+    assert_eq!(info(&files, "results").omitted_roots, []);
+}
+
+#[test]
+fn catalog_roots_are_bundled_newest_first_within_the_byte_budget() {
+    let big = BUNDLED_ROOT_BYTES / 4 + 1;
+    // roots 9..=14 are big: only the newest three fit, then nothing older does
+    let (names, files, paths) = bundled_roots(6, |_| big);
+    let kept: BTreeSet<_> =
+        paths[3..].iter().map(|path| format!("results/storage/{path}")).collect();
+    assert_eq!(bundled_root_files(&names), kept);
+    let mut listed = info(&files, "results").omitted_roots;
+    listed.sort_by_key(|root| {
+        root.path.rsplit('/').next().unwrap().parse::<u64>().unwrap()
+    });
+    let expected: Vec<_> = std::iter::once(OmittedRoot {
+        path: "storage/catalog/roots/AB/CD/8".to_owned(),
+        size: 6,
+    })
+    .chain(
+        paths[..3]
+            .iter()
+            .map(|path| OmittedRoot { path: format!("storage/{path}"), size: big }),
+    )
+    .collect();
+    assert_eq!(listed, expected);
 }
 
 #[test]
@@ -271,7 +379,7 @@ fn a_qualification_whose_second_run_never_started_fails() {
 }
 
 #[test]
-fn a_failed_qualification_has_the_repo_info_of_both_runs() {
+fn a_failed_qualification_has_the_catalog_of_both_runs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("q");
     qualify_root(&root, Some(true), None);
@@ -288,7 +396,7 @@ fn a_failed_qualification_has_the_repo_info_of_both_runs() {
                 "{run}/{name}: {names:?}"
             );
         }
-        for name in ["storage/repo", "storage/repo.d/v1", STORAGE_LISTING] {
+        for name in ["storage/recent", "storage/catalog/created", STORAGE_LISTING] {
             assert!(
                 names.contains(&format!("q/{run}/{name}")),
                 "{run}/{name}: {names:?}"
@@ -298,59 +406,15 @@ fn a_failed_qualification_has_the_repo_info_of_both_runs() {
     assert!(names.contains("q/qualify.json"));
     assert!(names.contains("q/summary.txt"));
     assert!(
-        !names.iter().any(|name| [
-            "chunks",
-            "manifests",
-            "snapshots",
-            "transactions",
-            "overwritten"
-        ]
-        .iter()
-        .any(|dir| name.contains(&format!("/{dir}/")))),
+        !names.iter().any(|name| DATA_DIRS
+            .iter()
+            .any(|dir| name.contains(&format!("/storage/{dir}/")))),
         "{names:?}"
     );
     assert_eq!(
-        info(&files, "q").repo_info_from,
+        info(&files, "q").catalog_from,
         ["repository-mode/storage", "storage-mode/storage"]
     );
-}
-
-fn scenario_root(root: &Path, phase_2_passed: bool) {
-    write(&root.join("scenario.json"), "{}");
-    write(&root.join("report.json"), &report(phase_2_passed));
-    write(&root.join("summary.txt"), "scenario\n");
-    storage_root(&root.join("storage"));
-    run_root(&root.join("phase-1"), Some(true));
-    run_root(&root.join("phase-2"), Some(phase_2_passed));
-    write(&root.join("phase-2/logs/scenario.from-object-store.0.log"), "{}\n");
-}
-
-#[test]
-fn a_scenario_shares_one_storage_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let passed = dir.path().join("passed");
-    scenario_root(&passed, true);
-    assert!(Bundle::collect(&passed).unwrap().passed());
-    let failed = dir.path().join("failed");
-    scenario_root(&failed, false);
-    let output = dir.path().join("s.tar.gz");
-
-    let (names, files) = bundle(&failed, &output);
-
-    for name in [
-        "s/scenario.json",
-        "s/report.json",
-        "s/phase-1/run.json",
-        "s/phase-1/report.json",
-        "s/phase-2/logs/scenario.from-object-store.0.log",
-        "s/storage/repo",
-        "s/storage/repo.d/v1",
-    ] {
-        assert!(names.contains(name), "{name}: {names:?}");
-    }
-    assert!(names.contains(&format!("s/{STORAGE_LISTING}")));
-    assert!(!names.iter().any(|name| name.starts_with("s/storage/chunks")));
-    assert_eq!(info(&files, "s").repo_info_from, ["storage"]);
 }
 
 #[test]
@@ -371,12 +435,14 @@ fn an_existing_output_is_not_overwritten() {
 }
 
 #[test]
-fn only_a_run_qualify_or_scenario_root_is_bundled() {
+fn only_a_run_or_qualify_root_is_bundled() {
     let dir = tempfile::tempdir().unwrap();
     let other = dir.path().join("home");
     write(&other.join("notes.txt"), "private");
     let err = Bundle::collect(&other).unwrap_err();
     assert!(format!("{err:#}").contains("run.json"), "{err:#}");
+    write(&other.join("scenario.json"), "{}");
+    assert!(Bundle::collect(&other).is_err());
 
     let err = Bundle::collect(&dir.path().join("missing")).unwrap_err();
     assert!(format!("{err:#}").contains("missing"), "{err:#}");

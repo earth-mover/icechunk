@@ -18,14 +18,15 @@ use crate::{
     },
     format::{
         IcechunkFormatErrorKind, SnapshotId,
-        repo_info::{RepoAvailability, RepoHeader, RepoStatus, UpdateType},
+        repo_info::{RepoAvailability, RepoStatus, StoredRepoStatus, UpdateType},
         snapshot::SnapshotProperties,
         timestamp_after,
         v3::{
             page::TreeRootData,
-            repo_info::{Op, RepoInfoData, SnapshotEntry, snapshot_key},
+            repo_info::{
+                ChangeId, Op, RepoInfoData, RootToken, SnapshotEntry, snapshot_key,
+            },
         },
-        writer_features::WriterFeature,
     },
     ic3::{
         V3ResultExt as _,
@@ -198,23 +199,18 @@ fn flag(info: &RepoInfoData, id: u16, description: &str) -> RepositoryResult<()>
 }
 
 /// The first repo info: `main` on `snapshot`, its entry, the op `RepoInitializedUpdate`
-/// at `version`, status online, empty trees. Writer features are stored as
-/// `RepoInfo::initial` stores them.
+/// at `version`, status online, empty trees.
 pub(crate) fn initial(
     snapshot: &SnapshotV3,
     config: Option<Vec<u8>>,
-    writer_features: &[WriterFeature],
     now: DateTime<Utc>,
     version: u64,
 ) -> RepositoryResult<RepoInfoData> {
-    let header = RepoHeader::new(
-        writer_features,
-        &RepoStatus {
-            availability: RepoAvailability::Online,
-            set_at: now,
-            limited_availability_reason: None,
-        },
-    );
+    let status = StoredRepoStatus::new(&RepoStatus {
+        availability: RepoAvailability::Online,
+        set_at: now,
+        limited_availability_reason: None,
+    });
     let entry = SnapshotEntry {
         parent_id: None,
         merge_source: None,
@@ -227,9 +223,10 @@ pub(crate) fn initial(
     };
     let op = Op { updated_at: now, update_type: UpdateType::RepoInitializedUpdate };
     Ok(RepoInfoData {
-        nonce: [0; 12],
-        status: header.status().clone(),
-        writer_features: header.writer_features().to_vec(),
+        token: RootToken::default(),
+        change_id: ChangeId::default(),
+        base_token: RootToken::default(),
+        status,
         config,
         metadata: SnapshotProperties::new(),
         enabled_feature_flags: Vec::new(),
@@ -892,7 +889,6 @@ mod tests {
         assert_eq!(info.data.snapshot_tree, TreeSel::CatalogSnapshots.empty_root());
         assert_eq!(info.data.ops_tree, TreeSel::CatalogOps.empty_root());
         assert_eq!(info.data.status()?.availability, RepoAvailability::Online);
-        assert!(info.data.writer_features.is_empty());
         assert_eq!(info.data.config, None);
         Ok(())
     }

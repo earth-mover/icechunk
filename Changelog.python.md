@@ -4,8 +4,7 @@
 
 ### Features
 
-- New experimental `icechunk.filesystem_storage`: filesystem storage that is safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename and exclusive directory rename). It is opt-in; `local_filesystem_storage` is unchanged and still not safe for concurrent commits. `FilesystemStorage.convert_to_filesystem_layout()` converts a repository created with `local_filesystem_storage` or another backend, which `filesystem_storage` requires before opening it, and `FilesystemStorage.convert_to_object_store_layout()` converts back. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) in the storage guide.
-- Spec 2.2: repositories can list *writer features*, format features that a library must implement to modify them. A library refuses to modify a repository that lists a writer feature it doesn't implement. See the [version policy](https://icechunk.io/en/stable/reference/version-policy/).
+- New experimental `icechunk.filesystem_storage` for Icechunk 3 repositories: safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename), including shared and network filesystems, and crash consistent with `fsync`. `local_filesystem_storage` is unchanged, and now warns about concurrent commits only for Icechunk 1 and 2 repositories. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) for the requirements and limits per filesystem.
 
 ### Fixes
 

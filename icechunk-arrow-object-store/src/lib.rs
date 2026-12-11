@@ -20,12 +20,12 @@ use icechunk_storage::Timeout;
 #[cfg(feature = "s3")]
 use icechunk_storage::s3_config::{S3Credentials, S3Options};
 use icechunk_storage::{
-    ConcurrencySettings, DeleteObjectsResult, ETag, Generation, GetIfMatchResult,
-    GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, RetriesSettings,
-    Settings, Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo,
-    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
-    etag_matches, filter_ids_by_id_prefix, obj_not_found_res, obj_store_error,
-    other_error,
+    ConcurrencySettings, Confirmed, Confirmer, DeleteObjectsResult, ETag, Generation,
+    GetIfMatchResult, GetModifiedResult, ListInfo, PutCondition, RepositoryCreation,
+    RetriesSettings, Settings, SpecVersionBin, Storage, StorageContext, StorageError,
+    StorageErrorKind, StorageInfo, StorageResult, VersionInfo, VersionedUpdateResult,
+    WriteHint, confirm_by_get, etag_matches, filter_ids_by_id_prefix, obj_not_found_res,
+    obj_store_error, other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -383,9 +383,6 @@ impl ObjectStorage {
     pub async fn new_local_filesystem(
         prefix: &StdPath,
     ) -> Result<ObjectStorage, StorageError> {
-        tracing::warn!(
-            "The local filesystem storage is not safe for concurrent commits. If more than one thread or process may commit at the same time, use the filesystem storage (`filesystem_storage` in Python, experimental) or an object store."
-        );
         let backend =
             Arc::new(LocalFileSystemObjectStoreBackend { path: prefix.to_path_buf() });
         let storage = ObjectStorage::from_backend(backend);
@@ -689,8 +686,21 @@ impl Storage for ObjectStorage {
         Ok(self.backend.can_write())
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        Ok(StorageWriterFeatures::new())
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        Ok(SpecVersionBin::V1)
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        Ok(!self.backend.lacks_conditional_updates())
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        _who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        confirm_by_get(self, ctx, path).await
     }
 
     async fn sweep_leftovers(
@@ -1203,6 +1213,12 @@ pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
         true
     }
 
+    /// Whether this backend can't replace an object only if it still holds a given
+    /// version.
+    fn lacks_conditional_updates(&self) -> bool {
+        false
+    }
+
     /// Whether this backend should refuse creating a new repository at an empty
     /// prefix (the bucket root).
     fn restricts_empty_prefix_creation(&self) -> bool {
@@ -1297,6 +1313,10 @@ impl Display for LocalFileSystemObjectStoreBackend {
 impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
     fn reports_server_time(&self) -> bool {
         false
+    }
+
+    fn lacks_conditional_updates(&self) -> bool {
+        true
     }
 
     fn storage_info(&self) -> StorageInfo {
@@ -2037,8 +2057,8 @@ mod tests {
 
     use super::{
         Attribute, Attributes, Bytes, GetOptions, ObjectPath, ObjectStorage,
-        PutCondition, PutMode, ReadbackOutcome, Role, Settings, Storage as _,
-        StorageContext, StorageErrorKind, UpdateVersion, VersionInfo,
+        PutCondition, PutMode, ReadbackOutcome, Role, Settings, SpecVersionBin,
+        Storage as _, StorageContext, StorageErrorKind, UpdateVersion, VersionInfo,
         VersionedUpdateResult, WriteHint, is_update_of_missing_object, map_get_error,
     };
     #[cfg(feature = "http")]
@@ -2132,6 +2152,19 @@ mod tests {
             .unwrap();
             assert!(gcs.lists_id_prefixes_natively());
         }
+    }
+
+    /// Every object store backend holds every spec version; only the local
+    /// filesystem lacks conditional updates.
+    #[tokio_test]
+    async fn spec_version_capabilities_match_the_backend() {
+        let tmp_dir = TempDir::new().unwrap();
+        let local = super::new_local_filesystem_storage(tmp_dir.path()).await.unwrap();
+        assert_eq!(local.minimum_spec_version().await.unwrap(), SpecVersionBin::V1);
+        assert!(!local.supports_conditional_updates().await.unwrap());
+        let memory = super::new_in_memory_storage().await.unwrap();
+        assert_eq!(memory.minimum_spec_version().await.unwrap(), SpecVersionBin::V1);
+        assert!(memory.supports_conditional_updates().await.unwrap());
     }
 
     #[tokio_test]
@@ -2463,9 +2496,8 @@ pub async fn new_in_memory_storage() -> StorageResult<Arc<dyn Storage + Send + S
 
 /// Creates an [`ObjectStorage`] on a local filesystem directory at `path`.
 ///
-/// Not safe for concurrent writers: when several writers commit at once, a
-/// commit can be lost. Use `new_filesystem_storage` (`icechunk-fs`) when
-/// several writers may commit at the same time.
+/// It has no conditional updates, so concurrent commits to spec version 1 and 2
+/// repositories can be lost: opening or creating one on it warns.
 #[cfg(feature = "fs")]
 pub async fn new_local_filesystem_storage(
     path: &StdPath,

@@ -1,108 +1,34 @@
-//! Test seams in the `repo.d` protocol: [`ProtocolHooks`].
-//!
-//! Its correctness depends on how concurrent writers interleave and on how
-//! name operations fail, and neither can be produced reliably from outside.
-//! The default methods do the real operation and never sabotage. Production
-//! uses [`NoHooks`].
+//! Test seams for the stress tool and its self-test: [`ProtocolHooks`]. Only the
+//! `fault-injection` feature can install them; without it [`Hooks`] is a zero-sized
+//! no-op.
 
-use std::{fmt, fs, io, path::Path};
+use std::path::Path;
+#[cfg(feature = "fault-injection")]
+use std::{fmt, sync::Arc};
 
-/// The protocol steps at which [`ProtocolHooks::at`] is called.
+/// The steps of a write, and of a writer's confirm, at which [`ProtocolHooks::at`] is
+/// called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
     not(feature = "fault-injection"),
     expect(unreachable_pub, reason = "exported with the fault-injection feature")
 )]
 pub enum Point {
-    /// Our `stage.<id>` is written.
+    /// A create-only or atomic write's staging file is written; the next step
+    /// places it.
     Staged,
-    /// Our content is linked to `<N+1>.<h>`.
-    Linked,
-    /// The next step is the commit rename of the marker.
-    BeforeRename,
-    /// Our marker rename succeeded.
-    Renamed,
-    /// Committed; the next step deletes the base's version file.
-    BeforeTidyUp,
-    /// A step of a creation.
-    Creation(CreationStep),
-    /// A step of a conversion.
-    Conversion(ConversionStep),
+    /// The object is in place (linked, renamed or created); the next step fsyncs the
+    /// directories on its path.
+    Placed,
+    /// The directories on the object's path are fsynced; with `fsync` the write
+    /// settles the directory and checks the object is there next, then returns.
+    NamesSynced,
+    /// A writer's confirm found the object present and durable; the writer acts on
+    /// it next: acknowledges its own update, or builds on another's.
+    Confirmed,
 }
 
-/// The steps of a creation at which [`ProtocolHooks::at`] is called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(feature = "fault-injection"),
-    expect(unreachable_pub, reason = "exported with the fault-injection feature")
-)]
-pub enum CreationStep {
-    /// Our `repo.d.tmp.<id>` holds our first version and its marker; the
-    /// next step renames it to `repo.d`.
-    Built,
-    /// Our directory rename succeeded: the repository exists.
-    DirRenamed,
-}
-
-/// The conversions whose steps [`ProtocolHooks::at`] is called at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(feature = "fault-injection"),
-    expect(unreachable_pub, reason = "exported with the fault-injection feature")
-)]
-pub enum ConversionStep {
-    /// A step of the conversion from the object store layout.
-    FromObjectStore(FromObjectStoreStep),
-    /// A step of the conversion to the object store layout.
-    ToObjectStore(ToObjectStoreStep),
-}
-
-/// The steps of the conversion from the object store layout at which
-/// [`ProtocolHooks::at`] is called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(feature = "fault-injection"),
-    expect(unreachable_pub, reason = "exported with the fault-injection feature")
-)]
-pub enum FromObjectStoreStep {
-    /// Our backup of `$ROOT/repo` is written; the next step builds our
-    /// `repo.d.tmp.<id>`.
-    Backup,
-    /// Our `repo.d.tmp.<id>` holds the first version and its marker; the next
-    /// step renames it to `repo.d`.
-    Build,
-    /// Our directory rename succeeded; the next step unlinks `$ROOT/repo`.
-    RenameDir,
-    /// `$ROOT/repo` is unlinked; the next step deletes every `repo.d.tmp.*`.
-    RepoUnlinked,
-}
-
-/// The steps of the conversion to the object store layout at which
-/// [`ProtocolHooks::at`] is called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(feature = "fault-injection"),
-    expect(unreachable_pub, reason = "exported with the fault-injection feature")
-)]
-pub enum ToObjectStoreStep {
-    /// The current version is read and lists the feature; the next step
-    /// checks that `$ROOT/repo` doesn't exist, then makes the change. Reached
-    /// again after every conflict.
-    BeforeChange,
-    /// Our change landed: the current version doesn't list the feature; the
-    /// next step writes it to `$ROOT/repo`.
-    Change,
-    /// `$ROOT/repo` holds the version without the feature; the next step
-    /// renames `repo.d` aside.
-    RepoWritten,
-    /// `repo.d` is renamed to a `repo.d.tmp.<id>`; the next step deletes
-    /// every `repo.d.tmp.*`.
-    RenameDir,
-    /// Every `repo.d.tmp.*` is deleted.
-    DeleteDir,
-}
-
-/// The ways an implementation could break the protocol. The stress tool's
+/// The ways an implementation could break its contract. The stress tool's
 /// self-test turns each one on and checks that its oracle notices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
@@ -110,189 +36,88 @@ pub enum ToObjectStoreStep {
     expect(unreachable_pub, reason = "exported with the fault-injection feature")
 )]
 pub enum Sabotage {
-    /// Commit without publishing the bytes.
-    SkipLink,
-    /// Rename from the listing's current marker, not the base.
-    RenameFromListedMarker,
-    /// Acknowledge on `ENOENT` from the rename without listing.
-    TrustRenameEnoent,
-    /// Acknowledge whenever `after_failed_rename`'s listing doesn't prove the
-    /// outcome, without the lost-reply check.
-    AckUnproven,
-    /// Acknowledge an attempt whose listing shows a marker past `N+1` without
-    /// the lost-reply check: a change that didn't land is acknowledged.
-    AckSupersededWithoutProof,
-    /// Tidy-up also deletes the version it just committed.
-    TidyUpDeletesCurrent,
-    /// Tidy-up and sweep also delete version files above the marker.
-    DeleteAboveMarker,
-    /// Unlink `<N>.<h>` before the rename.
-    UnlinkBaseBeforeRename,
-    /// Rename first, link the content after.
-    LinkAfterRename,
-    /// On a lost race, delete the winner's `<N+1>.<x>` instead of ours.
-    DeleteWinnerFile,
-    /// A rerun of the conversion from the object store layout that finds
-    /// `repo.d` next to `$ROOT/repo` unlinks `$ROOT/repo` without the
-    /// provenance check: an object-store-layout write made after the
-    /// conversion's directory rename is lost.
-    FromObjectStoreWithoutProvenance,
-    /// The conversion to the object store layout writes the version its
-    /// listing showed, converted, without making its change: under a stale
-    /// listing a change acknowledged after that version is lost.
-    ToObjectStoreWithoutChange,
-    /// The conversion to the object store layout renames `repo.d` aside and
-    /// deletes it before writing `$ROOT/repo`: a crash after the deletion
-    /// loses the repository.
-    DeleteDirBeforeRepoWrite,
+    /// `Create` replaces an existing object (rename instead of link): lost updates.
+    CreateOverwrites,
+    /// `Create` answers `Updated` on `EEXIST` without comparing bytes.
+    CreateIgnoresExisting,
+    /// `Create` answers `NotOnLatestVersion` after its link succeeded.
+    CreateReportsExists,
+    /// The sweep ignores its cutoff: deletes staging files of writes in flight.
+    SweepIgnoresCutoff,
+    /// Listings include staging files.
+    ListingShowsStaging,
+    /// Writes and confirms skip the settle of the object's directory. Only an OS or
+    /// storage-server hard reset can show it.
+    SkipSettle,
+    /// A confirm skips its second read and takes the first. Only a hard reset or a
+    /// file replaced between the reads can show it.
+    SkipSecondRead,
+    /// A confirm skips the listing of the object's directory. Only a hard reset can
+    /// show it: a read by file handle that finds a file whose name is gone.
+    SkipListCheck,
 }
 
-/// How a commit resolved a name operation whose outcome was in doubt, for
-/// [`ProtocolHooks::observed`]. Only lost replies and concurrent writers
-/// produce them, so a stress run can tell whether it reached these branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    not(feature = "fault-injection"),
-    expect(unreachable_pub, reason = "exported with the fault-injection feature")
-)]
-pub enum Observed {
-    /// The content `link` reported `EEXIST`: the name holds our bytes,
-    /// typically our own link retried after a lost reply.
-    LinkExisted,
-    /// The marker rename reported `ENOENT` and the listing shows our marker:
-    /// the rename landed and its reply was lost. Acknowledged.
-    RenameLanded,
-    /// The marker rename reported `ENOENT` and the listing shows another
-    /// writer's `N+1`. A conflict.
-    RenameLostRace,
-    /// The marker rename reported `ENOENT` and the listing shows a marker past
-    /// `N+1`: the lost-reply check decides.
-    RenameSuperseded,
-    /// The marker rename reported `ENOENT` and the listing doesn't settle the
-    /// outcome: the lost-reply check decides.
-    RenameUnproven,
-}
-
-/// The operation hooks are used only for the protocol's name operations: the
-/// content link, the marker rename, deletions of version files, a creation's
-/// directory rename, the directory renames of both conversions, and the link
-/// and unlinks of `$ROOT/repo` by the conversions.
-#[cfg_attr(
-    not(feature = "fault-injection"),
-    expect(unreachable_pub, reason = "exported with the fault-injection feature")
-)]
+/// Installed with `FilesystemStorage::with_protocol_hooks`.
+#[cfg(feature = "fault-injection")]
 pub trait ProtocolHooks: Send + Sync + fmt::Debug {
-    /// A test can block a writer here, run other writers, then resume it,
-    /// which checks interleavings deterministically, without sleeps.
-    fn at(&self, _point: Point) {}
+    /// Called on a blocking thread at `point` of the write to `key`, or of a
+    /// writer's confirm of `key`. A test can block, pause or kill the process here.
+    fn at(&self, point: Point, key: &str);
 
-    /// A test can link, then report `EEXIST`, as an NFS client does when it
-    /// retries a `link` whose first reply was lost.
-    fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::hard_link(from, to)
+    /// The sabotage to apply, if any. Only the self-test turns one on.
+    fn sabotage(&self) -> Option<Sabotage>;
+
+    /// Called each time `sabotage` changed what the storage did.
+    fn applied(&self, _sabotage: Sabotage) {}
+}
+
+/// The installed hooks, if any.
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hooks(Option<Arc<dyn ProtocolHooks>>);
+
+/// Without the `fault-injection` feature nothing can be installed.
+#[cfg(not(feature = "fault-injection"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hooks(());
+
+#[cfg(feature = "fault-injection")]
+impl Hooks {
+    pub(crate) fn new(hooks: Arc<dyn ProtocolHooks>) -> Self {
+        Self(Some(hooks))
     }
 
-    /// A test can rename, then report `ENOENT`, as after a lost reply.
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::rename(from, to)
+    /// Calls the hooks at `point` of the write to `target`, under `root`.
+    pub(crate) fn at(&self, point: Point, root: &Path, target: &Path) {
+        if let Some(hooks) = &self.0 {
+            let key = target.strip_prefix(root).unwrap_or(target);
+            hooks.at(point, &key.to_string_lossy());
+        }
     }
 
-    /// A test can fail it, or delete and report `ENOENT`.
-    fn unlink(&self, path: &Path) -> io::Result<()> {
-        fs::remove_file(path)
+    /// Whether `sabotage` is on.
+    pub(crate) fn sabotage_on(&self, sabotage: Sabotage) -> bool {
+        self.0.as_ref().is_some_and(|hooks| hooks.sabotage() == Some(sabotage))
     }
 
-    /// Only the stress tool's self-test turns a sabotage on.
-    fn sabotaged(&self, _sabotage: Sabotage) -> bool {
+    /// Reports that `sabotage` changed what the storage did.
+    pub(crate) fn applied(&self, sabotage: Sabotage) {
+        if let Some(hooks) = &self.0 {
+            hooks.applied(sabotage);
+        }
+    }
+}
+
+#[cfg(not(feature = "fault-injection"))]
+impl Hooks {
+    #[inline]
+    pub(crate) fn at(&self, _point: Point, _root: &Path, _target: &Path) {}
+
+    #[inline]
+    pub(crate) fn sabotage_on(&self, _sabotage: Sabotage) -> bool {
         false
     }
 
-    /// Called once for each doubtful outcome a commit resolves.
-    fn observed(&self, _what: Observed) {}
-}
-
-/// The hooks used in production: every method does the real operation.
-#[derive(Debug)]
-pub(crate) struct NoHooks;
-
-impl ProtocolHooks for NoHooks {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_hooks_never_sabotage() {
-        for sabotage in [
-            Sabotage::SkipLink,
-            Sabotage::RenameFromListedMarker,
-            Sabotage::TrustRenameEnoent,
-            Sabotage::AckUnproven,
-            Sabotage::TidyUpDeletesCurrent,
-            Sabotage::DeleteAboveMarker,
-            Sabotage::UnlinkBaseBeforeRename,
-            Sabotage::LinkAfterRename,
-            Sabotage::DeleteWinnerFile,
-            Sabotage::FromObjectStoreWithoutProvenance,
-            Sabotage::AckSupersededWithoutProof,
-            Sabotage::ToObjectStoreWithoutChange,
-            Sabotage::DeleteDirBeforeRepoWrite,
-        ] {
-            assert!(!NoHooks.sabotaged(sabotage), "{sabotage:?}");
-        }
-        for point in [
-            Point::Staged,
-            Point::Linked,
-            Point::BeforeRename,
-            Point::Renamed,
-            Point::BeforeTidyUp,
-            Point::Creation(CreationStep::Built),
-            Point::Creation(CreationStep::DirRenamed),
-            Point::Conversion(ConversionStep::FromObjectStore(
-                FromObjectStoreStep::Backup,
-            )),
-            Point::Conversion(ConversionStep::FromObjectStore(
-                FromObjectStoreStep::Build,
-            )),
-            Point::Conversion(ConversionStep::FromObjectStore(
-                FromObjectStoreStep::RenameDir,
-            )),
-            Point::Conversion(ConversionStep::FromObjectStore(
-                FromObjectStoreStep::RepoUnlinked,
-            )),
-            Point::Conversion(ConversionStep::ToObjectStore(
-                ToObjectStoreStep::BeforeChange,
-            )),
-            Point::Conversion(ConversionStep::ToObjectStore(ToObjectStoreStep::Change)),
-            Point::Conversion(ConversionStep::ToObjectStore(
-                ToObjectStoreStep::RepoWritten,
-            )),
-            Point::Conversion(ConversionStep::ToObjectStore(
-                ToObjectStoreStep::RenameDir,
-            )),
-            Point::Conversion(ConversionStep::ToObjectStore(
-                ToObjectStoreStep::DeleteDir,
-            )),
-        ] {
-            NoHooks.at(point);
-        }
-    }
-
-    #[test]
-    fn no_hooks_do_the_real_operations() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        let c = dir.path().join("c");
-        fs::write(&a, b"x").unwrap();
-        NoHooks.link(&a, &b).unwrap();
-        assert_eq!(
-            NoHooks.link(&a, &b).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        NoHooks.rename(&b, &c).unwrap();
-        NoHooks.unlink(&a).unwrap();
-        assert!(!a.exists() && !b.exists());
-        assert_eq!(fs::read(&c).unwrap(), b"x");
-    }
+    #[inline]
+    pub(crate) fn applied(&self, _sabotage: Sabotage) {}
 }

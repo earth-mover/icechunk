@@ -45,10 +45,8 @@ In-memory storage works everywhere. The following backends are available in Node
 - **Azure Blob** — `Storage.newAzureBlob(account, container, prefix?, credentials?, config?)`
 - **Tigris** — `Storage.newTigris(bucket, prefix?, credentials?, options?)`
 - **HTTP** — `Storage.newHttp(baseUrl, config?)`
-- **Local Filesystem** — `Storage.newLocalFilesystem(path)`
-- **Filesystem** (safe for concurrent writers, experimental, Unix only) — `Storage.newFilesystem(path)`
-  - It stores the repository in the filesystem layout, which other backends and Icechunk before 2.4.0 can't open. Convert it with `convertToObjectStoreLayout()` to use it with them.
-  - Its `convertToFilesystemLayout()` converts a repository written by `newLocalFilesystem` (needed before opening it), and `convertToObjectStoreLayout()` converts back; both resolve to whether they converted the repository. Run them with nothing else using the repository, and rerun one if it is interrupted.
+- **Local Filesystem** (every spec version; concurrent commits can be lost in Icechunk 1 and 2 repositories) — `Storage.newLocalFilesystem(path)`
+- **Filesystem** (Icechunk 3 repositories only, for shared and network filesystems, safe for concurrent writers on filesystems that meet the requirements (see the storage guide), experimental, Unix only) — `Storage.newFilesystem(path)`
 
 #### Fetch Storage (read-only, works everywhere)
 

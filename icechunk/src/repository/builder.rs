@@ -10,7 +10,7 @@
 use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 
 use tokio::{join, try_join};
-use tracing::{Instrument as _, debug, instrument, trace};
+use tracing::{Instrument as _, debug, instrument, trace, warn};
 
 use crate::{
     Storage,
@@ -26,7 +26,7 @@ use crate::{
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
-    ic3::catalog::RepoInfoV3,
+    ic3::catalog::{RepoInfoV3, store},
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -35,7 +35,7 @@ use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
 use super::{
     DetectedSpecVersion, Repository, RepositoryError, RepositoryErrorKind,
-    RepositoryResult, raise_if_cant_write, refuses_ic3, unsupported_in_ic3,
+    RepositoryResult, raise_if_cant_write,
 };
 
 /// Marker for [`Repository::open`].
@@ -211,15 +211,23 @@ impl RepositoryBuilder<OpenOrCreate> {
             Some(user_storage) => storage_defaults.merge(user_storage),
             None => storage_defaults,
         };
-        if Repository::fetch_spec_version_labelled(
+        let exists = match Repository::fetch_spec_version_labelled(
             Arc::clone(&self.storage),
             Some(settings),
             self.attribution.clone().unwrap_or_default(),
             self.freshness,
         )
-        .await?
-        .is_some()
+        .await
         {
+            Ok(found) => found.is_some(),
+            // the creation resumes it
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::CreationUnfinished,
+                ..
+            }) => false,
+            Err(err) => return Err(err),
+        };
+        if exists {
             open(
                 self.config,
                 self.storage,
@@ -311,6 +319,7 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
         info: &RepoInfo,
     ) -> RepositoryResult<Repository> {
+        check_storage_holds(storage.as_ref(), SpecVersionBin::V2).await?;
         let storage_defaults = storage.default_settings().await.inject()?;
         let settings = match config.as_ref().and_then(|c| c.storage().cloned()) {
             Some(user_storage) => storage_defaults.merge(user_storage),
@@ -344,10 +353,7 @@ async fn create(
     debug!("Creating Repository");
     raise_if_cant_write(storage.as_ref(), "Cannot create repository").await?;
     let spec_version = spec_version.unwrap_or_default();
-    if spec_version >= SpecVersionBin::V3 && refuses_ic3(storage.as_ref()).await? {
-        return unsupported_in_ic3("filesystem storage");
-    }
-    raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
+    check_storage_holds(storage.as_ref(), spec_version).await?;
     if storage.can_create_repository().await.inject()?
         == storage::RepositoryCreation::RefusedEmptyPrefix
     {
@@ -387,11 +393,12 @@ async fn create(
         .with_freshness(freshness),
     );
 
+    let ctx = StorageContext::without_node(&storage_settings, &labels);
+    // an unfinished Icechunk 3 creation's leftovers: the creation resumes from them
     if check_clean_root
-        && !storage
-            .root_is_clean(&StorageContext::without_node(&storage_settings, &labels))
-            .await
-            .inject()?
+        && !storage.root_is_clean(&ctx).await.inject()?
+        && !(spec_version >= SpecVersionBin::V3
+            && store::holds_only_unfinished_creation(storage.as_ref(), &ctx).await?)
     {
         return Err(RepositoryError::capture(
             RepositoryErrorKind::ParentDirectoryNotClean,
@@ -404,11 +411,6 @@ async fn create(
     let labels_ref = &labels;
     let num_updates = config.num_updates_per_repo_info_file();
     let config_ref = &config;
-    let required_features: Vec<_> = if spec_version >= SpecVersionBin::V2 {
-        storage.writer_features().await.inject()?.into_iter().collect()
-    } else {
-        Vec::new()
-    };
     let create_repo_info = async move {
         if spec_version >= SpecVersionBin::V3 {
             // Concurrent creators write the same well-known id: the repo info
@@ -426,9 +428,7 @@ async fn create(
             } else {
                 None
             };
-            asset_manager_c
-                .create_repo_info_v3(&stored, config_bytes, &required_features)
-                .await?;
+            asset_manager_c.create_repo_info_v3(&stored, config_bytes).await?;
             return Ok(());
         }
 
@@ -463,7 +463,6 @@ async fn create(
                 num_updates,
                 config_to_store.as_ref(),
                 None,
-                &required_features,
             ));
 
             // Only write the repo info after both succeed, since the repo
@@ -589,7 +588,7 @@ async fn open(
     }?;
     let spec_version = detected.spec_version();
     trace!(%spec_version, "Repository version found");
-    raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
+    check_storage_holds(storage.as_ref(), spec_version).await?;
 
     let repo_info_v3_seed = match &detected {
         DetectedSpecVersion::V3(latest) => Some(Arc::clone(latest)),
@@ -703,16 +702,29 @@ fn stored_config(
     (config, undecodable.unwrap_or_default(), storage::VersionInfo::for_creation())
 }
 
-/// IC1 repositories can't list writer features, so a storage that has any
-/// can't hold them.
-async fn raise_if_ic1_unsupported(
+/// Refuses spec versions below the storage's minimum; warns when spec versions 1 and 2
+/// have no conditional updates to commit with.
+async fn check_storage_holds(
     storage: &(dyn Storage + Send + Sync),
     spec_version: SpecVersionBin,
 ) -> RepositoryResult<()> {
-    if spec_version < SpecVersionBin::V2
-        && !storage.writer_features().await.inject()?.is_empty()
+    let minimum = storage.minimum_spec_version().await.inject()?;
+    if spec_version < minimum {
+        return Err(RepositoryError::capture(
+            RepositoryErrorKind::SpecVersionBelowStorageMinimum {
+                found: spec_version,
+                minimum,
+            },
+        ));
+    }
+    if spec_version < SpecVersionBin::V3
+        && !storage.supports_conditional_updates().await.inject()?
     {
-        return Err(RepositoryError::capture(RepositoryErrorKind::StorageRefusesIc1));
+        warn!(
+            spec_version = spec_version as u8,
+            "This storage has no conditional updates, so concurrent commits to this spec version {} repository can be lost. Upgrade the repository to Icechunk 3, which doesn't need them",
+            spec_version as u8
+        );
     }
     Ok(())
 }

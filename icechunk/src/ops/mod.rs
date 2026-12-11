@@ -12,7 +12,7 @@ use tracing::{info, instrument, warn};
 
 use crate::{
     StorageError,
-    asset_manager::{AssetManager, Modification},
+    asset_manager::{AssetManager, Modification, check_modifiable},
     config::RepoUpdateRetryConfig,
     feature_flags::raise_if_feature_flag_disabled,
     format::{
@@ -46,7 +46,7 @@ pub enum GCError {
 pub type GCResult<A> = Result<A, GCError>;
 
 /// Refuse to run a maintenance operation on read-only storage, on a repo that
-/// can't be modified (see [`AssetManager::ensure_modifiable`]), or when its
+/// can't be modified (see [`check_modifiable`]), or when its
 /// feature flag is disabled. `op_name` names the operation in the error message.
 pub(crate) async fn ensure_repo_writable(
     asset_manager: &AssetManager,
@@ -65,18 +65,14 @@ pub(crate) async fn ensure_repo_writable(
         SpecVersionBin::V1 => {}
         SpecVersionBin::V2 => {
             let (repo_info, _) = asset_manager.fetch_repo_info().await?;
-            asset_manager
-                .ensure_modifiable(&*repo_info, Modification::Any, Some(&cannot))
-                .await?;
+            check_modifiable(&*repo_info, Modification::Any, Some(&cannot))?;
             raise_if_feature_flag_disabled(repo_info.as_ref(), flag, flag_description)
                 .inject()
                 .map_err(GCError::Repository)?;
         }
         SpecVersionBin::V3 => {
             let info = asset_manager.fetch_current_repo_info_v3().await?;
-            asset_manager
-                .ensure_modifiable(&info.data, Modification::Any, Some(&cannot))
-                .await?;
+            check_modifiable(&info.data, Modification::Any, Some(&cannot))?;
             raise_if_feature_flag_disabled(&info.data, flag, flag_description)
                 .inject()
                 .map_err(GCError::Repository)?;

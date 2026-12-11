@@ -18,9 +18,10 @@ use {
     futures::StreamExt,
     futures::stream::BoxStream,
     icechunk::storage::{
-        DeleteObjectsResult, ListInfo, PutCondition, RepositoryCreation, Settings,
-        StorageContext, StorageInfo, StorageWriterFeatures, WriteHint,
-        list_objects_filtered_by_id_prefix, root_is_clean_by_listing,
+        Confirmed, Confirmer, DeleteObjectsResult, ListInfo, PutCondition,
+        RepositoryCreation, Settings, SpecVersionBin, StorageContext, StorageInfo,
+        WriteHint, confirm_by_get, list_objects_filtered_by_id_prefix,
+        root_is_clean_by_listing,
     },
     napi::bindgen_prelude::Promise,
     napi::threadsafe_function::ThreadsafeFunction,
@@ -34,18 +35,11 @@ use std::collections::HashMap;
 #[cfg_attr(browser, wasm_bindgen::prelude::wasm_bindgen(js_name = Storage))]
 pub struct JsStorage {
     pub(crate) storage: Arc<dyn Storage + Send + Sync>,
-    /// Set by `newFilesystem`, for the operations specific to its format.
-    #[cfg(all(unix, not(browser)))]
-    filesystem: Option<Arc<icechunk::storage::FilesystemStorage>>,
 }
 
 impl JsStorage {
     pub(crate) fn new(storage: Arc<dyn Storage + Send + Sync>) -> Self {
-        Self {
-            storage,
-            #[cfg(all(unix, not(browser)))]
-            filesystem: None,
-        }
+        Self { storage }
     }
 }
 
@@ -539,8 +533,21 @@ impl Storage for JsCallbackStorage {
         Ok(Settings::default())
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        Ok(StorageWriterFeatures::new())
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        Ok(SpecVersionBin::V1)
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        _who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        confirm_by_get(self, ctx, path).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
@@ -1249,23 +1256,6 @@ impl JsStorage {
 }
 
 #[cfg(not(browser))]
-fn only_filesystem(method: &str) -> napi::Error {
-    napi::Error::from_reason(format!(
-        "{method} is only available on storage created with Storage.newFilesystem"
-    ))
-}
-
-#[cfg(all(unix, not(browser)))]
-impl JsStorage {
-    fn filesystem(
-        &self,
-        method: &str,
-    ) -> napi::Result<&icechunk::storage::FilesystemStorage> {
-        self.filesystem.as_deref().ok_or_else(|| only_filesystem(method))
-    }
-}
-
-#[cfg(not(browser))]
 fn default_s3_options() -> icechunk::config::S3Options {
     icechunk::config::S3Options::default()
 }
@@ -1273,8 +1263,10 @@ fn default_s3_options() -> icechunk::config::S3Options {
 #[cfg(not(browser))]
 #[napi]
 impl JsStorage {
-    /// Storage on the local filesystem. Not safe for concurrent commits: a commit
-    /// can be lost. Use `newFilesystem` when several writers may commit.
+    /// Storage on the local filesystem, for repositories of every spec version.
+    /// Concurrent commits are safe for Icechunk 3 repositories on a local disk,
+    /// and can be lost for Icechunk 1 and 2 repositories (with a warning). Writes
+    /// are not fsynced. Use `newFilesystem` for shared and network filesystems.
     #[napi(factory)]
     pub async fn new_local_filesystem(path: String) -> napi::Result<JsStorage> {
         let storage =
@@ -1284,94 +1276,20 @@ impl JsStorage {
         Ok(JsStorage::new(storage))
     }
 
-    /// Storage on a filesystem, safe for concurrent writers on filesystems that
-    /// meet the requirements in the Icechunk storage guide (hard links, atomic
-    /// rename by name, exclusive directory rename).
-    /// It stores the repository info in the filesystem layout: `repo.d/` holds
-    /// its versions, and there is no `repo` file. Other backends and Icechunk
-    /// before 2.4.0 can't open it; to use it with them, convert it
-    /// with `convertToObjectStoreLayout` first.
-    /// Repositories in the object store layout, as `newLocalFilesystem` and Icechunk
-    /// before 2.4.0 write them, are refused until converted, once, with
-    /// `convertToFilesystemLayout`. Experimental. Unix only.
+    /// Storage on a filesystem for Icechunk 3 repositories only, for shared and
+    /// network filesystems. Concurrent commits are safe on filesystems that meet
+    /// the requirements in the Icechunk storage guide (hard links, with `link`
+    /// failing when the target exists, and atomic rename over an existing file).
+    /// Writes are fsynced. Objects are ordinary files under `path`. Refuses
+    /// Icechunk 1 and 2 repositories: upgrade them to Icechunk 3 first.
+    /// Experimental. Unix only.
     #[napi(factory)]
     pub async fn new_filesystem(path: String) -> napi::Result<JsStorage> {
-        #[cfg(unix)]
-        {
-            let filesystem = Arc::new(
-                icechunk::storage::FilesystemStorage::new(std::path::Path::new(&path))
-                    .map_napi_err()?,
-            );
-            Ok(JsStorage {
-                storage: Arc::clone(&filesystem) as Arc<dyn Storage + Send + Sync>,
-                filesystem: Some(filesystem),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let storage =
-                icechunk::storage::new_filesystem_storage(std::path::Path::new(&path))
-                    .await
-                    .map_napi_err()?;
-            Ok(JsStorage::new(storage))
-        }
-    }
-
-    /// Converts a repository in the object store layout, as `newLocalFilesystem` and
-    /// Icechunk before 2.4.0 write it, to the filesystem layout of
-    /// `newFilesystem`, which refuses to open it until then. It changes only the
-    /// writer features and the update log, and keeps the repository's status,
-    /// except that a stored offline or undefined status is written as read-only.
-    /// Administrative: run it with nothing else using the repository, no writer
-    /// in any process and no other administrative operation; anything else is
-    /// undefined behavior. If it is interrupted, run it again under the same
-    /// condition: the rerun completes the conversion. Resolves to true if this
-    /// call converted the repository, including when it completed an
-    /// interrupted conversion; false if it was in the filesystem layout
-    /// already. Rejects if there is no repository.
-    #[napi]
-    pub async fn convert_to_filesystem_layout(&self) -> napi::Result<bool> {
-        #[cfg(unix)]
-        {
-            let outcome = self
-                .filesystem("convertToFilesystemLayout")?
-                .convert_to_filesystem_layout()
+        let storage =
+            icechunk::storage::new_filesystem_storage(std::path::Path::new(&path))
                 .await
                 .map_napi_err()?;
-            Ok(matches!(outcome, icechunk::storage::ConversionOutcome::Converted))
-        }
-        #[cfg(not(unix))]
-        Err(only_filesystem("convertToFilesystemLayout"))
-    }
-
-    /// Converts a repository in the filesystem layout of `newFilesystem` back to
-    /// the object store layout that `newLocalFilesystem`, other backends and
-    /// Icechunk before 2.4.0 write. It changes only the writer features and the
-    /// update log, and keeps the repository's status, except that a stored
-    /// offline or undefined status is written as read-only.
-    /// Administrative: run it with nothing else using the repository, no writer
-    /// in any process and no other administrative operation; anything else is
-    /// undefined behavior. If it is interrupted, run it again under the same
-    /// condition: the rerun completes the conversion. Until then, every write
-    /// and garbage collection through `newFilesystem` fails, saying that a
-    /// conversion to the object store layout is in progress and to rerun it.
-    /// To copy a filesystem-layout repository to other storage, convert it to
-    /// the object store layout first.
-    /// Resolves to true if this call converted the repository, false if it was
-    /// in the object store layout already; rejects if there is no repository.
-    #[napi]
-    pub async fn convert_to_object_store_layout(&self) -> napi::Result<bool> {
-        #[cfg(unix)]
-        {
-            let outcome = self
-                .filesystem("convertToObjectStoreLayout")?
-                .convert_to_object_store_layout()
-                .await
-                .map_napi_err()?;
-            Ok(matches!(outcome, icechunk::storage::ConversionOutcome::Converted))
-        }
-        #[cfg(not(unix))]
-        Err(only_filesystem("convertToObjectStoreLayout"))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]

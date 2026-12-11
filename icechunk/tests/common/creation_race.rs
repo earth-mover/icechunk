@@ -22,9 +22,9 @@ use icechunk::{
     },
     repository::VersionInfo as RepoVersionInfo,
     storage::{
-        DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-        PutCondition, RepositoryCreation, Settings, StorageContext, StorageError,
-        StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+        Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult,
+        GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, Settings,
+        StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
         VersionedUpdateResult, WriteHint,
     },
 };
@@ -97,8 +97,21 @@ impl Storage for CreatorStorage {
         self.backend.can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.backend.writer_features().await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.backend.confirm(ctx, path, who).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {

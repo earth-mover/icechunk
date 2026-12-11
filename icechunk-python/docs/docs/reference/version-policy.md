@@ -6,7 +6,7 @@ The Icechunk on-disk format is defined by the format specification ("Icechunk Sp
 
 The major version increments only on an on-disk incompatible change, one that older libraries cannot safely read or write. **A major bump changes the on-disk format version and may require a migration** to adopt. The minor version increments on an on-disk compatible change. **A minor version bump never requires a migration**, but in some cases an optional migration may be available, generally to access a new format-level feature. Spec versions 1 and 2 had no minor component (equivalently `.0`); 2.1 was the first minor release.
 
-Every metadata file records a single-byte on-disk format version in its header. This byte equals the spec major version only, and is `2` for every spec 2.x. Minor spec versions are not recorded on disk. A library learns what a repository requires from its contents: optional fields it finds, and, from spec 2.2, the repository's list of [writer features](./spec-v2-2.md#writer-features).
+Every metadata file records a single-byte on-disk format version in its header. This byte equals the spec major version only, and is `2` for every spec 2.x. Minor spec versions are not recorded on disk. A library learns what a repository requires from its contents, such as the optional fields it finds.
 
 ### Spec versions
 
@@ -15,12 +15,11 @@ The reference implementation of the spec is the [Icechunk library](https://githu
 | Spec | Implemented by | Also read by |
 |---|---|---|
 | [2.2](./spec-v2-2.md) (current) | Icechunk 2.4.0 and later | Icechunk 2.0.0 to 2.3.x |
-| [Filesystem layout v1](./spec-filesystem-layout-v1.md) (experimental) | Icechunk 2.4.0 and later | |
 | [2.1](./spec-v2-1.md) | Icechunk 2.1.0 and later | Icechunk 2.0.x |
 | [2](./spec-v2.md) | Icechunk 2.0.0 and later | |
 | [1](./spec-v1.md) | Icechunk 1.x and 2.x | |
 
-Releases that "also read" a spec version can sometimes modify its repositories too; otherwise they refuse with an error. See [Compatibility across minor versions](#compatibility-across-minor-versions) and its [exceptions](./library-compatibility.md).
+Releases that "also read" a spec version can modify its repositories too. See [Compatibility across minor versions](#compatibility-across-minor-versions) and its [exceptions](./library-compatibility.md).
 
 ## Library Versions
 
@@ -68,25 +67,4 @@ An Icechunk library of major version N can read and write Icechunk Spec major ve
 
 ### Compatibility across minor versions
 
-Within a single major version N, the Icechunk libraries promise the following. Known deviations of particular releases are listed in [Compatibility Notes for Icechunk Libraries](./library-compatibility.md).
-
-- **Any N.x library can read any spec N.y repository.** For example, Icechunk 2.0.6 can read a spec 2.2 repository. A library ignores the features it does not know when reading, and behaves as it did before they existed.
-- **Any N.x library either writes a spec N.y repository safely or refuses to write it**, with an error that says what it is missing. A library never silently drops information that a newer library wrote.
-
-Both promises cover the layouts a library implements. A repository in the experimental filesystem layout can only be opened by Icechunk 2.4.0 and later with `filesystem_storage` (see [Storage layouts](#storage-layouts)).
-
-Each major version documents below how it keeps these promises.
-
-### Major version 2
-
-#### Writer features
-
-From spec 2.2, a repository lists its [writer features](./spec-v2-2.md#writer-features): format features that a library must implement to modify the repository without damaging it. Modifying includes commits, branch and tag changes, expiration and garbage collection. A library refuses to modify a repository that lists a writer feature it does not implement. Most repositories list none, and any 2.x library can write them.
-
-#### Experimental writer features
-
-A writer feature that the specification marks experimental, such as `filesystem-layout-v1`, may be superseded in a minor release by a new version under a new name. Once a 2.x release reads repositories that list an experimental feature, every later 2.x release keeps reading them. A later 2.x library may stop writing a superseded version: before such a library can modify the repository, it must be converted, to the newer version or to the object store layout. For the filesystem layout, every 2.x release that can write a version of the layout can also convert it back to the object store layout.
-
-#### Storage layouts
-
-A repository stored on a filesystem through `filesystem_storage` uses the experimental [filesystem layout](./spec-filesystem-layout-v1.md), which lists the `filesystem-layout-v1` [writer feature](./spec-v2-2.md#writer-features). Only filesystem storage, from Icechunk 2.4.0, can open such a repository. To use it elsewhere, convert it to the object store layout. The [storage guide](../guides/storage.md#filesystem-storage) explains how to copy or move such a repository, and the conversions between layouts.
+**Any N.x library can read and write any spec N.y repository.** When a library operates on a repository written under a newer minor spec than it implements, reads and writes remain safe, but behavior is degraded for the features it does not recognize. For example, an Icechunk 2.0.x library can read and write a spec 2.1 repository, ignoring the `pruned_ancestor_tx_logs` field introduced in 2.1 and behaving as it did before that feature existed. Known deviations of particular releases are listed in [Compatibility Notes for Icechunk Libraries](./library-compatibility.md).

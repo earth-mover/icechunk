@@ -17,9 +17,9 @@ use futures::{Stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
     VersionedUpdateResult, WriteHint,
 };
 use icechunk_storage::sealed;
@@ -92,8 +92,22 @@ impl Storage for LatencyStorage {
         self.backend.can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.backend.writer_features().await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.sleep_for_read().await;
+        self.backend.confirm(ctx, path, who).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -280,6 +294,16 @@ mod tests {
         assert!(
             read_with_latency.as_millis() >= 300,
             "expected ~300ms read latency, got {read_with_latency:?}"
+        );
+
+        let start = std::time::Instant::now();
+        let confirmed =
+            storage.confirm(&ctx, "test/key", Confirmer::Writer).await.unwrap();
+        assert_eq!(confirmed, Confirmed::Present("hello".into()));
+        let confirm_with_latency = start.elapsed();
+        assert!(
+            confirm_with_latency.as_millis() >= 300,
+            "expected ~300ms confirm latency, got {confirm_with_latency:?}"
         );
     }
 }

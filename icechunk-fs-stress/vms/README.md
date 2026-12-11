@@ -215,6 +215,10 @@ for `remote.sh`'s commands and network faults. The clients have `chronyc`,
 `nft`, `tc` and `ss`, and passwordless sudo, so every preflight check and
 network fault works.
 
+[`gates/`](gates/README.md) has the scripts that check, on the lab, the
+filesystem behaviour the commit protocol depends on (lost links after a server
+crash, Lustre settle, knfsd ordering).
+
 ## Starting and stopping
 
 VMs don't start when the host boots. They keep all state across shutdowns;
@@ -365,8 +369,8 @@ and meta is formatted with BeeGFS's recommended
   with the options of the health check above) and run
   `sudo systemctl restart beegfs-client` on the client.
 - **`/mnt/cephfs-fuse` is too slow for the stress matrix:** each lookup in a
-  directory of a few thousand entries, such as a run's `overwritten/`, takes
-  about 5 s, so verifying one storage run takes hours. Use `/mnt/cephfs`.
+  directory of a few thousand entries takes about 5 s, so verifying one
+  storage run takes hours. Use `/mnt/cephfs`.
 
 ## FSx for Lustre on AWS
 

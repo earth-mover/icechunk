@@ -138,7 +138,6 @@ pub(crate) mod codes {
         READ_ONLY_STORE => "read-only-store",
         READ_ONLY_STORAGE => "read-only-storage",
         READ_ONLY_REPOSITORY => "read-only-repository",
-        MISSING_WRITER_FEATURES => "missing-writer-features",
         // invalid input
         INVALID_KEY => "invalid-key",
         INVALID_CHUNK_INDEX => "invalid-chunk-index",
@@ -190,9 +189,8 @@ pub(crate) mod codes {
         FEATURE_FLAG_DISABLED => "feature-flag-disabled",
         TAG_ERROR => "tag-error",
         INVALID_REPOSITORY_MIGRATION => "invalid-repository-migration",
-        LAYOUT_CONVERSION_IN_PROGRESS => "layout-conversion-in-progress",
         UPGRADE_UNFINISHED => "upgrade-unfinished",
-        UPGRADE_UNSUPPORTED_STORAGE => "upgrade-unsupported-storage",
+        CREATION_UNFINISHED => "creation-unfinished",
         UPGRADE_ALREADY_UPGRADED => "upgrade-already-upgraded",
         UPGRADE_INVALID_NODE_METADATA => "upgrade-invalid-node-metadata",
         UPGRADE_STALE_CONVERSION => "upgrade-stale-conversion",
@@ -219,6 +217,10 @@ pub(crate) mod codes {
         BAD_REDIRECT => "bad-redirect",
         SEMAPHORE_ACQUIRE => "semaphore-acquire",
         THROTTLED => "throttled",
+        DIRECTORY_FSYNC_UNSUPPORTED => "directory-fsync-unsupported",
+        UPDATE_OUTCOME_UNKNOWN => "update-outcome-unknown",
+        UPDATE_NOT_APPLIED => "update-not-applied",
+        CATALOG_UNAVAILABLE => "catalog-unavailable",
         STORAGE_OTHER => "storage-other",
         VIRTUAL_CHUNK_FETCH => "virtual-chunk-fetch",
         VIRTUAL_CHUNK_MODIFIED => "virtual-chunk-modified",
@@ -229,10 +231,12 @@ pub(crate) mod codes {
         CONFIG_DESERIALIZATION => "config-deserialization",
         INVALID_FILE_FORMAT => "invalid-file-format",
         UNSUPPORTED_SPEC_VERSION => "unsupported-spec-version",
+        SPEC_VERSION_BELOW_STORAGE_MINIMUM => "spec-version-below-storage-minimum",
         UNSUPPORTED_OPERATION_FOR_VERSION => "unsupported-operation-for-version",
         UNSUPPORTED_INDEX => "unsupported-index",
         SNAPSHOT_TIMESTAMP => "snapshot-timestamp",
         DUPLICATE_SNAPSHOT_ID => "duplicate-snapshot-id",
+        CATALOG_CORRUPTED => "catalog-corrupted",
         // internal
         CONCURRENCY => "concurrency",
         FLUSH => "flush",
@@ -453,8 +457,15 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
             actual_parent: None,
             code: codes::UPDATE_ATTEMPTS_EXHAUSTED,
         },
-        K::BadRepoVersion { .. } | K::StorageRefusesIc1 => {
-            class("FormatError", codes::UNSUPPORTED_SPEC_VERSION)
+        K::UpdateOutcomeUnknown { .. } => {
+            class("StorageError", codes::UPDATE_OUTCOME_UNKNOWN)
+        }
+        K::UpdateNotApplied { .. } => class("StorageError", codes::UPDATE_NOT_APPLIED),
+        K::CatalogUnavailable(_) => class("StorageError", codes::CATALOG_UNAVAILABLE),
+        K::CatalogCorrupted { .. } => class("FormatError", codes::CATALOG_CORRUPTED),
+        K::BadRepoVersion { .. } => class("FormatError", codes::UNSUPPORTED_SPEC_VERSION),
+        K::SpecVersionBelowStorageMinimum { .. } => {
+            class("FormatError", codes::SPEC_VERSION_BELOW_STORAGE_MINIMUM)
         }
         K::Unsupported(_) | K::RequiresSpecVersion3 { .. } => {
             class("FormatError", codes::UNSUPPORTED_OPERATION_FOR_VERSION)
@@ -462,6 +473,7 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
         K::UnsupportedIndex { .. } => class("FormatError", codes::UNSUPPORTED_INDEX),
         K::InvalidInput(input) => classify_invalid_input(input),
         K::UpgradeUnfinished => class("SessionStateError", codes::UPGRADE_UNFINISHED),
+        K::CreationUnfinished => class("SessionStateError", codes::CREATION_UNFINISHED),
         K::PoisonLock => class("InternalError", codes::POISON_LOCK),
         K::MergeFailed { source_snapshot, target_snapshot, conflicts } => {
             Classified::MergeFailed {
@@ -517,13 +529,10 @@ fn classify_storage(kind: &StorageErrorKind) -> Classified {
         K::CannotParseUrl { .. } => class("StorageError", codes::CANNOT_PARSE_URL),
         K::BadRedirect(_) => class("StorageError", codes::BAD_REDIRECT),
         K::Throttled { .. } => class("StorageError", codes::THROTTLED),
+        K::DirectoryFsyncUnsupported => {
+            class("StorageError", codes::DIRECTORY_FSYNC_UNSUPPORTED)
+        }
         K::Other(_) => class("StorageError", codes::STORAGE_OTHER),
-        K::LayoutConversionInProgress(_) => {
-            class("SessionStateError", codes::LAYOUT_CONVERSION_IN_PROGRESS)
-        }
-        K::MissingWriterFeatures { .. } => {
-            class("ReadOnlyError", codes::MISSING_WRITER_FEATURES)
-        }
     }
 }
 
@@ -613,10 +622,6 @@ fn classify_format(kind: &IcechunkFormatErrorKind) -> Classified {
         }
         K::InvalidArrayMetadata(_) => {
             class("InvalidInputError", codes::INVALID_ARRAY_METADATA)
-        }
-        // A caller's bug: they check what is about to be written, not stored data.
-        K::InvalidWriterFeatureName { .. } | K::InvalidWriterFeatureChange(_) => {
-            class("InternalError", codes::UNKNOWN)
         }
         _ => general(codes::UNKNOWN),
     }
@@ -713,9 +718,6 @@ fn classify_migration(kind: &MigrationErrorKind) -> Classified {
         K::StorageError(k) => classify_storage(k),
         K::InvalidRepositoryMigration { .. } => {
             class("SessionStateError", codes::INVALID_REPOSITORY_MIGRATION)
-        }
-        K::UnsupportedStorage => {
-            class("SessionStateError", codes::UPGRADE_UNSUPPORTED_STORAGE)
         }
         K::AlreadyUpgraded => class("SessionStateError", codes::UPGRADE_ALREADY_UPGRADED),
         K::InvalidNodeMetadata { .. } => {

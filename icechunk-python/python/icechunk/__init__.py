@@ -384,9 +384,10 @@ def upgrade_icechunk_repository(
     included. Then it switches the repository to Icechunk 3. After the switch,
     Icechunk 2.x clients can't open it. The call can be interrupted and run
     again: it converts only what is new. The Icechunk 2 files stay until
-    `delete_icechunk_2_files` deletes them. Only repositories on object
-    stores can be upgraded, not `filesystem_storage`. See the "Migrate to 3.0"
-    page of the documentation.
+    `delete_icechunk_2_files` deletes them. To upgrade a repository on a
+    filesystem, open it with `local_filesystem_storage`: `filesystem_storage`
+    holds Icechunk 3 repositories only. See the "Migrate to 3.0" page of the
+    documentation.
 
     On a terminal the upgrade shows its progress and sends logs to a file.
     Pass `progress` to receive the progress values instead, and `log_file`

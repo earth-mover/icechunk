@@ -26,14 +26,12 @@ mod cli {
     use icechunk_fs_stress::{
         bundle::Bundle,
         config::{
-            Backend, DEFAULT_READONLY_HOLD, FaultConfig, GcConfig, Mode, PointName,
+            DEFAULT_READONLY_HOLD, FaultConfig, GcConfig, Mode, PointName,
             ReadOnlyConfig, RunConfig, WorkerId, parse_duration,
         },
         control,
-        convert::{self, Converter, ScenarioConfig},
         env_info::{Build, default_tag, host_name},
-        layout::{QualifyRoot, RunRoot, ScenarioRoot, is_valid_slot, is_valid_tag},
-        log::Direction,
+        layout::{QualifyRoot, RunRoot, is_valid_slot, is_valid_tag},
         next_steps::{next_steps, qualify_init_next, qualify_workers_done},
         progress::host_line,
         qualify::{self, Combined, Overrides, Qualify},
@@ -42,7 +40,7 @@ mod cli {
         selftest::{self, SelftestOptions},
         storage_mode,
         supervisor::{
-            self, ASSUMED_OPS_PER_SECOND_PER_WORKER, GC_SLOT, LateHost,
+            self, GC_SLOT, LateHost, assumed_ops_per_second_per_worker,
             data_volume_estimate,
         },
         toggler::{self, TOGGLER_SLOT},
@@ -81,17 +79,9 @@ mod cli {
         Verify(VerifyArgs),
         /// Init, run workers on this host and verify, in one command.
         Run(RunArgs),
-        /// Run with sabotaged protocol steps, and on the unsafe legacy local
-        /// backend, and expect verify to fail.
+        /// Run with sabotaged storage steps and expect verify to fail, and with
+        /// kills right after a link and expect it to pass.
         Selftest(SelftestArgs),
-        /// Convert a repository between the object store layout and the
-        /// filesystem layout in rounds, killing and rerunning the conversions,
-        /// with a stress phase in the filesystem layout and commits in the
-        /// object store layout in every round, and check every conversion.
-        ConvertScenario(ScenarioArgs),
-        /// Run one conversion of the scenario; spawned by `convert-scenario`.
-        #[command(hide = true)]
-        Conversion(ConversionArgs),
         /// The fixed qualification of a filesystem: a storage-mode run of
         /// 5m, then a repository-mode run of 10m, verified together.
         Qualify {
@@ -101,8 +91,9 @@ mod cli {
         /// Pack a run's results into a .tar.gz file to send us.
         ///
         /// It takes every file under the root apart from the repository's
-        /// data. If the run didn't pass, it adds the repository's `repo`,
-        /// `repo.d/` and a list of its files.
+        /// data. If the run didn't pass, it adds the repository's `recent`, its
+        /// `catalog/` with only the newest 64 MiB of roots, and a list of its
+        /// files.
         ///
         /// Exit code: 0; 3 on an error.
         Bundle(BundleArgs),
@@ -144,7 +135,6 @@ mod cli {
                 Self::Verify(_)
                     | Self::Run(_)
                     | Self::Selftest(_)
-                    | Self::ConvertScenario(_)
                     | Self::Bundle(_)
                     | Self::Qualify {
                         command: QualifyCommand::Verify(_) | QualifyCommand::Run(_)
@@ -163,9 +153,6 @@ mod cli {
         hosts: u32,
         #[command(flatten)]
         config: ConfigArgs,
-        /// `legacy-local` is `selftest`'s unsafe control: it turns faults off.
-        #[arg(long, hide = true, value_enum, default_value_t = BackendArg::Filesystem)]
-        backend: BackendArg,
     }
 
     /// The run configuration, apart from the host count.
@@ -192,8 +179,8 @@ mod cli {
         /// Length of a pause [default: 2s]
         #[arg(long, value_parser = parse_duration)]
         pause: Option<Duration>,
-        /// Where kills and pauses happen [default: Linked,BeforeRename,BeforeTidyUp]
-        /// [possible values: Staged,Linked,BeforeRename,Renamed,BeforeTidyUp]
+        /// Where kills and pauses happen [default: Staged,Placed,Confirmed]
+        /// [possible values: Staged,Placed,NamesSynced,Confirmed]
         #[arg(long, value_delimiter = ',', value_parser = parse_point)]
         fault_points: Option<Vec<PointName>>,
         /// How often each host SIGKILLs one of its workers, never the status
@@ -216,11 +203,11 @@ mod cli {
         /// [default: 3 × pause + 3m]
         #[arg(long, value_parser = parse_duration, requires = "gc")]
         gc_margin: Option<Duration>,
-        /// Repository mode: first retry back-off of a conflicting `repo`
+        /// Repository mode: first retry back-off of a conflicting repository
         /// update [default: 10ms]
         #[arg(long = "initial-backoff", value_parser = parse_millis)]
         initial_backoff_ms: Option<u32>,
-        /// Repository mode: longest retry back-off of a conflicting `repo`
+        /// Repository mode: longest retry back-off of a conflicting repository
         /// update [default: 100ms]
         #[arg(long = "max-backoff", value_parser = parse_millis)]
         max_backoff_ms: Option<u32>,
@@ -294,12 +281,6 @@ mod cli {
         Repository,
     }
 
-    #[derive(Debug, Clone, Copy, ValueEnum)]
-    enum BackendArg {
-        Filesystem,
-        LegacyLocal,
-    }
-
     #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
     enum SelftestMode {
         Storage,
@@ -357,7 +338,7 @@ mod cli {
         /// case was detected and kept otherwise.
         #[arg(long)]
         root_parent: PathBuf,
-        /// Duration of each case; legacy-backend cases run at most 10s.
+        /// Duration of each case.
         #[arg(long, value_parser = parse_duration, default_value = "20s")]
         duration: Duration,
         #[arg(long, value_enum, default_value_t = SelftestMode::Both)]
@@ -370,51 +351,8 @@ mod cli {
     }
 
     #[derive(Debug, Args)]
-    struct ScenarioArgs {
-        /// The scenario's root, which must be missing or empty.
-        #[arg(long)]
-        root: PathBuf,
-        #[arg(long, default_value_t = 2)]
-        rounds: u32,
-        /// Duration of each round's stress phase, which runs repository mode
-        /// with GC; 0s for none.
-        #[arg(long, value_parser = parse_progress_every, default_value = "60s")]
-        duration: Duration,
-        /// Workers of each stress phase.
-        #[arg(long, default_value_t = 8)]
-        workers: u32,
-        /// Probability that a run of a conversion is killed at one of its
-        /// steps, chosen at random.
-        #[arg(long, default_value_t = 0.3)]
-        conversion_kill_p: f64,
-        /// Commits in the object store layout in each round.
-        #[arg(long, default_value_t = 3)]
-        object_store_commits: u32,
-        /// Don't fsync storage writes.
-        #[arg(long)]
-        no_fsync: bool,
-        #[command(flatten)]
-        progress: ProgressArgs,
-    }
-
-    #[derive(Debug, Args)]
-    struct ConversionArgs {
-        #[arg(long)]
-        root: PathBuf,
-        #[arg(long)]
-        round: u32,
-        #[arg(long, value_parser = parse_serde::<Direction>)]
-        direction: Direction,
-        #[arg(long)]
-        attempt: u32,
-        #[arg(long, value_parser = parse_serde::<PointName>)]
-        kill_at: Option<PointName>,
-    }
-
-    #[derive(Debug, Args)]
     struct BundleArgs {
-        /// A run root, a qualification's root or a conversion scenario's
-        /// root.
+        /// A run root or a qualification's root.
         #[arg(long)]
         root: PathBuf,
         /// The file to write, which must not exist [default:
@@ -508,30 +446,6 @@ mod cli {
             }
             Command::Run(args) => run_one_host(args),
             Command::Selftest(args) => selftest(args),
-            Command::ConvertScenario(args) => {
-                let root = ScenarioRoot::new(args.root.clone());
-                let exe =
-                    std::env::current_exe().context("locating the fs-stress binary")?;
-                let report = runtime()?.block_on(convert::convert_scenario(
-                    &root,
-                    &scenario_config(args),
-                    &Converter::Process(exe),
-                    args.progress.progress_every,
-                ))?;
-                report_scenario(&root, &report)
-            }
-            Command::Conversion(args) => {
-                let root = ScenarioRoot::new(args.root.clone());
-                runtime()?
-                    .block_on(convert::converter(
-                        &root,
-                        args.round,
-                        args.direction,
-                        args.attempt,
-                        args.kill_at,
-                    ))
-                    .map(success)
-            }
             Command::Qualify { command } => run_qualify(command),
             Command::Bundle(args) => bundle(args).map(success),
         }
@@ -656,48 +570,6 @@ mod cli {
         Ok(ExitCode::from(combined.outcome().exit_code()))
     }
 
-    fn report_scenario(root: &ScenarioRoot, report: &Report) -> anyhow::Result<ExitCode> {
-        let text = format!(
-            "{}reports: {}/report.json and phase-*/report.json\n",
-            report.summary(),
-            root.root().display()
-        );
-        report::write_summary(&root.top(), &text)?;
-        print!("{text}");
-        Ok(ExitCode::from(report.exit_code()))
-    }
-
-    fn scenario_config(args: &ScenarioArgs) -> ScenarioConfig {
-        let stress = (!args.duration.is_zero()).then(|| {
-            let mut config = RunConfig::defaults(Mode::Repository, 1);
-            config.duration = args.duration;
-            config.fsync = !args.no_fsync;
-            config.workers_per_host_default = args.workers;
-            config.gc = Some(GcConfig::defaults(config.faults.pause));
-            config
-        });
-        ScenarioConfig {
-            rounds: args.rounds,
-            stress,
-            workers: args.workers,
-            kill_probability: args.conversion_kill_p,
-            object_store_commits: args.object_store_commits,
-            fsync: !args.no_fsync,
-            sabotage: None,
-            plant_object_store_write: false,
-            late_commit: false,
-            kill_after_deleting_repo_d: false,
-            guaranteed_kills: true,
-        }
-    }
-
-    /// A value as `serde` names it, e.g. `to_object_store` or
-    /// `to_object_store_change`.
-    fn parse_serde<T: serde::de::DeserializeOwned>(s: &str) -> anyhow::Result<T> {
-        serde_json::from_value(serde_json::Value::String(s.to_owned()))
-            .with_context(|| format!("unknown value {s:?}"))
-    }
-
     /// Writes the summary and what to do next to `summary.txt`, then prints
     /// them. `root` is the run root as the user gave it.
     fn print_report(root: &RunRoot, report: &Report) -> anyhow::Result<ExitCode> {
@@ -747,12 +619,8 @@ mod cli {
         let config = init_config(args)?;
         let root = RunRoot::new(args.root.clone());
         runtime()?.block_on(supervisor::init(&root, &config))?;
-        let backend = match config.backend {
-            Backend::Filesystem => String::new(),
-            backend => format!(" with backend: {}, unsafe", backend.name()),
-        };
         println!(
-            "initialized {}{backend} ({} hosts expected); {}",
+            "initialized {} ({} hosts expected); {}",
             root.root().display(),
             config.hosts,
             volume_estimate(&config),
@@ -762,18 +630,15 @@ mod cli {
 
     fn volume_estimate(config: &RunConfig) -> String {
         format!(
-            "estimated data volume: at most {} (assuming \
-             {ASSUMED_OPS_PER_SECOND_PER_WORKER} operations per second per worker)",
+            "estimated data volume: at most {} (assuming {} operations per second \
+             per worker)",
             human_bytes(data_volume_estimate(config)),
+            assumed_ops_per_second_per_worker(config.mode),
         )
     }
 
     fn init_config(args: &InitArgs) -> anyhow::Result<RunConfig> {
-        let config = run_config(&args.config, args.hosts)?;
-        Ok(match args.backend {
-            BackendArg::Filesystem => config,
-            BackendArg::LegacyLocal => config.with_legacy_local_backend(),
-        })
+        run_config(&args.config, args.hosts)
     }
 
     fn run_config(args: &ConfigArgs, hosts: u32) -> anyhow::Result<RunConfig> {
@@ -822,10 +687,9 @@ mod cli {
     fn parse_point(s: &str) -> anyhow::Result<PointName> {
         let points = [
             ("Staged", PointName::Staged),
-            ("Linked", PointName::Linked),
-            ("BeforeRename", PointName::BeforeRename),
-            ("Renamed", PointName::Renamed),
-            ("BeforeTidyUp", PointName::BeforeTidyUp),
+            ("Placed", PointName::Placed),
+            ("NamesSynced", PointName::NamesSynced),
+            ("Confirmed", PointName::Confirmed),
         ];
         let key = |name: &str| name.replace('_', "").to_ascii_lowercase();
         points
@@ -924,7 +788,7 @@ mod cli {
 
     #[cfg(test)]
     mod tests {
-        use icechunk_fs_stress::{config::FaultFloor, verify::DEFAULT_DONE_TIMEOUT};
+        use icechunk_fs_stress::verify::DEFAULT_DONE_TIMEOUT;
 
         use super::*;
 
@@ -965,7 +829,7 @@ mod cli {
                 "--pause",
                 "3s",
                 "--fault-points",
-                "Renamed,before_tidy_up,STAGED",
+                "Placed,names_synced,STAGED",
                 "--external-kill-every",
                 "off",
                 "--payload-bytes",
@@ -992,8 +856,8 @@ mod cli {
             expected.workers_per_host_default = 4;
             expected.faults = FaultConfig {
                 points: vec![
-                    PointName::Renamed,
-                    PointName::BeforeTidyUp,
+                    PointName::Placed,
+                    PointName::NamesSynced,
                     PointName::Staged,
                 ],
                 kill_probability: 0.5,
@@ -1107,62 +971,6 @@ mod cli {
             }
         }
 
-        #[test]
-        fn hidden_legacy_backend_forces_faults_off() {
-            let args = init_args(&[
-                "--mode",
-                "repository",
-                "--hosts",
-                "1",
-                "--backend",
-                "legacy-local",
-                "--kill-p",
-                "0.5",
-                "--pause-p",
-                "0.1",
-                "--external-kill-every",
-                "2s",
-            ]);
-            let legacy = config(&args).unwrap();
-            assert_eq!(legacy.backend, Backend::LegacyLocal);
-            assert_eq!(legacy.faults.kill_probability, 0.0);
-            assert_eq!(legacy.faults.pause_probability, 0.0);
-            assert_eq!(legacy.fault_floor, FaultFloor::ZERO);
-            assert_eq!(legacy.external_kill_every, Some(Duration::from_secs(2)));
-            legacy.validate().unwrap();
-
-            let args = init_args(&["--mode", "storage", "--hosts", "1"]);
-            assert_eq!(config(&args).unwrap().backend, Backend::Filesystem);
-            let explicit = init_args(&[
-                "--mode",
-                "storage",
-                "--hosts",
-                "1",
-                "--backend",
-                "filesystem",
-            ]);
-            assert_eq!(config(&args).unwrap(), config(&explicit).unwrap());
-        }
-
-        #[test]
-        fn backend_is_hidden_and_init_only() {
-            let mut cli = <Cli as clap::CommandFactory>::command();
-            let help =
-                cli.find_subcommand_mut("init").unwrap().render_long_help().to_string();
-            assert!(help.contains("--hosts") && !help.contains("backend"), "{help}");
-            let argv = [
-                "fs-stress",
-                "run",
-                "--root",
-                "r",
-                "--mode",
-                "storage",
-                "--backend",
-                "legacy-local",
-            ];
-            assert!(Cli::try_parse_from(argv).is_err());
-        }
-
         fn command(args: &[&str]) -> Command {
             Cli::try_parse_from(["fs-stress"].iter().chain(args)).unwrap().command
         }
@@ -1241,68 +1049,6 @@ mod cli {
                     "5"
                 ])
                 .is_err()
-            );
-        }
-
-        #[test]
-        fn convert_scenario_has_defaults_and_conversion_takes_serde_names() {
-            let Command::ConvertScenario(args) =
-                command(&["convert-scenario", "--root", "r"])
-            else {
-                panic!("not convert-scenario");
-            };
-            let config = scenario_config(&args);
-            config.validate().unwrap();
-            assert_eq!((config.rounds, config.object_store_commits), (2, 3));
-            assert_eq!(config.kill_probability, 0.3);
-            assert!(config.guaranteed_kills);
-            let stress = config.stress.unwrap();
-            assert_eq!(stress.duration, Duration::from_secs(60));
-            assert_eq!(stress.mode, Mode::Repository);
-            assert!(stress.gc.is_some());
-            let Command::ConvertScenario(args) =
-                command(&["convert-scenario", "--root", "r", "--duration", "0s"])
-            else {
-                panic!("not convert-scenario");
-            };
-            assert_eq!(scenario_config(&args).stress, None);
-
-            let Command::Conversion(args) = command(&[
-                "conversion",
-                "--root",
-                "r",
-                "--round",
-                "2",
-                "--direction",
-                "to_object_store",
-                "--attempt",
-                "3",
-                "--kill-at",
-                "to_object_store_change",
-            ]) else {
-                panic!("not conversion");
-            };
-            assert_eq!(args.direction, Direction::ToObjectStore);
-            assert_eq!(args.kill_at, Some(PointName::ToObjectStoreChange));
-            let bad = [
-                "fs-stress",
-                "conversion",
-                "--root",
-                "r",
-                "--round",
-                "1",
-                "--attempt",
-                "0",
-            ];
-            assert!(
-                Cli::try_parse_from(bad.iter().chain(&["--direction", "sideways"]))
-                    .is_err()
-            );
-            let mut cli = <Cli as clap::CommandFactory>::command();
-            let help = cli.render_long_help().to_string();
-            assert!(
-                help.contains("convert-scenario") && !help.contains("conversion "),
-                "{help}"
             );
         }
 

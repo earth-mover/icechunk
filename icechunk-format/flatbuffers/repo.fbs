@@ -175,8 +175,7 @@ table Update {
 
 // --8<-- [start:repo_table]
 // The repo info file — the single entry point and only mutable object
-// in an Icechunk V2 repository. Stored at `$ROOT/repo`, except in the
-// filesystem layout (see the specification).
+// in an Icechunk V2 repository. Stored at `$ROOT/repo`.
 table Repo {
 
   // The major spec version of this repository: 2 for every spec 2.x.
@@ -228,12 +227,6 @@ table Repo {
   // Reserved for future use. Opaque bytes for future extensions.
   // Introduced in spec version 2.
   extra: [uint8];
-
-  // Spec 2.2. Names of the writer features this repository uses.
-  // MUST be sorted in ascending UTF-8 byte order, without duplicates.
-  // Null when the repository uses none; an empty vector is never
-  // written, and is read as null.
-  writer_features: [string];
 }
 // --8<-- [end:repo_table]
 

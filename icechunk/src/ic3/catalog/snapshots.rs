@@ -423,7 +423,7 @@ pub(crate) mod tests {
                 V3Error,
                 ids::new_snapshot_id,
                 page::{LeafEntries, TreeRootData},
-                repo_info::Op,
+                repo_info::{ChangeId, Op, RootToken},
             },
         },
         ic3::{
@@ -455,13 +455,14 @@ pub(crate) mod tests {
         RepoInfoV3 {
             n,
             data: RepoInfoData {
-                nonce: [0; 12],
+                token: RootToken::default(),
+                change_id: ChangeId::default(),
+                base_token: RootToken::default(),
                 status: StoredRepoStatus::for_tests(
                     RepoAvailability::Online,
                     at(0),
                     None,
                 ),
-                writer_features: Vec::new(),
                 config: None,
                 metadata: SnapshotProperties::new(),
                 enabled_feature_flags: Vec::new(),

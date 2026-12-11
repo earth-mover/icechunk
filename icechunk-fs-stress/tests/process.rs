@@ -17,7 +17,7 @@ use icechunk_fs_stress::{
     env_info::HostDone,
     layout::RunRoot,
     log::{FaultAction, Op, Record, read_all_logs, read_log},
-    oracle::{History, Verdict, repo::check_repo},
+    oracle::{History, Verdict, plants::check_plants, repo::check_repo},
     repo_mode, storage_mode,
     supervisor::GC_SLOT,
 };
@@ -61,7 +61,7 @@ async fn kill_fault_kills_the_worker_process_after_logging_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = RunRoot::new(dir.path().to_path_buf());
     let mut config = RunConfig::defaults(Mode::Storage, 1);
-    config.faults.points = vec![PointName::Linked];
+    config.faults.points = vec![PointName::Placed];
     config.faults.kill_probability = 1.0;
     config.faults.pause_probability = 0.0;
     config.write_new(&root).unwrap();
@@ -87,7 +87,7 @@ async fn kill_fault_kills_the_worker_process_after_logging_it() {
             records.last(),
             Some(Record::Fault {
                 action: FaultAction::Kill,
-                point: PointName::Linked,
+                point: PointName::Placed,
                 ..
             })
         ),
@@ -193,6 +193,7 @@ async fn repository_run_with_gc_passes_the_oracle() {
     let history = History { logs: read_all_logs(&root).unwrap(), ..History::default() };
     let mut verdict = Verdict::default();
     check_repo(&repo, &history, &config, false, &mut verdict).await.unwrap();
+    check_plants(&root.storage(), &history, config.faults.pause, &mut verdict);
     assert_eq!(verdict.violations, [], "{verdict:?}");
     assert_eq!(verdict.warnings, [], "{verdict:?}");
     assert!(verdict.stats.chain_len > 0, "{verdict:?}");
@@ -206,6 +207,13 @@ async fn repository_run_with_gc_passes_the_oracle() {
         .filter(|(_, record)| matches!(record, Record::Intent { op: Op::Gc { .. }, .. }))
         .count();
     assert!(gc_intents >= 1, "{:?}", history.logs.keys().collect::<Vec<_>>());
+    let planted = history
+        .worker_records()
+        .filter(|(name, record)| {
+            name.slot == GC_SLOT && matches!(record, Record::Planted { .. })
+        })
+        .count();
+    assert!(planted >= 1, "no plants");
     let ops = |matches: fn(&Op) -> bool| {
         history
             .worker_records()
@@ -285,9 +293,9 @@ fn storage_run_with_default_faults_passes() {
     assert_eq!(fs::read_to_string(root.join("summary.txt")).unwrap(), stdout);
 }
 
-#[test]
-#[ignore = "spawns stress processes; run with just fs-stress-process-tests"]
-fn selftest_detects_every_case_in_both_modes() {
+/// Runs `selftest` in `mode` and checks that every case behaved as expected:
+/// `detected` sabotages, then the control case passed.
+fn selftest_behaves_as_expected(mode: &str, detected: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("cases");
     let (status, stdout, stderr) = run_logged(
@@ -299,47 +307,51 @@ fn selftest_detects_every_case_in_both_modes() {
             "--duration",
             "15s",
             "--mode",
-            "both",
+            mode,
         ],
         Duration::from_secs(1500),
     );
     assert_eq!(status.code(), Some(0), "{stdout}\n{stderr}");
     let lines: Vec<_> = stdout.lines().collect();
-    let both = [
-        "skip-link",
-        "rename-from-listed-marker",
-        "trust-rename-enoent",
-        "ack-unproven",
-        "tidy-up-deletes-current",
-        "delete-above-marker",
-        "unlink-base-before-rename",
-        "link-after-rename",
-        "delete-winner-file",
-        "ack-superseded-without-proof",
-    ];
-    let repository_only = [
-        "from-object-store-without-provenance",
-        "to-object-store-without-change",
-        "delete-dir-before-repo-write",
-    ];
-    let storage = both.iter().chain(&["legacy-local"]).map(|case| ("storage", *case));
-    let repository = both
+    let expected: Vec<String> = detected
         .iter()
-        .chain(&repository_only)
-        .chain(&["legacy-local"])
-        .map(|case| ("repository", *case));
-    let expected: Vec<_> = storage.chain(repository).collect();
-    assert_eq!(lines.len(), expected.len() + 1, "{stdout}");
-    for (line, (mode, case)) in lines.iter().zip(&expected) {
-        let detected = format!("{mode} {case}: detected");
-        assert!(line.starts_with(&detected), "{detected:?} expected in {stdout}");
+        .map(|case| format!("{mode} {case}: detected"))
+        .chain([format!("{mode} kill-after-link: passed")])
+        .collect();
+    assert_eq!(lines.len(), expected.len() + 2, "{stdout}");
+    for (line, case) in lines.iter().zip(&expected) {
+        assert!(line.starts_with(case), "{case:?} expected in {stdout}");
     }
-    assert_eq!(lines[expected.len()], "PASS");
-    for mode in ["storage", "repository"] {
-        let legacy = format!("{mode} legacy-local: detected: ");
-        let line = lines.iter().find(|line| line.starts_with(&legacy)).unwrap();
-        assert!(line.contains("LostUpdate"), "{line}");
-    }
+    assert_eq!(
+        lines[expected.len()],
+        "skip-settle, skip-second-read, skip-list-check, skip-top-confirm, fixed-token: \
+         crash only, not run"
+    );
+    assert_eq!(lines[expected.len() + 1], "PASS");
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "kept roots: {stdout}");
+}
+
+#[test]
+#[ignore = "spawns stress processes; run with just fs-stress-process-tests"]
+fn selftest_storage_cases_behave_as_expected() {
+    selftest_behaves_as_expected(
+        "storage",
+        &[
+            "create-overwrites",
+            "create-ignores-existing",
+            "create-reports-exists",
+            "reader-no-probe",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "spawns stress processes; run with just fs-stress-process-tests"]
+fn selftest_repository_cases_behave_as_expected() {
+    selftest_behaves_as_expected(
+        "repository",
+        &["create-overwrites", "sweep-ignores-cutoff", "listing-shows-staging"],
+    );
 }
 
 /// The hidden changes to the preset that make `qualify` short enough for a

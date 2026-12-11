@@ -124,18 +124,15 @@ test-integration rooted="true" *args:
   rc=0
   # exclude icechunk-python: no Rust tests, but its PyO3 lib-test binary aborts loading libpython
   # exclude icechunk-fs-stress: its ignored tests spawn stress processes, see fs-stress-process-tests
-  # skip the protocol model checks: they need a release build, see fs-model-check
+  # skip the protocol model's tier and large checks, which need a release build (see
+  # fs-model-check), and its exploration entry point, which asserts nothing
+  # (`--skip` matches substrings: `large` also skips `large_nfs`)
   # skip the 10M-entry timing run of expiration: run it by hand, see ten_million_entries
-  cargo test --profile {{profile}} --workspace --exclude icechunk-python --exclude icechunk-fs-stress --tests "$@" -- --ignored --skip rooted_roundtrip --skip two_writers_everything --skip three_writers_everything --skip ten_million_entries || rc=1
+  cargo test --profile {{profile}} --workspace --exclude icechunk-python --exclude icechunk-fs-stress --tests "$@" -- --ignored --skip rooted_roundtrip --skip ten_million_entries --skip tier_ --skip large --skip explore || rc=1
   if [ "{{rooted}}" = "true" ]; then
     cargo test --profile {{profile}} -p icechunk --test main rooted_roundtrip -- --ignored || rc=1
   fi
   exit $rc
-
-[group('test')]
-[doc("Run the large model checks of the filesystem storage protocol (protocol_model.rs), or those matching the filters (about 4 min on 32 cores, over an hour on a 4-core CI runner; 4.6 GiB of RAM)")]
-fs-model-check *filters:
-  cargo test --release -p icechunk-fs --test protocol_model -- --ignored --nocapture --test-threads=1 {{filters}}
 
 [group('test')]
 [script]
@@ -146,6 +143,7 @@ fs-stress mode="storage" parent=env("TMPDIR", "/tmp") *args:
   echo "run root: $root" >&2
   if cargo run --profile {{profile}} -p icechunk-fs-stress -- run --root "$root" --mode {{mode}} "$@"; then
     rm -rf "$root"
+    echo "run root deleted, so there is nothing to bundle: $root" >&2
   else
     rc=$?
     echo "run root kept: $root" >&2
@@ -154,10 +152,20 @@ fs-stress mode="storage" parent=env("TMPDIR", "/tmp") *args:
 
 [group('test')]
 [script]
-[doc("Check that the filesystem storage stress test detects sabotaged protocols and the unsafe legacy backend")]
+[doc("Check that the filesystem storage stress test detects sabotaged protocols, and passes a run killed right after its links")]
 fs-stress-selftest parent=env("TMPDIR", "/tmp") *args:
   shift
   cargo run --profile {{profile}} -p icechunk-fs-stress -- selftest --root-parent "{{parent}}" "$@"
+
+[group('test')]
+[doc("Run the ignored icechunk-fs-stress tests, which spawn stress processes; scheduled CI only")]
+fs-stress-process-tests:
+  cargo nextest run --cargo-profile {{profile}} -p icechunk-fs-stress --run-ignored ignored-only
+
+[group('test')]
+[doc("Run the ignored checks of the filesystem storage protocol model (model.rs: tiers, large checks, counterexamples), or those matching the filters (`large` runs `large` and `large_nfs`: 5 and 6 min on 32 cores, 6 GB of RAM; pass `--exact` for one)")]
+fs-model-check *filters:
+  cargo test --release -p icechunk-fs --test model -- --ignored --nocapture --test-threads=1 {{filters}}
 
 [group('test')]
 [script]
@@ -171,11 +179,6 @@ fs-stress-static $target="x86_64-unknown-linux-musl":
   fi
   echo "$bin"
   sha256sum "$bin"
-
-[group('test')]
-[doc("Run the ignored icechunk-fs-stress tests, which spawn stress processes; scheduled CI only")]
-fs-stress-process-tests:
-  cargo nextest run --cargo-profile {{profile}} -p icechunk-fs-stress --run-ignored ignored-only
 
 [group('test')]
 [script]
@@ -464,7 +467,7 @@ gen-expired-fixtures *args:
 
 [group('python')]
 [script]
-[doc("Write can_read_old fixtures with the working copy, e.g. `just gen-can-read-old-fixtures v2-fs`; refuses to overwrite")]
+[doc("Write can_read_old fixtures with the working copy, e.g. `just gen-can-read-old-fixtures v2`; refuses to overwrite")]
 gen-can-read-old-fixtures +sets:
   cd icechunk-python
   uv run python tests/test_can_read_old.py {{sets}}

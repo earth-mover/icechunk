@@ -1,9 +1,8 @@
-//! `selftest`: runs that `verify` must fail. Each case turns on one
-//! sabotaged step of the protocol and names the violations that must detect
-//! it; it runs in each mode it can be detected in. The conversions' cases
-//! run the conversion scenario instead of a run. Each mode also runs once on
-//! the legacy-local backend, which overwrites `repo` unconditionally and must
-//! lose updates.
+//! `selftest`: runs that `verify` must fail, and one it must pass. Each sabotage
+//! case turns on one sabotaged step and names the violations that must detect it;
+//! it runs in each mode it can be detected in. The sabotages that only a crash
+//! shows have no case. The control case, `kill-after-link`, kills writers right
+//! after they placed an object and must pass.
 
 use std::{
     collections::BTreeMap,
@@ -17,10 +16,9 @@ use anyhow::Context as _;
 use uuid::Uuid;
 
 use crate::{
-    config::{Backend, FaultConfig, FaultFloor, Mode, PointName, RunConfig, Sabotage},
-    convert::{Converter, ScenarioConfig, convert_scenario},
+    config::{FaultConfig, FaultFloor, GcConfig, Mode, PointName, RunConfig, Sabotage},
     env_info::default_tag,
-    layout::{RunRoot, ScenarioRoot},
+    layout::RunRoot,
     log::{FaultAction, Record, read_all_logs},
     oracle::RepositoryUnreadable,
     report::Report,
@@ -28,78 +26,94 @@ use crate::{
     verify::{DEFAULT_DONE_TIMEOUT, verify},
 };
 
-pub const SABOTAGES: [Sabotage; 13] = [
-    Sabotage::SkipLink,
-    Sabotage::RenameFromListedMarker,
-    Sabotage::TrustRenameEnoent,
-    Sabotage::AckUnproven,
-    Sabotage::TidyUpDeletesCurrent,
-    Sabotage::DeleteAboveMarker,
-    Sabotage::UnlinkBaseBeforeRename,
-    Sabotage::LinkAfterRename,
-    Sabotage::DeleteWinnerFile,
-    Sabotage::AckSupersededWithoutProof,
-    Sabotage::FromObjectStoreWithoutProvenance,
-    Sabotage::ToObjectStoreWithoutChange,
-    Sabotage::DeleteDirBeforeRepoWrite,
+/// Every sabotage, in the order their cases run.
+pub const SABOTAGES: [Sabotage; 11] = [
+    Sabotage::CreateOverwrites,
+    Sabotage::CreateIgnoresExisting,
+    Sabotage::CreateReportsExists,
+    Sabotage::SweepIgnoresCutoff,
+    Sabotage::ListingShowsStaging,
+    Sabotage::ReaderNoProbe,
+    Sabotage::SkipSettle,
+    Sabotage::SkipSecondRead,
+    Sabotage::SkipListCheck,
+    Sabotage::SkipTopConfirm,
+    Sabotage::FixedToken,
 ];
 
 /// What a case breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaseKind {
     Sabotage(Sabotage),
-    LegacyBackend,
+    /// Nothing: writers are killed right after placing an object, and the run must
+    /// pass.
+    KillAfterLink,
 }
+
+/// The probability of a kill at `Placed` in the control case.
+pub const KILL_AFTER_LINK_P: f64 = 0.02;
 
 /// The violations that detect `sabotage`: a run with it must fail with one
 /// of them after it fired.
 pub fn detected_by(sabotage: Sabotage) -> &'static [&'static str] {
     match sabotage {
-        Sabotage::SkipLink
-        | Sabotage::RenameFromListedMarker
-        | Sabotage::TrustRenameEnoent
-        | Sabotage::AckUnproven
-        | Sabotage::TidyUpDeletesCurrent
-        | Sabotage::DeleteAboveMarker
-        | Sabotage::UnlinkBaseBeforeRename
-        | Sabotage::LinkAfterRename
-        | Sabotage::DeleteWinnerFile => &["LostUpdate", "BrokenHistory"],
-        Sabotage::AckSupersededWithoutProof | Sabotage::ToObjectStoreWithoutChange => {
-            &["LostUpdate"]
+        Sabotage::CreateOverwrites => &[
+            "LostUpdate",
+            "DoubleAck",
+            "BrokenChain",
+            "BrokenHistory",
+            "CatalogCorrupted",
+            "MisreportedCreate",
+        ],
+        Sabotage::CreateIgnoresExisting | Sabotage::CreateReportsExists => {
+            &["MisreportedCreate"]
         }
-        Sabotage::FromObjectStoreWithoutProvenance => &["ConversionEndState"],
-        Sabotage::DeleteDirBeforeRepoWrite => {
-            &["ConversionEndState", "DeletedHistory", "LostUpdate"]
-        }
+        Sabotage::SweepIgnoresCutoff => &["DeletedYoungStaging"],
+        Sabotage::ListingShowsStaging => &["ListedStaging"],
+        Sabotage::ReaderNoProbe => &["ReaderWentBack", "StaleRead"],
+        Sabotage::SkipSettle
+        | Sabotage::SkipSecondRead
+        | Sabotage::SkipListCheck
+        | Sabotage::SkipTopConfirm
+        | Sabotage::FixedToken => &[],
     }
 }
 
-/// The modes a sabotage's case runs in: repository mode alone for those the
-/// conversion scenario detects.
+/// The modes a sabotage's case runs in: repository mode alone for those only the GC
+/// worker's plants show, storage mode alone for storage mode's own and for those
+/// only the storage's raw answers show, none for those only a crash shows. A
+/// writer's confirm after each create finds the root that is there, so above the
+/// storage a misreported create changes nothing.
 pub fn modes(sabotage: Sabotage) -> &'static [Mode] {
-    if sabotage.is_conversion() {
-        &[Mode::Repository]
-    } else {
-        &[Mode::Storage, Mode::Repository]
+    match sabotage {
+        _ if sabotage.crash_only() => &[],
+        Sabotage::CreateIgnoresExisting
+        | Sabotage::CreateReportsExists
+        | Sabotage::ReaderNoProbe => &[Mode::Storage],
+        Sabotage::SweepIgnoresCutoff | Sabotage::ListingShowsStaging => {
+            &[Mode::Repository]
+        }
+        _ => &[Mode::Storage, Mode::Repository],
     }
 }
 
-/// Every case of `mode`, in the order they run.
+/// Every case of `mode`, in the order they run: the sabotages, then the control.
 pub fn cases(mode: Mode) -> impl Iterator<Item = CaseKind> {
     SABOTAGES
         .into_iter()
         .filter(move |&sabotage| modes(sabotage).contains(&mode))
         .map(CaseKind::Sabotage)
-        .chain([CaseKind::LegacyBackend])
+        .chain([CaseKind::KillAfterLink])
 }
 
-/// The legacy backend is fast and unthrottled, so its cases write gigabytes
-/// unless kept short and small.
-const LEGACY_MAX_DURATION: Duration = Duration::from_secs(10);
-const LEGACY_PAYLOAD_BYTES: usize = 64;
+/// The sabotages no case runs: only a crash of the OS or the storage server shows
+/// them.
+pub fn crash_only() -> impl Iterator<Item = Sabotage> {
+    SABOTAGES.into_iter().filter(|sabotage| sabotage.crash_only())
+}
 
-pub const ROOT_POLICY: &str = "selftest: the run roots of detected cases are deleted; \
-                               those of other cases are kept and printed";
+pub const ROOT_POLICY: &str = "selftest: the run roots of cases that behaved as \
+                               expected are deleted; the others are kept and printed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelftestOptions {
@@ -111,10 +125,15 @@ pub struct SelftestOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaseOutcome {
+    /// A sabotage case that failed as it must.
     Detected(String),
-    /// The run passed, or failed without a detecting violation, or the
-    /// sabotage never fired.
+    /// A sabotage case whose run passed, or failed without a detecting violation,
+    /// or whose sabotage never fired.
     Missed(String),
+    /// The control case passed after kills fired.
+    Passed(String),
+    /// The control case failed, or no kill fired.
+    Failed(String),
     /// The case couldn't be run or checked.
     Error(String),
 }
@@ -134,32 +153,34 @@ pub struct SelftestReport {
 }
 
 impl SelftestReport {
-    /// Every case was detected.
+    /// Every case behaved as expected.
     pub fn passed(&self) -> bool {
         self.cases.iter().all(|case| !keep_root(&case.outcome))
     }
 
-    /// 0 if every case passed, 1 if one was missed, 3 otherwise.
+    /// 0 if every case behaved as expected, 1 if a sabotage was missed or the
+    /// control failed, 3 otherwise.
     pub fn exit_code(&self) -> u8 {
         if self.passed() {
             0
-        } else if self
-            .cases
-            .iter()
-            .any(|case| matches!(case.outcome, CaseOutcome::Missed(_)))
-        {
+        } else if self.cases.iter().any(|case| {
+            matches!(case.outcome, CaseOutcome::Missed(_) | CaseOutcome::Failed(_))
+        }) {
             1
         } else {
             3
         }
     }
 
+    /// A line per case, one for the sabotages without a case, and the result.
     pub fn summary(&self) -> String {
         let mut out = String::new();
+        // Writing to a `String` can't fail.
         for case in &self.cases {
-            // Writing to a `String` can't fail.
             let _ = writeln!(out, "{}", case_line(case));
         }
+        let not_run: Vec<_> = crash_only().map(sabotage_name).collect();
+        let _ = writeln!(out, "{}: crash only, not run", not_run.join(", "));
         out.push_str(if self.passed() { "PASS" } else { "FAIL" });
         out
     }
@@ -169,6 +190,8 @@ fn case_line(case: &SelftestCase) -> String {
     let (result, detail) = match &case.outcome {
         CaseOutcome::Detected(detail) => ("detected", detail),
         CaseOutcome::Missed(detail) => ("MISSED", detail),
+        CaseOutcome::Passed(detail) => ("passed", detail),
+        CaseOutcome::Failed(detail) => ("FAILED", detail),
         CaseOutcome::Error(detail) => ("ERROR", detail),
     };
     let root = case
@@ -182,7 +205,10 @@ fn case_line(case: &SelftestCase) -> String {
 /// Whether a case's run root is kept for inspection: only if it didn't
 /// behave as expected.
 pub fn keep_root(outcome: &CaseOutcome) -> bool {
-    matches!(outcome, CaseOutcome::Missed(_) | CaseOutcome::Error(_))
+    matches!(
+        outcome,
+        CaseOutcome::Missed(_) | CaseOutcome::Failed(_) | CaseOutcome::Error(_)
+    )
 }
 
 pub fn mode_name(mode: Mode) -> &'static str {
@@ -194,102 +220,66 @@ pub fn mode_name(mode: Mode) -> &'static str {
 
 pub fn sabotage_name(sabotage: Sabotage) -> &'static str {
     match sabotage {
-        Sabotage::SkipLink => "skip-link",
-        Sabotage::RenameFromListedMarker => "rename-from-listed-marker",
-        Sabotage::TrustRenameEnoent => "trust-rename-enoent",
-        Sabotage::AckUnproven => "ack-unproven",
-        Sabotage::TidyUpDeletesCurrent => "tidy-up-deletes-current",
-        Sabotage::DeleteAboveMarker => "delete-above-marker",
-        Sabotage::UnlinkBaseBeforeRename => "unlink-base-before-rename",
-        Sabotage::LinkAfterRename => "link-after-rename",
-        Sabotage::DeleteWinnerFile => "delete-winner-file",
-        Sabotage::AckSupersededWithoutProof => "ack-superseded-without-proof",
-        Sabotage::FromObjectStoreWithoutProvenance => {
-            "from-object-store-without-provenance"
-        }
-        Sabotage::ToObjectStoreWithoutChange => "to-object-store-without-change",
-        Sabotage::DeleteDirBeforeRepoWrite => "delete-dir-before-repo-write",
+        Sabotage::CreateOverwrites => "create-overwrites",
+        Sabotage::CreateIgnoresExisting => "create-ignores-existing",
+        Sabotage::CreateReportsExists => "create-reports-exists",
+        Sabotage::SweepIgnoresCutoff => "sweep-ignores-cutoff",
+        Sabotage::ListingShowsStaging => "listing-shows-staging",
+        Sabotage::ReaderNoProbe => "reader-no-probe",
+        Sabotage::SkipSettle => "skip-settle",
+        Sabotage::SkipSecondRead => "skip-second-read",
+        Sabotage::SkipListCheck => "skip-list-check",
+        Sabotage::SkipTopConfirm => "skip-top-confirm",
+        Sabotage::FixedToken => "fixed-token",
     }
 }
 
 pub fn case_name(kind: CaseKind) -> &'static str {
     match kind {
         CaseKind::Sabotage(sabotage) => sabotage_name(sabotage),
-        CaseKind::LegacyBackend => Backend::LegacyLocal.name(),
+        CaseKind::KillAfterLink => "kill-after-link",
     }
 }
 
-/// A one-host run with `sabotage` and no fault floor. Writers pause before
-/// the rename, so that others commit in between and they race on stale
-/// bases. A sabotage that breaks the repository only if the writer dies in
-/// its window also gets kills there, and the supervisor respawns the killed
-/// workers.
-pub fn selftest_config(mode: Mode, sabotage: Sabotage, duration: Duration) -> RunConfig {
-    let (points, kill_probability) = match sabotage {
-        // Unlinked the base, not yet renamed. Often, because a kill only
-        // breaks the repository when no other writer on that base survives
-        // to rename past it; see `case_workers`.
-        Sabotage::UnlinkBaseBeforeRename => (vec![PointName::BeforeRename], 0.3),
-        // Renamed, not yet linked.
-        Sabotage::LinkAfterRename => {
-            (vec![PointName::BeforeRename, PointName::Renamed], 0.05)
-        }
-        // Commits land while the paused committer has yet to tidy up, so its
-        // tidy-up finds the new current version above its own.
-        Sabotage::DeleteAboveMarker => {
-            (vec![PointName::BeforeRename, PointName::BeforeTidyUp], 0.0)
-        }
-        _ => (vec![PointName::BeforeRename], 0.0),
-    };
+/// A one-host run of `kind` with no fault floor. Writers pause after placing an
+/// object, and in the sabotage cases after a confirm found one, so that others
+/// race them on stale bases; in the control case they may be killed after placing
+/// one instead. Under `ReaderNoProbe` they pause before placing it instead, so
+/// that `recent` goes back. The sabotages that the GC worker's plants
+/// show run with a GC every second, whose margin outlasts the run: it deletes only
+/// leftovers.
+pub fn case_config(mode: Mode, kind: CaseKind, duration: Duration) -> RunConfig {
     let mut config = RunConfig::defaults(mode, 1);
     config.duration = duration;
     config.faults = FaultConfig {
-        points,
-        kill_probability,
+        points: vec![PointName::Placed],
+        kill_probability: 0.0,
         pause_probability: 0.05,
         pause: Duration::from_secs(2),
     };
     config.external_kill_every = None;
     config.fault_floor = FaultFloor::ZERO;
-    config.sabotage = Some(sabotage);
-    config
-}
-
-/// The conversion scenario of a conversion's sabotage: one round without a
-/// stress phase or random kills, with the emulation that makes the sabotage
-/// matter.
-pub fn scenario_config(sabotage: Sabotage, workers: u32) -> ScenarioConfig {
-    ScenarioConfig {
-        rounds: 1,
-        stress: None,
-        workers,
-        kill_probability: 0.0,
-        object_store_commits: 3,
-        fsync: true,
-        sabotage: Some(sabotage),
-        plant_object_store_write: sabotage == Sabotage::FromObjectStoreWithoutProvenance,
-        late_commit: sabotage == Sabotage::ToObjectStoreWithoutChange,
-        kill_after_deleting_repo_d: sabotage == Sabotage::DeleteDirBeforeRepoWrite,
-        guaranteed_kills: false,
-    }
-}
-
-/// A one-host run on the legacy-local backend, without faults or external
-/// kills, of at most [`LEGACY_MAX_DURATION`] with small payloads.
-pub fn legacy_config(mode: Mode, duration: Duration) -> RunConfig {
-    let mut config = RunConfig::defaults(mode, 1).with_legacy_local_backend();
-    config.duration = duration.min(LEGACY_MAX_DURATION);
-    config.payload_bytes = LEGACY_PAYLOAD_BYTES;
-    config.faults.points = vec![];
-    config.external_kill_every = None;
-    config
-}
-
-fn case_config(mode: Mode, kind: CaseKind, duration: Duration) -> RunConfig {
     match kind {
-        CaseKind::Sabotage(sabotage) => selftest_config(mode, sabotage, duration),
-        CaseKind::LegacyBackend => legacy_config(mode, duration),
+        CaseKind::Sabotage(sabotage) => {
+            config.sabotage = Some(sabotage);
+            config.faults.points = if sabotage == Sabotage::ReaderNoProbe {
+                vec![PointName::Staged]
+            } else {
+                vec![PointName::Placed, PointName::Confirmed]
+            };
+            if matches!(
+                sabotage,
+                Sabotage::SweepIgnoresCutoff | Sabotage::ListingShowsStaging
+            ) {
+                config.gc = Some(GcConfig {
+                    every: Duration::from_secs(1),
+                    margin: duration + config.faults.pause,
+                });
+            }
+        }
+        CaseKind::KillAfterLink => config.faults.kill_probability = KILL_AFTER_LINK_P,
     }
+    config
 }
 
 /// Runs every case in every mode of `opts`, each in a new run root under
@@ -316,16 +306,9 @@ pub async fn selftest(
                 case_name(kind),
                 root.display()
             );
-            let outcome = match kind {
-                CaseKind::Sabotage(sabotage) if sabotage.is_conversion() => {
-                    run_scenario_case(&ScenarioRoot::new(root.clone()), sabotage, opts)
-                        .await
-                }
-                kind => {
-                    let config = case_config(mode, kind, opts.duration);
-                    run_case(&RunRoot::new(root.clone()), &config, kind, opts).await
-                }
-            };
+            let config = case_config(mode, kind, opts.duration);
+            let outcome =
+                run_case(&RunRoot::new(root.clone()), &config, kind, opts).await;
             let kept_root = retain(&root, &outcome);
             let case = SelftestCase { mode, kind, kept_root, outcome };
             eprintln!("{}", case_line(&case));
@@ -346,17 +329,6 @@ fn retain(root: &Path, outcome: &CaseOutcome) -> Option<PathBuf> {
     Some(root.to_path_buf())
 }
 
-/// The writers of a case: at most two for `UnlinkBaseBeforeRename`: a writer
-/// killed after unlinking its base leaves the marker without bytes only until
-/// another writer that read that base renames past it, which under many
-/// writers one almost always does.
-pub fn case_workers(kind: CaseKind, workers: u32) -> u32 {
-    match kind {
-        CaseKind::Sabotage(Sabotage::UnlinkBaseBeforeRename) => workers.min(2),
-        _ => workers,
-    }
-}
-
 async fn run_case(
     root: &RunRoot,
     config: &RunConfig,
@@ -367,45 +339,44 @@ async fn run_case(
         return CaseOutcome::Error(format!("init: {err:#}"));
     }
     let tag = default_tag();
-    let workers = case_workers(kind, opts.workers);
-    if let Err(err) = supervisor::workers(root, tag, workers, opts.progress_every).await {
+    if let Err(err) =
+        supervisor::workers(root, tag, opts.workers, opts.progress_every).await
+    {
         return CaseOutcome::Error(format!("workers: {err:#}"));
     }
     let verified = verify(root, DEFAULT_DONE_TIMEOUT).await;
     match (kind, verified) {
         (CaseKind::Sabotage(sabotage), Ok(report)) => judge(&report, sabotage),
-        (CaseKind::LegacyBackend, Ok(report)) => judge_legacy(&report),
         (CaseKind::Sabotage(_), Err(err)) => match sabotage_fired(root) {
             Ok(fired) => judge_verify_error(&err, fired),
             Err(read) => CaseOutcome::Error(format!(
                 "verify: {err:#}; counting sabotage faults: {read:#}"
             )),
         },
-        // Every file the legacy backend writes is atomic, so it loses updates
-        // but can't make the repository unreadable: an error is the harness's.
-        (CaseKind::LegacyBackend, Err(err)) => {
+        (CaseKind::KillAfterLink, Ok(report)) => judge_control(&report),
+        (CaseKind::KillAfterLink, Err(err)) => {
             CaseOutcome::Error(format!("verify: {err:#}"))
         }
     }
 }
 
-async fn run_scenario_case(
-    root: &ScenarioRoot,
-    sabotage: Sabotage,
-    opts: &SelftestOptions,
-) -> CaseOutcome {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(err) => {
-            return CaseOutcome::Error(format!("locating the fs-stress binary: {err}"));
-        }
-    };
-    let config = scenario_config(sabotage, opts.workers);
-    match convert_scenario(root, &config, &Converter::Process(exe), opts.progress_every)
-        .await
-    {
-        Ok(report) => judge(&report, sabotage),
-        Err(err) => CaseOutcome::Error(format!("convert-scenario: {err:#}")),
+/// The control case passes only as a passed run in which kills fired.
+pub fn judge_control(report: &Report) -> CaseOutcome {
+    let kills = report.verdict.stats.faults.get("in_window_kill").copied().unwrap_or(0);
+    let violations = &report.verdict.violations;
+    if !violations.is_empty() {
+        let mut kinds: Vec<_> = violations.iter().map(|v| v.kind()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        CaseOutcome::Failed(format!(
+            "{} violations ({}); {kills} kills fired",
+            violations.len(),
+            kinds.join(", ")
+        ))
+    } else if kills == 0 {
+        CaseOutcome::Failed("no kill fired".to_owned())
+    } else {
+        CaseOutcome::Passed(format!("the run passed; {kills} kills fired"))
     }
 }
 
@@ -440,31 +411,6 @@ pub fn judge(report: &Report, sabotage: Sabotage) -> CaseOutcome {
     }
 }
 
-/// Detected only as a failed run with a lost update. The backend loses
-/// updates whenever writers race, so there is no fault to count.
-pub fn judge_legacy(report: &Report) -> CaseOutcome {
-    let lost = report
-        .verdict
-        .violations
-        .iter()
-        .filter(|violation| violation.kind() == "LostUpdate")
-        .count();
-    if report.passed {
-        CaseOutcome::Missed(
-            "the oracle did not detect the unsafe backend's lost updates on this \
-             filesystem"
-                .to_owned(),
-        )
-    } else if lost == 0 {
-        CaseOutcome::Missed(format!(
-            "no LostUpdate among {} violations",
-            report.verdict.violations.len()
-        ))
-    } else {
-        CaseOutcome::Detected(format!("{lost} LostUpdate"))
-    }
-}
-
 /// A sabotaged repository can be too broken for the oracle to read; that
 /// counts as detected once the sabotage fired. Any other `verify` error is the
 /// harness's.
@@ -496,8 +442,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::Backend,
-        log::Direction,
         oracle::{Verdict, Violation},
         report::Participants,
     };
@@ -507,7 +451,11 @@ mod tests {
         verdict.stats.faults.insert("sabotage".to_owned(), fired);
         Report::new(
             verdict,
-            selftest_config(Mode::Storage, Sabotage::SkipLink, Duration::from_secs(1)),
+            case_config(
+                Mode::Storage,
+                CaseKind::Sabotage(Sabotage::CreateOverwrites),
+                Duration::from_secs(1),
+            ),
             Participants::default(),
             vec![],
             vec![],
@@ -528,7 +476,7 @@ mod tests {
     }
 
     fn broken() -> Violation {
-        Violation::BrokenHistory { detail: "reading repo: no consistent view".to_owned() }
+        Violation::BrokenChain { detail: "root 3 is missing".to_owned() }
     }
 
     /// A violation of `kind`, one of those [`detected_by`] names.
@@ -536,12 +484,20 @@ mod tests {
         let detail = String::new;
         let violation = match kind {
             "LostUpdate" => lost(),
-            "BrokenHistory" => broken(),
-            "ConversionEndState" => Violation::ConversionEndState {
-                direction: Direction::ToObjectStore,
-                detail: detail(),
-            },
-            "DeletedHistory" => Violation::DeletedHistory { detail: detail() },
+            "BrokenChain" => broken(),
+            "BrokenHistory" => Violation::BrokenHistory { detail: detail() },
+            "DoubleAck" => Violation::DoubleAck { n: 1, ids: vec![] },
+            "FalseConflict" => {
+                Violation::FalseConflict { id: Uuid::nil(), landed_twice: false }
+            }
+            "DeletedYoungStaging" => Violation::DeletedYoungStaging { names: vec![] },
+            "CatalogCorrupted" => Violation::CatalogCorrupted { detail: detail() },
+            "MisreportedCreate" => {
+                Violation::MisreportedCreate { id: Uuid::nil(), detail: detail() }
+            }
+            "ReaderWentBack" => Violation::ReaderWentBack { detail: detail() },
+            "StaleRead" => Violation::StaleRead { detail: detail() },
+            "ListedStaging" => Violation::ListedStaging { names: vec![] },
             other => panic!("no example of {other}"),
         };
         assert_eq!(violation.kind(), kind);
@@ -550,7 +506,7 @@ mod tests {
 
     #[test]
     fn each_sabotage_is_detected_by_its_violations_after_it_fired() {
-        for sabotage in SABOTAGES {
+        for sabotage in SABOTAGES.into_iter().filter(|s| !s.crash_only()) {
             for &kind in detected_by(sabotage) {
                 assert!(
                     matches!(
@@ -580,40 +536,19 @@ mod tests {
         }
         // Another sabotage's violation detects nothing.
         let outcome =
-            judge(&report(vec![violation("DeletedHistory")], 2), Sabotage::SkipLink);
+            judge(&report(vec![violation("FalseConflict")], 2), Sabotage::ReaderNoProbe);
         assert!(
-            matches!(outcome, CaseOutcome::Missed(detail) if detail.contains("LostUpdate or BrokenHistory"))
+            matches!(outcome, CaseOutcome::Missed(detail) if detail.contains("ReaderWentBack or StaleRead"))
         );
         assert_eq!(
-            judge(&report(vec![lost(), stall(), broken()], 2), Sabotage::SkipLink),
+            judge(
+                &report(vec![lost(), stall(), broken()], 2),
+                Sabotage::CreateOverwrites
+            ),
             CaseOutcome::Detected(
-                "1 BrokenHistory, 1 LostUpdate; the sabotage fired 2 times".to_owned()
+                "1 BrokenChain, 1 LostUpdate; the sabotage fired 2 times".to_owned()
             )
         );
-    }
-
-    #[test]
-    fn the_legacy_backend_is_detected_by_a_lost_update_alone() {
-        assert!(matches!(
-            judge_legacy(&report(vec![lost(), stall()], 0)),
-            CaseOutcome::Detected(_)
-        ));
-        assert!(matches!(
-            judge_legacy(&report(vec![broken()], 0)),
-            CaseOutcome::Missed(_)
-        ));
-        assert_eq!(
-            judge_legacy(&report(vec![], 0)),
-            CaseOutcome::Missed(
-                "the oracle did not detect the unsafe backend's lost updates on this \
-                 filesystem"
-                    .to_owned()
-            )
-        );
-        assert!(matches!(
-            judge_legacy(&report(vec![stall()], 0)),
-            CaseOutcome::Missed(_)
-        ));
     }
 
     #[test]
@@ -632,149 +567,104 @@ mod tests {
     fn case_configs_are_valid() {
         let duration = Duration::from_secs(15);
         for mode in [Mode::Storage, Mode::Repository] {
-            for sabotage in SABOTAGES.into_iter().filter(|s| modes(*s).contains(&mode)) {
-                if sabotage.is_conversion() {
-                    let config = scenario_config(sabotage, 8);
-                    config.validate().unwrap();
-                    assert_eq!(config.sabotage, Some(sabotage));
-                    assert_eq!(config.stress, None);
-                    assert_eq!(config.kill_probability, 0.0);
-                    continue;
-                }
-                let config = selftest_config(mode, sabotage, duration);
+            for kind in cases(mode) {
+                let config = case_config(mode, kind, duration);
                 config.validate().unwrap();
-                assert_eq!(config.sabotage, Some(sabotage));
-                assert_eq!(config.backend, Backend::Filesystem);
                 assert_eq!(config.external_kill_every, None);
                 assert_eq!(config.fault_floor, FaultFloor::ZERO);
-                assert!(config.faults.points.contains(&PointName::BeforeRename));
                 assert!(config.faults.pause_probability > 0.0);
-                let kill_point = match sabotage {
-                    Sabotage::UnlinkBaseBeforeRename => Some(PointName::BeforeRename),
-                    Sabotage::LinkAfterRename => Some(PointName::Renamed),
-                    _ => None,
-                };
-                match kill_point {
-                    Some(point) => {
-                        assert!(config.faults.points.contains(&point), "{sabotage:?}");
-                        assert!(config.faults.kill_probability >= 0.05, "{sabotage:?}");
+                match kind {
+                    CaseKind::Sabotage(sabotage) => {
+                        assert_eq!(config.sabotage, Some(sabotage));
+                        assert_eq!(config.faults.kill_probability, 0.0);
                     }
-                    None => assert_eq!(config.faults.kill_probability, 0.0),
+                    CaseKind::KillAfterLink => {
+                        assert_eq!(config.sabotage, None);
+                        assert_eq!(config.faults.points, [PointName::Placed]);
+                        assert_eq!(config.faults.kill_probability, KILL_AFTER_LINK_P);
+                    }
                 }
-                assert_eq!(
-                    config.faults.points.contains(&PointName::BeforeTidyUp),
-                    sabotage == Sabotage::DeleteAboveMarker,
-                    "{sabotage:?}"
+                let plants = matches!(
+                    kind,
+                    CaseKind::Sabotage(
+                        Sabotage::SweepIgnoresCutoff | Sabotage::ListingShowsStaging
+                    )
                 );
-                assert_eq!(config.gc, None, "{sabotage:?}");
-                assert_eq!(config.readonly, None, "{sabotage:?}");
-            }
-            let config = legacy_config(mode, duration);
-            config.validate().unwrap();
-            assert_eq!(config.mode, mode);
-            assert_eq!(config.backend, Backend::LegacyLocal);
-            assert_eq!(config.sabotage, None);
-            assert_eq!(config.duration, Duration::from_secs(10));
-            assert_eq!(config.payload_bytes, 64);
-            assert_eq!(config.external_kill_every, None);
-            assert_eq!(config.faults.kill_probability, 0.0);
-            assert_eq!(config.faults.pause_probability, 0.0);
-            assert_eq!(config.fault_floor, FaultFloor::ZERO);
-            assert_eq!(config.gc, None);
-        }
-        let flags = |config: ScenarioConfig| {
-            (
-                config.plant_object_store_write,
-                config.late_commit,
-                config.kill_after_deleting_repo_d,
-            )
-        };
-        let plant = scenario_config(Sabotage::FromObjectStoreWithoutProvenance, 8);
-        assert_eq!(flags(plant), (true, false, false));
-        let late = scenario_config(Sabotage::ToObjectStoreWithoutChange, 8);
-        assert_eq!(flags(late), (false, true, false));
-        let deleting = scenario_config(Sabotage::DeleteDirBeforeRepoWrite, 8);
-        assert_eq!(flags(deleting), (false, false, true));
-    }
-
-    #[test]
-    fn unlink_base_cases_run_few_writers() {
-        for sabotage in SABOTAGES {
-            let expected = match sabotage {
-                Sabotage::UnlinkBaseBeforeRename => 2,
-                _ => 8,
-            };
-            assert_eq!(
-                case_workers(CaseKind::Sabotage(sabotage), 8),
-                expected,
-                "{sabotage:?}"
-            );
-        }
-        assert_eq!(
-            case_workers(CaseKind::Sabotage(Sabotage::UnlinkBaseBeforeRename), 1),
-            1
-        );
-        assert_eq!(case_workers(CaseKind::LegacyBackend, 8), 8);
-    }
-
-    #[test]
-    fn legacy_cases_run_at_most_10_seconds_with_small_payloads() {
-        for (requested, expected) in [(3, 3), (10, 10), (20, 10)] {
-            let duration = Duration::from_secs(requested);
-            for mode in [Mode::Storage, Mode::Repository] {
-                let config = case_config(mode, CaseKind::LegacyBackend, duration);
-                assert_eq!(config.duration, Duration::from_secs(expected));
-                assert_eq!(config.payload_bytes, 64);
-                let sabotaged =
-                    case_config(mode, CaseKind::Sabotage(Sabotage::SkipLink), duration);
-                assert_eq!(sabotaged.duration, duration);
-                assert_eq!(sabotaged.payload_bytes, 1024);
+                assert_eq!(config.gc.is_some(), plants, "{kind:?}");
+                // GC deletes only leftovers: its cutoff is before the run started.
+                assert!(config.gc.is_none_or(|gc| gc.margin > duration), "{kind:?}");
             }
         }
     }
 
     #[test]
-    fn cases_cover_every_sabotage_in_its_modes_then_the_legacy_backend() {
+    fn cases_cover_every_detectable_sabotage_in_its_modes_then_the_control() {
         let distinct: std::collections::HashSet<_> = SABOTAGES.into_iter().collect();
         assert_eq!(distinct.len(), SABOTAGES.len());
         for sabotage in SABOTAGES {
-            assert!(!modes(sabotage).is_empty(), "{sabotage:?}");
+            let detectable = !sabotage.crash_only();
+            assert_eq!(!modes(sabotage).is_empty(), detectable, "{sabotage:?}");
+            assert_eq!(!detected_by(sabotage).is_empty(), detectable, "{sabotage:?}");
         }
         let names = |mode| cases(mode).map(case_name).collect::<Vec<_>>();
         assert_eq!(
             names(Mode::Storage),
             [
-                "skip-link",
-                "rename-from-listed-marker",
-                "trust-rename-enoent",
-                "ack-unproven",
-                "tidy-up-deletes-current",
-                "delete-above-marker",
-                "unlink-base-before-rename",
-                "link-after-rename",
-                "delete-winner-file",
-                "ack-superseded-without-proof",
-                "legacy-local",
+                "create-overwrites",
+                "create-ignores-existing",
+                "create-reports-exists",
+                "reader-no-probe",
+                "kill-after-link"
             ]
         );
-        let repository = names(Mode::Repository);
-        assert_eq!(repository.len(), SABOTAGES.len() + 1);
         assert_eq!(
-            repository[repository.len() - 4..],
+            names(Mode::Repository),
             [
-                "from-object-store-without-provenance",
-                "to-object-store-without-change",
-                "delete-dir-before-repo-write",
-                "legacy-local",
+                "create-overwrites",
+                "sweep-ignores-cutoff",
+                "listing-shows-staging",
+                "kill-after-link"
+            ]
+        );
+        assert_eq!(
+            crash_only().map(sabotage_name).collect::<Vec<_>>(),
+            [
+                "skip-settle",
+                "skip-second-read",
+                "skip-list-check",
+                "skip-top-confirm",
+                "fixed-token"
             ]
         );
     }
 
     #[test]
-    fn only_detected_cases_lose_their_root() {
+    fn the_control_passes_only_a_passed_run_with_kills() {
+        let control = |violations, kills| {
+            let mut report = report(violations, 0);
+            report.verdict.stats.faults.insert("in_window_kill".to_owned(), kills);
+            judge_control(&report)
+        };
+        assert_eq!(
+            control(vec![], 7),
+            CaseOutcome::Passed("the run passed; 7 kills fired".to_owned())
+        );
+        assert_eq!(control(vec![], 0), CaseOutcome::Failed("no kill fired".to_owned()));
+        assert_eq!(
+            control(vec![lost(), stall(), lost()], 3),
+            CaseOutcome::Failed(
+                "3 violations (LostUpdate, Stall); 3 kills fired".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn only_cases_that_behaved_as_expected_lose_their_root() {
         assert!(!keep_root(&CaseOutcome::Detected("3 LostUpdate".to_owned())));
+        assert!(!keep_root(&CaseOutcome::Passed("the run passed".to_owned())));
         assert!(keep_root(&CaseOutcome::Missed("the run passed".to_owned())));
         assert!(keep_root(&CaseOutcome::Missed("no LostUpdate".to_owned())));
+        assert!(keep_root(&CaseOutcome::Failed("no kill fired".to_owned())));
         assert!(keep_root(&CaseOutcome::Error("verify: boom".to_owned())));
     }
 
@@ -790,15 +680,21 @@ mod tests {
         let all = SelftestReport { cases: cases(Mode::Storage).map(detected).collect() };
         assert_eq!(all.exit_code(), 0);
         let summary = all.summary();
-        assert_eq!(summary.lines().count(), 12, "{summary}");
+        assert_eq!(summary.lines().count(), 7, "{summary}");
         assert!(summary.ends_with("PASS"), "{summary}");
-        assert!(summary.contains("storage trust-rename-enoent: detected"), "{summary}");
-        assert!(summary.contains("storage legacy-local: detected"), "{summary}");
+        assert!(summary.contains("storage create-reports-exists: detected"), "{summary}");
+        assert!(
+            summary.contains(
+                "\nskip-settle, skip-second-read, skip-list-check, skip-top-confirm, \
+                 fixed-token: crash only, not run\nPASS"
+            ),
+            "{summary}"
+        );
         assert!(!summary.contains("kept-root"), "{summary}");
 
         let mut missed = all.clone();
         missed.cases[1] = case(
-            CaseKind::Sabotage(Sabotage::RenameFromListedMarker),
+            CaseKind::Sabotage(Sabotage::CreateIgnoresExisting),
             CaseOutcome::Missed("the run passed".to_owned()),
         );
         missed.cases[2].outcome = CaseOutcome::Error("boom".to_owned());
@@ -807,9 +703,21 @@ mod tests {
         assert!(summary.ends_with("FAIL"), "{summary}");
         assert!(
             summary.contains(
-                "storage rename-from-listed-marker: MISSED: the run passed (kept-root)"
+                "storage create-ignores-existing: MISSED: the run passed (kept-root)"
             ),
             "{summary}"
+        );
+
+        let mut failed = all.clone();
+        failed.cases[3] = case(
+            CaseKind::KillAfterLink,
+            CaseOutcome::Failed("no kill fired".to_owned()),
+        );
+        assert_eq!(failed.exit_code(), 1);
+        assert!(
+            failed.summary().contains("storage kill-after-link: FAILED: no kill fired"),
+            "{}",
+            failed.summary()
         );
 
         let mut errored = all;

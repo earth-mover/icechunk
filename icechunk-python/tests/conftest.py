@@ -1,9 +1,7 @@
 import math
 import os
-import shutil
 import sys
 from enum import Enum
-from pathlib import Path
 from typing import Literal, cast
 
 import boto3
@@ -117,27 +115,13 @@ def fs_storage(
     path: str,
     spec_version: SpecVersion | int | Literal["unknown"] | None = "unknown",
 ) -> Storage:
-    """`spec_version` is the version the caller creates, `None` for the
-    default; "unknown" when it opens an existing repository."""
+    """`spec_version` is the repository's spec version, `None` for the default;
+    "unknown" when the caller opens a repository without knowing it."""
     if backend == "filesystem":
-        if spec_version == 1:
-            pytest.skip("FilesystemStorage refuses IC1 repos")
-        if spec_version is None or spec_version == 3:
-            pytest.skip("FIXME(ic3): filesystem storage is not supported in ic3")
+        if spec_version in (1, 2):
+            pytest.skip("FilesystemStorage holds only spec version 3 repositories")
         return filesystem_storage(path)
     return local_filesystem_storage(path)
-
-
-def readable_path(path: str, backend: str, tmp_path: Path) -> str:
-    """The filesystem backend refuses repos in the object store layout: open a
-    converted copy."""
-    if backend != "filesystem":
-        return path
-    copy = tmp_path / "repo"
-    shutil.copytree(path, copy)
-    storage = filesystem_storage(str(copy))
-    assert storage.convert_to_filesystem_layout()
-    return str(copy)
 
 
 def parse_repo(

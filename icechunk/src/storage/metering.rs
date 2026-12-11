@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 
 use super::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
     VersionedUpdateResult, WriteHint,
 };
 use icechunk_storage::sealed;
@@ -358,8 +358,28 @@ impl Storage for MeteringStorage {
         self.backend.can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.backend.writer_features().await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.meter.request("confirm");
+        let kind = ObjectKind::of_key(path);
+        self.meter.count(kind, OpClass::Get);
+        let confirmed = self.backend.confirm(ctx, path, who).await?;
+        if let Confirmed::Present(bytes) = &confirmed {
+            self.meter.got("confirm", kind, bytes.len() as u64);
+        }
+        Ok(confirmed)
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -693,6 +713,30 @@ mod tests {
         assert_eq!(keys, 1);
     }
 
+    #[tokio::test]
+    async fn counts_confirms_as_reads() {
+        let backend = new_in_memory_storage().await.unwrap();
+        let storage = MeteringStorage::new(backend);
+        let settings = storage.default_settings().await.unwrap();
+        let ctx = StorageContext::unattributed(&settings);
+        storage
+            .put_object(
+                &ctx,
+                "a/b",
+                Bytes::from_static(b"hello"),
+                None,
+                vec![],
+                WriteHint::Atomic,
+            )
+            .await
+            .unwrap();
+        storage.confirm(&ctx, "a/b", Confirmer::Reader).await.unwrap();
+        storage.confirm(&ctx, "a/missing", Confirmer::Writer).await.unwrap();
+        let confirm = storage.snapshot().per_op["confirm"];
+        assert_eq!(confirm.requests, 2);
+        assert_eq!(confirm.bytes_read, 5);
+    }
+
     #[cfg(all(feature = "fs", unix))]
     #[tokio::test]
     async fn forwards_sweep_leftovers() {
@@ -704,8 +748,7 @@ mod tests {
         use crate::storage::{logging::LoggingStorage, new_filesystem_storage};
 
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("repo.d")).unwrap();
-        let leftover = dir.path().join(format!("repo.d/stage.{}", uuid::Uuid::new_v4()));
+        let leftover = dir.path().join(format!("x.staging.{}", uuid::Uuid::new_v4()));
         std::fs::write(&leftover, b"hello").unwrap();
         File::options()
             .write(true)

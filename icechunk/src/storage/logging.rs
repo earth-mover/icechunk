@@ -13,9 +13,9 @@ use futures::{Stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
     VersionedUpdateResult, WriteHint,
 };
 use icechunk_storage::sealed;
@@ -75,8 +75,25 @@ impl Storage for LoggingStorage {
         self.backend.can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.backend.writer_features().await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.fetch_log
+            .lock()
+            .expect("poison lock")
+            .push(("confirm".to_string(), path.to_string()));
+        self.backend.confirm(ctx, path, who).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -255,5 +272,23 @@ impl Storage for LoggingStorage {
             .expect("poison lock")
             .push(("get_object_range_if_match".to_string(), path.to_string()));
         self.backend.get_object_range_if_match(ctx, path, range, etag).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::new_in_memory_storage;
+
+    #[tokio::test]
+    async fn logs_confirms_as_fetches() {
+        let storage = LoggingStorage::new(new_in_memory_storage().await.unwrap());
+        let settings = storage.default_settings().await.unwrap();
+        let ctx = StorageContext::unattributed(&settings);
+        storage.confirm(&ctx, "a/b", Confirmer::Writer).await.unwrap();
+        assert_eq!(
+            storage.fetch_operations(),
+            [("confirm".to_string(), "a/b".to_string())]
+        );
     }
 }

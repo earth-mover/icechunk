@@ -26,6 +26,7 @@ repo = icechunk.Repository.open(storage)
 By default, opening an Icechunk 3 repository reads its current version, which takes two round trips to storage.
 With `freshness="recent"`, it reads a copy of a recent version in one round trip.
 That version can be stale, so new commits may not show yet; writing is still safe.
+On filesystem storage that copy can lag, so `"recent"` checks for newer versions like `"current"`.
 Icechunk 2 repositories ignore this option.
 
 ```python

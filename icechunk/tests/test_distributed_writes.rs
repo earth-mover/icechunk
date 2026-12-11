@@ -119,7 +119,7 @@ async fn test_distributed_writes_in_filesystem() -> Result<(), Box<dyn std::erro
 {
     let dir = tempfile::tempdir()?;
     let root = dir.path().to_path_buf();
-    do_test_distributed_writes(SpecVersionBin::V2, |prefix| {
+    do_test_distributed_writes(SpecVersionBin::V3, |prefix| {
         let path = root.join(prefix);
         async move {
             let storage: Arc<dyn Storage + Send + Sync> =

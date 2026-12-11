@@ -20,11 +20,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use icechunk::{
     Repository, RepositoryConfig,
     config::RepoUpdateRetryConfig,
-    conflicts::basic_solver::BasicConflictSolver,
     format::{
         ChunkIndices, IcechunkFormatErrorKind, Path, SnapshotId,
+        format_constants::SpecVersionBin,
         snapshot::{ArrayShape, Snapshot},
     },
+    ic3::merge::resolver::{BasicMergeConflictResolver, Side},
     ops::{
         expiration::{ExpireResult, ExpiredRefAction, expire},
         gc::{GCConfig, GCError, GCResult, GCSummary, garbage_collect},
@@ -44,7 +45,7 @@ use crate::{
     faults::FaultHooks,
     layout::{RunRoot, is_valid_slot, is_valid_tag},
     log::{LogWriter, Op, OpResult, Record, now_ms, start_worker_log},
-    storage_mode,
+    plants, storage_mode,
 };
 
 pub const MAIN_BRANCH: &str = "main";
@@ -52,6 +53,8 @@ pub const MAIN_BRANCH: &str = "main";
 const BRANCH_PREFIX: &str = "w.";
 const MESSAGE_PREFIX: &str = "stress ";
 const TAG_PREFIX: &str = "t-";
+/// The smallest `zarr.json` an Icechunk 3 array accepts.
+const ARRAY_METADATA: &[u8] = br#"{"attributes":{},"node_type":"array","zarr_format":3}"#;
 
 pub fn branch_name(tag: &str, slot: &str) -> String {
     format!("{BRANCH_PREFIX}{tag}.{slot}")
@@ -106,7 +109,7 @@ fn repo_update_retries(config: &RunConfig) -> RepoUpdateRetryConfig {
     RepoUpdateRetryConfig { default: Some(retries_settings(&config.repo_update_retries)) }
 }
 
-fn repository_config(config: &RunConfig) -> RepositoryConfig {
+pub(crate) fn repository_config(config: &RunConfig) -> RepositoryConfig {
     RepositoryConfig {
         repo_update_retries: Some(repo_update_retries(config)),
         ..RepositoryConfig::default()
@@ -131,9 +134,8 @@ pub async fn open_repo(
 /// Creates the repository, with only `main` at the initial snapshot.
 pub async fn init(root: &RunRoot, config: &RunConfig) -> anyhow::Result<()> {
     let storage = storage_mode::storage(root, config, None).await?;
-    // FilesystemStorage holds spec version 2 repositories only
     Repository::create(storage)
-        .spec_version(icechunk::format::format_constants::SpecVersionBin::V2)
+        .spec_version(SpecVersionBin::V3)
         .config(repository_config(config))
         .execute()
         .await
@@ -145,11 +147,13 @@ pub async fn init(root: &RunRoot, config: &RunConfig) -> anyhow::Result<()> {
 /// error's span trace.
 pub fn classify(err: &SessionError) -> OpResult {
     match err.kind() {
-        SessionErrorKind::Conflict { .. } | SessionErrorKind::RebaseFailed { .. } => {
-            OpResult::Conflict
-        }
+        SessionErrorKind::Conflict { .. }
+        | SessionErrorKind::RebaseFailed { .. }
+        | SessionErrorKind::RebaseConflicts { .. } => OpResult::Conflict,
         SessionErrorKind::RepositoryError(kind) => repository_outcome(kind),
-        SessionErrorKind::StorageError(kind) => storage_mode::classify_storage(kind),
+        SessionErrorKind::StorageError(kind) => {
+            OpResult::Error { message: kind.to_string() }
+        }
         kind => OpResult::Error { message: kind.to_string() },
     }
 }
@@ -163,7 +167,7 @@ pub fn classify_repository(err: &RepositoryError) -> OpResult {
 pub fn classify_gc(err: &GCError) -> OpResult {
     match err {
         GCError::Repository(err) => classify_repository(err),
-        GCError::StorageError(err) => storage_mode::classify_storage(err.kind()),
+        GCError::StorageError(err) => OpResult::Error { message: err.kind().to_string() },
         err => OpResult::Error { message: err.to_string() },
     }
 }
@@ -176,8 +180,26 @@ fn repository_outcome(kind: &RepositoryErrorKind) -> OpResult {
             OpResult::Conflict
         }
         RepositoryErrorKind::ReadonlyRepository(_) => OpResult::ReadOnly { message },
-        RepositoryErrorKind::StorageError(kind) => storage_mode::classify_storage(kind),
+        RepositoryErrorKind::UpdateOutcomeUnknown { .. } => {
+            OpResult::OutcomeUnknown { message }
+        }
+        RepositoryErrorKind::UpdateNotApplied { .. } => OpResult::NotApplied { message },
+        RepositoryErrorKind::CatalogCorrupted { .. } => {
+            OpResult::CatalogCorrupted { message }
+        }
+        RepositoryErrorKind::StorageError(kind) => {
+            OpResult::Error { message: kind.to_string() }
+        }
         _ => OpResult::Error { message },
+    }
+}
+
+/// Takes the session's chunk when a rebase finds both sides wrote it: a `main`
+/// commit that landed but reported a conflict meets its own chunk.
+pub(crate) fn rebase_resolver() -> BasicMergeConflictResolver {
+    BasicMergeConflictResolver {
+        merge_attributes: false,
+        on_chunk_conflict: Some(Side::Source),
     }
 }
 
@@ -365,34 +387,6 @@ impl RepoWorker {
         Ok(result)
     }
 
-    /// A commit to `main` whose intent is logged before its session is
-    /// prepared, so that a refused session is its outcome: a writer attempt
-    /// the conversion scenario expects to be refused.
-    pub async fn logged_main_commit(&mut self) -> anyhow::Result<OpResult> {
-        let id = Uuid::new_v4();
-        self.log.append(&Record::Intent { t_ms: now_ms(), id, op: Op::MainCommit })?;
-        let result = match self.prepare(Target::Main, id).await {
-            Ok(mut session) => {
-                let solver = BasicConflictSolver::default();
-                let commit =
-                    session.commit(commit_message(id)).rebase(&solver, REBASE_ATTEMPTS);
-                match commit.execute().await {
-                    Ok(snapshot) => {
-                        OpResult::Ack { snapshot: Some(snapshot.to_string()) }
-                    }
-                    Err(err) => classify(&err),
-                }
-            }
-            Err(err) => classify(&err),
-        };
-        self.log.append(&Record::Outcome {
-            t_ms: now_ms(),
-            id,
-            result: result.clone(),
-        })?;
-        Ok(result)
-    }
-
     async fn commit(&mut self, target: Target) -> anyhow::Result<Option<OpResult>> {
         let id = Uuid::new_v4();
         let (branch, op) = match target {
@@ -417,12 +411,12 @@ impl RepoWorker {
             }
         };
         self.log.append(&Record::Intent { t_ms: now_ms(), id, op })?;
-        let solver = BasicConflictSolver::default();
+        let resolver = rebase_resolver();
         let commit = session.commit(commit_message(id));
         // Nobody else writes the worker's branch, so only `main` rebases.
         let commit = match target {
             Target::OwnBranch => commit,
-            Target::Main => commit.rebase(&solver, REBASE_ATTEMPTS),
+            Target::Main => commit.rebase_with_resolver(&resolver, REBASE_ATTEMPTS),
         };
         let result = match commit.execute().await {
             Ok(snapshot) => {
@@ -455,7 +449,8 @@ impl RepoWorker {
             Ok(_) => {}
             Err(SessionError { kind: SessionErrorKind::NodeNotFound { .. }, .. }) => {
                 let shape = self.shape.clone();
-                session.add_array(array.clone(), shape, None, Bytes::new()).await?;
+                let metadata = Bytes::from_static(ARRAY_METADATA);
+                session.add_array(array.clone(), shape, None, metadata).await?;
             }
             Err(err) => return Err(err),
         }
@@ -472,11 +467,11 @@ impl RepoWorker {
 pub(crate) async fn open_until_stopped(
     root: &RunRoot,
     config: &RunConfig,
-    hooks: &Arc<dyn ProtocolHooks>,
+    hooks: Option<&Arc<dyn ProtocolHooks>>,
     stop: &mut StopCheck<'_>,
 ) -> Option<Repository> {
     while !stop.stopped() {
-        match open_repo(root, config, Some(Arc::clone(hooks))).await {
+        match open_repo(root, config, hooks.map(Arc::clone)).await {
             Ok(repo) => return Some(repo),
             Err(err) => {
                 tracing::warn!("{err:#}");
@@ -502,7 +497,8 @@ pub async fn worker(
     let hooks: Arc<dyn ProtocolHooks> =
         Arc::new(FaultHooks::new(&config.faults, config.sabotage, Arc::clone(&log)));
     let mut stop = StopCheck::new(root, until);
-    let Some(repo) = open_until_stopped(root, config, &hooks, &mut stop).await else {
+    let Some(repo) = open_until_stopped(root, config, Some(&hooks), &mut stop).await
+    else {
         return Ok(());
     };
     let mut worker = RepoWorker::new(repo, log, who, config.chunk_bytes)?;
@@ -533,9 +529,9 @@ pub async fn worker(
             branch_exists = false;
             Some(worker.delete_branch().await?)
         };
-        if result.is_some_and(|result| {
-            matches!(result, OpResult::Error { .. }) || result.is_refusal()
-        }) {
+        if result
+            .is_some_and(|result| result.error_message().is_some() || result.is_refusal())
+        {
             tokio::time::sleep(ERROR_BACKOFF).await;
         }
     }
@@ -544,9 +540,9 @@ pub async fn worker(
 
 const GC_TICK: Duration = Duration::from_millis(100);
 
-/// The GC worker: every `gc.every`, expires the snapshots and garbage
-/// collects what is older than `gc.margin`, with fault hooks like any
-/// worker.
+/// The GC worker: every `gc.every`, plants staging files and canaries (see
+/// [`crate::plants`]), then expires the snapshots and garbage collects what is
+/// older than `gc.margin`, with fault hooks like any worker.
 pub async fn gc_worker(
     root: &RunRoot,
     config: &RunConfig,
@@ -559,7 +555,8 @@ pub async fn gc_worker(
     let hooks: Arc<dyn ProtocolHooks> =
         Arc::new(FaultHooks::new(&config.faults, config.sabotage, Arc::clone(&log)));
     let mut stop = StopCheck::new(root, until);
-    let Some(repo) = open_until_stopped(root, config, &hooks, &mut stop).await else {
+    let Some(repo) = open_until_stopped(root, config, Some(&hooks), &mut stop).await
+    else {
         return Ok(());
     };
     let mut next = Instant::now();
@@ -570,6 +567,10 @@ pub async fn gc_worker(
             continue;
         }
         next = now + gc.every;
+        let storage = repo.asset_manager().storage();
+        let plants =
+            plants::plant(&root.storage(), storage.as_ref(), plants::aged_by(&gc)).await;
+        log.append(&Record::Planted { t_ms: now_ms(), plants })?;
         let cutoff = Utc::now() - margin;
         // Milliseconds, as logged: the oracle compares commit times with it.
         let older_than_ms = cutoff.timestamp_millis();
@@ -588,11 +589,17 @@ pub async fn gc_worker(
         let id = Uuid::new_v4();
         let op = Op::Gc { older_than_ms: Some(older_than_ms) };
         log.append(&Record::Intent { t_ms: now_ms(), id, op })?;
-        let result = match collect_garbage(&repo, config, cutoff).await {
-            Ok(_) => OpResult::Ack { snapshot: None },
-            Err(err) => classify_gc(&err),
+        let (result, swept) = match collect_garbage(&repo, config, cutoff).await {
+            Ok(summary) => (
+                OpResult::Ack { snapshot: None },
+                Some(summary.storage_leftovers_deleted),
+            ),
+            Err(err) => (classify_gc(&err), None),
         };
         log.append(&Record::Outcome { t_ms: now_ms(), id, result })?;
+        if let Some(leftovers) = swept {
+            log.append(&Record::Swept { t_ms: now_ms(), id, leftovers })?;
+        }
     }
     Ok(())
 }
@@ -658,10 +665,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        config::{Backend, FaultConfig, Mode, PointName},
+        config::{FaultConfig, Mode, PointName},
         control::{Control, write_control},
-        log::{FaultAction, read_all_logs, read_log},
-        oracle::{History, Verdict, repo::check_repo},
+        log::{FaultAction, read_log},
     };
 
     /// An initialized repository-mode run root without faults.
@@ -673,6 +679,25 @@ pub(crate) mod tests {
         config.faults.points = vec![];
         init(&root, &config).await.unwrap();
         (dir, root, config)
+    }
+
+    /// The `/`-separated keys of the files under `storage/dir`, as `dir/...`.
+    pub(crate) fn files_under(storage: &std::path::Path, dir: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(storage.join(&dir)) else { continue };
+            for entry in entries {
+                let entry = entry.unwrap();
+                let key = format!("{dir}/{}", entry.file_name().to_str().unwrap());
+                if entry.file_type().unwrap().is_dir() {
+                    pending.push(key);
+                } else {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
     }
 
     pub(crate) fn who(tag: &str, slot: &str, incarnation: u32) -> WorkerId {
@@ -756,7 +781,14 @@ pub(crate) mod tests {
             OpResult::Conflict
         );
         assert_eq!(
-            session(SessionErrorKind::RebaseFailed { snapshot, conflicts: vec![] }),
+            session(SessionErrorKind::RebaseFailed {
+                snapshot: snapshot.clone(),
+                conflicts: vec![]
+            }),
+            OpResult::Conflict
+        );
+        assert_eq!(
+            session(SessionErrorKind::RebaseConflicts { snapshot, conflicts: vec![] }),
             OpResult::Conflict
         );
         assert_eq!(
@@ -799,48 +831,47 @@ pub(crate) mod tests {
         let session = |kind| classify(&SessionError::capture(kind));
         let repository = |kind| classify_repository(&RepositoryError::capture(kind));
         let read_only = || RepositoryErrorKind::ReadonlyRepository("held".to_owned());
-        let converting =
-            || StorageErrorKind::LayoutConversionInProgress("rerun".to_owned());
 
         assert!(matches!(repository(read_only()), OpResult::ReadOnly { .. }));
         assert!(matches!(
             session(SessionErrorKind::RepositoryError(read_only())),
             OpResult::ReadOnly { .. }
         ));
-        let kinds: [fn() -> StorageErrorKind; 1] =
-            [|| StorageErrorKind::LayoutConversionInProgress("rerun".to_owned())];
-        for kind in kinds {
-            for result in [
-                session(SessionErrorKind::StorageError(kind())),
-                repository(RepositoryErrorKind::StorageError(kind())),
-            ] {
-                assert!(
-                    matches!(
-                        (&result, kind()),
-                        (
-                            OpResult::ConversionInProgress { .. },
-                            StorageErrorKind::LayoutConversionInProgress(_)
-                        )
-                    ),
-                    "{:?}: {result:?}",
-                    kind()
-                );
-            }
-        }
         let gc = |err| classify_gc(&err);
         assert!(matches!(
             gc(GCError::Repository(RepositoryError::capture(read_only()))),
             OpResult::ReadOnly { .. }
         ));
         assert!(matches!(
-            gc(GCError::StorageError(StorageError::capture(converting()))),
-            OpResult::ConversionInProgress { .. }
-        ));
-        assert!(matches!(
             gc(GCError::StorageError(StorageError::capture(StorageErrorKind::Other(
                 "boom".to_owned()
             )))),
             OpResult::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn classify_maps_the_catalog_verdicts() {
+        let session = |kind| classify(&SessionError::capture(kind));
+        let unknown = || RepositoryErrorKind::UpdateOutcomeUnknown { cause: None };
+        let not_applied =
+            || RepositoryErrorKind::UpdateNotApplied { reason: "gone".to_owned() };
+        let corrupted = || RepositoryErrorKind::CatalogCorrupted { n: 3, first: false };
+        assert!(matches!(
+            session(SessionErrorKind::RepositoryError(unknown())),
+            OpResult::OutcomeUnknown { .. }
+        ));
+        assert!(matches!(
+            session(SessionErrorKind::RepositoryError(not_applied())),
+            OpResult::NotApplied { .. }
+        ));
+        assert!(matches!(
+            classify_repository(&RepositoryError::capture(corrupted())),
+            OpResult::CatalogCorrupted { message } if message.contains("version 3")
+        ));
+        assert!(matches!(
+            classify_gc(&GCError::Repository(RepositoryError::capture(not_applied()))),
+            OpResult::NotApplied { .. }
         ));
     }
 
@@ -864,36 +895,6 @@ pub(crate) mod tests {
         let tags = repo.list_tags().await.unwrap();
         assert_eq!(tags.len(), 1);
         assert!(tags.iter().all(|tag| tag.starts_with("t-")), "{tags:?}");
-    }
-
-    #[tokio::test]
-    async fn the_legacy_backend_commits_and_tags() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = RunRoot::new(dir.path().join("run"));
-        root.create_dirs().unwrap();
-        let mut config = RunConfig::defaults(Mode::Repository, 1);
-        config.backend = Backend::LegacyLocal;
-        config.faults.kill_probability = 0.0;
-        config.faults.pause_probability = 0.0;
-        config.validate().unwrap();
-        init(&root, &config).await.unwrap();
-        let who = who("h", "0", 0);
-        let mut worker = repo_worker(&root, &config, &who).await;
-        assert!(worker.ensure_branch().await.unwrap());
-        let snapshot = acked_snapshot(worker.branch_commit().await.unwrap());
-        acked_snapshot(worker.main_commit().await.unwrap());
-        assert_eq!(acked_snapshot(worker.tag().await.unwrap()), snapshot);
-
-        let repo = open_repo(&root, &config, None).await.unwrap();
-        let branch = branch_name(&who.tag, &who.slot);
-        assert_eq!(repo.lookup_branch(&branch).await.unwrap().to_string(), snapshot);
-        assert!(root.storage().join(storage_mode::REPO_KEY).is_file());
-
-        let history =
-            History { logs: read_all_logs(&root).unwrap(), ..History::default() };
-        let mut verdict = Verdict::default();
-        check_repo(&repo, &history, &config, false, &mut verdict).await.unwrap();
-        assert_eq!(verdict.violations, [], "{verdict:?}");
     }
 
     #[tokio::test]
@@ -928,7 +929,7 @@ pub(crate) mod tests {
     async fn fault_hooks_fire_in_repository_mode() {
         let (_dir, root, mut config) = repo_root().await;
         config.faults = FaultConfig {
-            points: vec![PointName::BeforeRename],
+            points: vec![PointName::Placed],
             kill_probability: 0.0,
             pause_probability: 1.0,
             pause: Duration::from_millis(1),
@@ -943,7 +944,7 @@ pub(crate) mod tests {
                 record,
                 Record::Fault {
                     action: FaultAction::Pause,
-                    point: PointName::BeforeRename,
+                    point: PointName::Placed,
                     ..
                 }
             )),
@@ -972,6 +973,44 @@ pub(crate) mod tests {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    /// The GC worker's collection sweeps the storage's leftovers in every
+    /// directory once they are older than the storage's minimum age, and keeps
+    /// the young ones.
+    #[tokio::test]
+    async fn gc_sweeps_old_staging_files_at_every_depth() {
+        use icechunk::format::v3::ids::{CATALOG_ROOTS_DIR, CHUNKS_DIR};
+        let (_dir, root, config) = repo_root().await;
+        let mut worker = repo_worker(&root, &config, &who("h", "0", 0)).await;
+        assert!(worker.ensure_branch().await.unwrap());
+        acked_snapshot(worker.branch_commit().await.unwrap());
+        let storage = root.storage();
+        let staged =
+            |key: &str| storage.join(format!("{key}.staging.{}", Uuid::new_v4()));
+        let chunk = files_under(&storage, CHUNKS_DIR).pop().unwrap();
+        let root_dir = files_under(&storage, CATALOG_ROOTS_DIR).pop().unwrap();
+        let old = [staged("recent"), staged(&chunk), staged(&root_dir)];
+        let young = staged(&chunk);
+        for path in old.iter().chain([&young]) {
+            std::fs::write(path, b"s").unwrap();
+        }
+        let aged = SystemTime::now() - crate::recovery::AGE;
+        for path in &old {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(aged)
+                .unwrap();
+        }
+        let repo = open_repo(&root, &config, None).await.unwrap();
+        let cutoff = Utc::now() - TimeDelta::minutes(30);
+        collect_garbage(&repo, &config, cutoff).await.unwrap();
+        for path in &old {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert!(young.exists());
     }
 
     #[tokio::test]

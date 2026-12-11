@@ -33,8 +33,6 @@ use icechunk_types::sealed;
 pub mod attributes;
 /// The header and zstd frame every metadata file shares.
 pub mod envelope;
-/// The filesystem layout of the `repo.d` protocol.
-pub mod layout_v1;
 /// Chunk reference tables.
 pub mod manifest;
 
@@ -59,8 +57,6 @@ pub mod snapshot;
 pub mod transaction_log;
 /// The Icechunk 3 format.
 pub mod v3;
-/// Writer features listed in the repo info.
-pub mod writer_features;
 
 pub const CONFIG_FILE_PATH: &str = "config.yaml";
 pub const REPO_INFO_FILE_PATH: &str = "repo";
@@ -496,12 +492,6 @@ pub enum IcechunkFormatErrorKind {
     InvalidArrayMetadata(String),
     #[error("Move operation missing required field '{0}'")]
     MissingRequiredField(String),
-    #[error(
-        "invalid writer feature name `{name}`: names use only lowercase ASCII letters, digits and `-` and end in `-v<n>`; names with `.` are reserved"
-    )]
-    InvalidWriterFeatureName { name: String },
-    #[error("invalid writer feature change: {0}")]
-    InvalidWriterFeatureChange(String),
     #[error(
         "this repo info has spec version {found} in its Repo table, but a spec 2.x repo info must have 2"
     )]

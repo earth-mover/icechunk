@@ -1,11 +1,13 @@
-//! Filesystem storage backend for icechunk. See design-docs/020-filesystem-storage.md.
+//! Filesystem storage backend for Icechunk 3 repositories. See "Filesystem
+//! Storage" in the storage guide
+//! (`icechunk-python/docs/docs/guides/storage.md#filesystem-storage`).
 
+#[cfg(unix)]
+mod confirm;
 #[cfg(unix)]
 mod hooks;
 #[cfg(unix)]
 mod list;
-#[cfg(unix)]
-mod names;
 #[cfg(unix)]
 mod nudge;
 #[cfg(unix)]
@@ -13,18 +15,14 @@ mod path;
 #[cfg(unix)]
 mod read;
 #[cfg(unix)]
-mod repo_d;
-#[cfg(all(test, unix))]
-#[path = "../tests/common/repo_infos.rs"]
-#[expect(clippy::unwrap_used, reason = "test helpers")]
-mod repo_infos;
-#[cfg(unix)]
 mod storage;
+#[cfg(unix)]
+mod sweep;
+#[cfg(unix)]
+mod trace;
 #[cfg(unix)]
 mod write;
 
-#[cfg(unix)]
-pub use repo_d::convert::ConversionOutcome;
 #[cfg(unix)]
 pub use storage::{
     FilesystemStorage, new_filesystem_storage, new_filesystem_storage_with,
@@ -33,21 +31,26 @@ pub use storage::{
 #[cfg(all(unix, feature = "fault-injection"))]
 #[doc(hidden)]
 pub mod fault_injection {
-    pub use crate::hooks::{
-        ConversionStep, CreationStep, FromObjectStoreStep, Observed, Point,
-        ProtocolHooks, Sabotage, ToObjectStoreStep,
+    pub use crate::{
+        hooks::{Point, ProtocolHooks, Sabotage},
+        nudge::nudge,
     };
+
+    /// A file of the storage's own, never an object: staging, settle or time.
+    pub fn is_temporary_name(file_name: &std::ffi::OsStr) -> bool {
+        crate::path::is_temporary_name(file_name)
+    }
 }
 
 /// Settings of a filesystem storage, see [`new_filesystem_storage_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FilesystemSettings {
-    /// fsync data files after writes, and their directories before every
-    /// change. Turning it off risks losing writes after an OS crash or power
-    /// loss; it never affects safety between concurrent writers. The fsyncs of
-    /// the change itself always run: those of `repo.d` and the root directory,
-    /// of a conversion's backup and of the `repo` file it writes.
+    /// fsync each object and every directory on its path before the write
+    /// returns, and confirm only what survives a crash. Turning it off risks
+    /// losing recent writes, or leaving references to missing objects, after an
+    /// OS crash or power loss; it never affects safety between concurrent
+    /// writers.
     pub fsync: bool,
 }
 

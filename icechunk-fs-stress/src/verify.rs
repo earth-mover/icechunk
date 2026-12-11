@@ -5,7 +5,7 @@
 //! which inits, runs this host's workers and verifies, in one go.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::BTreeSet,
     fmt, fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -13,29 +13,33 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use chrono::Utc;
-use icechunk::format::repo_info::{RepoAvailability, RepoStatus};
+use icechunk::format::{
+    repo_info::{RepoAvailability, RepoStatus},
+    v3::ids::CATALOG_CREATED,
+};
 use serde::de::DeserializeOwned;
 
 use crate::{
-    config::{Backend, Mode, RunConfig},
+    config::{Mode, RunConfig},
     control::{Control, read_control, read_go},
     env_info::{HostDone, HostInfo, default_tag},
     layout::RunRoot,
-    log::{LogName, Record, read_all_logs},
+    log::read_all_logs,
     oracle::{
-        History, Verdict, Violation, check_failures, check_mode, count_observed,
-        layout::check_current_objects,
+        History, Verdict, Violation, check_failures, check_mode,
         liveness::{check_landed, check_liveness},
+        plants,
+        references::check_current_objects,
     },
     progress::{BRIEF_EVERY, Progress},
     recovery::{
-        RECOVERY_DEADLINE, RecoveryOutcome, age_storage_root, check_canaries,
+        Canary, RECOVERY_DEADLINE, RecoveryOutcome, age_storage_root, check_canaries,
         check_clean_root, plant_canaries, recovery_worker, recovery_write,
         remove_canaries, sweep,
     },
     repo_mode,
     report::{Participants, Report},
-    storage_mode, supervisor,
+    supervisor,
 };
 
 pub const DEFAULT_DONE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -53,15 +57,6 @@ const PHASE_REPORT_EVERY: Duration = Duration::from_secs(5);
 /// before its recovery write can run again.
 pub async fn verify(root: &RunRoot, done_timeout: Duration) -> anyhow::Result<Report> {
     verify_with_progress(root, done_timeout, &Progress::Stderr).await
-}
-
-/// [`verify`], with its progress going to `progress`.
-pub async fn verify_with_progress(
-    root: &RunRoot,
-    done_timeout: Duration,
-    progress: &Progress,
-) -> anyhow::Result<Report> {
-    verify_phase(root, done_timeout, &EarlierPhases::default(), progress).await
 }
 
 /// `verify` refuses a run it already verified fully: its recovery write
@@ -84,24 +79,10 @@ impl fmt::Display for AlreadyVerified {
 
 impl std::error::Error for AlreadyVerified {}
 
-/// What a phase of the conversion scenario adds to its verify: the
-/// repository's history began before the phase.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct EarlierPhases {
-    /// The logs of the earlier phases, oldest first: the repository oracle
-    /// checks their operations too.
-    pub logs: Vec<BTreeMap<LogName, Vec<Record>>>,
-    /// The backups of `overwritten/` from before this phase's era, those
-    /// made in the object store layout among them: versions that were current,
-    /// which L1 doesn't check.
-    pub backups: HashSet<String>,
-}
-
-/// [`verify`] of a phase of the conversion scenario after `earlier` ones.
-pub async fn verify_phase(
+/// [`verify`], with its progress going to `progress`.
+pub async fn verify_with_progress(
     root: &RunRoot,
     done_timeout: Duration,
-    earlier: &EarlierPhases,
     progress: &Progress,
 ) -> anyhow::Result<Report> {
     let (root, config) = &RunConfig::load_resolved(root)?;
@@ -147,6 +128,7 @@ pub async fn verify_phase(
     }
 
     progress.detail("reading logs");
+    let mut run_canaries = Vec::new();
     match read_all_logs(root) {
         Ok(logs) => {
             let records: usize = logs.values().map(Vec::len).sum();
@@ -155,22 +137,13 @@ pub async fn verify_phase(
                 logs.len()
             ));
             let own = History { logs, hosts: hosts.clone(), done: done.clone() };
-            let history = own.clone().after_earlier_phases(&earlier.logs);
-            check_mode(
-                root,
-                &config,
-                &history,
-                network_fs,
-                &earlier.backups,
-                &mut verdict,
-            )
-            .await?;
+            check_mode(root, &config, &own, network_fs, &mut verdict).await?;
             check_liveness(&own, &config, network_fs, &mut verdict);
             check_failures(&own, &mut verdict);
-            count_observed(&own, &mut verdict);
             if missing.is_empty() {
                 check_landed(&own, &mut verdict);
             }
+            run_canaries = plants::run_canaries(&own);
         }
         Err(err) => {
             verdict.violations.push(Violation::Harness {
@@ -180,7 +153,8 @@ pub async fn verify_phase(
     }
 
     let recovery_ms = if missing.is_empty() {
-        recover_and_clean(root, &config, &mut verdict, &mut notes, progress).await?
+        recover_and_clean(root, &config, run_canaries, &mut verdict, &mut notes, progress)
+            .await?
     } else {
         let note = format!(
             "{RECOVERY_SKIPPED}: {}; verify again once they finished",
@@ -198,15 +172,14 @@ pub async fn verify_phase(
     )
 }
 
-/// Why the storage root holds no repository: it is missing, or has neither
-/// `repo` nor `repo.d`.
+/// Why the storage root holds no repository: it is missing, or has no
+/// `catalog/created`.
 fn no_repository(root: &RunRoot) -> anyhow::Result<Option<String>> {
     let storage = root.storage();
     if !exists(&storage)? {
         return Ok(Some(format!("the storage root {} doesn't exist", storage.display())));
     }
-    let found = exists(&storage.join(storage_mode::REPO_KEY))?
-        || exists(&storage.join("repo.d"))?;
+    let found = exists(&storage.join(CATALOG_CREATED))?;
     Ok((!found)
         .then(|| format!("the storage root {} holds no repository", storage.display())))
 }
@@ -216,30 +189,30 @@ pub const RECOVERY_SKIPPED: &str =
     "recovery write, aging and sweep skipped: hosts still missing";
 
 /// In repository mode, the status set `Online` if the run left it
-/// `ReadOnly`, and on the filesystem backend M7 on the current version; then
+/// `ReadOnly`, and M7 on the current version; then
 /// the timed recovery write, and finally canaries, aging, sweeping and the
-/// canary and clean-root checks. Returns the recovery write's milliseconds
-/// if it succeeded.
+/// canary and clean-root checks. The canaries the GC worker planted during the
+/// run, `run_canaries`, are checked and removed with `verify`'s own. Returns the
+/// recovery write's milliseconds if it succeeded.
 async fn recover_and_clean(
     root: &RunRoot,
     config: &RunConfig,
+    run_canaries: Vec<String>,
     verdict: &mut Verdict,
     notes: &mut Vec<String>,
     progress: &Progress,
 ) -> anyhow::Result<Option<u64>> {
     if config.mode == Mode::Repository {
         set_online(root, config, verdict, notes).await;
-        if config.backend == Backend::Filesystem {
-            progress.detail("checking the current version's objects");
-            let checked = async {
-                let repo = repo_mode::open_repo(root, config, None).await?;
-                check_current_objects(&repo, verdict).await
-            };
-            if let Err(err) = checked.await {
-                verdict.violations.push(Violation::Harness {
-                    detail: format!("checking the current version's objects: {err:#}"),
-                });
-            }
+        progress.detail("checking the current version's objects");
+        let checked = async {
+            let repo = repo_mode::open_repo(root, config, None).await?;
+            check_current_objects(&repo, verdict).await
+        };
+        if let Err(err) = checked.await {
+            verdict.violations.push(Violation::Harness {
+                detail: format!("checking the current version's objects: {err:#}"),
+            });
         }
     }
 
@@ -249,6 +222,13 @@ async fn recover_and_clean(
             let ms = millis(elapsed);
             progress.detail(&format!("recovery write took {ms} ms"));
             Some(ms)
+        }
+        RecoveryOutcome::Corrupted { detail } => {
+            progress.detail("recovery write found the history forked");
+            verdict.violations.push(Violation::CatalogCorrupted {
+                detail: format!("the recovery write: {detail}"),
+            });
+            None
         }
         RecoveryOutcome::Failed { elapsed, last_error } => {
             let ms = millis(elapsed);
@@ -264,10 +244,11 @@ async fn recover_and_clean(
 
     // From here on a failure is recorded, so the report is still written.
     progress.detail("planting canaries, aging and sweeping the storage root");
-    let canaries = plant_canaries(root, config).unwrap_or_else(|err| {
+    let mut canaries = plant_canaries(root, config).unwrap_or_else(|err| {
         verdict.violations.push(Violation::Harness { detail: format!("{err:#}") });
         Vec::new()
     });
+    canaries.extend(run_canaries.into_iter().map(|name| Canary::new(root, name)));
     if let Err(err) = age_storage_root(root) {
         verdict.violations.push(Violation::Recovery {
             detail: format!("aging the storage root: {err:#}"),
@@ -282,7 +263,7 @@ async fn recover_and_clean(
     if let Err(err) = remove_canaries(&canaries) {
         verdict.violations.push(Violation::Harness { detail: format!("{err:#}") });
     }
-    if let Err(err) = check_clean_root(root, config, verdict) {
+    if let Err(err) = check_clean_root(root, verdict) {
         verdict.violations.push(Violation::Harness {
             detail: format!("checking the storage root: {err:#}"),
         });
