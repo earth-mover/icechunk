@@ -1076,6 +1076,10 @@ pub struct PyCachingConfig {
     pub num_bytes_attributes: Option<u64>,
     #[pyo3(get, set)]
     pub num_bytes_chunks: Option<u64>,
+    #[pyo3(get, set)]
+    pub num_bytes_metadata_pages: Option<u64>,
+    #[pyo3(get, set)]
+    pub num_bytes_decoded_metadata_pages: Option<u64>,
 }
 
 impl PyRepr for PyCachingConfig {
@@ -1128,6 +1132,22 @@ impl PyRepr for PyCachingConfig {
                     mode,
                 ),
             ),
+            (
+                "num_bytes_metadata_pages",
+                py_option_or_default(
+                    &self.num_bytes_metadata_pages,
+                    &d.num_bytes_metadata_pages().to_string(),
+                    mode,
+                ),
+            ),
+            (
+                "num_bytes_decoded_metadata_pages",
+                py_option_or_default(
+                    &self.num_bytes_decoded_metadata_pages,
+                    &d.num_bytes_decoded_metadata_pages().to_string(),
+                    mode,
+                ),
+            ),
         ]
     }
 }
@@ -1140,7 +1160,7 @@ impl PyCachingConfig {
         CachingConfig::default().into()
     }
 
-    #[pyo3(signature = (num_snapshot_nodes=None, num_chunk_refs=None, num_transaction_changes=None, num_bytes_attributes=None, num_bytes_chunks=None))]
+    #[pyo3(signature = (num_snapshot_nodes=None, num_chunk_refs=None, num_transaction_changes=None, num_bytes_attributes=None, num_bytes_chunks=None, num_bytes_metadata_pages=None, num_bytes_decoded_metadata_pages=None))]
     #[new]
     pub fn new(
         num_snapshot_nodes: Option<u64>,
@@ -1148,6 +1168,8 @@ impl PyCachingConfig {
         num_transaction_changes: Option<u64>,
         num_bytes_attributes: Option<u64>,
         num_bytes_chunks: Option<u64>,
+        num_bytes_metadata_pages: Option<u64>,
+        num_bytes_decoded_metadata_pages: Option<u64>,
     ) -> Self {
         Self {
             num_snapshot_nodes,
@@ -1155,6 +1177,8 @@ impl PyCachingConfig {
             num_transaction_changes,
             num_bytes_attributes,
             num_bytes_chunks,
+            num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages,
         }
     }
 
@@ -1179,6 +1203,8 @@ impl From<&PyCachingConfig> for CachingConfig {
             num_transaction_changes: value.num_transaction_changes,
             num_bytes_attributes: value.num_bytes_attributes,
             num_bytes_chunks: value.num_bytes_chunks,
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages: value.num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -1191,6 +1217,8 @@ impl From<CachingConfig> for PyCachingConfig {
             num_transaction_changes: value.num_transaction_changes,
             num_bytes_attributes: value.num_bytes_attributes,
             num_bytes_chunks: value.num_bytes_chunks,
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages: value.num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -2571,6 +2599,8 @@ impl TryFrom<&PyRepositoryConfig> for RepositoryConfig {
                     .as_ref()
                     .map(|r| (&*r.borrow(py)).into()),
                 num_updates_per_repo_info_file: value.num_updates_per_repo_info_file,
+                // FIXME(ic3): not exposed to Python yet.
+                ic3: None,
             })
         })
     }
@@ -2975,6 +3005,140 @@ impl PyLatencyStorage {
     }
 }
 
+/// Storage wrapper that counts the requests Icechunk makes and the bytes they move,
+/// by object kind and op.
+///
+/// Wraps any Storage backend. The kind × op counters are lock-free; nothing is called in
+/// Python per request. Virtual chunk reads go through their containers' own clients and
+/// are not counted. Wrapping a filesystem storage splits a large `repo` read into ranged
+/// parts, each counted as a separate get: the wrapper doesn't forward the filesystem
+/// backend's whole-object read of `repo`.
+///
+/// Parameters
+/// ----------
+/// inner : Storage
+///     The storage backend to wrap.
+///
+/// Examples
+/// --------
+/// >>> storage = ic.MeteredStorage(ic.s3_storage(bucket="b", prefix="p", from_env=True))
+/// >>> repo = ic.Repository.open(storage)
+/// >>> storage.counters()  # {("snapshots", "get"): (1, 5321), ...}
+#[pyclass(name = "MeteredStorage", extends = PyStorage)]
+#[derive(Clone, Debug)]
+pub(crate) struct PyMeteredStorage {
+    metering: Arc<storage::metering::MeteringStorage>,
+}
+
+#[pymethods]
+impl PyMeteredStorage {
+    #[new]
+    fn new(inner: PyStorage) -> PyClassInitializer<Self> {
+        let metering = Arc::new(storage::metering::MeteringStorage::new(inner.0));
+        let base = PyStorage(Arc::clone(&metering) as Arc<dyn Storage + Send + Sync>);
+        PyClassInitializer::from(base).add_subclass(Self { metering })
+    }
+
+    /// Cumulative `(kind, op) -> (requests, bytes)` since the wrapper was created,
+    /// nonzero entries only.
+    fn counters(&self) -> HashMap<(&'static str, &'static str), (u64, u64)> {
+        self.metering
+            .counters()
+            .into_iter()
+            .map(|((kind, op), t)| ((kind.as_str(), op.as_str()), (t.requests, t.bytes)))
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        "MeteredStorage(...)".to_string()
+    }
+}
+
+/// The `Storage` returned by `filesystem_storage`, with the operations
+/// specific to its repository format.
+#[pyclass(name = "FilesystemStorage", extends = PyStorage)]
+#[derive(Debug)]
+pub(crate) struct PyFilesystemStorage {
+    #[cfg(unix)]
+    filesystem: Arc<storage::FilesystemStorage>,
+}
+
+impl PyFilesystemStorage {
+    #[cfg(unix)]
+    fn new(path: PathBuf, fsync: bool) -> PyResult<PyClassInitializer<Self>> {
+        let filesystem = Arc::new(
+            storage::FilesystemStorage::new(&path)
+                .map_err(PyIcechunkStoreError::StorageError)?
+                .with_fsync(fsync),
+        );
+        let base = PyStorage(Arc::clone(&filesystem) as Arc<dyn Storage + Send + Sync>);
+        Ok(PyClassInitializer::from(base).add_subclass(Self { filesystem }))
+    }
+
+    /// Fails with the platform error of `new_filesystem_storage_with`.
+    #[cfg(not(unix))]
+    fn new(path: PathBuf, fsync: bool) -> PyResult<PyClassInitializer<Self>> {
+        let storage = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(storage::new_filesystem_storage_with(
+                &path,
+                storage::FilesystemSettings::default().with_fsync(fsync),
+            ))
+            .map_err(PyIcechunkStoreError::StorageError)?;
+        Ok(PyClassInitializer::from(PyStorage(storage)).add_subclass(Self {}))
+    }
+}
+
+#[cfg(unix)]
+#[pymethods]
+impl PyFilesystemStorage {
+    fn convert_to_filesystem_layout(&self, py: Python<'_>) -> PyResult<bool> {
+        let filesystem = Arc::clone(&self.filesystem);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                converted(filesystem.convert_to_filesystem_layout().await)
+            })
+        })
+    }
+
+    fn convert_to_filesystem_layout_async<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, pyo3::PyAny>> {
+        let filesystem = Arc::clone(&self.filesystem);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            converted(filesystem.convert_to_filesystem_layout().await)
+        })
+    }
+
+    fn convert_to_object_store_layout(&self, py: Python<'_>) -> PyResult<bool> {
+        let filesystem = Arc::clone(&self.filesystem);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                converted(filesystem.convert_to_object_store_layout().await)
+            })
+        })
+    }
+
+    fn convert_to_object_store_layout_async<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, pyo3::PyAny>> {
+        let filesystem = Arc::clone(&self.filesystem);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            converted(filesystem.convert_to_object_store_layout().await)
+        })
+    }
+}
+
+/// Whether the call converted the repository.
+#[cfg(unix)]
+fn converted(
+    outcome: storage::StorageResult<storage::ConversionOutcome>,
+) -> PyResult<bool> {
+    let outcome = outcome.map_err(PyIcechunkStoreError::StorageError)?;
+    Ok(matches!(outcome, storage::ConversionOutcome::Converted))
+}
+
 /// Effective `(read, write)` extra-header vecs.
 type RoleHeaders = (Vec<(String, String)>, Vec<(String, String)>);
 
@@ -3200,6 +3364,17 @@ impl PyStorage {
                 Ok(PyStorage(storage))
             })
         })
+    }
+
+    #[classmethod]
+    #[pyo3(signature = (path, *, fsync = true))]
+    pub(crate) fn new_filesystem<'py>(
+        _cls: &Bound<'py, PyType>,
+        py: Python<'py>,
+        path: PathBuf,
+        fsync: bool,
+    ) -> PyResult<Bound<'py, PyFilesystemStorage>> {
+        Bound::new(py, PyFilesystemStorage::new(path, fsync)?)
     }
 
     #[classmethod]

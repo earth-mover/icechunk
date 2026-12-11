@@ -46,6 +46,9 @@ In-memory storage works everywhere. The following backends are available in Node
 - **Tigris** — `Storage.newTigris(bucket, prefix?, credentials?, options?)`
 - **HTTP** — `Storage.newHttp(baseUrl, config?)`
 - **Local Filesystem** — `Storage.newLocalFilesystem(path)`
+- **Filesystem** (safe for concurrent writers, experimental, Unix only) — `Storage.newFilesystem(path)`
+  - It stores the repository in the filesystem layout, which other backends and Icechunk before 2.4.0 can't open. Convert it with `convertToObjectStoreLayout()` to use it with them.
+  - Its `convertToFilesystemLayout()` converts a repository written by `newLocalFilesystem` (needed before opening it), and `convertToObjectStoreLayout()` converts back; both resolve to whether they converted the repository. Run them with nothing else using the repository, and rerun one if it is interrupted.
 
 #### Fetch Storage (read-only, works everywhere)
 
@@ -162,6 +165,52 @@ before creating sessions; it is not persisted. ETag checksums are verified again
 allow CORS from your origin and expose `ETag` when references record ETag checksums.
 `setHttpVirtualChunkFetcher` is a convenience built on the same mechanism: it
 registers the callback for every HTTP container in the repository.
+
+### Indexes and Queries
+
+Spec version 3 repositories can index node attributes and array metadata, and
+query those indexes, in Node.js and in the browser. A new index is built by the
+next commit; queries run against the session's base snapshot.
+
+```typescript
+const session = await repo.writableSession('main')
+await session.createIndex({
+    name: 'datetime',
+    valueType: 'timestamp',
+    selector: '/datetime', // an attribute JSON Pointer, or { meta: 'dtype' }
+    where: { and: [{ node_type: 'group' }, { path_glob: '/2025/*/*/*' }] },
+})
+await session.commit('index datetime')
+
+const read = await repo.readonlySession({ branch: 'main' })
+const july = {
+    range: { index: 'datetime', lo: new Date('2025-07-01'), hi: new Date('2025-08-01') },
+}
+const paths = await read.query(july, 100) // node paths, at most 100
+const n = await read.queryCount({ and: [july, { eq: { index: 'tile', value: 'T01' } }] })
+const records = await read.queryRecords(july) // [{ path, zarrJson }]
+```
+
+`listIndexes`, `renameIndex`, `dropIndex` and `indexStats` manage indexes, and
+`Repository.compactIndexes` folds their deltas into the index trees. The
+`Query` and `IndexDefinition` types document the full forms.
+
+### Diffs
+
+`Repository.diff` compares two versions. On spec version 3 repositories it
+reads only the node trees: chunk coordinates are read when asked for, one array
+at a time.
+
+```typescript
+const diff = await repo.diff({ fromSnapshotId: before, toBranch: 'main' })
+diff.newArrays // also newGroups, deleted*, updated*, movedNodes
+for (const path of diff.arraysWithUpdatedChunks) {
+    for await (const coord of diff.updatedChunksOf(path)) {
+        console.log(path, coord) // e.g. '/temperature' [0, 3]
+    }
+}
+await diff.updatedChunks() // all of them at once
+```
 
 ## Using in the Browser
 

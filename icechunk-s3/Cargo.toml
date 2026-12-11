@@ -1,6 +1,6 @@
 [package]
 name = "icechunk-s3"
-version = "2.4.1"
+version = "3.0.0-alpha.1"
 description = "Native AWS S3 storage backend for icechunk"
 readme = "../README.md"
 repository = "https://github.com/earth-mover/icechunk"
@@ -32,8 +32,9 @@ aws-smithy-types-convert.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
+http.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 typed-path.workspace = true
@@ -44,13 +45,8 @@ uuid.workspace = true
 icechunk-macros.workspace = true
 
 aws-smithy-http-client = { workspace = true, features = ["test-util"] }
-http.workspace = true
 serde_json.workspace = true
 test-log.workspace = true
-
-[package.metadata.cargo-machete]
-# version floor only; BehaviorVersion is imported through aws-config
-ignored = ["aws-smithy-runtime-api"]
 
 [lints]
 workspace = true

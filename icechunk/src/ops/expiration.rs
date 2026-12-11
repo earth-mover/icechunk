@@ -34,6 +34,7 @@ use crate::{
 use icechunk_types::error::ICResultCtxExt as _;
 
 mod v1;
+mod v3;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ExpiredRefAction {
@@ -46,6 +47,9 @@ pub struct ExpireResult {
     pub released_snapshots: HashSet<SnapshotId>,
     pub edited_snapshots: HashSet<SnapshotId>,
     pub deleted_refs: HashSet<Ref>,
+    /// Expired snapshots that stay because a later merge needs them as its merge
+    /// base. Always empty on spec versions 1 and 2.
+    pub kept_as_merge_base: HashSet<SnapshotId>,
 }
 
 /// Expire all snapshots older than a threshold.
@@ -64,6 +68,11 @@ pub struct ExpireResult {
 /// Notice that the snapshot returned as released, are not necessarily
 /// available for garbage collection, they could still be pointed by
 /// ether refs.
+///
+/// On spec version 3 the operation keeps, besides the snapshots that are not
+/// expired and the ones refs point to, the merge bases of every pair of kept
+/// snapshots, and re-parents a kept snapshot to its nearest kept ancestor. Snapshot
+/// objects are not rewritten.
 ///
 /// See: <https://github.com/earth-mover/icechunk/blob/main/design-docs/007-basic-expiration.md>
 #[instrument(skip(asset_manager))]
@@ -90,6 +99,16 @@ pub async fn expire(
                 expired_tags,
                 repo_update_retries,
                 num_updates_per_repo_info_file,
+            )
+            .await
+        }
+        SpecVersionBin::V3 => {
+            v3::expire(
+                asset_manager,
+                older_than,
+                expired_branches,
+                expired_tags,
+                repo_update_retries,
             )
             .await
         }
@@ -368,7 +387,7 @@ async fn expire_v2_one_attempt(
             config_bytes.as_deref(),
             repo_info.enabled_feature_flags().inject()?,
             repo_info.disabled_feature_flags().inject()?,
-            &repo_info.status().inject()?,
+            &repo_info.header().inject()?,
         )
         .inject()?;
 
@@ -386,5 +405,10 @@ async fn expire_v2_one_attempt(
     deleted_tags.extend(deleted_branches);
 
     debug!("Expiration done");
-    Ok(ExpireResult { released_snapshots, edited_snapshots, deleted_refs: deleted_tags })
+    Ok(ExpireResult {
+        released_snapshots,
+        edited_snapshots,
+        deleted_refs: deleted_tags,
+        kept_as_merge_base: HashSet::new(),
+    })
 }

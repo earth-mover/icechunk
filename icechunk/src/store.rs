@@ -32,6 +32,7 @@ use crate::{
         format_constants::SpecVersionBin,
         manifest::{ChunkPayload, VirtualChunkRef, VirtualReferenceErrorKind},
         snapshot::{ArrayShape, DimensionName, NodeData, NodeSnapshot, NodeType},
+        v3::fields::split_doc,
     },
     refs::RefErrorKind,
     repository::RepositoryErrorKind,
@@ -627,6 +628,20 @@ impl Store {
                     ListDirItem::Prefix("c".to_string()),
                 ]
             }
+            Ok(NodeSnapshot { node_data: NodeData::Group, .. })
+                if session.spec_version() >= SpecVersionBin::V3 =>
+            {
+                // the group's own metadata, then its children: one prefix scan
+                let children = session.list_children(&path).await.inject()?;
+                iter::once(ListDirItem::Key("zarr.json".to_string()))
+                    .chain(children.into_iter().filter_map(|child| {
+                        child
+                            .path
+                            .name()
+                            .map(|name| ListDirItem::Prefix(name.to_string()))
+                    }))
+                    .collect()
+            }
             Ok(NodeSnapshot { node_data: NodeData::Group, .. }) => {
                 // if the prefix is the path to a group we need to discover any nodes with the prefix as node path
                 // listing chunks is unnecessary
@@ -866,6 +881,19 @@ impl Store {
     }
 }
 
+/// Spec version 3 stores `zarr.json` normalized, so documents that differ only in
+/// member order are the same; earlier versions compare bytes.
+fn same_metadata(session: &Session, stored: &[u8], new: &[u8]) -> bool {
+    if session.spec_version() >= SpecVersionBin::V3 {
+        match (split_doc(stored), split_doc(new)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    } else {
+        stored == new
+    }
+}
+
 async fn set_array_meta(
     path: Path,
     user_data: Bytes,
@@ -883,7 +911,7 @@ async fn set_array_meta(
     let shape = array_meta.shape()?;
     if let Ok(node) = session.get_array(&path).await {
         if let NodeData::Array { .. } = node.node_data
-            && node.user_data != user_data
+            && !same_metadata(session, &node.user_data, &user_data)
         {
             session
                 .update_array(&path, shape, array_meta.dimension_names(), user_data)
@@ -907,7 +935,7 @@ async fn set_group_meta(
 ) -> StoreResult<()> {
     if let Ok(node) = session.get_group(&path).await {
         if let NodeData::Group = node.node_data
-            && node.user_data != user_data
+            && !same_metadata(session, &node.user_data, &user_data)
         {
             session.update_group(&path, user_data).await.inject()?;
         }
@@ -982,6 +1010,7 @@ async fn get_chunk_size(
             ChunkPayload::Inline(bytes) => bytes.len() as u64,
             ChunkPayload::Virtual(virtual_chunk_ref) => virtual_chunk_ref.length,
             ChunkPayload::Ref(chunk_ref) => chunk_ref.length,
+            ChunkPayload::Native(native) => native.length,
             _ => 0,
         })
         .unwrap_or(0);
@@ -1385,6 +1414,25 @@ impl ArrayMetadata {
     }
 }
 
+/// An array's shape and dimension names, as a `zarr.json` document declares them.
+pub(crate) type DeclaredArray = (ArrayShape, Option<Vec<DimensionName>>);
+
+/// The node type a `zarr.json` document declares and, for an array, its shape and
+/// dimension names.
+pub(crate) fn parse_zarr_json(
+    zarr_json: &[u8],
+) -> Result<(NodeType, Option<DeclaredArray>), String> {
+    let node: NodeMetadata =
+        serde_json::from_slice(zarr_json).map_err(|e| e.to_string())?;
+    if node.node_type == "group" {
+        return Ok((NodeType::Group, None));
+    }
+    let array: ArrayMetadata =
+        serde_json::from_slice(zarr_json).map_err(|e| e.to_string())?;
+    let shape = array.shape().map_err(|e| e.to_string())?;
+    Ok((NodeType::Array, Some((shape, array.dimension_names()))))
+}
+
 fn validate_array_node_type<'de, D>(d: D) -> Result<String, D::Error>
 where
     D: de::Deserializer<'de>,
@@ -1464,7 +1512,11 @@ mod tests {
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
     use proptest::{collection::vec, option};
+    use rstest::rstest;
+    use rstest_reuse::{self, *};
     use tempfile::TempDir;
+
+    use crate::test_utils::v2_and_v3;
 
     prop_compose! {
         fn array_metadata()
@@ -1507,8 +1559,24 @@ mod tests {
         Ok(())
     }
 
-    async fn create_memory_store_repository() -> Repository {
-        create_memory_store_repository_with_spec(None).await
+    async fn create_memory_store_repository(spec_version: SpecVersionBin) -> Repository {
+        create_memory_store_repository_with_spec(Some(spec_version)).await
+    }
+
+    /// Metadata documents are equal: as bytes in spec version 2, as JSON values in
+    /// spec version 3, which stores them normalized.
+    fn assert_same_metadata(
+        spec_version: SpecVersionBin,
+        actual: &Bytes,
+        expected: &Bytes,
+    ) {
+        if spec_version >= SpecVersionBin::V3 {
+            let parse =
+                |b: &Bytes| serde_json::from_slice::<serde_json::Value>(b).unwrap();
+            assert_eq!(parse(actual), parse(expected));
+        } else {
+            assert_eq!(actual, expected);
+        }
     }
 
     async fn create_memory_store_repository_with_spec(
@@ -1718,8 +1786,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_metadata_set_and_get() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_metadata_set_and_get(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -1758,8 +1829,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_scalar_array_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_scalar_array_roundtrip(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let session = repo.writable_session("main").await?;
         let session = Arc::new(RwLock::new(session));
         let store = Store::from_session(Arc::clone(&session)).await;
@@ -1791,9 +1865,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_rectilinear_chunk_grid_metadata()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_rectilinear_chunk_grid_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let session = repo.writable_session("main").await?;
         let session = Arc::new(RwLock::new(session));
         let store = Store::from_session(Arc::clone(&session)).await;
@@ -1962,8 +2038,11 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_metadata_delete() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    #[apply(v2_and_v3)]
+    async fn test_metadata_delete(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
         let group_data =
@@ -2001,10 +2080,15 @@ mod tests {
         Ok(())
     }
 
-    #[tokio_test]
-    async fn test_chunk_set_and_get() -> Result<(), Box<dyn std::error::Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    #[tokio::test]
+    async fn test_chunk_set_and_get(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // TODO: turn this test into pure Store operations once we support writes through Zarr
-        let repo = create_memory_store_repository().await;
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2092,9 +2176,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_chunk_delete() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_chunk_delete(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2138,9 +2225,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_delete_dir() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_delete_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2192,9 +2282,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_metadata_list() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_metadata_list(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2257,9 +2350,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_set_array_metadata() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_set_array_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2289,9 +2385,14 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
-    async fn test_chunk_list() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_chunk_list(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&session)).await;
 
@@ -2362,9 +2463,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_list_dir() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_list_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2479,9 +2583,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_list_dir_with_prefix() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_list_dir_with_prefix(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2511,9 +2618,12 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_get_partial_values() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_get_partial_values(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await?;
         let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2568,9 +2678,14 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
-    async fn test_commit_and_checkout() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_commit_and_checkout(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2665,9 +2780,14 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
     #[tokio::test]
-    async fn test_clear() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_clear(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2759,10 +2879,13 @@ mod tests {
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_overwrite(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         // GH347
-        let repo = create_memory_store_repository().await;
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2814,18 +2937,26 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        assert_eq!(&store.get("zarr.json", &ByteRange::ALL).await.unwrap(), &meta2);
-        assert_eq!(
+        assert_same_metadata(
+            spec_version,
+            &store.get("zarr.json", &ByteRange::ALL).await.unwrap(),
+            &meta2,
+        );
+        assert_same_metadata(
+            spec_version,
             &store.get("array/zarr.json", &ByteRange::ALL).await.unwrap(),
-            &zarr_meta2
+            &zarr_meta2,
         );
 
         Ok(())
     }
 
+    #[apply(v2_and_v3)]
     #[tokio::test]
-    async fn test_branch_reset() -> Result<(), Box<dyn std::error::Error>> {
-        let repo = create_memory_store_repository().await;
+    async fn test_branch_reset(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await?));
         let store = Store::from_session(Arc::clone(&ds)).await;
 
@@ -2891,9 +3022,55 @@ mod tests {
         Ok(())
     }
 
+    /// Spec version 3 reads metadata back normalized: setting the same document again,
+    /// with its members in another order, changes nothing.
     #[tokio::test]
-    async fn test_access_mode() {
-        let repo = create_memory_store_repository().await;
+    async fn test_reset_same_metadata_v3() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository(SpecVersionBin::V3).await;
+        let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
+        let store = Store::from_session(Arc::clone(&session)).await;
+        let group = br#"{"zarr_format":3,"node_type":"group","attributes":{"b":1,"a":{"y":2,"x":1}}}"#;
+        let array = br#"{"zarr_format":3,"node_type":"array","attributes":{"foo":42},"shape":[2,2],"data_type":"int32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["x","y"]}"#;
+        store.set("zarr.json", Bytes::from_static(group)).await?;
+        store.set("array/zarr.json", Bytes::from_static(array)).await?;
+        session.write().await.commit("metadata").execute().await?;
+
+        let session = Arc::new(RwLock::new(repo.writable_session("main").await?));
+        let store = Store::from_session(Arc::clone(&session)).await;
+        // the stored documents are normalized, the originals are not
+        assert_ne!(
+            store.get("zarr.json", &ByteRange::ALL).await?,
+            Bytes::from_static(group)
+        );
+        assert_ne!(
+            store.get("array/zarr.json", &ByteRange::ALL).await?,
+            Bytes::from_static(array)
+        );
+        store.set("zarr.json", Bytes::from_static(group)).await?;
+        store.set("array/zarr.json", Bytes::from_static(array)).await?;
+        assert!(session.read().await.status().await?.is_empty());
+        assert!(!session.read().await.has_uncommitted_changes());
+        let err = session.write().await.commit("nothing").execute().await.unwrap_err();
+        assert!(matches!(err.kind, SessionErrorKind::NoChangesToCommit), "{err}");
+
+        // a real change is still recorded
+        store
+            .set(
+                "zarr.json",
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await?;
+        assert_eq!(
+            session.read().await.status().await?.updated_groups,
+            [Path::root()].into()
+        );
+        Ok(())
+    }
+
+    #[apply(v2_and_v3)]
+    #[tokio::test]
+    async fn test_access_mode(#[case] spec_version: SpecVersionBin) {
+        let repo = create_memory_store_repository(spec_version).await;
         let ds = repo.writable_session("main").await.unwrap();
         let writable_store = Store::from_session(Arc::new(RwLock::new(ds))).await;
 
@@ -2925,8 +3102,9 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn test_serialize() {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn test_serialize(#[case] spec_version: SpecVersionBin) {
         let repo_dir = TempDir::new().expect("could not create temp dir");
         let storage = Arc::new(
             ObjectStorage::new_local_filesystem(repo_dir.path())
@@ -2934,7 +3112,11 @@ mod tests {
                 .expect("could not create storage"),
         );
 
-        let repo = Repository::create(storage).execute().await.unwrap();
+        let repo = Repository::create(storage)
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
         let ds = Arc::new(RwLock::new(repo.writable_session("main").await.unwrap()));
         let store = Store::from_session(Arc::clone(&ds)).await;
         store
@@ -2951,9 +3133,10 @@ mod tests {
         let store2: Store = Store::from_bytes(&store_bytes).unwrap();
 
         let zarr_json = store2.get("zarr.json", &ByteRange::ALL).await.unwrap();
+        // spec version 3 stores normalized JSON, the parsed documents are equal
         assert_eq!(
-            zarr_json,
-            Bytes::copy_from_slice(br#"{"zarr_format":3,"node_type":"group"}"#)
+            serde_json::from_slice::<serde_json::Value>(&zarr_json).unwrap(),
+            serde_json::json!({"zarr_format":3,"node_type":"group"})
         );
     }
 }

@@ -160,7 +160,7 @@ impl NodeSnapshot {
 
 impl From<&generated::ObjectId8> for NodeId {
     fn from(value: &generated::ObjectId8) -> Self {
-        NodeId::new(value.0)
+        NodeId::from_v2_bytes(value.0)
     }
 }
 
@@ -397,11 +397,15 @@ pub struct SnapshotInfo {
     /// didn't generate this field, so those repositories will
     /// have [] until expiration is ran using a version > 2.0.6
     pub pruned_ancestor_tx_logs: Vec<SnapshotId>,
+    /// The snapshot this merge commit merged; `None` if it is not a merge
+    /// commit. Only spec version 3 repositories store it.
+    pub merge_source: Option<SnapshotId>,
 }
 
 impl SnapshotInfo {
     /// Partial constructor: the snapshot file doesn't store
-    /// `pruned_ancestor_tx_logs` (it lives on `RepoInfo`), so it's left empty.
+    /// `pruned_ancestor_tx_logs` (on `RepoInfo`) or `merge_source` (on the
+    /// spec version 3 repo info), so they are left empty.
     /// Only valid for V1 or fresh snapshots; V2 reads must use
     /// `RepoInfo::find_snapshot` instead.
     pub fn from_snapshot_file(snapshot: &Snapshot) -> Result<Self, IcechunkFormatError> {
@@ -414,6 +418,7 @@ impl SnapshotInfo {
             metadata: snapshot.metadata()?.clone(),
             // Left empty on purpose: not stored in the snapshot file.
             pruned_ancestor_tx_logs: Vec::new(),
+            merge_source: None,
         })
     }
 
@@ -532,6 +537,12 @@ impl Snapshot {
                 let ms2 = builder.create_vector(&ms2);
                 let ms1 = builder.create_vector::<generated::ManifestFileInfo>(&[]);
                 (ms1, Some(ms2))
+            }
+            SpecVersionBin::V3 => {
+                return Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                    version: spec_version as u8,
+                })
+                .capture();
             }
         };
 
@@ -850,7 +861,7 @@ fn mk_node<'bldr>(
     node: &NodeSnapshot,
     spec_version: SpecVersionBin,
 ) -> IcechunkResult<WIPOffset<generated::NodeSnapshot<'bldr>>> {
-    let id = generated::ObjectId8::new(&node.id.0);
+    let id = generated::ObjectId8::new(&node.id.try_v2_bytes().capture()?);
     let path = builder.create_string(node.path.to_string().as_str());
     let (node_data_type, node_data) =
         mk_node_data(builder, &node.node_data, spec_version)?;
@@ -876,9 +887,9 @@ fn mk_array_shapes<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     spec_version: SpecVersionBin,
     shape: &ArrayShape,
-) -> (Option<ShapeV1<'a>>, Option<ShapeV2<'a>>) {
+) -> IcechunkResult<(Option<ShapeV1<'a>>, Option<ShapeV2<'a>>)> {
     use SpecVersionBin::*;
-    match spec_version {
+    let shapes = match spec_version {
         V1 => {
             let shape = shape
                 .0
@@ -921,7 +932,14 @@ fn mk_array_shapes<'a>(
                 Some(builder.create_vector(shape.as_slice())),
             )
         }
-    }
+        V3 => {
+            return Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: spec_version as u8,
+            })
+            .capture();
+        }
+    };
+    Ok(shapes)
 }
 
 fn mk_node_data(
@@ -972,7 +990,7 @@ fn mk_node_data(
                     .collect::<Vec<_>>();
                 builder.create_vector(names.as_slice())
             });
-            let (shape_v1, shape_v2) = mk_array_shapes(builder, spec_version, shape);
+            let (shape_v1, shape_v2) = mk_array_shapes(builder, spec_version, shape)?;
             let node_data = generated::ArrayNodeData::create(
                 builder,
                 &generated::ArrayNodeDataArgs {
@@ -1166,7 +1184,7 @@ mod tests {
             extents: ManifestExtents::new(&[0, 0, 0], &[100, 100, 100]),
         };
 
-        let node_ids = iter::repeat_with(NodeId::random).take(7).collect::<Vec<_>>();
+        let node_ids = iter::repeat_with(NodeId::random_v2).take(7).collect::<Vec<_>>();
         // nodes must be sorted by path
         let nodes = vec![
             NodeSnapshot {
@@ -1239,7 +1257,7 @@ mod tests {
         let st = Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "",
             Default::default(),
             manifests,

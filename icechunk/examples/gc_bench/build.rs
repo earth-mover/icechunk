@@ -24,7 +24,7 @@ use icechunk::{
         },
         transaction_log::TransactionLog,
     },
-    storage::{RetriesSettings, StorageContext},
+    storage::{RetriesSettings, StorageContext, WriteHint},
 };
 use icechunk_types::error::ICResultCtxExt as _;
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -189,8 +189,8 @@ fn make_snapshot(
 }
 
 /// An empty transaction log for `snapshot_id`.
-fn make_tx_log(snapshot_id: &SnapshotId) -> TransactionLog {
-    TransactionLog::new_from_parts(
+fn make_tx_log(snapshot_id: &SnapshotId) -> Result<TransactionLog, BoxError> {
+    Ok(TransactionLog::new_from_parts(
         snapshot_id,
         std::iter::empty::<NodeId>(),
         std::iter::empty::<NodeId>(),
@@ -200,7 +200,7 @@ fn make_tx_log(snapshot_id: &SnapshotId) -> TransactionLog {
         std::iter::empty::<NodeId>(),
         std::iter::empty::<(NodeId, std::iter::Empty<ChunkIndices>)>(),
         std::iter::empty::<Move>(),
-    )
+    )?)
 }
 
 /// Write snapshot and its tx log; serialization on the blocking pool.
@@ -223,12 +223,12 @@ async fn write_snapshot_and_log(
             manifest_files,
             refs_per_manifest,
         )?;
-        let log = make_tx_log(&snapshot.id());
+        let log = make_tx_log(&snapshot.id())?;
         Ok::<_, BoxError>((Arc::new(snapshot), Arc::new(log)))
     })
     .await??;
-    am.write_snapshot(snapshot).await?;
-    am.write_transaction_log(snap_id, log).await?;
+    am.write_snapshot(snapshot, WriteHint::NewObject).await?;
+    am.write_transaction_log(snap_id, log, WriteHint::NewObject).await?;
     Ok(())
 }
 
@@ -325,7 +325,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
                 let mut arrays = Vec::with_capacity(per_snapshot);
                 let mut files = Vec::with_capacity(per_snapshot);
                 for j in 0..per_snapshot {
-                    let node = NodeId::random();
+                    let node = NodeId::random_v2();
                     let path = Path::try_from(format!("/garbage-{i}-{j}").as_str())?;
                     let info =
                         write_manifest(&am, node.clone(), random_ids(refs)).await?;
@@ -365,7 +365,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
     let mut splits: Vec<Split> = Vec::with_capacity(params.splits);
     let mut all_referenced: Vec<ChunkId> = Vec::new();
     for i in 0..params.splits {
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         let path = Path::try_from(format!("/array-{i:04}").as_str())?;
         let ids = random_ids(params.refs_per_manifest);
         all_referenced.extend(ids.iter().cloned());
@@ -456,6 +456,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
             message,
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         });
         if (i + 1) % 100 == 0 {
             println!("  {} snapshots spawned, {:?} elapsed", i + 1, started.elapsed());
@@ -523,7 +524,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
                 config_bytes.as_deref(),
                 repo_info.enabled_feature_flags().inject()?,
                 repo_info.disabled_feature_flags().inject()?,
-                &repo_info.status().inject()?,
+                &repo_info.header().inject()?,
             )
             .inject()?;
             Ok(Arc::new(new_info))

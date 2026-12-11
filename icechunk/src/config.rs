@@ -8,17 +8,27 @@
 //! - [`ManifestSplittingConfig`] - Controls how manifests are partitioned
 
 use std::{
-    collections::HashMap, num::NonZeroU16, ops::Bound, path::PathBuf, sync::OnceLock,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Display,
+    num::NonZeroU16,
+    ops::Bound,
+    path::PathBuf,
+    sync::OnceLock,
 };
 
+use flexbuffers::{FlexBufferType, MapReader, Reader, ReaderError};
+use icechunk_types::ICResultExt as _;
 use itertools::Either;
 use regex::bytes::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    format::Path,
+    format::{
+        IcechunkFormatError, IcechunkFormatErrorKind, IcechunkResult, Path,
+        envelope::DEFAULT_COMPRESSION_LEVEL,
+    },
     storage::{self, RetriesSettings},
-    virtual_chunks::VirtualChunkContainer,
+    virtual_chunks::{UndecodableVirtualChunkContainer, VirtualChunkContainer},
 };
 
 // Re-export backend-specific types from their canonical modules so that existing
@@ -99,7 +109,7 @@ impl CompressionConfig {
     }
 
     pub fn level(&self) -> u8 {
-        self.level.unwrap_or(3)
+        self.level.unwrap_or(DEFAULT_COMPRESSION_LEVEL)
     }
 
     pub fn merge(&self, other: Self) -> Self {
@@ -127,6 +137,14 @@ pub struct CachingConfig {
 
     #[serde(default)]
     pub num_bytes_chunks: Option<u64>,
+
+    /// Spec version 3 only: bytes of stored (compressed) metadata pages to cache.
+    #[serde(default)]
+    pub num_bytes_metadata_pages: Option<u64>,
+
+    /// Spec version 3 only: bytes of decoded metadata pages and snapshots to cache.
+    #[serde(default)]
+    pub num_bytes_decoded_metadata_pages: Option<u64>,
 }
 
 impl CachingConfig {
@@ -145,6 +163,12 @@ impl CachingConfig {
     pub fn num_bytes_chunks(&self) -> u64 {
         self.num_bytes_chunks.unwrap_or(0)
     }
+    pub fn num_bytes_metadata_pages(&self) -> u64 {
+        self.num_bytes_metadata_pages.unwrap_or(512 << 20)
+    }
+    pub fn num_bytes_decoded_metadata_pages(&self) -> u64 {
+        self.num_bytes_decoded_metadata_pages.unwrap_or(256 << 20)
+    }
 
     pub fn merge(&self, other: Self) -> Self {
         Self {
@@ -157,6 +181,235 @@ impl CachingConfig {
                 .num_bytes_attributes
                 .or(self.num_bytes_attributes),
             num_bytes_chunks: other.num_bytes_chunks.or(self.num_bytes_chunks),
+            num_bytes_metadata_pages: other
+                .num_bytes_metadata_pages
+                .or(self.num_bytes_metadata_pages),
+            num_bytes_decoded_metadata_pages: other
+                .num_bytes_decoded_metadata_pages
+                .or(self.num_bytes_decoded_metadata_pages),
+        }
+    }
+}
+
+/// Icechunk 3 writer and operation parameters (format design §15). Readers accept
+/// pages of any size up to the decoded cap. [`CachingConfig`] sizes the page cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Ic3Config {
+    #[serde(default)]
+    pub node_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub chunk_refs_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub index_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub internal_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub decoded_cap_bytes: Option<u64>,
+    #[serde(default)]
+    pub root_budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub delta_root_budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub index_root_budget_bytes: Option<u64>,
+    #[serde(default)]
+    pub in_record_refs_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub delta_fanout: Option<u8>,
+    #[serde(default)]
+    pub delta_tiers: Option<u8>,
+    #[serde(default)]
+    pub zstd_level: Option<i32>,
+    #[serde(default)]
+    pub scan_read_ahead: Option<u16>,
+    #[serde(default)]
+    pub merge_refs_batch: Option<u64>,
+    #[serde(default)]
+    pub merge_lookup_batch: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshots_low_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshots_high_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_low_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_high_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_snapshot_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_ops_leaf_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_internal_target_bytes: Option<u64>,
+    #[serde(default)]
+    pub catalog_root_budget_bytes: Option<u64>,
+}
+
+impl Ic3Config {
+    /// Stored size at which a node leaf closes.
+    pub fn node_leaf_target_bytes(&self) -> u64 {
+        self.node_leaf_target_bytes.unwrap_or(750_000)
+    }
+    pub fn chunk_refs_leaf_target_bytes(&self) -> u64 {
+        self.chunk_refs_leaf_target_bytes.unwrap_or(750_000)
+    }
+    pub fn index_leaf_target_bytes(&self) -> u64 {
+        self.index_leaf_target_bytes.unwrap_or(1_200_000)
+    }
+    pub fn internal_target_bytes(&self) -> u64 {
+        self.internal_target_bytes.unwrap_or(400_000)
+    }
+    /// Largest decoded payload a page may have, for writers and readers.
+    pub fn decoded_cap_bytes(&self) -> u64 {
+        self.decoded_cap_bytes.unwrap_or(16 << 20)
+    }
+    /// Decoded size up to which a tree's top level is embedded in the snapshot.
+    pub fn root_budget_bytes(&self) -> u64 {
+        self.root_budget_bytes.unwrap_or(1 << 20)
+    }
+    pub fn delta_root_budget_bytes(&self) -> u64 {
+        self.delta_root_budget_bytes.unwrap_or(16 << 10)
+    }
+    /// Decoded size up to which an index tree's top level is embedded in the snapshot.
+    pub fn index_root_budget_bytes(&self) -> u64 {
+        self.index_root_budget_bytes.unwrap_or(16 << 10)
+    }
+    /// Packed size of an array's refs up to which they stay in its node record.
+    pub fn in_record_refs_max_bytes(&self) -> u64 {
+        self.in_record_refs_max_bytes.unwrap_or(1024)
+    }
+    pub fn delta_fanout(&self) -> u8 {
+        self.delta_fanout.unwrap_or(10)
+    }
+    pub fn delta_tiers(&self) -> u8 {
+        self.delta_tiers.unwrap_or(3)
+    }
+    pub fn zstd_level(&self) -> i32 {
+        self.zstd_level.unwrap_or(3)
+    }
+    /// Leaf fetches a scan keeps in flight ahead of its reader (at least 1).
+    pub fn scan_read_ahead(&self) -> usize {
+        usize::from(self.scan_read_ahead.unwrap_or(16).max(1))
+    }
+    /// How many chunk-ref changes a merge buffers before writing them into the
+    /// target's chunk-refs tree (default 1,000,000, at least 1).
+    ///
+    /// A merge doesn't write the merged chunk refs one by one. It collects the puts
+    /// and deletes of all the arrays it merges and applies each batch of
+    /// `merge_refs_batch` changes to the target's tree in one copy-on-write pass,
+    /// which rewrites and uploads every leaf the batch touches once. Larger batches
+    /// rewrite each leaf fewer times (fewer uploads, fewer unreferenced pages left
+    /// behind); smaller batches bound the merge's memory, which grows with the batch
+    /// (each buffered change holds one chunk ref, e.g. a virtual ref's location).
+    /// Tuning only: the merge result doesn't depend on it.
+    pub fn merge_refs_batch(&self) -> usize {
+        usize::try_from(self.merge_refs_batch.unwrap_or(1_000_000).max(1))
+            .unwrap_or(usize::MAX)
+    }
+    /// How many chunk coordinates a merge looks up in the target at once (default
+    /// 4096, at least 1).
+    ///
+    /// When both sides changed an array's chunks, the merge walks the chunks the
+    /// source changed and needs the target's ref at each of those coordinates. It
+    /// reads them in groups of `merge_lookup_batch` sorted coordinates, with one
+    /// descent of the target's chunk-refs tree per group, so coordinates in the same
+    /// leaf share its read (refs kept in the node record need no reads). Larger
+    /// groups mean fewer descents; memory grows with the group. Tuning only: the
+    /// merge result doesn't depend on it.
+    pub fn merge_lookup_batch(&self) -> usize {
+        usize::try_from(self.merge_lookup_batch.unwrap_or(4096).max(1))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Uncompressed size of the snapshot entries a flush leaves in the repo info.
+    pub fn catalog_snapshots_low_bytes(&self) -> u64 {
+        self.catalog_snapshots_low_bytes.unwrap_or(32 << 10)
+    }
+    /// Uncompressed size of the snapshot entries in the repo info above which a
+    /// change moves those with the smallest keys into the snapshot tree, down to
+    /// the low mark.
+    pub fn catalog_snapshots_high_bytes(&self) -> u64 {
+        self.catalog_snapshots_high_bytes.unwrap_or(64 << 10)
+    }
+    /// As [`Self::catalog_snapshots_low_bytes`], for the ops in the repo info.
+    pub fn catalog_ops_low_bytes(&self) -> u64 {
+        self.catalog_ops_low_bytes.unwrap_or(8 << 10)
+    }
+    /// As [`Self::catalog_snapshots_high_bytes`], for the ops in the repo info.
+    pub fn catalog_ops_high_bytes(&self) -> u64 {
+        self.catalog_ops_high_bytes.unwrap_or(16 << 10)
+    }
+    /// Stored size at which a leaf of the repo info's snapshot tree closes.
+    pub fn catalog_snapshot_leaf_target_bytes(&self) -> u64 {
+        self.catalog_snapshot_leaf_target_bytes.unwrap_or(256 << 10)
+    }
+    /// Stored size at which a leaf of the repo info's ops tree closes.
+    pub fn catalog_ops_leaf_target_bytes(&self) -> u64 {
+        self.catalog_ops_leaf_target_bytes.unwrap_or(64 << 10)
+    }
+    /// Stored size at which an internal page of the repo info's trees closes.
+    pub fn catalog_internal_target_bytes(&self) -> u64 {
+        self.catalog_internal_target_bytes.unwrap_or(64 << 10)
+    }
+    /// Decoded size up to which a repo info tree's top level is embedded in the
+    /// repo info.
+    pub fn catalog_root_budget_bytes(&self) -> u64 {
+        self.catalog_root_budget_bytes.unwrap_or(4 << 10)
+    }
+
+    pub fn merge(&self, other: Self) -> Self {
+        Self {
+            node_leaf_target_bytes: other
+                .node_leaf_target_bytes
+                .or(self.node_leaf_target_bytes),
+            chunk_refs_leaf_target_bytes: other
+                .chunk_refs_leaf_target_bytes
+                .or(self.chunk_refs_leaf_target_bytes),
+            index_leaf_target_bytes: other
+                .index_leaf_target_bytes
+                .or(self.index_leaf_target_bytes),
+            internal_target_bytes: other
+                .internal_target_bytes
+                .or(self.internal_target_bytes),
+            decoded_cap_bytes: other.decoded_cap_bytes.or(self.decoded_cap_bytes),
+            root_budget_bytes: other.root_budget_bytes.or(self.root_budget_bytes),
+            delta_root_budget_bytes: other
+                .delta_root_budget_bytes
+                .or(self.delta_root_budget_bytes),
+            index_root_budget_bytes: other
+                .index_root_budget_bytes
+                .or(self.index_root_budget_bytes),
+            in_record_refs_max_bytes: other
+                .in_record_refs_max_bytes
+                .or(self.in_record_refs_max_bytes),
+            delta_fanout: other.delta_fanout.or(self.delta_fanout),
+            delta_tiers: other.delta_tiers.or(self.delta_tiers),
+            zstd_level: other.zstd_level.or(self.zstd_level),
+            scan_read_ahead: other.scan_read_ahead.or(self.scan_read_ahead),
+            merge_refs_batch: other.merge_refs_batch.or(self.merge_refs_batch),
+            merge_lookup_batch: other.merge_lookup_batch.or(self.merge_lookup_batch),
+            catalog_snapshots_low_bytes: other
+                .catalog_snapshots_low_bytes
+                .or(self.catalog_snapshots_low_bytes),
+            catalog_snapshots_high_bytes: other
+                .catalog_snapshots_high_bytes
+                .or(self.catalog_snapshots_high_bytes),
+            catalog_ops_low_bytes: other
+                .catalog_ops_low_bytes
+                .or(self.catalog_ops_low_bytes),
+            catalog_ops_high_bytes: other
+                .catalog_ops_high_bytes
+                .or(self.catalog_ops_high_bytes),
+            catalog_snapshot_leaf_target_bytes: other
+                .catalog_snapshot_leaf_target_bytes
+                .or(self.catalog_snapshot_leaf_target_bytes),
+            catalog_ops_leaf_target_bytes: other
+                .catalog_ops_leaf_target_bytes
+                .or(self.catalog_ops_leaf_target_bytes),
+            catalog_internal_target_bytes: other
+                .catalog_internal_target_bytes
+                .or(self.catalog_internal_target_bytes),
+            catalog_root_budget_bytes: other
+                .catalog_root_budget_bytes
+                .or(self.catalog_root_budget_bytes),
         }
     }
 }
@@ -517,6 +770,18 @@ impl RepoUpdateRetryConfig {
     }
 }
 
+/// How far reading the repo info goes to find the current version. Runtime only:
+/// not persisted in the repository.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Freshness {
+    /// The current version, at the time of the read.
+    #[default]
+    Current,
+    /// The copy in `recent`: one round trip, possibly stale. Writes stay safe.
+    Recent,
+}
+
 /// Configuration options for a repository.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RepositoryConfig {
@@ -562,6 +827,71 @@ pub struct RepositoryConfig {
 
     #[serde(default)]
     pub num_updates_per_repo_info_file: Option<u16>,
+
+    /// Icechunk 3 writer and operation parameters.
+    #[serde(default)]
+    pub ic3: Option<Ic3Config>,
+}
+
+/// What a library couldn't decode in a stored repository configuration.
+/// Saving the configuration keeps those stored values, see
+/// [`RepositoryConfig::to_stored`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UndecodableConfig {
+    /// Known top-level keys whose stored value didn't decode and that no
+    /// later configuration has changed.
+    #[serde(default)]
+    keys: BTreeSet<String>,
+    /// Virtual chunk containers whose store settings didn't decode, by
+    /// their key in `virtual_chunk_containers`, for resolving locations.
+    #[serde(default)]
+    virtual_chunk_containers: HashMap<String, UndecodableVirtualChunkContainer>,
+}
+
+impl UndecodableConfig {
+    pub(crate) fn virtual_chunk_containers(
+        &self,
+    ) -> impl Iterator<Item = &UndecodableVirtualChunkContainer> {
+        self.virtual_chunk_containers.values()
+    }
+
+    /// What stays undecodable once `merged`, the result of merging another
+    /// configuration into `stored`, replaces `stored`. A key stays unless the
+    /// merge changes its value: echoing the same configuration back (as a
+    /// binding round trip does) doesn't count as setting it. A container
+    /// stays unless a container of `merged` replaces it.
+    pub(crate) fn after_merge(
+        mut self,
+        stored: &RepositoryConfig,
+        merged: &RepositoryConfig,
+    ) -> Self {
+        let json = |config| serde_json::to_value(config).unwrap_or_default();
+        let (before, after) = (json(stored), json(merged));
+        self.keys.retain(|key| before.get(key) == after.get(key));
+        self.drop_replaced_containers(merged.virtual_chunk_containers.as_ref());
+        self
+    }
+
+    /// Drops the containers that a decodable container of `containers`
+    /// replaces: one with the same key or the same name.
+    fn drop_replaced_containers(
+        &mut self,
+        containers: Option<&HashMap<String, VirtualChunkContainer>>,
+    ) {
+        let Some(containers) = containers else { return };
+        self.virtual_chunk_containers
+            .retain(|key, cont| !replaces(containers, key, cont.name()));
+    }
+}
+
+/// Whether a container of `containers` has the key `key` or the name `name`.
+fn replaces(
+    containers: &HashMap<String, VirtualChunkContainer>,
+    key: &str,
+    name: Option<&str>,
+) -> bool {
+    containers.contains_key(key)
+        || name.is_some_and(|name| containers.values().any(|c| c.name() == Some(name)))
 }
 
 static DEFAULT_COMPRESSION: OnceLock<CompressionConfig> = OnceLock::new();
@@ -569,6 +899,7 @@ static DEFAULT_CACHING: OnceLock<CachingConfig> = OnceLock::new();
 static DEFAULT_MANIFEST_CONFIG: OnceLock<ManifestConfig> = OnceLock::new();
 static DEFAULT_REPO_UPDATE_RETRY_CONFIG: OnceLock<RepoUpdateRetryConfig> =
     OnceLock::new();
+static DEFAULT_IC3_CONFIG: OnceLock<Ic3Config> = OnceLock::new();
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: u16 = 256;
 
 /// One decode per core, so decompression cannot oversubscribe the machine.
@@ -576,7 +907,7 @@ pub(crate) fn default_max_concurrent_decodes() -> u16 {
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     u16::try_from(cores).unwrap_or(u16::MAX)
 }
-pub const DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE: u16 = 1_000;
+pub use crate::format::repo_info::DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE;
 
 impl RepositoryConfig {
     pub fn inline_chunk_threshold_bytes(&self) -> u16 {
@@ -623,6 +954,12 @@ impl RepositoryConfig {
     pub fn num_updates_per_repo_info_file(&self) -> u16 {
         self.num_updates_per_repo_info_file
             .unwrap_or(DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE)
+    }
+
+    pub fn ic3(&self) -> &Ic3Config {
+        self.ic3
+            .as_ref()
+            .unwrap_or_else(|| DEFAULT_IC3_CONFIG.get_or_init(Ic3Config::default))
     }
 
     pub fn merge(&self, other: Self) -> Self {
@@ -710,11 +1047,19 @@ impl RepositoryConfig {
                 (Some(c), None) => Some(*c),
                 (Some(_), Some(theirs)) => Some(theirs),
             },
+            ic3: match (&self.ic3, other.ic3) {
+                (None, None) => None,
+                (None, Some(c)) => Some(c),
+                (Some(c), None) => Some(*c),
+                (Some(mine), Some(theirs)) => Some(mine.merge(theirs)),
+            },
         }
     }
 }
 
 impl RepositoryConfig {
+    /// Add a container, replacing any container with the same name or the
+    /// same `url_prefix`.
     pub fn set_virtual_chunk_container(
         &mut self,
         cont: VirtualChunkContainer,
@@ -746,8 +1091,287 @@ impl RepositoryConfig {
         }
     }
 
+    /// Remove the containers this library can decode. Containers whose store
+    /// settings it can't decode stay: a library never removes those, it can
+    /// only replace one with a container of the same name or `url_prefix`.
+    /// Supplying `virtual_chunk_containers` when opening a repository
+    /// likewise replaces only the decodable containers.
     pub fn clear_virtual_chunk_containers(&mut self) {
         self.virtual_chunk_containers = Some(Default::default());
+    }
+
+    /// Decode the configuration a repo info stores (`Repo.config`), and what
+    /// of it this library can't decode. Never fails: a top-level key whose
+    /// value this library can't decode reads as absent, and a virtual chunk
+    /// container whose store settings it can't decode is kept as
+    /// undecodable. Logs a warning for each.
+    pub(crate) fn from_stored(bytes: &[u8]) -> (Self, UndecodableConfig) {
+        let decoded = decode_stored(bytes);
+        for problem in decoded.problems {
+            tracing::warn!("{problem}");
+        }
+        (decoded.config, decoded.undecodable)
+    }
+
+    /// Encode the configuration as a repo info stores it, merged into
+    /// `current`, the stored configuration of the repo info it replaces. Of
+    /// `current`, it keeps the keys this library doesn't know, the values of
+    /// known keys it can't decode (unless this configuration sets the key and
+    /// `undecodable`, what reading this configuration couldn't decode, doesn't
+    /// list it), and the virtual chunk containers whose store settings it can't
+    /// decode (unless a container of this configuration replaces one: same
+    /// key or name).
+    pub(crate) fn to_stored(
+        &self,
+        undecodable: &UndecodableConfig,
+        current: Option<&[u8]>,
+    ) -> IcechunkResult<StoredRepositoryConfig> {
+        let ours_bytes = flexbuffers::to_vec(self).map_err(Box::new).capture()?;
+        let ours = Reader::get_root(ours_bytes.as_slice())
+            .and_then(|root| root.get_map())
+            .map_err(reader_error)?;
+        let current_map = current
+            .and_then(|bytes| Reader::get_root(bytes).and_then(|r| r.get_map()).ok());
+        let current_decoded = current.map(decode_stored);
+        let current_undecodable_keys =
+            current_decoded.as_ref().map(|d| &d.undecodable.keys);
+        let kept_containers: Vec<(&str, Reader<&[u8]>)> =
+            match (&current_decoded, &current_map) {
+                (Some(decoded), Some(current)) => {
+                    let entries = current
+                        .index(VIRTUAL_CHUNK_CONTAINERS_KEY)
+                        .and_then(|value| value.get_map())
+                        .ok();
+                    decoded
+                        .undecodable
+                        .virtual_chunk_containers
+                        .iter()
+                        .filter(|(key, cont)| {
+                            !self
+                                .virtual_chunk_containers
+                                .as_ref()
+                                .is_some_and(|ours| replaces(ours, key, cont.name()))
+                        })
+                        .filter_map(|(key, _)| {
+                            Some((
+                                key.as_str(),
+                                entries.as_ref()?.index(key.as_str()).ok()?,
+                            ))
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+
+        let mut merged = BTreeMap::new();
+        for (key, value) in ours.iter_keys().zip(ours.iter_values()) {
+            let is_null = value.flexbuffer_type() == FlexBufferType::Null;
+            let keeps_current = current_undecodable_keys
+                .is_some_and(|keys| keys.contains(key))
+                && (is_null || undecodable.keys.contains(key));
+            let stored = match current_map.as_ref().and_then(|c| c.index(key).ok()) {
+                Some(current) if keeps_current => StoredValue::Value(current),
+                _ if key == VIRTUAL_CHUNK_CONTAINERS_KEY
+                    && !kept_containers.is_empty() =>
+                {
+                    let mut containers: BTreeMap<_, _> = kept_containers
+                        .iter()
+                        .map(|(key, value)| (*key, StoredValue::Value(value.clone())))
+                        .collect();
+                    if !is_null {
+                        let decoded = value.as_map();
+                        containers.extend(
+                            decoded
+                                .iter_keys()
+                                .zip(decoded.iter_values().map(StoredValue::Value)),
+                        );
+                    }
+                    StoredValue::Map(containers)
+                }
+                _ => StoredValue::Value(value),
+            };
+            merged.insert(key, stored);
+        }
+        if let Some(current) = &current_map {
+            for (key, value) in current.iter_keys().zip(current.iter_values()) {
+                merged.entry(key).or_insert(StoredValue::Value(value));
+            }
+        }
+        let bytes = flexbuffers::to_vec(&merged).map_err(Box::new).capture()?;
+        Ok(StoredRepositoryConfig(bytes))
+    }
+}
+
+const VIRTUAL_CHUNK_CONTAINERS_KEY: &str = "virtual_chunk_containers";
+
+/// A repository configuration encoded as a repo info stores it, see
+/// [`RepositoryConfig::to_stored`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredRepositoryConfig(Vec<u8>);
+
+impl Serialize for StoredRepositoryConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let root =
+            Reader::get_root(self.0.as_slice()).map_err(serde::ser::Error::custom)?; // codespell:ignore ser
+        (&root).serialize(serializer)
+    }
+}
+
+enum StoredValue<'a> {
+    Value(Reader<&'a [u8]>),
+    Map(BTreeMap<&'a str, StoredValue<'a>>),
+}
+
+impl Serialize for StoredValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::Map(map) => map.serialize(serializer),
+        }
+    }
+}
+
+fn reader_error(err: ReaderError) -> IcechunkFormatError {
+    IcechunkFormatError::capture(
+        IcechunkFormatErrorKind::DeserializationErrorFlexBuffers(Box::new(err.into())),
+    )
+}
+
+struct DecodedStoredConfig {
+    config: RepositoryConfig,
+    undecodable: UndecodableConfig,
+    problems: Vec<String>,
+}
+
+fn decode_stored(bytes: &[u8]) -> DecodedStoredConfig {
+    let map = match Reader::get_root(bytes).and_then(|root| root.get_map()) {
+        Ok(map) => map,
+        Err(err) => {
+            return DecodedStoredConfig {
+                config: RepositoryConfig::default(),
+                undecodable: UndecodableConfig::default(),
+                problems: vec![format!(
+                    "ignoring the repository configuration, this Icechunk library can't decode it: {err}"
+                )],
+            };
+        }
+    };
+    let mut decoder = StoredConfigDecoder {
+        map,
+        undecodable_keys: BTreeSet::new(),
+        problems: Vec::new(),
+    };
+    let (virtual_chunk_containers, undecodable_virtual_chunk_containers) =
+        decoder.virtual_chunk_containers();
+    let config = RepositoryConfig {
+        inline_chunk_threshold_bytes: decoder.key("inline_chunk_threshold_bytes"),
+        get_partial_values_concurrency: decoder.key("get_partial_values_concurrency"),
+        compression: decoder.key("compression"),
+        max_concurrent_requests: decoder.key("max_concurrent_requests"),
+        max_concurrent_decodes: decoder.key("max_concurrent_decodes"),
+        caching: decoder.key("caching"),
+        storage: decoder.key("storage"),
+        virtual_chunk_containers,
+        manifest: decoder.key("manifest"),
+        previous_file: decoder.key("previous_file"),
+        repo_update_retries: decoder.key("repo_update_retries"),
+        num_updates_per_repo_info_file: decoder.key("num_updates_per_repo_info_file"),
+        ic3: decoder.key("ic3"),
+    };
+    DecodedStoredConfig {
+        config,
+        undecodable: UndecodableConfig {
+            keys: decoder.undecodable_keys,
+            virtual_chunk_containers: undecodable_virtual_chunk_containers,
+        },
+        problems: decoder.problems,
+    }
+}
+
+/// Decodes the top-level keys of a stored configuration one at a time.
+struct StoredConfigDecoder<'a> {
+    map: MapReader<&'a [u8]>,
+    undecodable_keys: BTreeSet<String>,
+    problems: Vec<String>,
+}
+
+impl<'a> StoredConfigDecoder<'a> {
+    fn fail(&mut self, key: &str, reason: impl Display) {
+        self.undecodable_keys.insert(key.to_string());
+        self.problems.push(format!(
+            "ignoring the repository configuration key `{key}`, this Icechunk library can't decode its value: {reason}"
+        ));
+    }
+
+    fn value(&mut self, key: &str) -> Option<Reader<&'a [u8]>> {
+        match self.map.index(key) {
+            Ok(value) => Some(value),
+            Err(ReaderError::KeyNotFound) => None,
+            Err(err) => {
+                self.fail(key, err);
+                None
+            }
+        }
+    }
+
+    fn key<T: DeserializeOwned>(&mut self, key: &str) -> Option<T> {
+        let value = self.value(key)?;
+        Option::<T>::deserialize(value).unwrap_or_else(|err| {
+            self.fail(key, err);
+            None
+        })
+    }
+
+    /// The containers that decode, and those whose store settings don't.
+    /// The first is `Some` whenever the stored value is a map.
+    fn virtual_chunk_containers(
+        &mut self,
+    ) -> (
+        Option<HashMap<String, VirtualChunkContainer>>,
+        HashMap<String, UndecodableVirtualChunkContainer>,
+    ) {
+        let key = VIRTUAL_CHUNK_CONTAINERS_KEY;
+        let mut undecodable = HashMap::new();
+        let Some(value) = self.value(key) else {
+            return (None, undecodable);
+        };
+        if value.flexbuffer_type() == FlexBufferType::Null {
+            return (None, undecodable);
+        }
+        let entries = match value.get_map() {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.fail(key, err);
+                return (None, undecodable);
+            }
+        };
+        let mut decoded = HashMap::new();
+        for (entry_key, entry) in entries.iter_keys().zip(entries.iter_values()) {
+            let err = match VirtualChunkContainer::deserialize(entry.clone()) {
+                Ok(cont) => {
+                    decoded.insert(entry_key.to_string(), cont);
+                    continue;
+                }
+                Err(err) => err,
+            };
+            let string_field =
+                |name: &str| {
+                    entry.as_map().index(name).ok().and_then(|value| {
+                        Option::<String>::deserialize(value).ok().flatten()
+                    })
+                };
+            self.problems.push(format!(
+                "the virtual chunk container `{entry_key}` has settings this Icechunk library can't decode, its chunks can't be read: {err}"
+            ));
+            undecodable.insert(
+                entry_key.to_string(),
+                UndecodableVirtualChunkContainer::new(
+                    string_field("name"),
+                    string_field("url_prefix"),
+                ),
+            );
+        }
+        (Some(decoded), undecodable)
     }
 }
 
@@ -774,9 +1398,11 @@ pub enum Credentials {
 mod tests {
     #[cfg(feature = "object-store-http")]
     use crate::config::HttpConfig;
+    use std::collections::BTreeSet;
+
     use crate::{
         ObjectStoreConfig, RepositoryConfig,
-        config::S3Options,
+        config::{CachingConfig, S3Options, UndecodableConfig},
         strategies::{repository_config, s3_static_credentials},
         virtual_chunks::VirtualChunkContainer,
     };
@@ -804,6 +1430,137 @@ mod tests {
 
     #[cfg(feature = "object-store-azure")]
     use crate::strategies::azure_static_credentials;
+
+    #[icechunk_macros::test]
+    fn metadata_page_cache_sizes_default_and_merge() {
+        let d = CachingConfig::default();
+        assert_eq!(d.num_bytes_metadata_pages(), 512 << 20);
+        assert_eq!(d.num_bytes_decoded_metadata_pages(), 256 << 20);
+
+        let set = CachingConfig {
+            num_bytes_metadata_pages: Some(1 << 20),
+            ..CachingConfig::default()
+        };
+        let other = CachingConfig {
+            num_bytes_decoded_metadata_pages: Some(0),
+            ..CachingConfig::default()
+        };
+        let merged = set.merge(other);
+        assert_eq!(merged.num_bytes_metadata_pages(), 1 << 20);
+        assert_eq!(merged.num_bytes_decoded_metadata_pages(), 0);
+        assert_eq!(merged.merge(d), merged);
+
+        // stored configs from before these fields still decode
+        let old: CachingConfig =
+            serde_json::from_str(r#"{"num_chunk_refs": 3}"#).unwrap();
+        assert_eq!(old.num_bytes_metadata_pages, None);
+    }
+
+    #[icechunk_macros::test]
+    fn ic3_config_defaults_round_trip_and_merge() {
+        use crate::config::Ic3Config;
+
+        let d = RepositoryConfig::default();
+        assert_eq!(d.ic3, None);
+        let c = d.ic3();
+        assert_eq!(c.node_leaf_target_bytes(), 750_000);
+        assert_eq!(c.chunk_refs_leaf_target_bytes(), 750_000);
+        assert_eq!(c.index_leaf_target_bytes(), 1_200_000);
+        assert_eq!(c.internal_target_bytes(), 400_000);
+        assert_eq!(c.decoded_cap_bytes(), 16 << 20);
+        assert_eq!(c.root_budget_bytes(), 1 << 20);
+        assert_eq!(c.delta_root_budget_bytes(), 16 << 10);
+        assert_eq!(c.index_root_budget_bytes(), 16 << 10);
+        assert_eq!(c.in_record_refs_max_bytes(), 1024);
+        assert_eq!(c.delta_fanout(), 10);
+        assert_eq!(c.delta_tiers(), 3);
+        assert_eq!(c.zstd_level(), 3);
+        assert_eq!(c.merge_refs_batch(), 1_000_000);
+        assert_eq!(c.merge_lookup_batch(), 4096);
+        assert_eq!(c.catalog_snapshots_low_bytes(), 32 << 10);
+        assert_eq!(c.catalog_snapshots_high_bytes(), 64 << 10);
+        assert_eq!(c.catalog_ops_low_bytes(), 8 << 10);
+        assert_eq!(c.catalog_ops_high_bytes(), 16 << 10);
+        assert_eq!(c.catalog_snapshot_leaf_target_bytes(), 256 << 10);
+        assert_eq!(c.catalog_ops_leaf_target_bytes(), 64 << 10);
+        assert_eq!(c.catalog_internal_target_bytes(), 64 << 10);
+        assert_eq!(c.catalog_root_budget_bytes(), 4 << 10);
+
+        let set = Ic3Config {
+            node_leaf_target_bytes: Some(2048),
+            zstd_level: Some(-1),
+            delta_fanout: Some(4),
+            catalog_snapshots_low_bytes: Some(300),
+            catalog_ops_leaf_target_bytes: Some(1000),
+            ..Ic3Config::default()
+        };
+        let with = RepositoryConfig { ic3: Some(set), ..RepositoryConfig::default() };
+        assert_eq!(with.ic3().node_leaf_target_bytes(), 2048);
+        assert_eq!(with.ic3().zstd_level(), -1);
+        assert_eq!(with.ic3().internal_target_bytes(), 400_000);
+        assert_eq!(with.ic3().catalog_snapshots_low_bytes(), 300);
+        assert_eq!(with.ic3().catalog_ops_leaf_target_bytes(), 1000);
+        assert_eq!(with.ic3().catalog_snapshots_high_bytes(), 64 << 10);
+
+        for config in [d.clone(), with.clone()] {
+            let json = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<RepositoryConfig>(&json).unwrap(), config);
+            let yaml = serde_yaml_ng::to_string(&config).unwrap();
+            assert_eq!(
+                serde_yaml_ng::from_str::<RepositoryConfig>(&yaml).unwrap(),
+                config
+            );
+            let rmp = rmp_serde::to_vec(&config).unwrap();
+            assert_eq!(rmp_serde::from_slice::<RepositoryConfig>(&rmp).unwrap(), config);
+            let stored = flexbuffers::to_vec(
+                config.to_stored(&UndecodableConfig::default(), None).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                RepositoryConfig::from_stored(&stored),
+                (config.clone(), UndecodableConfig::default())
+            );
+        }
+        // A configuration written without the key reads as unset.
+        let old: RepositoryConfig =
+            serde_json::from_str(r#"{"inline_chunk_threshold_bytes": 7}"#).unwrap();
+        assert_eq!(old.ic3, None);
+
+        let other = Ic3Config {
+            zstd_level: Some(5),
+            root_budget_bytes: Some(4096),
+            index_root_budget_bytes: Some(2048),
+            catalog_snapshots_low_bytes: Some(500),
+            catalog_snapshots_high_bytes: Some(1),
+            catalog_ops_low_bytes: Some(2),
+            catalog_ops_high_bytes: Some(3),
+            catalog_snapshot_leaf_target_bytes: Some(4),
+            catalog_internal_target_bytes: Some(6),
+            catalog_root_budget_bytes: Some(7),
+            ..Ic3Config::default()
+        };
+        let merged = with
+            .merge(RepositoryConfig { ic3: Some(other), ..RepositoryConfig::default() });
+        let expected = Ic3Config {
+            node_leaf_target_bytes: Some(2048),
+            zstd_level: Some(5),
+            delta_fanout: Some(4),
+            root_budget_bytes: Some(4096),
+            index_root_budget_bytes: Some(2048),
+            catalog_snapshots_low_bytes: Some(500),
+            catalog_snapshots_high_bytes: Some(1),
+            catalog_ops_low_bytes: Some(2),
+            catalog_ops_high_bytes: Some(3),
+            catalog_snapshot_leaf_target_bytes: Some(4),
+            catalog_ops_leaf_target_bytes: Some(1000),
+            catalog_internal_target_bytes: Some(6),
+            catalog_root_budget_bytes: Some(7),
+            ..Ic3Config::default()
+        };
+        assert_eq!(merged.ic3, Some(expected));
+        assert_eq!(with.merge(RepositoryConfig::default()).ic3, Some(set));
+        assert_eq!(d.merge(with).ic3, Some(set));
+    }
 
     #[icechunk_macros::test]
     fn test_max_concurrent_manifest_fetches_during_commit_default_and_merge() {
@@ -1203,5 +1960,221 @@ manifest: null
             }
             other => panic!("Expected Http, got {other:?}"),
         }
+    }
+
+    proptest! {
+        /// What this library stores, it and older libraries (which decode
+        /// the whole map at once) read back unchanged.
+        #[icechunk_macros::test]
+        fn stored_config_round_trips(config in repository_config()) {
+            let stored = flexbuffers::to_vec(
+                config.to_stored(&UndecodableConfig::default(), None).unwrap(),
+            )
+            .unwrap();
+            prop_assert_eq!(
+                RepositoryConfig::from_stored(&stored),
+                (config.clone(), UndecodableConfig::default())
+            );
+            let strict: RepositoryConfig = flexbuffers::from_slice(&stored).unwrap();
+            prop_assert_eq!(&strict, &config);
+        }
+    }
+
+    fn stored(value: &serde_json::Value) -> Vec<u8> {
+        flexbuffers::to_vec(value).unwrap()
+    }
+
+    fn stored_as_json(
+        config: &RepositoryConfig,
+        undecodable: &UndecodableConfig,
+        current: Option<&[u8]>,
+    ) -> serde_json::Value {
+        let bytes =
+            flexbuffers::to_vec(config.to_stored(undecodable, current).unwrap()).unwrap();
+        flexbuffers::from_slice(&bytes).unwrap()
+    }
+
+    fn later_config() -> serde_json::Value {
+        let container = VirtualChunkContainer::new_named(
+            "known".to_string(),
+            "s3://bucket/".to_string(),
+            ObjectStoreConfig::S3(S3Options::default()),
+        )
+        .unwrap();
+        serde_json::json!({
+            "inline_chunk_threshold_bytes": 7,
+            "caching": "not a map",
+            "key_from_the_future": [1, 2, 3],
+            "virtual_chunk_containers": {
+                "s3://bucket/": serde_json::to_value(&container).unwrap(),
+                "future://bucket/": {
+                    "name": "future",
+                    "url_prefix": "future://bucket/",
+                    "store": {"storage_from_the_future": {"a": 1}},
+                },
+            },
+        })
+    }
+
+    #[icechunk_macros::test]
+    fn stored_config_decodes_each_key_on_its_own() {
+        let (config, undecodable) =
+            RepositoryConfig::from_stored(&stored(&later_config()));
+        assert_eq!(config.inline_chunk_threshold_bytes, Some(7));
+        assert_eq!(config.caching, None);
+        let decoded: Vec<_> =
+            config.virtual_chunk_containers().map(|c| c.url_prefix()).collect();
+        assert_eq!(decoded, vec!["s3://bucket/"]);
+        let undecodable_containers: Vec<_> = undecodable
+            .virtual_chunk_containers()
+            .map(|c| (c.name(), c.url_prefix()))
+            .collect();
+        assert_eq!(
+            undecodable_containers,
+            vec![(Some("future"), Some("future://bucket/"))]
+        );
+        assert_eq!(undecodable.keys, BTreeSet::from(["caching".to_string()]));
+    }
+
+    #[icechunk_macros::test]
+    fn stored_config_that_is_not_a_map_reads_as_the_default() {
+        for bytes in [stored(&serde_json::json!([1, 2])), b"garbage".to_vec(), Vec::new()]
+        {
+            assert_eq!(
+                RepositoryConfig::from_stored(&bytes),
+                (RepositoryConfig::default(), UndecodableConfig::default())
+            );
+        }
+    }
+
+    #[icechunk_macros::test]
+    fn to_stored_keeps_what_it_cannot_decode_unless_set_by_intent() {
+        let later = later_config();
+        let current = stored(&later);
+        let (read, undecodable) = RepositoryConfig::from_stored(&current);
+        // a value injected without merging, as opening injects defaults
+        let config = RepositoryConfig {
+            caching: Some(CachingConfig::default()),
+            inline_chunk_threshold_bytes: Some(8),
+            ..read.clone()
+        };
+        let saved = stored_as_json(&config, &undecodable, Some(&current));
+        assert_eq!(saved["inline_chunk_threshold_bytes"], 8);
+        for key in ["caching", "key_from_the_future", "virtual_chunk_containers"] {
+            assert_eq!(saved[key], later[key], "{key}");
+        }
+
+        // the same value echoed back through a merge doesn't count as setting it
+        let echoed = config.merge(config.clone());
+        let echoed_undecodable = undecodable.clone().after_merge(&config, &echoed);
+        assert_eq!(
+            stored_as_json(&echoed, &echoed_undecodable, Some(&current))["caching"],
+            later["caching"]
+        );
+
+        let caching = CachingConfig { num_chunk_refs: Some(3), ..Default::default() };
+        let set = config
+            .merge(RepositoryConfig { caching: Some(caching), ..Default::default() });
+        let set_undecodable = undecodable.after_merge(&config, &set);
+        let saved = stored_as_json(&set, &set_undecodable, Some(&current));
+        assert_eq!(saved["caching"], serde_json::to_value(caching).unwrap());
+
+        // a known key that a concurrent writer made undecodable, and that this
+        // configuration doesn't set, is kept
+        let saved = stored_as_json(
+            &RepositoryConfig::default(),
+            &UndecodableConfig::default(),
+            Some(&current),
+        );
+        assert_eq!(saved["caching"], later["caching"]);
+    }
+
+    #[icechunk_macros::test]
+    fn to_stored_takes_undecodable_containers_from_the_current_configuration() {
+        let later = later_config();
+        let current = stored(&later);
+        // a configuration that never saw them, as after a binding round trip
+        let mut config = RepositoryConfig::default();
+        config.clear_virtual_chunk_containers();
+        let saved =
+            stored_as_json(&config, &UndecodableConfig::default(), Some(&current));
+        let containers = saved["virtual_chunk_containers"].as_object().unwrap();
+        assert_eq!(containers.keys().collect::<Vec<_>>(), vec!["future://bucket/"]);
+        assert_eq!(
+            containers["future://bucket/"],
+            later["virtual_chunk_containers"]["future://bucket/"]
+        );
+    }
+
+    #[icechunk_macros::test]
+    fn setting_a_container_replaces_an_undecodable_one_of_the_same_name() {
+        let later = later_config();
+        let current = stored(&later);
+        let (read, undecodable) = RepositoryConfig::from_stored(&current);
+        let replacement = VirtualChunkContainer::new_named(
+            "future".to_string(),
+            "s3://other/".to_string(),
+            ObjectStoreConfig::S3(S3Options::default()),
+        )
+        .unwrap();
+        let mut config = read.clone();
+        config.set_virtual_chunk_container(replacement.clone()).unwrap();
+        let undecodable = undecodable.after_merge(&read, &config);
+        assert_eq!(undecodable.virtual_chunk_containers().count(), 0);
+
+        let saved = stored_as_json(&config, &undecodable, Some(&current));
+        let containers = saved["virtual_chunk_containers"].as_object().unwrap();
+        let mut keys: Vec<_> = containers.keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["s3://bucket/", "s3://other/"]);
+        assert_eq!(
+            containers["s3://other/"],
+            serde_json::to_value(&replacement).unwrap()
+        );
+    }
+
+    #[icechunk_macros::test]
+    fn merge_keeps_undecodable_containers_unless_replaced() {
+        let (config, undecodable) =
+            RepositoryConfig::from_stored(&stored(&later_config()));
+        let after = |merged: &RepositoryConfig| {
+            undecodable
+                .clone()
+                .after_merge(&config, merged)
+                .virtual_chunk_containers()
+                .count()
+        };
+        let kept = config.merge(RepositoryConfig {
+            virtual_chunk_containers: Some(Default::default()),
+            ..Default::default()
+        });
+        assert_eq!(after(&kept), 1);
+        let mut cleared = config.clone();
+        cleared.clear_virtual_chunk_containers();
+        assert_eq!(after(&cleared), 1);
+
+        let mut replacing = RepositoryConfig::default();
+        replacing
+            .set_virtual_chunk_container(
+                VirtualChunkContainer::new_named(
+                    "future".to_string(),
+                    "s3://other/".to_string(),
+                    ObjectStoreConfig::S3(S3Options::default()),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(after(&config.merge(replacing)), 0);
+    }
+
+    /// Repositories, which hold it, are serialized with `rmp_serde`, e.g. to
+    /// send them to other processes.
+    #[icechunk_macros::test]
+    fn undecodable_config_survives_rmp_serialization() {
+        let (_, undecodable) = RepositoryConfig::from_stored(&stored(&later_config()));
+        let bytes = rmp_serde::to_vec(&undecodable).unwrap();
+        let roundtrip: UndecodableConfig = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(roundtrip, undecodable);
+        assert_eq!(roundtrip.virtual_chunk_containers().count(), 1);
     }
 }

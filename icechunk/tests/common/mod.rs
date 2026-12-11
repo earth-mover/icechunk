@@ -1,4 +1,5 @@
 pub(crate) mod capture;
+pub(crate) mod creation_race;
 #[expect(dead_code, reason = "only gc_bench lists proxies")]
 pub(crate) mod toxiproxy;
 
@@ -398,4 +399,15 @@ pub(crate) async fn listed_snapshots(
     repo: &Repository,
 ) -> Result<Vec<ListInfo<SnapshotId>>, Box<dyn std::error::Error>> {
     Ok(repo.asset_manager().list_snapshots().await?.try_collect().await?)
+}
+
+/// A minimal group `zarr.json`, compact with sorted keys as spec version 3 stores
+/// it, so it reads back byte-identical in every spec version.
+pub(crate) fn group_zarr_json() -> bytes::Bytes {
+    bytes::Bytes::from_static(br#"{"attributes":{},"node_type":"group","zarr_format":3}"#)
+}
+
+/// A minimal array `zarr.json`, in the same form as [`group_zarr_json`].
+pub(crate) fn array_zarr_json() -> bytes::Bytes {
+    bytes::Bytes::from_static(br#"{"attributes":{},"node_type":"array","zarr_format":3}"#)
 }

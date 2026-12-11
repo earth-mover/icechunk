@@ -16,6 +16,7 @@ The tree::
     IcechunkError
     ├── ConflictError
     │   └── RebaseFailedError
+    ├── MergeFailedError
     ├── NotFoundError                 (also a KeyError)
     │   ├── NodeNotFoundError
     │   ├── SnapshotNotFoundError
@@ -32,9 +33,25 @@ The tree::
 
 from enum import StrEnum
 
-from icechunk._icechunk_python import (
-    IcechunkError,
-)
+from icechunk._icechunk_python import IcechunkError
+
+# the Rust classifier looks every raised class up in this module
+__all__ = [
+    "AlreadyExistsError",
+    "ErrorKind",
+    "FormatError",
+    "IcechunkError",
+    "InternalError",
+    "InvalidInputError",
+    "NodeNotFoundError",
+    "NotFoundError",
+    "ReadOnlyError",
+    "RefNotFoundError",
+    "RepositoryNotFoundError",
+    "SessionStateError",
+    "SnapshotNotFoundError",
+    "StorageError",
+]
 
 
 class ErrorKind(StrEnum):
@@ -54,10 +71,23 @@ class ErrorKind(StrEnum):
     COMMIT_CONFLICT = "commit-conflict"
     BRANCH_UPDATE_CONFLICT = "branch-update-conflict"
     REBASE_FAILED = "rebase-failed"
+    REBASE_NOT_AVAILABLE = "rebase-not-available"
     CONFIG_UPDATED = "config-updated"
     REPO_INFO_UPDATED = "repo-info-updated"
     UPDATE_ATTEMPTS_EXHAUSTED = "update-attempts-exhausted"
     GC_DELETES_FAILING = "gc-deletes-failing"
+    # branch merges
+    MERGE_CONFLICTS_UNRESOLVED = "merge-conflicts-unresolved"
+    MERGE_BASE_AMBIGUOUS = "merge-base-ambiguous"
+    MERGE_HISTORY_MISSING = "merge-history-missing"
+    MERGE_INDEX_CONFLICT = "merge-index-conflict"
+    INVALID_MERGE_RESOLUTION = "invalid-merge-resolution"
+    MERGE_RESOLVER_FAILED = "merge-resolver-failed"
+    MERGE_ATTEMPTS_EXHAUSTED = "merge-attempts-exhausted"
+    MERGE_BATCH_ABORTED = "merge-batch-aborted"
+    MERGE_BATCH_WRONG_BASE = "merge-batch-wrong-base"
+    MERGE_BATCH_BASE_NOT_IN_BRANCH = "merge-batch-base-not-in-branch"
+    MERGE_BATCH_DUPLICATE_SOURCE = "merge-batch-duplicate-source"
     # not found
     NODE_NOT_FOUND = "node-not-found"
     ANCESTOR_NODE_NOT_FOUND = "ancestor-node-not-found"
@@ -81,6 +111,7 @@ class ErrorKind(StrEnum):
     READ_ONLY_STORE = "read-only-store"
     READ_ONLY_STORAGE = "read-only-storage"
     READ_ONLY_REPOSITORY = "read-only-repository"
+    MISSING_WRITER_FEATURES = "missing-writer-features"
     # invalid input
     INVALID_KEY = "invalid-key"
     INVALID_CHUNK_INDEX = "invalid-chunk-index"
@@ -98,6 +129,9 @@ class ErrorKind(StrEnum):
     INVALID_BYTE_RANGE = "invalid-byte-range"
     INVALID_COMMIT_CONFIGURATION = "invalid-commit-configuration"
     INVALID_ARRAY_METADATA = "invalid-array-metadata"
+    INVALID_QUERY = "invalid-query"
+    INVALID_INDEX_OPERATION = "invalid-index-operation"
+    STRICT_INDEX_VIOLATION = "strict-index-violation"
     INVALID_FEATURE_FLAG = "invalid-feature-flag"
     INVALID_VIRTUAL_REF = "invalid-virtual-ref"
     INVALID_CREDENTIALS = "invalid-credentials"
@@ -110,6 +144,7 @@ class ErrorKind(StrEnum):
     COMMIT_NOT_ALLOWED = "commit-not-allowed"
     MERGE_NOT_ALLOWED = "merge-not-allowed"
     CANNOT_FORK_READ_ONLY_SESSION = "cannot-fork-read-only-session"
+    NOT_A_DETACHED_SESSION = "not-a-detached-session"
     REARRANGE_SESSION_ONLY = "rearrange-session-only"
     NON_REARRANGE_SESSION = "non-rearrange-session"
     MOVE_INTO_SELF_OR_DESCENDANT = "move-into-self-or-descendant"
@@ -128,8 +163,28 @@ class ErrorKind(StrEnum):
     FEATURE_FLAG_DISABLED = "feature-flag-disabled"
     TAG_ERROR = "tag-error"
     INVALID_REPOSITORY_MIGRATION = "invalid-repository-migration"
+    LAYOUT_CONVERSION_IN_PROGRESS = "layout-conversion-in-progress"
+    UPGRADE_UNFINISHED = "upgrade-unfinished"
+    UPGRADE_UNSUPPORTED_STORAGE = "upgrade-unsupported-storage"
+    UPGRADE_ALREADY_UPGRADED = "upgrade-already-upgraded"
+    UPGRADE_INVALID_NODE_METADATA = "upgrade-invalid-node-metadata"
+    UPGRADE_STALE_CONVERSION = "upgrade-stale-conversion"
+    UPGRADE_MISSING_OBJECT = "upgrade-missing-object"
+    UPGRADE_DAMAGED_SNAPSHOT = "upgrade-damaged-snapshot"
+    UPGRADE_CHECK_MISMATCH = "upgrade-check-mismatch"
+    UPGRADE_ALREADY_SWITCHED = "upgrade-already-switched"
+    UPGRADE_CONDITIONAL_WRITES_DISABLED = "upgrade-conditional-writes-disabled"
+    UPGRADE_OTHER_WRITER = "upgrade-other-writer"
+    UPGRADE_WRITE_AFTER_SWITCH = "upgrade-write-after-switch"
+    UPGRADE_METADATA_UPDATES_DISABLED = "upgrade-metadata-updates-disabled"
+    UPGRADE_INVALID_METADATA = "upgrade-invalid-metadata"
+    UPGRADE_MISSING_OPS_LOG = "upgrade-missing-ops-log"
+    UPGRADE_DISCARD_FAILED = "upgrade-discard-failed"
+    NOT_UPGRADED = "not-upgraded"
+    CLEANUP_DELETES_FAILING = "cleanup-deletes-failing"
     # storage / environment
     OBJECT_NOT_FOUND = "object-not-found"
+    ACCESS_DENIED = "access-denied"
     OBJECT_STORE = "object-store"
     IO = "io"
     STORAGE_CONFIG = "storage-config"
@@ -148,6 +203,7 @@ class ErrorKind(StrEnum):
     INVALID_FILE_FORMAT = "invalid-file-format"
     UNSUPPORTED_SPEC_VERSION = "unsupported-spec-version"
     UNSUPPORTED_OPERATION_FOR_VERSION = "unsupported-operation-for-version"
+    UNSUPPORTED_INDEX = "unsupported-index"
     SNAPSHOT_TIMESTAMP = "snapshot-timestamp"
     DUPLICATE_SNAPSHOT_ID = "duplicate-snapshot-id"
     # internal

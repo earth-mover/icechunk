@@ -157,7 +157,7 @@ prop_compose! {
 }
 
 pub fn node_id() -> impl Strategy<Value = NodeId> {
-    uniform8(any::<u8>()).prop_map(NodeId::new)
+    uniform8(any::<u8>()).prop_map(NodeId::from_v2_bytes)
 }
 
 fn chunk_id() -> impl Strategy<Value = ChunkId> {

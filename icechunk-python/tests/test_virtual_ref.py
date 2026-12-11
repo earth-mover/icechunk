@@ -20,7 +20,6 @@ from icechunk import (
     containers_credentials,
     http_store,
     in_memory_storage,
-    local_filesystem_storage,
     local_filesystem_store,
     s3_credentials,
     s3_store,
@@ -33,7 +32,7 @@ from icechunk.credentials import (
     s3_anonymous_credentials,
 )
 from icechunk.repository import Repository
-from tests.conftest import Permission, write_chunks_to_minio
+from tests.conftest import Permission, fs_storage, write_chunks_to_minio
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
@@ -268,6 +267,7 @@ async def test_public_virtual_refs(
     authorize_with_none: bool,
     use_async: bool,
     any_spec_version: int | None,
+    fs_backend: str,
 ) -> None:
     config = RepositoryConfig.default()
     container = VirtualChunkContainer(url_prefix, store_config)
@@ -277,7 +277,9 @@ async def test_public_virtual_refs(
 
     def open_repo() -> Repository:
         return Repository.open_or_create(
-            storage=local_filesystem_storage(f"{tmpdir}/virtual-{container_type}"),
+            storage=fs_storage(
+                fs_backend, f"{tmpdir}/virtual-{container_type}", any_spec_version
+            ),
             config=config,
             authorize_virtual_chunk_access={url_prefix: credentials},
             create_version=any_spec_version,
@@ -558,9 +560,9 @@ def test_cannot_write_invalid_urls(any_spec_version: int | None) -> None:
         )
 
 
-def test_set_virtual_refs_arr_skips_empty_paths() -> None:
+def test_set_virtual_refs_arr_skips_empty_paths(spec_version: int | None) -> None:
     """Empty paths represent missing chunks and should be silently skipped."""
-    repo = Repository.create(storage=in_memory_storage())
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     store = session.store
 
@@ -585,7 +587,7 @@ def test_set_virtual_refs_arr_skips_empty_paths() -> None:
     assert sorted(locations) == ["s3://bucket/a.nc", "s3://bucket/c.nc"]
 
 
-def test_set_virtual_refs_preserves_url_parts() -> None:
+def test_set_virtual_refs_preserves_url_parts(spec_version: int | None) -> None:
     """Regression test for https://github.com/earth-mover/icechunk/issues/2218
 
     Virtual chunk locations used to drop userinfo, port, query and fragment from
@@ -597,7 +599,7 @@ def test_set_virtual_refs_preserves_url_parts() -> None:
     location = "https://user:pass@host.com:8443/a//b/../c.bin?versionId=42#frag"
     expected = location
 
-    repo = Repository.create(storage=in_memory_storage())
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     store = session.store
 

@@ -31,6 +31,10 @@ use icechunk_types::sealed;
 
 /// User attributes stored on arrays and groups.
 pub mod attributes;
+/// The header and zstd frame every metadata file shares.
+pub mod envelope;
+/// The filesystem layout of the `repo.d` protocol.
+pub mod layout_v1;
 /// Chunk reference tables.
 pub mod manifest;
 
@@ -38,15 +42,25 @@ pub mod manifest;
 #[path = "./flatbuffers/all_generated.rs"]
 #[allow(clippy::all, warnings)]
 pub mod flatbuffers;
+/// Generated Flatbuffer types of the Icechunk 3 format.
+#[path = "./flatbuffers_v3/v3_generated.rs"]
+#[allow(clippy::all, warnings)]
+pub mod flatbuffers_v3;
 
 /// Repository metadata (version, properties).
 pub mod repo_info;
+/// The repo info file: [`envelope`] around a [`repo_info::RepoInfo`].
+pub mod repo_info_file;
 /// Flatbuffer serialization.
 pub mod serializers;
 /// Repository state at a point in time.
 pub mod snapshot;
 /// Change records for commits.
 pub mod transaction_log;
+/// The Icechunk 3 format.
+pub mod v3;
+/// Writer features listed in the repo info.
+pub mod writer_features;
 
 pub const CONFIG_FILE_PATH: &str = "config.yaml";
 pub const REPO_INFO_FILE_PATH: &str = "repo";
@@ -112,9 +126,62 @@ pub type ChunkId = ObjectId<12, ChunkTag>;
 /// Unique identifier for an attributes blob.
 pub type AttributesId = ObjectId<12, AttributesTag>;
 
-// A 1e-9 conflict probability requires 2^17.55 ~ 200k nodes
-/// The internal id of an array or group, unique only to a single store version
-pub type NodeId = ObjectId<8, NodeTag>;
+/// The internal id of an array or group.
+///
+/// Icechunk 2 ids are 8 random bytes stored in bytes 12..20, with bytes 0..12
+/// zero. Icechunk 3 ids are described in [`v3::ids`].
+// A literal, not `{ v3::ids::NODE_ID_LEN }`: rustc 1.95 ICEs ("broken MIR")
+// relating the unevaluated anon const in closure captures.
+pub type NodeId = ObjectId<20, NodeTag>;
+const _: () = assert!(v3::ids::NODE_ID_LEN == 20);
+
+/// Where an Icechunk 2 id's 8 bytes start in a [`NodeId`].
+const V2_ID_START: usize = v3::ids::NODE_ID_LEN - 8;
+
+impl NodeId {
+    /// An IC2 node id: 8 random bytes in bytes 12..20, bytes 0..12 zero.
+    // A 1e-9 conflict probability requires 2^17.55 ~ 200k nodes
+    pub fn random_v2() -> Self {
+        let mut buf = [0u8; v3::ids::NODE_ID_LEN];
+        rng().fill(&mut buf[V2_ID_START..]);
+        Self::new(buf)
+    }
+
+    /// The id an IC2 file stores as `bytes`.
+    pub fn from_v2_bytes(bytes: [u8; 8]) -> Self {
+        let mut buf = [0u8; v3::ids::NODE_ID_LEN];
+        buf[V2_ID_START..].copy_from_slice(&bytes);
+        Self::new(buf)
+    }
+
+    /// The 8 bytes an IC2 file stores for this id, or `None` if it is not an
+    /// IC2 id.
+    pub fn v2_bytes(&self) -> Option<[u8; 8]> {
+        let (high, low) = self.0.split_at(V2_ID_START);
+        if high.iter().any(|b| *b != 0) {
+            return None;
+        }
+        low.try_into().ok()
+    }
+
+    /// The string users see: an IC2 id prints as the base32 of its 8 stored
+    /// bytes (13 characters), any other id in full.
+    pub fn to_display_string(&self) -> String {
+        match self.v2_bytes() {
+            Some(bytes) => base32::encode(base32::Alphabet::Crockford, &bytes),
+            None => self.to_string(),
+        }
+    }
+
+    /// Like [`NodeId::v2_bytes`], but an error for ids IC2 files can't store.
+    pub fn try_v2_bytes(&self) -> Result<[u8; 8], IcechunkFormatErrorKind> {
+        self.v2_bytes().ok_or_else(|| {
+            IcechunkFormatErrorKind::V3(v3::V3Error::Invalid(format!(
+                "node id {self} can't be stored in an Icechunk 2 file"
+            )))
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub enum NodeType {
@@ -197,6 +264,16 @@ impl<const SIZE: usize, T: FileTypeTag> TryFrom<&str> for ObjectId<SIZE, T> {
         let bytes = base32::decode(base32::Alphabet::Crockford, value);
         let Some(bytes) = bytes else { return Err("Invalid ObjectId string") };
         Self::try_from(bytes.as_slice())
+    }
+}
+
+impl<const SIZE: usize, T: FileTypeTag> ObjectId<SIZE, T> {
+    /// Parses only the canonical encoding, the one [`Display`] writes.
+    /// `TryFrom<&str>` also accepts lowercase, the `I`, `L` and `O` aliases
+    /// and nonzero trailing bits, all names Icechunk never writes.
+    pub fn from_canonical_str(value: &str) -> Option<Self> {
+        let id = Self::try_from(value).ok()?;
+        (String::from(&id) == value).then_some(id)
     }
 }
 
@@ -419,6 +496,20 @@ pub enum IcechunkFormatErrorKind {
     InvalidArrayMetadata(String),
     #[error("Move operation missing required field '{0}'")]
     MissingRequiredField(String),
+    #[error(
+        "invalid writer feature name `{name}`: names use only lowercase ASCII letters, digits and `-` and end in `-v<n>`; names with `.` are reserved"
+    )]
+    InvalidWriterFeatureName { name: String },
+    #[error("invalid writer feature change: {0}")]
+    InvalidWriterFeatureChange(String),
+    #[error(
+        "this repo info has spec version {found} in its Repo table, but a spec 2.x repo info must have 2"
+    )]
+    InvalidRepoInfoSpecVersion { found: u8 },
+    #[error("malformed repo info: {0}")]
+    MalformedRepoInfo(String),
+    #[error(transparent)]
+    V3(#[from] v3::V3Error),
 }
 
 pub type IcechunkFormatError = ICError<IcechunkFormatErrorKind>;
@@ -450,6 +541,13 @@ pub mod format_constants {
         TransactionLog = 4,
         Chunk = 5,
         RepoInfo = 6,
+        // 7 was FilesystemStub on the fs-storage branch; it stays retired.
+        V3NodeLeaf = 8,
+        V3ChunkRefsLeaf = 9,
+        V3BTreeLeaf = 10,
+        V3BTreeDeltaLeaf = 11,
+        V3Internal = 12,
+        V3RecordLeaf = 13,
     }
 
     impl TryFrom<u8> for FileTypeBin {
@@ -465,6 +563,18 @@ pub mod format_constants {
                     Ok(FileTypeBin::TransactionLog)
                 }
                 n if n == FileTypeBin::Chunk as u8 => Ok(FileTypeBin::Chunk),
+                n if n == FileTypeBin::V3NodeLeaf as u8 => Ok(FileTypeBin::V3NodeLeaf),
+                n if n == FileTypeBin::V3ChunkRefsLeaf as u8 => {
+                    Ok(FileTypeBin::V3ChunkRefsLeaf)
+                }
+                n if n == FileTypeBin::V3BTreeLeaf as u8 => Ok(FileTypeBin::V3BTreeLeaf),
+                n if n == FileTypeBin::V3BTreeDeltaLeaf as u8 => {
+                    Ok(FileTypeBin::V3BTreeDeltaLeaf)
+                }
+                n if n == FileTypeBin::V3Internal as u8 => Ok(FileTypeBin::V3Internal),
+                n if n == FileTypeBin::V3RecordLeaf as u8 => {
+                    Ok(FileTypeBin::V3RecordLeaf)
+                }
                 n => Err(format!("Bad file type code: {n}")),
             }
         }
@@ -486,8 +596,9 @@ pub mod format_constants {
     )]
     pub enum SpecVersionBin {
         V1 = 1u8,
-        #[default]
         V2 = 2u8,
+        #[default]
+        V3 = 3u8,
         // When adding new versions here, don't forget to update the
         // PySpecVersion enum in icechunk-python/src/repository.rs too!
     }
@@ -499,6 +610,7 @@ pub mod format_constants {
             match value {
                 n if n == SpecVersionBin::V1 as u8 => Ok(SpecVersionBin::V1),
                 n if n == SpecVersionBin::V2 as u8 => Ok(SpecVersionBin::V2),
+                n if n == SpecVersionBin::V3 as u8 => Ok(SpecVersionBin::V3),
                 n => Err(IcechunkFormatErrorKind::InvalidSpecVersion {
                     found: n,
                     max_supported: Self::current() as u8,
@@ -518,6 +630,7 @@ pub mod format_constants {
             let s = match self {
                 SpecVersionBin::V1 => "1.0",
                 SpecVersionBin::V2 => "2.0",
+                SpecVersionBin::V3 => "3.0",
             };
             write!(f, "{s}")
         }
@@ -527,7 +640,6 @@ pub mod format_constants {
     #[repr(u8)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CompressionAlgorithmBin {
-        None = 0u8,
         Zstd = 1u8,
     }
 
@@ -536,9 +648,6 @@ pub mod format_constants {
 
         fn try_from(value: u8) -> Result<Self, Self::Error> {
             match value {
-                n if n == CompressionAlgorithmBin::None as u8 => {
-                    Ok(CompressionAlgorithmBin::None)
-                }
                 n if n == CompressionAlgorithmBin::Zstd as u8 => {
                     Ok(CompressionAlgorithmBin::Zstd)
                 }
@@ -784,6 +893,29 @@ mod tests {
     }
 
     #[icechunk_macros::test]
+    fn only_the_canonical_encoding_parses_strictly() {
+        let id = SnapshotId::new([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let canonical = "000G40R40M30E209185G";
+        assert_eq!(SnapshotId::from_canonical_str(canonical), Some(id.clone()));
+        for alias in [
+            "000g40r40m30e209185g",
+            "OOOG40R40M30E209185G",
+            "000G40R40M30E2O9I85G",
+            "000G40R40M30E2O9L85G",
+            // the last character's low 4 bits are padding
+            "000G40R40M30E209185H",
+        ] {
+            assert_eq!(SnapshotId::try_from(alias), Ok(id.clone()), "{alias}");
+            assert_eq!(SnapshotId::from_canonical_str(alias), None, "{alias}");
+        }
+        for wrong in
+            ["", &canonical[1..], &format!("{canonical}0"), "000G40R40M30E209185U"]
+        {
+            assert_eq!(SnapshotId::from_canonical_str(wrong), None, "{wrong}");
+        }
+    }
+
+    #[icechunk_macros::test]
     fn test_object_id_first_chars_are_every_possible_first_char() {
         // The first character encodes the top 5 bits of the first byte.
         let first_chars: HashSet<char> = (0..=u8::MAX)
@@ -815,14 +947,14 @@ mod tests {
     fn test_unknown_spec_version_gives_nice_error() {
         use format_constants::SpecVersionBin;
 
-        let future_version: u8 = 3;
+        let future_version: u8 = 4;
         let result = SpecVersionBin::try_from(future_version);
         assert!(result.is_err());
         let err = result.unwrap_err();
 
         let msg = err.to_string();
         assert!(
-            msg.contains("format version 3"),
+            msg.contains("format version 4"),
             "Error should mention the found version: {msg}"
         );
         assert!(
@@ -832,8 +964,8 @@ mod tests {
     }
 
     /// Build a binary file header with an arbitrary impl string (right-padded to
-    /// `ICECHUNK_IMPL_NAME_LEN`, mirroring `binary_file_header` in the `icechunk`
-    /// crate), so tests can exercise `parse_file_header` directly.
+    /// `ICECHUNK_IMPL_NAME_LEN`, mirroring [`envelope::binary_file_header`]),
+    /// so tests can exercise `parse_file_header` directly.
     fn make_header(impl_name: &str, spec: u8, file_type: u8, compression: u8) -> Vec<u8> {
         use format_constants::*;
         let mut buf = Vec::with_capacity(ICECHUNK_FILE_HEADER_LEN);
@@ -875,7 +1007,7 @@ mod tests {
             "ic-9.9.9",
             SpecVersionBin::V1 as u8,
             FileTypeBin::Manifest as u8,
-            CompressionAlgorithmBin::None as u8,
+            CompressionAlgorithmBin::Zstd as u8,
         );
         let header = parse_file_header(&buf).unwrap();
         assert_eq!(header.impl_name, "ic-9.9.9");
@@ -883,7 +1015,7 @@ mod tests {
         assert_eq!(header.app_version.as_deref(), Some("9.9.9"));
         assert_eq!(header.spec_version, SpecVersionBin::V1);
         assert_eq!(header.file_type, FileTypeBin::Manifest);
-        assert_eq!(header.compression, CompressionAlgorithmBin::None);
+        assert_eq!(header.compression, CompressionAlgorithmBin::Zstd);
     }
 
     #[icechunk_macros::test]
@@ -958,6 +1090,55 @@ mod tests {
     }
 
     #[icechunk_macros::test]
+    fn test_file_type_7_is_unknown() {
+        use format_constants::*;
+        assert!(FileTypeBin::try_from(7).is_err());
+        let buf = make_header(
+            "ic-1.0.0",
+            SpecVersionBin::V2 as u8,
+            7,
+            CompressionAlgorithmBin::Zstd as u8,
+        );
+        let err = parse_file_header(&buf).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            IcechunkFormatErrorKind::UnknownFileType { got: 7 }
+        ));
+    }
+
+    #[icechunk_macros::test]
+    fn test_parse_file_header_compression_zero() {
+        use format_constants::*;
+        let buf = make_header(
+            "ic-1.0.0",
+            SpecVersionBin::V2 as u8,
+            FileTypeBin::RepoInfo as u8,
+            0,
+        );
+        let err = parse_file_header(&buf).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            IcechunkFormatErrorKind::InvalidCompressionAlgorithm
+        ));
+    }
+
+    #[icechunk_macros::test]
+    fn test_parse_file_header_first_unassigned_file_type() {
+        use format_constants::*;
+        let buf = make_header(
+            "ic-1.0.0",
+            SpecVersionBin::V2 as u8,
+            14,
+            CompressionAlgorithmBin::Zstd as u8,
+        );
+        let err = parse_file_header(&buf).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            IcechunkFormatErrorKind::UnknownFileType { got: 14 }
+        ));
+    }
+
+    #[icechunk_macros::test]
     fn test_parse_file_header_bad_spec_version() {
         use format_constants::*;
         let buf = make_header(
@@ -988,6 +1169,138 @@ mod tests {
                     && key.chars().all(|c| c.is_ascii_alphanumeric()),
                 "{key} must be ASCII alphanumeric and start with a letter: \
                  Azure rejects `-` and nginx-fronted S3 gateways drop `_`"
+            );
+        }
+    }
+
+    mod ic2_node_ids {
+        use super::*;
+        use crate::{
+            manifest::{ChunkInfo, ChunkPayload, Manifest, NativeChunkRef},
+            snapshot::{NodeData, NodeSnapshot, Snapshot},
+            transaction_log::TransactionLog,
+            v3::ids::{WriterId, new_handle},
+        };
+        use pretty_assertions::assert_eq;
+
+        fn group(id: NodeId) -> NodeSnapshot {
+            NodeSnapshot {
+                id,
+                path: Path::root(),
+                user_data: Bytes::new(),
+                node_data: NodeData::Group,
+            }
+        }
+
+        fn snapshot_with(id: NodeId) -> IcechunkResult<Snapshot> {
+            Snapshot::from_iter(
+                None,
+                None,
+                format_constants::SpecVersionBin::V2,
+                "",
+                None,
+                vec![],
+                None,
+                [Ok(group(id))],
+            )
+        }
+
+        fn tx_log_with(id: NodeId) -> IcechunkResult<TransactionLog> {
+            let empty = Vec::<NodeId>::new();
+            TransactionLog::new_from_parts(
+                &SnapshotId::random(),
+                vec![id].into_iter(),
+                empty.clone().into_iter(),
+                empty.clone().into_iter(),
+                empty.clone().into_iter(),
+                empty.clone().into_iter(),
+                empty.into_iter(),
+                Vec::<(NodeId, std::vec::IntoIter<ChunkIndices>)>::new().into_iter(),
+                std::iter::empty(),
+            )
+        }
+
+        #[icechunk_macros::test]
+        fn v2_ids_keep_their_stored_bytes() -> IcechunkResult<()> {
+            let id = NodeId::random_v2();
+            assert_eq!(&id.0[0..12], &[0; 12]);
+            let stored: [u8; 8] = id.0[12..20].try_into().unwrap();
+            assert_eq!(id.v2_bytes(), Some(stored));
+            assert_eq!(NodeId::from_v2_bytes(stored), id);
+
+            let snapshot = snapshot_with(id.clone())?;
+            let snapshot = Snapshot::from_buffer(
+                format_constants::SpecVersionBin::V2,
+                snapshot.bytes().to_vec(),
+            )?;
+            assert_eq!(snapshot.get_node(&Path::root())?.id, id);
+
+            let tx = tx_log_with(id.clone())?;
+            assert!(tx.group_created(&id));
+            assert_eq!(tx.new_groups().collect::<Vec<_>>(), vec![id]);
+            Ok(())
+        }
+
+        #[icechunk_macros::test]
+        fn display_strings() {
+            let id = NodeId::from_v2_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(id.to_display_string(), "000G40R40M30E");
+            assert_eq!(id.to_display_string().len(), 13);
+            let handle = new_handle();
+            assert_eq!(handle.to_display_string(), handle.to_string());
+            assert_eq!(handle.to_display_string().len(), 32);
+        }
+
+        #[icechunk_macros::test]
+        fn ic2_writers_reject_ic3_ids() {
+            let handle = new_handle();
+            assert_eq!(handle.v2_bytes(), None);
+            assert!(matches!(
+                snapshot_with(handle.clone()).map_err(|e| e.kind),
+                Err(IcechunkFormatErrorKind::V3(_))
+            ));
+            assert!(matches!(
+                tx_log_with(handle.clone()).map_err(|e| e.kind),
+                Err(IcechunkFormatErrorKind::V3(_))
+            ));
+            let tx = tx_log_with(NodeId::random_v2()).unwrap();
+            assert!(!tx.group_created(&handle));
+            assert!(!tx.chunks_updated(&handle));
+        }
+
+        #[icechunk_macros::tokio_test]
+        async fn ic2_manifests_reject_ic3_ids_and_native_refs() {
+            let inline = ChunkPayload::Inline(Bytes::from_static(b"x"));
+            let native = ChunkPayload::Native(NativeChunkRef {
+                writer: WriterId::random(),
+                seq: 0,
+                offset: 0,
+                length: 1,
+            });
+            for (node, payload) in
+                [(new_handle(), inline.clone()), (NodeId::random_v2(), native)]
+            {
+                let chunk = ChunkInfo { node, coord: ChunkIndices(vec![0]), payload };
+                let res = Manifest::from_iter(&ManifestId::random(), [chunk], None).await;
+                assert!(matches!(
+                    res.map_err(|e| e.kind),
+                    Err(IcechunkFormatErrorKind::V3(_))
+                ));
+            }
+
+            let chunk = ChunkInfo {
+                node: NodeId::random_v2(),
+                coord: ChunkIndices(vec![0]),
+                payload: inline,
+            };
+            let manifest = Manifest::from_iter(&ManifestId::random(), [chunk], None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                manifest
+                    .get_chunk_payload(&new_handle(), &ChunkIndices(vec![0]))
+                    .is_err()
             );
         }
     }

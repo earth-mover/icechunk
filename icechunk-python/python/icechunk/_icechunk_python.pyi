@@ -1,4 +1,5 @@
 import datetime
+import os
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -12,6 +13,7 @@ from typing import Any, Literal, Self, TypeVar, final
 
 import numpy as np
 
+from icechunk.merge import MergeConflictResolver, UnresolvedMergeConflict
 from icechunk.types import CommitMethod
 from zarr.core.common import BytesLike
 
@@ -24,11 +26,13 @@ class AsyncCloseableIterator(AsyncIterator[_T_co]):
     Supports ``async for`` iteration and ``aclose()`` for deterministic
     cleanup (e.g. via :func:`contextlib.aclosing`) when iteration exits early.
     It is an async *iterator*, not an async generator: it does not implement
-    ``asend``/``athrow``.
+    ``asend``/``athrow``. Plain ``for`` iteration works too, blocking on each item.
     """
 
     def __aiter__(self) -> AsyncCloseableIterator[_T_co]: ...
     async def __anext__(self) -> _T_co: ...
+    def __iter__(self) -> AsyncCloseableIterator[_T_co]: ...
+    def __next__(self) -> _T_co: ...
     async def aclose(self) -> None: ...
     def __class_getitem__(cls, item: Any) -> Any: ...
 
@@ -388,6 +392,36 @@ class VirtualChunkSpec:
         last_updated_at_checksum: datetime.datetime | None = None,
     ) -> Self: ...
 
+@final
+class NativeChunkSpec:
+    """A native chunk reference (spec version 3) for ``set_native_refs_unchecked``.
+
+    Prototype-only: the chunk object is not checked or uploaded.
+    """
+    @property
+    def index(self) -> list[int]:
+        """The chunk index, in chunk coordinates space"""
+    @property
+    def writer(self) -> bytes:
+        """The 16-byte writer id"""
+    @property
+    def seq(self) -> int:
+        """The writer's sequence number of the chunk"""
+    @property
+    def offset(self) -> int:
+        """The chunk offset within the chunk object, in bytes"""
+    @property
+    def length(self) -> int:
+        """The length of the chunk in bytes"""
+    def __new__(
+        cls,
+        index: list[int],
+        writer: bytes,
+        seq: int,
+        offset: int,
+        length: int,
+    ) -> Self: ...
+
 class CompressionAlgorithm(Enum):
     """Enum for selecting the compression algorithm used by Icechunk to write its metadata files
 
@@ -542,20 +576,25 @@ class CachingConfig:
         num_transaction_changes: int | None = None,
         num_bytes_attributes: int | None = None,
         num_bytes_chunks: int | None = None,
+        num_bytes_metadata_pages: int | None = None,
+        num_bytes_decoded_metadata_pages: int | None = None,
     ) -> Self:
         """
         Create a new `CachingConfig` object
 
+        Each setting applies to the repositories of some spec versions and is ignored
+        by the others, so one configuration works for repositories of any version.
+
         Parameters
         ----------
         num_snapshot_nodes: int | None
-            The number of snapshot nodes to cache.
+            The number of snapshot nodes to cache. Spec versions 1 and 2 only.
             Default: 500,000
         num_chunk_refs: int | None
-            The number of chunk references to cache.
+            The number of chunk references to cache. Spec versions 1 and 2 only.
             Default: 15,000,000
         num_transaction_changes: int | None
-            The number of transaction changes to cache.
+            The number of transaction changes to cache. Spec versions 1 and 2 only.
             Default: 0
         num_bytes_attributes: int | None
             The number of bytes of attributes to cache.
@@ -563,6 +602,14 @@ class CachingConfig:
         num_bytes_chunks: int | None
             The number of bytes of chunks to cache.
             Default: 0
+        num_bytes_metadata_pages: int | None
+            The number of bytes of stored (compressed) metadata pages to cache.
+            Spec version 3 only.
+            Default: 536,870,912 (512 MiB)
+        num_bytes_decoded_metadata_pages: int | None
+            The number of bytes of decoded metadata pages and snapshots to cache.
+            Spec version 3 only.
+            Default: 268,435,456 (256 MiB)
         """
     def _repr_html_(self, /) -> str: ...
     @property
@@ -674,6 +721,50 @@ class CachingConfig:
         ----------
         value: int | None
             The number of bytes of chunks to cache.
+        """
+    @property
+    def num_bytes_metadata_pages(self) -> int | None:
+        """
+        The number of bytes of stored (compressed) metadata pages to cache.
+
+        Spec version 3 only. Default: 536,870,912 (512 MiB)
+
+        Returns
+        -------
+        int | None
+            The number of bytes of stored metadata pages to cache.
+        """
+    @num_bytes_metadata_pages.setter
+    def num_bytes_metadata_pages(self, value: int | None) -> None:
+        """
+        Set the number of bytes of stored (compressed) metadata pages to cache.
+
+        Parameters
+        ----------
+        value: int | None
+            The number of bytes of stored metadata pages to cache.
+        """
+    @property
+    def num_bytes_decoded_metadata_pages(self) -> int | None:
+        """
+        The number of bytes of decoded metadata pages and snapshots to cache.
+
+        Spec version 3 only. Default: 268,435,456 (256 MiB)
+
+        Returns
+        -------
+        int | None
+            The number of bytes of decoded metadata pages to cache.
+        """
+    @num_bytes_decoded_metadata_pages.setter
+    def num_bytes_decoded_metadata_pages(self, value: int | None) -> None:
+        """
+        Set the number of bytes of decoded metadata pages and snapshots to cache.
+
+        Parameters
+        ----------
+        value: int | None
+            The number of bytes of decoded metadata pages to cache.
         """
 
 class ManifestPreloadCondition:
@@ -1646,12 +1737,16 @@ class RepoUpdateRetryConfig:
             Default retry settings for all repo update operations. Any field
             left unset, or all of them when None, takes the repo update default:
             `max_tries`=100, `initial_backoff_ms`=50, `max_backoff_ms`=30,000.
+            Garbage collection and expiration write their update in a single
+            attempt; these settings bound how often they start over.
             Default: None
         """
     @property
     def default(self) -> StorageRetriesSettings | None:
         """
-        Default retry settings for all repo update operations.
+        Default retry settings for all repo update operations. Garbage
+        collection and expiration write their update in a single attempt;
+        these settings bound how often they start over.
 
         Default: None (effective defaults: `max_tries`=100, `initial_backoff_ms`=50, `max_backoff_ms`=30,000)
 
@@ -1941,7 +2036,10 @@ class RepositoryConfig:
         """
     def clear_virtual_chunk_containers(self) -> None:
         """
-        Clear all virtual chunk containers from the repository.
+        Clear the virtual chunk containers.
+
+        Containers whose store settings this library can't decode, such as
+        ones written by a newer Icechunk, stay.
         """
     @property
     def repo_update_retries(self) -> RepoUpdateRetryConfig | None:
@@ -1982,7 +2080,13 @@ class RepositoryConfig:
         """
 
 class Diff:
-    """The result of comparing two snapshots"""
+    """
+    The result of comparing two snapshots.
+
+    For spec version 3 repositories, chunk coordinates are read only when asked
+    for: `arrays_with_updated_chunks` needs no chunk reads, `updated_chunks_of`
+    reads one array's coordinates.
+    """
     def is_empty(self) -> bool:
         """
         Returns True if the diff contains no changes.
@@ -2013,19 +2117,44 @@ class Diff:
         The groups that were updated via zarr metadata in the target ref.
         """
     @property
+    def arrays_with_updated_metadata(self) -> set[str]:
+        """
+        The arrays whose zarr metadata was updated in the target ref.
+        """
+    @property
+    def arrays_with_updated_chunks(self) -> set[str]:
+        """
+        The arrays whose chunks may have been updated in the target ref, independent of
+        `arrays_with_updated_metadata`. In spec version 3 repositories, an array can
+        be listed with no updated chunks after writes that changed nothing, such as a
+        delete of a chunk that doesn't exist.
+        """
+    def updated_chunks_of(self, path: str) -> AsyncCloseableIterator[list[int]]:
+        """
+        The indices of the chunks of the array at `path` that had data updated in the
+        target ref, read as the iterator is consumed, with `for` or `async for`.
+        Empty for an array not in `arrays_with_updated_chunks`.
+        """
+    @property
     def updated_arrays(self) -> set[str]:
         """
-        The arrays that were updated via zarr metadata in the target ref.
+        Deprecated: use `arrays_with_updated_metadata`.
         """
     @property
     def updated_chunks(self) -> dict[str, list[list[int]]]:
         """
-        The chunks indices that had data updated in the target ref, keyed by the path to the array.
+        Deprecated: use `arrays_with_updated_chunks` and `updated_chunks_of`, which
+        don't read every array's chunks.
+
+        The chunks indices that had data updated in the target ref, keyed by the path
+        to the array.
         """
     @property
     def moved_nodes(self) -> list[tuple[str, str]]:
         """
-        The list of node moves, in order of application, as tuples (from_path, to_path).
+        The list of node moves, as tuples (from_path, to_path): in order of
+        application in spec version 2 repositories; in spec version 3, the net
+        moves, one per moved root, sorted by from_path.
         """
     def _repr_html_(self) -> str: ...
 
@@ -2039,12 +2168,14 @@ class GCSummary:
     @property
     def chunks_deleted(self) -> int:
         """
-        How many chunks were deleted.
+        How many chunks were deleted. In a repository upgraded from Icechunk 2 this
+        includes the chunks Icechunk 2 wrote.
         """
     @property
     def manifests_deleted(self) -> int:
         """
-        How many manifests were deleted.
+        How many manifests were deleted. Always 0 in spec version 3 repositories,
+        which have pages instead.
         """
     @property
     def snapshots_deleted(self) -> int:
@@ -2054,12 +2185,19 @@ class GCSummary:
     @property
     def attributes_deleted(self) -> int:
         """
-        How many attributes were deleted.
+        How many attributes were deleted. Always 0 in spec version 3 repositories.
         """
     @property
     def transaction_logs_deleted(self) -> int:
         """
-        How many transaction logs were deleted.
+        How many transaction logs were deleted. Always 0 in spec version 3
+        repositories, which have none.
+        """
+    @property
+    def pages_deleted(self) -> int:
+        """
+        How many node, chunk-refs and index pages were deleted. Always 0 in
+        repositories of spec version 1 or 2, which have manifests instead.
         """
     @property
     def objects_failed_to_delete(self) -> int:
@@ -2082,8 +2220,139 @@ class GCSummary:
     def skipped_phases(self) -> list[str]:
         """
         Delete phases skipped because an earlier phase had failures, in order.
-        Possible values: "transaction_logs", "manifests", "chunks".
+        Possible values: "transaction_logs", "manifests", "chunks"; in spec
+        version 3 repositories, "pages", "chunks".
         """
+    @property
+    def storage_leftovers_deleted(self) -> int:
+        """
+        Leftovers of the storage backend's change protocol that it deleted:
+        superseded versions of the `repo` file, and files of crashed or
+        abandoned writes. Their bytes are included in `bytes_deleted`. Only
+        `filesystem_storage` has such leftovers.
+        """
+    def _repr_html_(self) -> str: ...
+
+class UpgradeProgress:
+    """What the `progress` callback of `upgrade_icechunk_repository` receives.
+
+    The upgrade from Icechunk 2 to Icechunk 3 runs in four phases: `plan`,
+    `convert`, `check` and `switch`. The work of a phase is counted in chunk
+    refs read.
+    """
+    @property
+    def phase(self) -> str:
+        """The running phase: "plan", "convert", "check" or "switch"."""
+    @property
+    def phase_number(self) -> int:
+        """The number of the running phase, 1 to 4."""
+    @property
+    def snapshots_done(self) -> int:
+        """Snapshots the running phase has handled."""
+    @property
+    def snapshots_total(self) -> int:
+        """Snapshots the running phase must handle."""
+    @property
+    def refs_done(self) -> int:
+        """Chunk refs the running phase has read."""
+    @property
+    def refs_total(self) -> int:
+        """Chunk refs the running phase must read. An estimate in the convert phase."""
+    @property
+    def refs_per_second(self) -> float | None:
+        """The rate over the last minutes. None until one has been measured."""
+    @property
+    def phase_elapsed(self) -> datetime.timedelta:
+        """Time since the running phase started."""
+    @property
+    def phase_remaining(self) -> datetime.timedelta | None:
+        """Estimated time left in the running phase. None until a rate has been measured."""
+    @property
+    def total_elapsed(self) -> datetime.timedelta:
+        """Time since the upgrade started."""
+    @property
+    def total_remaining(self) -> datetime.timedelta | None:
+        """Estimated time left in the whole upgrade. None during the plan phase."""
+    @property
+    def total_fraction(self) -> float | None:
+        """The part of all chunk refs of the convert and check phases that is done,
+        0 to 1. None during the plan phase. It never decreases."""
+    @property
+    def switch_attempt(self) -> int:
+        """The attempt of the switch, from 1. 0 before the switch phase."""
+    @property
+    def warnings(self) -> int:
+        """How many warnings the upgrade has logged."""
+    @property
+    def latest_warning(self) -> str | None:
+        """The text of the latest warning."""
+    def _repr_html_(self) -> str: ...
+
+class CleanupProgress:
+    """What the `progress` callback of `delete_icechunk_2_files` receives."""
+    @property
+    def listing(self) -> bool:
+        """True while objects are still being listed: the totals are not final."""
+    @property
+    def objects_done(self) -> int:
+        """Objects deleted so far."""
+    @property
+    def objects_total(self) -> int:
+        """Objects to delete."""
+    @property
+    def bytes_done(self) -> int:
+        """Bytes deleted so far."""
+    @property
+    def bytes_total(self) -> int:
+        """Bytes to delete."""
+    @property
+    def elapsed(self) -> datetime.timedelta:
+        """Time since the call started."""
+    @property
+    def remaining(self) -> datetime.timedelta | None:
+        """Estimated time left. None until a rate has been measured."""
+    def _repr_html_(self) -> str: ...
+
+class CleanupDirectory:
+    """What `delete_icechunk_2_files` deleted, or would delete, in one directory."""
+    @property
+    def directory(self) -> str:
+        """The directory, for example "manifests"."""
+    @property
+    def objects(self) -> int:
+        """Objects deleted, or in a dry run the objects found."""
+    @property
+    def bytes(self) -> int:
+        """Their size in bytes."""
+    @property
+    def failed(self) -> int:
+        """Objects whose delete request failed. They are deleted by the next run."""
+    def _repr_html_(self) -> str: ...
+
+class CleanupReport:
+    """The result of `delete_icechunk_2_files`."""
+    @property
+    def dry_run(self) -> bool:
+        """True if nothing was deleted."""
+    @property
+    def directories(self) -> list[CleanupDirectory]:
+        """One entry per directory."""
+    @property
+    def objects(self) -> int:
+        """Objects deleted in all directories, or in a dry run the objects found."""
+    @property
+    def bytes(self) -> int:
+        """Their size in bytes."""
+    @property
+    def failed(self) -> int:
+        """Objects whose delete request failed."""
+    @property
+    def elapsed(self) -> datetime.timedelta:
+        """How long the call took."""
+    @property
+    def log_file(self) -> str | None:
+        """The file that received the logs: `log_file` if it was given, else the
+        default file if a progress display was shown. None if no file did."""
     def _repr_html_(self) -> str: ...
 
 @final
@@ -2172,6 +2441,16 @@ class UpdateType:
         def name(self) -> str: ...
         @property
         def previous_snap_id(self) -> str: ...
+
+    @final
+    class BranchMerged(UpdateType):
+        """A merge commit was made on a branch."""
+        @property
+        def branch(self) -> str: ...
+        @property
+        def new_snap_id(self) -> str: ...
+        @property
+        def source_snap_id(self) -> str: ...
 
     @final
     class BranchReset(UpdateType):
@@ -2293,6 +2572,7 @@ class ManifestFileInfo:
 class SpecVersion(IntEnum):
     v1 = 1
     v2 = 2
+    v3 = 3
 
     def __eq__(self, other: object, /) -> bool: ...
     def __lt__(self, other: object, /) -> bool: ...
@@ -2331,6 +2611,7 @@ class PyRepository:
         config: RepositoryConfig | None = None,
         authorize_virtual_chunk_access: dict[str, _AnyCredential | None] | None = None,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @classmethod
     async def open_async(
@@ -2340,6 +2621,7 @@ class PyRepository:
         config: RepositoryConfig | None = None,
         authorize_virtual_chunk_access: dict[str, _AnyCredential | None] | None = None,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @classmethod
     def open_or_create(
@@ -2351,6 +2633,7 @@ class PyRepository:
         create_version: SpecVersion | int | None = None,
         check_clean_root: bool = True,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @classmethod
     async def open_or_create_async(
@@ -2362,6 +2645,7 @@ class PyRepository:
         create_version: SpecVersion | int | None = None,
         check_clean_root: bool = True,
         attribution: Attribution | None = None,
+        freshness: Literal["current", "recent"] = "current",
     ) -> PyRepository: ...
     @staticmethod
     def exists(
@@ -2469,6 +2753,76 @@ class PyRepository:
     async def reset_branch_async(
         self, branch_name: str, to_snapshot_id: str, from_snapshot_id: str | None
     ) -> None: ...
+    def compact_indexes(
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
+    ) -> str | None: ...
+    async def compact_indexes_async(
+        self,
+        branch: str,
+        *,
+        scope: Literal["all", "top_tier"] = "all",
+        indexes: Sequence[str] | None = None,
+    ) -> str | None: ...
+    def merge(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> str | None: ...
+    async def merge_async(
+        self,
+        source: str,
+        into: str,
+        *,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> str | None: ...
+    def merge_batch(
+        self,
+        into: str,
+        base: str,
+        sources: list[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> tuple[
+        str | None, list[str], list[tuple[str, list[UnresolvedMergeConflict]]]
+    ]: ...
+    async def merge_batch_async(
+        self,
+        into: str,
+        base: str,
+        sources: list[str],
+        *,
+        policy: BatchConflictPolicy,
+        message: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
+        tries: int = 10,
+    ) -> tuple[
+        str | None, list[str], list[tuple[str, list[UnresolvedMergeConflict]]]
+    ]: ...
     def delete_branch(self, branch: str) -> None: ...
     async def delete_branch_async(self, branch: str) -> None: ...
     def delete_tag(self, tag: str) -> None: ...
@@ -2517,6 +2871,8 @@ class PyRepository:
     ) -> PySession: ...
     def writable_session(self, branch: str) -> PySession: ...
     async def writable_session_async(self, branch: str) -> PySession: ...
+    def detached_session(self, snapshot_id: str) -> PySession: ...
+    async def detached_session_async(self, snapshot_id: str) -> PySession: ...
     def rearrange_session(self, branch: str) -> PySession: ...
     async def rearrange_session_async(self, branch: str) -> PySession: ...
     def expire_snapshots(
@@ -2723,6 +3079,9 @@ class PySession:
         message: str,
         metadata: dict[str, Any] | None = None,
         rebase_with: ConflictSolver | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str: ...
@@ -2731,6 +3090,9 @@ class PySession:
         message: str,
         metadata: dict[str, Any] | None = None,
         rebase_with: ConflictSolver | None = None,
+        basic_resolver: tuple[bool, Side | None] | None = None,
+        custom_resolver: tuple[MergeConflictResolver, tuple[bool, bool, bool, bool]]
+        | None = None,
         rebase_tries: int = 1_000,
         allow_empty: bool = False,
     ) -> str: ...
@@ -2743,6 +3105,12 @@ class PySession:
         self,
         message: str,
         metadata: dict[str, Any] | None,
+    ) -> str: ...
+    def write_detached(
+        self, message: str, metadata: dict[str, Any] | None = None
+    ) -> str: ...
+    async def write_detached_async(
+        self, message: str, metadata: dict[str, Any] | None = None
     ) -> str: ...
     def amend(
         self,
@@ -2758,6 +3126,28 @@ class PySession:
     ) -> str: ...
     def rebase(self, solver: ConflictSolver) -> None: ...
     async def rebase_async(self, solver: ConflictSolver) -> None: ...
+    def create_index(self, definition_json: str) -> None: ...
+    async def create_index_async(self, definition_json: str) -> None: ...
+    def drop_index(self, name: str) -> None: ...
+    async def drop_index_async(self, name: str) -> None: ...
+    def rename_index(self, old: str, new: str) -> None: ...
+    async def rename_index_async(self, old: str, new: str) -> None: ...
+    def list_indexes(self) -> list[tuple[str, str]]: ...
+    async def list_indexes_async(self) -> list[tuple[str, str]]: ...
+    def query(
+        self, query_json: str, output: str, limit: int | None = None
+    ) -> int | list[str] | list[tuple[str, bytes]]: ...
+    async def query_async(
+        self, query_json: str, output: str, limit: int | None = None
+    ) -> int | list[str] | list[tuple[str, bytes]]: ...
+    def index_stats(self) -> dict[str, Any]: ...
+    async def index_stats_async(self) -> dict[str, Any]: ...
+    def resolve_chunk_refs(
+        self, array_path: str, coords: list[list[int]]
+    ) -> list[dict[str, Any] | None]: ...
+    async def resolve_chunk_refs_async(
+        self, array_path: str, coords: list[list[int]]
+    ) -> list[dict[str, Any] | None]: ...
 
 class PyStore:
     def _repr_html_(self) -> str: ...
@@ -2831,6 +3221,12 @@ class PyStore:
         chunks: list[VirtualChunkSpec],
         validate_containers: bool,
     ) -> list[tuple[int, ...]] | None: ...
+    def set_native_refs_unchecked(
+        self, array_path: str, chunks: list[NativeChunkSpec]
+    ) -> None: ...
+    async def set_native_refs_unchecked_async(
+        self, array_path: str, chunks: list[NativeChunkSpec]
+    ) -> None: ...
     def set_virtual_refs_arr(
         self,
         array_path: str,
@@ -2892,6 +3288,11 @@ class SnapshotInfo:
     def metadata(self) -> dict[str, Any]:
         """
         The metadata of the snapshot
+        """
+    @property
+    def merge_source(self) -> str | None:
+        """
+        The snapshot ID this merge commit merged, None if it is not a merge commit
         """
     def _repr_html_(self) -> str: ...
 
@@ -3282,6 +3683,156 @@ class LatencyStorage(Storage):
     def read_latency_ms(self, ms: int) -> None: ...
 
 @final
+class MeteredStorage(Storage):
+    """Storage wrapper that counts the requests Icechunk makes and the bytes they move,
+    by object kind and op.
+
+    Kinds: ``repo``, ``config``, ``snapshots``, ``nodes``, ``chunk-refs``,
+    ``index-base``, ``index-delta``, ``chunks``, ``manifests``, ``transactions``,
+    ``recent``, ``other``. Ops: ``get``, ``head``, ``put``, ``list``, ``delete``; only
+    ``get`` and ``put`` count bytes. The kind × op counters are lock-free; nothing is
+    called in Python per request. Virtual chunk reads go through their containers' own
+    clients and are not counted. Wrapping a filesystem storage splits a large ``repo``
+    read into ranged parts, each counted as a separate get: the wrapper doesn't forward
+    the filesystem backend's whole-object read of ``repo``.
+    """
+
+    def __new__(cls, inner: Storage) -> MeteredStorage:
+        """
+        Parameters
+        ----------
+        inner : Storage
+            The storage backend to wrap.
+        """
+    def counters(self) -> dict[tuple[str, str], tuple[int, int]]:
+        """Cumulative ``(kind, op) -> (requests, bytes)``, nonzero entries only."""
+
+@final
+class FilesystemStorage(Storage):
+    """The `Storage` returned by `filesystem_storage`.
+
+    It adds the operations specific to the repository format of
+    `filesystem_storage`.
+    """
+
+    def convert_to_filesystem_layout(self) -> bool:
+        """Convert a repository in the object store layout, as
+        `local_filesystem_storage` and Icechunk before 2.4.0 write it, to the
+        filesystem layout of `filesystem_storage`.
+
+        `filesystem_storage` refuses to open such a repository until it is
+        converted. The conversion backs `repo` up to `overwritten/`, builds
+        `repo.d/` from it and deletes `repo`. Only the writer features and the
+        ops log change; the status is kept, except that a stored offline or
+        undefined status is written as `RepoAvailability.read_only`.
+
+        This is an administrative operation: run it with nothing else using
+        the repository, no writer in any process and no other administrative
+        operation. Anything else is undefined behavior. If it is interrupted,
+        run it again under the same condition: the rerun completes the
+        conversion.
+
+        Returns
+        -------
+        bool
+            True if this call converted the repository, including when it
+            completed an interrupted conversion. False if it was in the
+            filesystem layout already.
+
+        Raises
+        ------
+        StorageError
+            With kind `object-not-found` if there is no repository, or kind
+            `storage-other` if `repo` can't be read or decoded, or if a rerun
+            finds `repo.d/` next to a `repo` it can't attribute to its earlier
+            run; that message names the manual recovery.
+        ReadOnlyError
+            With kind `missing-writer-features` if the repository lists writer
+            features this library doesn't implement.
+        SessionStateError
+            With kind `layout-conversion-in-progress` if a conversion to the
+            object store layout was interrupted: rerun `convert_to_object_store_layout`.
+        """
+    async def convert_to_filesystem_layout_async(self) -> bool:
+        """Convert a repository in the object store layout to the filesystem layout
+        of `filesystem_storage` (async version).
+
+        See `convert_to_filesystem_layout`.
+
+        Returns
+        -------
+        bool
+            True if this call converted the repository, False if it was in the
+            filesystem layout already.
+        """
+    def convert_to_object_store_layout(self) -> bool:
+        """Convert a repository in the filesystem layout of `filesystem_storage`
+        back to the object store layout that `local_filesystem_storage`, other
+        storage backends and Icechunk before 2.4.0 write.
+
+        The conversion backs the current version up to `overwritten/`, writes
+        it without the writer feature `filesystem-layout-v1` as `repo`, then
+        deletes `repo.d/`. It creates `repo` only if it doesn't exist, never
+        replacing one. Only the writer features and the ops log change; the
+        status is kept, except that a stored offline or undefined status is
+        written as `RepoAvailability.read_only`.
+
+        This is an administrative operation: run it with nothing else using
+        the repository, no writer in any process and no other administrative
+        operation. Anything else is undefined behavior. If it is interrupted,
+        run it again under the same condition: the rerun completes the
+        conversion, keeping a `repo` in the object store layout that it finds.
+        Until then, every write and garbage collection through
+        `filesystem_storage` fails with a `SessionStateError` of kind
+        `layout-conversion-in-progress` saying that a conversion to the object
+        store layout is in progress and to rerun it.
+
+        Other storage backends and Icechunk before 2.4.0 can't open a repository
+        in the filesystem layout. To get a copy that they can use: set the status
+        of the source to `RepoAvailability.read_only`, convert it to the object
+        store layout, copy it, convert the source back with
+        `convert_to_filesystem_layout` if it should stay in this layout, and
+        set the statuses to `RepoAvailability.online`.
+
+        Returns
+        -------
+        bool
+            True if this call converted the repository, False if it was in the
+            object store layout already, including when this call only cleaned up
+            after an interrupted conversion.
+
+        Raises
+        ------
+        StorageError
+            With kind `object-not-found` if there is no repository, or kind
+            `storage-other` if `repo` can't be read or decoded, if directory
+            listings are stale (nothing was changed: run it again once they
+            refresh), if `repo` exists next to `repo.d/`, which an interrupted
+            `convert_to_filesystem_layout` leaves (nothing was changed: rerun
+            `convert_to_filesystem_layout` to finish it), if something else
+            wrote `repo` while this conversion ran (its change landed and
+            `repo.d/` was kept: check `repo`, then rerun, which keeps `repo`),
+            or if a rerun finds a `repo` that isn't a repo info in the object
+            store layout (`repo.d/` was kept; that message names the manual
+            recovery).
+        ReadOnlyError
+            With kind `missing-writer-features` if the repository lists writer
+            features this library doesn't implement.
+        """
+    async def convert_to_object_store_layout_async(self) -> bool:
+        """Convert a repository in the filesystem layout of `filesystem_storage`
+        back to the object store layout (async version).
+
+        See `convert_to_object_store_layout`.
+
+        Returns
+        -------
+        bool
+            True if this call converted the repository, False if it was in the
+            object store layout already.
+        """
+
+@final
 class StorageObjectInfo:
     """Metadata for an object in storage.
 
@@ -3361,6 +3912,13 @@ class Storage:
     def new_in_memory(cls) -> Storage: ...
     @classmethod
     def new_local_filesystem(cls, path: str) -> Storage: ...
+    @classmethod
+    def new_filesystem(
+        cls,
+        path: str,
+        *,
+        fsync: bool = True,
+    ) -> FilesystemStorage: ...
     @classmethod
     def new_gcs(
         cls,
@@ -3480,6 +4038,170 @@ class VersionSelection(Enum):
     Fail = 0
     UseOurs = 1
     UseTheirs = 2
+
+@final
+class Side(Enum):
+    """A side of a merge.
+
+    Attributes
+    ----------
+    Target: int
+        The branch being merged into, or rebased onto.
+    Source: int
+        The branch, tag or snapshot being merged, or the session being rebased.
+    """
+
+    Target = 0
+    Source = 1
+
+@final
+class BatchConflictPolicy(Enum):
+    """What `Repository.merge_batch` does with a source that still has conflicts
+    after the resolver.
+
+    Attributes
+    ----------
+    Skip: int
+        Leave the source out of the batch commit; it is reported in
+        `MergeBatchResult.skipped`.
+    Abort: int
+        Fail the whole batch with `MergeFailedError` (kind
+        `merge-batch-aborted`); the target branch is not changed.
+    """
+
+    Skip = 0
+    Abort = 1
+
+@final
+class Cause(Enum):
+    """Why the two sides of a merge conflict.
+
+    Attributes
+    ----------
+    MetadataChangedOnBoth: int
+        Both sides changed the node's metadata, with different results.
+    CreatedOnBoth: int
+        Both sides created a node at this path. An array deleted and created
+        again counts as created, so the base can have a node at this path.
+    DeletedVsChanged: int
+        One side deleted the node; the other changed it or something under it.
+        Reported once, at the topmost deleted node. An array deleted and created
+        again at the same path counts as deleted, so all three sides can have a
+        node at this path.
+    MetadataVsChunks: int
+        One side changed the array's metadata; the other wrote chunks to it.
+    SameChunks: int
+        Both sides wrote the same chunk.
+    MovedVsChanged: int
+        One side moved the node; the other changed or deleted it, or changed
+        something under it. The conflict's `side` is the side that moved it.
+        Always fails the merge: a resolver is never asked about it.
+    MovedOnBoth: int
+        Both sides moved the node, to different paths. Always fails the merge:
+        a resolver is never asked about it.
+    """
+
+    MetadataChangedOnBoth = 0
+    CreatedOnBoth = 1
+    DeletedVsChanged = 2
+    MetadataVsChunks = 3
+    SameChunks = 4
+    MovedVsChanged = 5
+    MovedOnBoth = 6
+
+@final
+class NodeResolution(Enum):
+    """A merge conflict resolver's answer about a conflicting node.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The node exactly as on the target: its metadata and all its chunks.
+    TakeSource: int
+        The node exactly as on the source.
+    Inspect: int
+        Decide in more detail: the resolver is asked about the node's metadata
+        and about its conflicting chunks, separately. A conflict whose metadata
+        can't be decided apart from its chunks stays unresolved (see
+        `MergeConflictResolver.resolve_metadata`).
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    Inspect = 2
+    Fail = 3
+
+@final
+class ChunksResolution(Enum):
+    """A merge conflict resolver's answer about the conflicting chunks of an array.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The target's version of every conflicting chunk of the array. Chunks
+        without a conflict are not affected.
+    TakeSource: int
+        The source's version of every conflicting chunk of the array.
+    PerChunk: int
+        Decide chunk by chunk: the resolver is asked once for each conflicting
+        chunk of the array.
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    PerChunk = 2
+    Fail = 3
+
+@final
+class ChunkResolution(Enum):
+    """A merge conflict resolver's answer about one conflicting chunk.
+
+    Attributes
+    ----------
+    TakeTarget: int
+        The target's version of the chunk.
+    TakeSource: int
+        The source's version of the chunk.
+    Fail: int
+        Leave the conflict unresolved.
+    """
+
+    TakeTarget = 0
+    TakeSource = 1
+    Fail = 2
+
+@final
+class MetadataResolution:
+    """A merge conflict resolver's answer about a node's metadata.
+
+    `TakeTarget`, `TakeSource` and `Fail` are values; `replace` builds a
+    replacement.
+    """
+
+    TakeTarget: MetadataResolution
+    """The target's metadata."""
+    TakeSource: MetadataResolution
+    """The source's metadata."""
+    Fail: MetadataResolution
+    """Leave the conflict unresolved."""
+
+    @staticmethod
+    def replace(zarr_json: dict[str, Any]) -> MetadataResolution:
+        """New metadata for the node; a shallow copy of `zarr_json` is kept.
+
+        Parameters
+        ----------
+        zarr_json: dict[str, Any]
+            The node's `zarr.json` document.
+        """
+
+    @property
+    def document(self) -> dict[str, Any] | None:
+        """The replacement `zarr.json` document, None for the other answers."""
 
 class ConflictSolver:
     """An abstract conflict solver that can be used to detect or resolve conflicts between two stores
@@ -3667,7 +4389,12 @@ class Conflict:
 class RebaseFailedError(ConflictError):
     """An error that occurs when a rebase operation fails"""
 
-    def __new__(cls, snapshot: str, conflicts: list[Conflict]) -> Self:
+    def __new__(
+        cls,
+        snapshot: str,
+        conflicts: list[Conflict] | list[UnresolvedMergeConflict],
+        message: str | None = None,
+    ) -> Self:
         """
         Create a new RebaseFailedError.
 
@@ -3675,21 +4402,68 @@ class RebaseFailedError(ConflictError):
         ----------
         snapshot: str
             The snapshot ID that the session was rebased to.
-        conflicts: list[Conflict]
+        conflicts: list[Conflict] | list[UnresolvedMergeConflict]
             The conflicts that occurred during the rebase operation.
+        message: str | None
+            Error message; a default is synthesized from the snapshot and the
+            number of conflicts.
         """
 
     @property
     def snapshot(self) -> str:
         """The snapshot ID that the session was rebased to"""
 
+    # FIXME(ic3): API break: UnresolvedMergeConflict instead of Conflict in IC3
     @property
-    def conflicts(self) -> list[Conflict]:
+    def conflicts(self) -> list[Conflict] | list[UnresolvedMergeConflict]:
         """The conflicts that occurred during the rebase operation
 
         Returns:
-            list[Conflict]: The conflicts that occurred during the rebase operation
+            list[Conflict] | list[UnresolvedMergeConflict]: The conflicts that
+            occurred during the rebase operation: `Conflict` in Icechunk 2
+            repositories, `UnresolvedMergeConflict` in Icechunk 3
         """
+
+@final
+class MergeFailedError(IcechunkError):
+    """A branch merge left conflicts unresolved; the target branch was not changed."""
+
+    def __new__(
+        cls,
+        source_snapshot: str,
+        target_snapshot: str,
+        conflicts: list[UnresolvedMergeConflict],
+        message: str | None = None,
+        kind: str | None = None,
+    ) -> Self:
+        """
+        Create a new MergeFailedError.
+
+        Parameters
+        ----------
+        source_snapshot: str
+            The snapshot being merged.
+        target_snapshot: str
+            The tip of the target branch the merge started from.
+        conflicts: list[UnresolvedMergeConflict]
+            The conflicts left unresolved.
+        message: str | None
+            Error message; a default is synthesized from the conflicts.
+        kind: str | None
+            Error code; defaults to `merge-conflicts-unresolved`.
+        """
+
+    @property
+    def source_snapshot(self) -> str:
+        """The snapshot being merged."""
+
+    @property
+    def target_snapshot(self) -> str:
+        """The tip of the target branch the merge started from."""
+
+    @property
+    def conflicts(self) -> list[UnresolvedMergeConflict]:
+        """The conflicts left unresolved."""
 
 def initialize_logs() -> None:
     """
@@ -3804,24 +4578,39 @@ def _all_error_kinds() -> list[str]:
     """All `kind` codes raised exceptions can carry; mirrored by `icechunk.ErrorKind`."""
 
 def _upgrade_icechunk_repository(
+    repo: PyRepository | Storage,
+    *,
+    dry_run: bool = True,
+    switch: bool = True,
+    check: str = "tips",
+    discard_converted: bool = False,
+    no_other_writers: bool = False,
+    progress: Callable[[UpgradeProgress], None] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+    config: RepositoryConfig | None = None,
+    delete_unused_v1_files: bool = True,
+    prefetch_concurrency: int | None = None,
+    read_ahead_bytes: int | None = None,
+    concurrency: int | None = None,
+) -> PyRepository:
+    """
+    Upgrade a repository to the next version of the Icechunk format: 1 → 2 or
+    2 → 3, by its spec version. See `icechunk.upgrade_icechunk_repository`.
+
+    Given a storage, finishes a 2 → 3 switch that stopped half way, or does the
+    whole upgrade of the Icechunk 2 repository in it.
+    """
+
+def _delete_icechunk_2_files(
     repo: PyRepository,
     *,
     dry_run: bool = True,
-    delete_unused_v1_files: bool = True,
-    prefetch_concurrency: int | None = None,
-) -> PyRepository:
+    progress: Callable[[CleanupProgress], None] | None = None,
+    log_file: str | os.PathLike[str] | None = None,
+) -> CleanupReport:
     """
-    Migrate a repository to the latest version of Icechunk.
-
-    This is an administrative operation, and must be executed in isolation from
-    other readers and writers. Other processes running concurrently on the same
-    repo may see undefined behavior.
-
-    At this time, this function supports only migration from Icechunk spec version 1
-    to Icechunk spec version 2. This means Icechunk versions 1.x to 2.x.
-
-    The operation is usually fast, but it can take several minutes if there is a very
-    large version history (thousands of snapshots).
+    Delete the Icechunk 2 files of a repository upgraded to Icechunk 3.
+    See `icechunk.delete_icechunk_2_files`.
     """
 
 class ChunkStorageStats:

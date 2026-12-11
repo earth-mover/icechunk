@@ -12,6 +12,7 @@ use async_stream::try_stream;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     future::ready,
+    num::NonZeroU16,
     ops::RangeBounds as _,
     sync::Arc,
 };
@@ -19,50 +20,81 @@ use std::{
 use crate::{compat::MaybeSend, rt::JoinError};
 use chrono::{DateTime, Utc};
 use futures::{
-    Stream, StreamExt as _, TryStreamExt as _,
+    Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _,
+    future::try_join_all,
     stream::{self, FuturesOrdered, FuturesUnordered},
 };
-use itertools::Itertools as _;
+use itertools::{Either, Itertools as _};
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{join, sync::AcquireError};
+use tokio::{join, sync::AcquireError, try_join};
 use tracing::{Instrument as _, debug, error, instrument, trace, warn};
 
 use crate::{
     Storage,
-    asset_manager::{AssetManager, array_label},
+    asset_manager::{AssetManager, Modification, array_label},
     config::{
-        Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, ManifestPreloadCondition,
-        RepositoryConfig,
+        Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, Freshness,
+        ManifestPreloadCondition, RepositoryConfig, UndecodableConfig,
     },
     diff::{Diff, DiffBuilder},
     display::AncestryGraph,
     error::ICError,
     feature_flags::{
-        COMMIT_FLAG, CREATE_BRANCH_FLAG, CREATE_TAG_FLAG, DELETE_BRANCH_FLAG,
-        DELETE_TAG_FLAG, FEATURE_FLAGS, FeatureFlag, MOVE_NODE_FLAG, RESET_BRANCH_FLAG,
-        UPDATE_CONFIG_FLAG, UPDATE_REPOSITORY_METADATA_FLAG, find_feature_flag_id,
-        raise_if_feature_flag_disabled,
+        COMMIT_FLAG, CREATE_BRANCH_FLAG, CREATE_TAG_FLAG, CommitFlag, DELETE_BRANCH_FLAG,
+        DELETE_TAG_FLAG, FeatureFlag, MERGE_FLAG, MOVE_NODE_FLAG, RESET_BRANCH_FLAG,
+        SET_DEFAULT_COMMIT_METADATA_FLAG, UPDATE_CONFIG_FLAG,
+        UPDATE_REPOSITORY_METADATA_FLAG, feature_flags_of, find_feature_flag_id,
+        raise_if_commit_flags_disabled, raise_if_feature_flag_disabled,
     },
     format::{
         IcechunkFormatError, IcechunkFormatErrorKind, ManifestId, NodeId, Path,
         SnapshotId,
         format_constants::SpecVersionBin,
-        repo_info::{RepoAvailability, RepoInfo, RepoStatus, UpdateType},
+        repo_info::{MergeBase, RepoInfo, RepoStatus, UpdateType},
         snapshot::{
             ManifestFileInfo, NodeData, NodeType, Snapshot, SnapshotInfo,
             SnapshotProperties,
         },
+        writer_features::WriterFeature,
     },
-    refs::{self, Ref, RefError, RefErrorKind},
-    session::{Session, SessionError, SessionErrorKind, SessionResult},
+    ic3::{
+        self,
+        catalog::{
+            RepoInfoV3, ops,
+            snapshots::{self, SnapshotTable},
+            store::{self, ReplacedRepo, replaced_repo},
+        },
+        compact::CompactionScope,
+        diff::LazyDiff,
+        index::ensure_indexes_supported,
+        merge::{
+            MergeRequest, MergeResult,
+            batch::{BatchAction, BatchConflictPolicy, BatchOutcome, MergeBatchOptions},
+            group::{self, ApplyRequest, BATCH_TASKS, Group, Member, Plans},
+            merge_snapshots,
+            resolver::{
+                MergeConflictResolver, SolverContext, Strict, UnresolvedConflict,
+                moves_description,
+            },
+        },
+        snapshot::SnapshotV3,
+    },
+    refs::{self, Ref, RefError, RefErrorKind, RefResult},
+    session::{
+        CommitMethod, Session, SessionError, SessionErrorKind, SessionResult,
+        do_commit_v3,
+    },
     storage::{self, Attribution, AttributionLabels, StorageContext, StorageErrorKind},
-    virtual_chunks::VirtualChunkResolver,
+    virtual_chunks::{UndecodableVirtualChunkContainer, VirtualChunkResolver},
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
 mod builder;
+#[cfg(test)]
+mod modification_check_tests;
+mod v3;
 pub use builder::{Create, CreateMode, Mode, Open, OpenOrCreate, RepositoryBuilder};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,14 +128,62 @@ impl TryFrom<&VersionInfo> for RefVersionInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The id of the merge commit.
+    Merged(SnapshotId),
+    /// The source is already behind the target: no commit.
+    NothingToMerge,
+}
+
+#[derive(Clone)]
+pub struct MergeOptions {
+    /// Default: `Merge <source> into <branch>`.
+    pub message: Option<String>,
+    pub properties: Option<SnapshotProperties>,
+    /// `None`: every conflict fails the merge.
+    pub resolver: Option<Arc<dyn MergeConflictResolver>>,
+    /// Attempts when the target branch, or a source given as a branch, moves during
+    /// the merge.
+    pub tries: NonZeroU16,
+}
+
+impl std::fmt::Debug for MergeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeOptions")
+            .field("message", &self.message)
+            .field("properties", &self.properties)
+            .field("resolver", &self.resolver.as_ref().map(|_| "custom"))
+            .field("tries", &self.tries)
+            .finish()
+    }
+}
+
+impl Default for MergeOptions {
+    fn default() -> Self {
+        Self {
+            message: None,
+            properties: None,
+            resolver: None,
+            // 10
+            tries: NonZeroU16::MIN.saturating_add(9),
+        }
+    }
+}
+
 /// Result of detecting a repository's spec version.
 ///
-/// For V2+ repos the [`RepoInfo`] that was fetched during detection is
+/// For V2+ repos the repo info that was fetched during detection is
 /// kept so callers can reuse it without an extra round-trip.
 #[derive(Debug)]
 pub enum DetectedSpecVersion {
     V1,
-    V2Plus { version: SpecVersionBin, repo_info: Arc<RepoInfo> },
+    V2Plus {
+        version: SpecVersionBin,
+        repo_info: Arc<RepoInfo>,
+    },
+    /// The latest repo info, which seeds the opened repository's cache.
+    V3(Arc<RepoInfoV3>),
 }
 
 impl DetectedSpecVersion {
@@ -111,6 +191,7 @@ impl DetectedSpecVersion {
         match self {
             Self::V1 => SpecVersionBin::V1,
             Self::V2Plus { version, .. } => *version,
+            Self::V3(_) => SpecVersionBin::V3,
         }
     }
 }
@@ -126,6 +207,10 @@ pub enum RepositoryErrorKind {
     Ref(#[from] RefErrorKind),
     #[error("snapshot not found: `{id}`")]
     SnapshotNotFound { id: SnapshotId },
+    #[error(
+        "the machine's clock has drifted from the object store's, please fix it: local clock: `{local}`, object store clock: `{storage}`"
+    )]
+    ClockDrift { local: DateTime<Utc>, storage: DateTime<Utc> },
     #[error("branch {branch} does not have a snapshots before or at {at}")]
     InvalidAsOfSpec { branch: String, at: DateTime<Utc> },
     #[error("invalid snapshot id: `{0}`")]
@@ -173,20 +258,294 @@ pub enum RepositoryErrorKind {
     )]
     NoAmendForInitialCommit,
     #[error(
-        "repository cannot be updated after {0} attempts, too many concurrent changes"
+        "the repository changed during this update in each of its {0} attempt(s): too many concurrent changes"
     )]
     RepoUpdateAttemptsLimit(u64),
     #[error(
         "repository version error, this operation requires a repository that is at least version {minimum_spec_version}, please upgrade your on-disk format before executing this operation"
     )]
     BadRepoVersion { minimum_spec_version: SpecVersionBin },
+    #[error(
+        "this storage backend doesn't support Icechunk 1 repositories; migrate the repository to Icechunk 2 with the local filesystem storage (`local_filesystem_storage` in Python) first"
+    )]
+    StorageRefusesIc1,
+    #[error(
+        "an upgrade of this repository to Icechunk 3 stopped half way: its `repo` object was replaced and the Icechunk 3 repo info was not written. No data is lost, but no Icechunk version can open the repository until the upgrade finishes. Run the upgrade again, giving it the storage instead of a repository (`upgrade_icechunk_repository(storage)` in Python, `finish_upgrade` in Rust, `icechunk repo upgrade` on the command line)"
+    )]
+    UpgradeUnfinished,
     #[error("concurrency error, lock could not be acquired")]
     PoisonLock,
     #[error("unexpected error: {0}")]
     Other(String),
+    #[error("{0} is not supported in ic3")]
+    Unsupported(String),
+    #[error(
+        "{operation} needs a spec version 3 repository, this one is spec version {version}"
+    )]
+    RequiresSpecVersion3 { operation: String, version: u8 },
+    #[error(transparent)]
+    InvalidInput(ic3::InvalidInput),
+    #[error(
+        "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
+    )]
+    UnsupportedIndex { name: String, kind: Box<str>, kind_version: u8, reason: Box<str> },
+    #[error(
+        "merging snapshot {source_snapshot} into snapshot {target_snapshot} left {} conflict(s) unresolved: {}",
+        conflicts.len(),
+        conflicts_summary(conflicts)
+    )]
+    MergeFailed {
+        source_snapshot: SnapshotId,
+        target_snapshot: SnapshotId,
+        conflicts: Vec<UnresolvedConflict>,
+    },
+    #[error(
+        "the merge has no single base (a criss-cross merge), candidates: {candidates:?}; reset one branch to before its merge commit and merge again"
+    )]
+    MergeBaseAmbiguous { candidates: Vec<SnapshotId> },
+    #[error(
+        "can't merge snapshot {source_snapshot} into snapshot {target_snapshot}: their only common ancestor is the initial snapshot, and both come from Icechunk 2 history that expiration may have cut, so what each side changed can't be told from what they shared. The repository is unchanged. To combine them, write the data of one into a session on the other"
+    )]
+    MergeHistoryMissing { target_snapshot: SnapshotId, source_snapshot: SnapshotId },
+    #[error("index {index} conflicts in the merge: {reason}")]
+    MergeIndexConflict { index: String, reason: String },
+    #[error("invalid merge resolution for {path}: {reason}")]
+    InvalidMergeResolution { path: Path, reason: String },
+    #[error("the merge conflict resolver failed: {0}")]
+    MergeResolverError(String),
+    #[error(
+        "the target or source branch moved during each of the {attempts} merge attempt(s): too many concurrent commits"
+    )]
+    MergeAttemptsExhausted { attempts: NonZeroU16 },
+    #[error(
+        "the batch merge stopped at snapshot {source_snapshot}, which left {} conflict(s) unresolved: {}",
+        conflicts.len(),
+        conflicts_summary(conflicts)
+    )]
+    MergeBatchAborted {
+        source_snapshot: SnapshotId,
+        /// The tip of the target branch the attempt started from.
+        target_snapshot: SnapshotId,
+        conflicts: Vec<UnresolvedConflict>,
+    },
+    #[error(
+        "snapshot {source_snapshot} was not written on the batch base {base}: its parent is {}",
+        parent.as_ref().map_or_else(|| "none".to_string(), ToString::to_string)
+    )]
+    MergeBatchWrongBase {
+        source_snapshot: SnapshotId,
+        base: SnapshotId,
+        parent: Option<SnapshotId>,
+    },
+    #[error("the batch base {base} is not on branch {branch}")]
+    MergeBatchBaseNotInBranch { base: SnapshotId, branch: String },
+    #[error("snapshot {source_snapshot} is in the batch more than once")]
+    MergeBatchDuplicateSource { source_snapshot: SnapshotId },
+    #[error("the batch merge failed at snapshot {source_snapshot}: {kind}")]
+    MergeBatchSourceFailed { source_snapshot: SnapshotId, kind: Box<RepositoryErrorKind> },
+    /// The merge retries on its own; reaches the caller only from `do_commit_v3`.
+    #[error(
+        "the source branch {branch} moved during the merge, from {expected} to {actual}"
+    )]
+    MergeSourceMoved { branch: String, expected: SnapshotId, actual: SnapshotId },
 }
 
 pub type RepositoryError = ICError<RepositoryErrorKind>;
+
+/// A missing snapshot object as `SnapshotNotFound`.
+fn snapshot_not_found(err: RepositoryError, id: &SnapshotId) -> RepositoryError {
+    match err.kind {
+        RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound) => {
+            RepositoryError {
+                kind: RepositoryErrorKind::SnapshotNotFound { id: id.clone() },
+                context: err.context,
+            }
+        }
+        _ => err,
+    }
+}
+
+/// Whether [`batch_source_failed`] names `source` in an error of this kind.
+/// Transient errors aren't named: storage errors other than a missing object, and the
+/// concurrency and I/O kinds (except a panicked task), which say nothing about the
+/// source. Nor are kinds about the repository rather than the source's content.
+fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
+    use RepositoryErrorKind as K;
+    // no catch-all: a new kind must be classified here
+    match kind {
+        K::StorageError(StorageErrorKind::ObjectNotFound) => true,
+        K::StorageError(_) => false,
+        K::ConcurrencyError(join) => join.is_panic(),
+        K::SnapshotNotFound { id } => id != source,
+        K::FormatError(_)
+        | K::SerializationError(_)
+        | K::DeserializationError(_)
+        | K::ConflictingPathNotFound(_)
+        | K::Other(_)
+        | K::Unsupported(_)
+        | K::RequiresSpecVersion3 { .. }
+        | K::InvalidInput(_)
+        | K::UnsupportedIndex { .. }
+        | K::MergeFailed { .. }
+        | K::MergeIndexConflict { .. }
+        | K::InvalidMergeResolution { .. }
+        | K::MergeResolverError(_) => true,
+        K::AcquireError(_)
+        | K::IOError(_)
+        | K::PoisonLock
+        | K::ClockDrift { .. }
+        | K::Ref(_)
+        | K::InvalidAsOfSpec { .. }
+        | K::InvalidSnapshotId(_)
+        | K::Tag(_)
+        | K::ParentDirectoryNotClean
+        | K::EmptyPrefixCreation
+        | K::RepositoryDoesntExist
+        | K::ConfigDeserializationError(_)
+        | K::ConfigWasUpdated
+        | K::Conflict { .. }
+        | K::RepoInfoUpdated
+        | K::CannotDeleteMain
+        | K::ReadonlyStorage(_)
+        | K::ReadonlyRepository(_)
+        | K::NoAmendForInitialCommit
+        | K::RepoUpdateAttemptsLimit(_)
+        | K::BadRepoVersion { .. }
+        | K::StorageRefusesIc1
+        | K::UpgradeUnfinished
+        | K::MergeAttemptsExhausted { .. }
+        | K::MergeBaseAmbiguous { .. }
+        | K::MergeHistoryMissing { .. }
+        | K::MergeSourceMoved { .. }
+        | K::MergeBatchAborted { .. }
+        | K::MergeBatchWrongBase { .. }
+        | K::MergeBatchBaseNotInBranch { .. }
+        | K::MergeBatchDuplicateSource { .. }
+        | K::MergeBatchSourceFailed { .. } => false,
+    }
+}
+
+/// Names `source` in an error of one batch source, unless [`names_the_source`] says
+/// otherwise.
+fn batch_source_failed(err: RepositoryError, source: &SnapshotId) -> RepositoryError {
+    if !names_the_source(&err.kind, source) {
+        return err;
+    }
+    RepositoryError {
+        kind: RepositoryErrorKind::MergeBatchSourceFailed {
+            source_snapshot: source.clone(),
+            kind: Box::new(err.kind),
+        },
+        context: err.context,
+    }
+}
+
+/// The first conflicts of a failed merge, by path and cause, and where move conflicts
+/// moved their node.
+pub(crate) fn conflicts_summary(conflicts: &[UnresolvedConflict]) -> String {
+    const SHOWN: usize = 10;
+    let mut parts: Vec<String> = conflicts
+        .iter()
+        .take(SHOWN)
+        .map(|conflict| {
+            let (path, cause) = (&conflict.path, conflict.cause);
+            match moves_description(
+                conflict.target_moved_to.as_ref(),
+                conflict.source_moved_to.as_ref(),
+            ) {
+                Some(moves) => format!("{path} ({cause:?}: {moves})"),
+                None => format!("{path} ({cause:?})"),
+            }
+        })
+        .collect();
+    if conflicts.len() > SHOWN {
+        parts.push(format!("... and {} more", conflicts.len() - SHOWN));
+    }
+    parts.join(", ")
+}
+
+/// The error for an operation that doesn't exist yet for spec version 3.
+pub(crate) fn ic3_unsupported_error(operation: &str) -> RepositoryError {
+    RepositoryError::capture(RepositoryErrorKind::Unsupported(operation.to_string()))
+}
+
+pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
+    Err(ic3_unsupported_error(operation))
+}
+
+pub(crate) fn requires_spec_version_3<T>(
+    operation: &str,
+    version: SpecVersionBin,
+) -> RepositoryResult<T> {
+    Err(RepositoryError::capture(RepositoryErrorKind::RequiresSpecVersion3 {
+        operation: operation.to_string(),
+        version: version as u8,
+    }))
+}
+
+/// A session-level error of a repository operation; kinds without a repository
+/// counterpart become `Other`.
+pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError {
+    let ICError { kind, context } = err;
+    let kind = match kind {
+        SessionErrorKind::RepositoryError(kind) => kind,
+        SessionErrorKind::StorageError(kind) => RepositoryErrorKind::StorageError(kind),
+        SessionErrorKind::FormatError(kind) => RepositoryErrorKind::FormatError(kind),
+        SessionErrorKind::RefError(kind) => RepositoryErrorKind::Ref(kind),
+        SessionErrorKind::Unsupported(operation) => {
+            RepositoryErrorKind::Unsupported(operation)
+        }
+        SessionErrorKind::RequiresSpecVersion3 { operation, version } => {
+            RepositoryErrorKind::RequiresSpecVersion3 { operation, version }
+        }
+        SessionErrorKind::InvalidInput(input) => RepositoryErrorKind::InvalidInput(input),
+        SessionErrorKind::UnsupportedIndex { name, kind, kind_version, reason } => {
+            RepositoryErrorKind::UnsupportedIndex { name, kind, kind_version, reason }
+        }
+        other => RepositoryErrorKind::Other(other.to_string()),
+    };
+    ICError { kind, context }
+}
+
+/// Storage that uses the filesystem layout can't hold spec version 3
+/// repositories. FIXME(ic3): the filesystem column of `repo.d/` (N§10.1).
+pub(crate) async fn refuses_ic3(storage: &dyn Storage) -> RepositoryResult<bool> {
+    Ok(storage
+        .writer_features()
+        .await
+        .inject()?
+        .contains(&WriterFeature::FilesystemLayoutV1))
+}
+
+/// Whether reading `repo` as Icechunk 2 failed because its header says spec version
+/// 3: the object the switch of an upgrade writes.
+fn found_replaced_repo_object(err: &RepositoryError) -> bool {
+    matches!(
+        err.kind,
+        RepositoryErrorKind::FormatError(
+            IcechunkFormatErrorKind::UnsupportedOperationForVersion { version }
+        ) if version == SpecVersionBin::V3 as u8
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchStrategy {
+    OneAtATime,
+    Grouped,
+}
+
+/// What every source merge of one attempt shares.
+struct BatchStep<'a> {
+    /// The branch merged into.
+    into: &'a str,
+    base: &'a Arc<SnapshotV3>,
+    base_session: &'a Session,
+    tip: &'a SnapshotId,
+    resolver: &'a dyn MergeConflictResolver,
+    policy: &'a dyn BatchConflictPolicy,
+    message: &'a str,
+    properties: &'a SnapshotProperties,
+}
 
 pub type RepositoryResult<T> = Result<T, RepositoryError>;
 
@@ -199,6 +558,8 @@ pub type RepositoryResult<T> = Result<T, RepositoryError>;
 pub struct Repository {
     spec_version: SpecVersionBin,
     config: RepositoryConfig,
+    /// What the stored configuration holds that `config` couldn't decode.
+    undecodable_config: UndecodableConfig,
     storage_settings: storage::Settings,
     config_version: storage::VersionInfo,
     storage: Arc<dyn Storage + Send + Sync>,
@@ -209,9 +570,11 @@ pub struct Repository {
 }
 
 impl Repository {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         spec_version: SpecVersionBin,
         config: RepositoryConfig,
+        undecodable_config: UndecodableConfig,
         config_version: storage::VersionInfo,
         storage: Arc<dyn Storage + Send + Sync>,
         storage_settings: storage::Settings,
@@ -226,11 +589,15 @@ impl Repository {
                 authorized_virtual_containers.clone(),
                 storage_settings.clone(),
             )
+            .with_undecodable_containers(
+                undecodable_config.virtual_chunk_containers().cloned(),
+            )
             .with_attribution(asset_manager.attribution_labels().clone()),
         );
         Ok(Self {
             spec_version,
             config,
+            undecodable_config,
             config_version,
             storage,
             storage_settings,
@@ -288,9 +655,14 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
     ) -> RepositoryResult<bool> {
-        Ok(Self::fetch_spec_version_labelled(storage, settings, Attribution::default())
-            .await?
-            .is_some())
+        Ok(Self::fetch_spec_version_labelled(
+            storage,
+            settings,
+            Attribution::default(),
+            Freshness::Recent,
+        )
+        .await?
+        .is_some())
     }
 
     #[instrument(skip_all)]
@@ -298,19 +670,58 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
     ) -> RepositoryResult<Option<DetectedSpecVersion>> {
-        Self::fetch_spec_version_labelled(storage, settings, Attribution::default()).await
+        Self::fetch_spec_version_labelled(
+            storage,
+            settings,
+            Attribution::default(),
+            Freshness::Current,
+        )
+        .await
     }
 
-    /// [`Repository::fetch_spec_version`] with its requests attributed to `attribution`.
+    /// [`Repository::fetch_spec_version`] with its requests attributed to `attribution`,
+    /// reading an Icechunk 3 repo info per `freshness`.
     async fn fetch_spec_version_labelled(
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
         attribution: Attribution,
+        freshness: Freshness,
     ) -> RepositoryResult<Option<DetectedSpecVersion>> {
         let settings = match settings {
             Some(s) => s,
             None => storage.default_settings().await.inject()?,
         };
+
+        // `recent` and `catalog/created` mean spec version 3. They are looked for
+        // first, with one round trip; an older repository costs that round trip. A
+        // failed read (credentials without list permission answer 403 for a missing
+        // object) is reported only if no older repository is found either.
+        let mut v3_error = None;
+        let v3_am = if refuses_ic3(storage.as_ref()).await? {
+            None
+        } else {
+            Some(
+                AssetManager::new_no_cache(
+                    Arc::clone(&storage),
+                    settings.clone(),
+                    SpecVersionBin::V3,
+                    1, // we are only reading, compression doesn't matter
+                    DEFAULT_MAX_CONCURRENT_REQUESTS,
+                )
+                .with_attribution(attribution.clone())
+                .with_freshness(freshness),
+            )
+        };
+        if let Some(v3_am) = &v3_am {
+            match v3_am.fetch_repo_info_v3().await {
+                Ok(latest) => return Ok(Some(DetectedSpecVersion::V3(latest))),
+                Err(RepositoryError {
+                    kind: RepositoryErrorKind::RepositoryDoesntExist,
+                    ..
+                }) => {}
+                Err(err) => v3_error = Some(err),
+            }
+        }
 
         let storage_c = Arc::clone(&storage);
         let settings_c = settings.clone();
@@ -335,7 +746,7 @@ impl Repository {
                 AssetManager::new_no_cache(
                     Arc::clone(&storage),
                     settings,
-                    SpecVersionBin::current(),
+                    SpecVersionBin::V2,
                     1, // we are only reading, compression doesn't matter
                     DEFAULT_MAX_CONCURRENT_REQUESTS,
                 )
@@ -354,6 +765,38 @@ impl Repository {
         // fail the detection of a V2+ repo. Without list permissions, S3 and GCS
         // answer a missing V1 ref with 403 instead of 404.
         let (is_v1, after_v1) = join!(is_v1, after_v1);
+        let older = Self::detected_older(is_v1, after_v1);
+
+        // No Icechunk 3 repository, and `repo` is the object the switch of an upgrade
+        // writes. The switch creates the first root after it, so it is looked for
+        // once more.
+        if v3_error.is_none()
+            && older.as_ref().is_err_and(found_replaced_repo_object)
+            && let Some(v3_am) = &v3_am
+        {
+            let ctx = v3_am.storage_context();
+            let cap = v3_am.ic3_decoded_cap();
+            return match replaced_repo(v3_am.storage().as_ref(), &ctx, cap).await? {
+                ReplacedRepo::HalfSwitched => {
+                    Err(RepositoryErrorKind::UpgradeUnfinished).capture()
+                }
+                ReplacedRepo::Switched => {
+                    Ok(Some(DetectedSpecVersion::V3(v3_am.fetch_repo_info_v3().await?)))
+                }
+            };
+        }
+
+        match (older, v3_error) {
+            (Ok(Some(older)), _) => Ok(Some(older)),
+            (_, Some(err)) => Err(err),
+            (older, None) => older,
+        }
+    }
+
+    fn detected_older(
+        is_v1: RefResult<bool>,
+        after_v1: RepositoryResult<(SpecVersionBin, Arc<RepoInfo>)>,
+    ) -> RepositoryResult<Option<DetectedSpecVersion>> {
         match after_v1 {
             // if we have both configuration, this is an unfinished migration
             // but still a V2+ repo
@@ -389,7 +832,10 @@ impl Repository {
         // merge user config on top of persisted config and library defaults
         // no storage merging happening yet
         let repo_config = self.config().clone();
-        let config = config.map(|c| repo_config.merge(c)).unwrap_or(repo_config);
+        let config =
+            config.map(|c| repo_config.merge(c)).unwrap_or_else(|| repo_config.clone());
+        let undecodable_config =
+            self.undecodable_config.clone().after_merge(&repo_config, &config);
         // construct the merged storage settings
         let storage_settings = match config.storage.clone() {
             Some(s) => storage_defaults.merge(s),
@@ -402,6 +848,7 @@ impl Repository {
         Self::new(
             self.spec_version,
             config,
+            undecodable_config,
             self.config_version.clone(),
             Arc::clone(&self.storage),
             storage_settings,
@@ -430,14 +877,25 @@ impl Repository {
             Arc::clone(&storage),
             None,
             Attribution::default(),
+            Freshness::Current,
         )
         .await?;
 
+        let decoded = |config: Option<Vec<u8>>| {
+            config.map(|config| {
+                (
+                    RepositoryConfig::from_stored(&config).0,
+                    storage::VersionInfo::for_creation(),
+                )
+            })
+        };
         match detected {
-            Some(DetectedSpecVersion::V2Plus { repo_info, .. }) => Ok(repo_info
-                .config()
-                .inject()?
-                .map(|config| (config, storage::VersionInfo::for_creation()))),
+            Some(DetectedSpecVersion::V2Plus { repo_info, .. }) => {
+                Ok(decoded(repo_info.config_bytes_raw().inject()?))
+            }
+            Some(DetectedSpecVersion::V3(latest)) => {
+                Ok(decoded(latest.data.config.clone()))
+            }
             Some(DetectedSpecVersion::V1) => {
                 let am = AssetManager::new_no_cache(
                     Arc::clone(&storage),
@@ -456,9 +914,13 @@ impl Repository {
 
     #[instrument(skip_all)]
     pub async fn save_config(&self) -> RepositoryResult<storage::VersionInfo> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.save_config_v3().await;
+        }
         // For V2+ repos, write config into the repo info object atomically
         if self.spec_version >= SpecVersionBin::V2 {
             let config = self.config().clone();
+            let undecodable_config = self.undecodable_config.clone();
             let num_updates = self.config.num_updates_per_repo_info_file();
             let spec_version = self.spec_version();
             let do_update = move |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -468,9 +930,12 @@ impl Repository {
                     "config update",
                 )
                 .inject()?;
+                let current = repo_info.config_bytes_raw().inject()?;
+                let stored =
+                    config.to_stored(&undecodable_config, current.as_deref()).inject()?;
                 Ok(Arc::new(
                     repo_info
-                        .set_config(spec_version, &config, backup_path, num_updates)
+                        .set_config(spec_version, &stored, backup_path, num_updates)
                         .inject()?,
                 ))
             };
@@ -504,6 +969,9 @@ impl Repository {
 
     #[instrument(skip_all)]
     pub async fn get_metadata(&self) -> RepositoryResult<SnapshotProperties> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.get_metadata_v3().await;
+        }
         // this feature is only available in IC2
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
         let (repo, _) = self.asset_manager().fetch_repo_info().await?;
@@ -516,6 +984,9 @@ impl Repository {
         metadata: &SnapshotProperties,
     ) -> RepositoryResult<SnapshotProperties> {
         self.raise_if_cant_write("Cannot set metadata").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.update_metadata_v3(metadata).await;
+        }
         let mut final_metadata = Default::default();
         let num_updates = self.config().num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -552,6 +1023,9 @@ impl Repository {
         metadata: &SnapshotProperties,
     ) -> RepositoryResult<()> {
         self.raise_if_cant_write("Cannot set metadata").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.set_metadata_v3(metadata).await;
+        }
 
         let num_updates = self.config().num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -577,6 +1051,9 @@ impl Repository {
 
     #[instrument(skip_all)]
     pub async fn get_status(&self) -> RepositoryResult<RepoStatus> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.get_status_v3().await;
+        }
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
         let (repo, _) = self.asset_manager().fetch_repo_info().await?;
         repo.status().inject()
@@ -587,6 +1064,9 @@ impl Repository {
     pub async fn set_status(&self, status: &RepoStatus) -> RepositoryResult<()> {
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
         self.raise_if_cant_write("Cannot set status").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.set_status_v3(status).await;
+        }
 
         let num_updates = self.config().num_updates_per_repo_info_file();
         let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
@@ -601,9 +1081,7 @@ impl Repository {
             ))
         };
 
-        // SAFETY: this is the only call site for update_repo_info_unchecked.
-        // We need it here to bypass the repo status check when changing the
-        // status itself — normal callers go through update_repo_info.
+        // SAFETY: `do_update` changes only the status.
         unsafe {
             let _ = self
                 .asset_manager
@@ -617,6 +1095,9 @@ impl Repository {
     pub async fn feature_flags(
         &self,
     ) -> RepositoryResult<impl Iterator<Item = FeatureFlag>> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return Ok(Either::Left(self.feature_flags_v3().await?.into_iter()));
+        }
         let (repo_info, _) = self.get_repo_info().await?;
         let enabled_flags: HashSet<u16> =
             if let Some(iter) = repo_info.enabled_feature_flags().inject()? {
@@ -630,15 +1111,15 @@ impl Repository {
             } else {
                 HashSet::new()
             };
-        let res = FEATURE_FLAGS.iter().map(move |(name, (id, default_enabled))| {
+        let res = feature_flags_of(self.spec_version).map(move |(name, id, default)| {
             let setting = enabled_flags
-                .get(id)
+                .get(&id)
                 .map(|_| true)
-                .or_else(|| disabled_flags.get(id).map(|_| false));
-            FeatureFlag::new(*id, name, *default_enabled, setting)
+                .or_else(|| disabled_flags.get(&id).map(|_| false));
+            FeatureFlag::new(id, name, default, setting)
         });
 
-        Ok(res)
+        Ok(Either::Right(res))
     }
 
     #[instrument(skip(self))]
@@ -659,16 +1140,24 @@ impl Repository {
     /// `set_to` = Some(true) will enable it
     /// `set_to` = Some(false) will disable it
     /// `set_to` = None will set it to default state by deleting from repo info object
+    ///
+    /// Icechunk before 2.4.0 ignores every flag except `move_node`, `create_tag`
+    /// and `delete_tag`, so disabling another flag doesn't stop writers using an
+    /// older Icechunk. To stop every writer, set the status `ReadOnly` with
+    /// [`Repository::set_status`] instead.
     pub async fn set_feature_flag(
         &self,
         feature_flag: &str,
         set_to: Option<bool>,
     ) -> RepositoryResult<()> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.set_feature_flag_v3(feature_flag, set_to).await;
+        }
         // this feature is only available in IC2
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
 
         let num_updates = self.config.num_updates_per_repo_info_file();
-        let flag_id = find_feature_flag_id(feature_flag).inject()?;
+        let flag_id = find_feature_flag_id(feature_flag, self.spec_version).inject()?;
 
         let do_update = move |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
             Ok(Arc::new(
@@ -702,7 +1191,7 @@ impl Repository {
         let am = AssetManager::new_no_cache(
             storage,
             settings,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             1, // we are only reading, compression doesn't matter
             DEFAULT_MAX_CONCURRENT_REQUESTS,
         )
@@ -723,6 +1212,15 @@ impl Repository {
 
     pub fn config(&self) -> &RepositoryConfig {
         &self.config
+    }
+
+    /// The virtual chunk containers of the stored configuration whose store
+    /// settings this library can't decode. Their chunks can't be read, and
+    /// saving the configuration keeps them.
+    pub fn undecodable_virtual_chunk_containers(
+        &self,
+    ) -> impl Iterator<Item = &UndecodableVirtualChunkContainer> {
+        self.undecodable_config.virtual_chunk_containers()
     }
 
     pub fn storage_settings(&self) -> &storage::Settings {
@@ -851,7 +1349,9 @@ impl Repository {
         impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
     > {
         match self.spec_version {
-            SpecVersionBin::V1 => Ok(self.ancestry_v1(version).await?.left_stream()),
+            SpecVersionBin::V1 => {
+                Ok(self.ancestry_v1(version).await?.left_stream().left_stream())
+            }
             SpecVersionBin::V2 => {
                 let ri = match repo_info {
                     Some(ri) => ri,
@@ -859,8 +1359,9 @@ impl Repository {
                 };
                 let snapshot_id = self.resolve_version_v2(&ri, version).await?;
                 let iter = AncestryIteratorV2::new(ri, &snapshot_id)?;
-                Ok(stream::iter(iter).right_stream())
+                Ok(stream::iter(iter).right_stream().left_stream())
             }
+            SpecVersionBin::V3 => Ok(self.ancestry_v3(version).await?.right_stream()),
         }
     }
 
@@ -887,9 +1388,7 @@ impl Repository {
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
 
-    /// This method uses the repo info object to obtain the ops log.
-    /// The repo info object is mutable, so it may change while this operation happens.
-    /// For reproducibility, this method returns the repo object used to calculate the log.
+    /// The ops log, newest first, and the version of the repo info it was read from.
     #[instrument(skip(self))]
     pub async fn ops_log(
         &self,
@@ -897,11 +1396,15 @@ impl Repository {
         impl Stream<Item = RepositoryResult<(DateTime<Utc>, UpdateType, Option<String>)>>
         + MaybeSend
         + use<>,
-        Arc<RepoInfo>,
         storage::VersionInfo,
     )> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let info = self.repo_info_v3().await?;
+            let version = store::version_info(info.n);
+            let stream = ops::ops_log(Arc::clone(&self.asset_manager), info);
+            return Ok((stream.right_stream(), version));
+        }
         let (repo_info, version_root) = self.get_repo_info().await?;
-        let repo_info_root = Arc::clone(&repo_info);
         let mut repo_info = Some(repo_info);
         // When we change to a new repo file, it will have the first backup_file = None, because
         // all files have this. We need to use the previous element in the sequence to know the
@@ -938,7 +1441,25 @@ impl Repository {
 
         };
 
-        Ok((stream, repo_info_root, version_root))
+        Ok((stream.left_stream(), version_root))
+    }
+
+    /// The lowest common ancestor of two snapshots over parents and merge sources.
+    #[instrument(skip(self))]
+    pub async fn merge_base(
+        &self,
+        target: &SnapshotId,
+        source: &SnapshotId,
+    ) -> RepositoryResult<MergeBase> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let info = self.repo_info_v3().await?;
+            let mut table =
+                SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+            return snapshots::merge_base(&mut table, target, source).await;
+        }
+        // refuses spec version 1
+        let (ri, _) = self.get_repo_info().await?;
+        ri.merge_base(target, source).inject()
     }
 
     /// Create a new branch in the repository at the given snapshot id
@@ -952,6 +1473,7 @@ impl Repository {
         match self.spec_version() {
             SpecVersionBin::V1 => self.create_branch_v1(branch_name, snapshot_id).await,
             SpecVersionBin::V2 => self.create_branch_v2(branch_name, snapshot_id).await,
+            SpecVersionBin::V3 => self.create_branch_v3(branch_name, snapshot_id).await,
         }
     }
 
@@ -1040,6 +1562,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_branches_v1().await,
             SpecVersionBin::V2 => self.list_branches_v2().await,
+            SpecVersionBin::V3 => self.list_branches_v3().await,
         }
     }
 
@@ -1091,6 +1614,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_branch_v1(branch).await,
             SpecVersionBin::V2 => self.lookup_branch_v2(branch, None).await,
+            SpecVersionBin::V3 => self.lookup_branch_v3(branch).await,
         }
     }
 
@@ -1119,6 +1643,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_snapshot_v1(snapshot_id).await,
             SpecVersionBin::V2 => self.lookup_snapshot_v2(snapshot_id).await,
+            SpecVersionBin::V3 => self.lookup_snapshot_v3(snapshot_id).await,
         }
     }
 
@@ -1127,6 +1652,9 @@ impl Repository {
         &self,
         snapshot_id: &SnapshotId,
     ) -> RepositoryResult<impl Iterator<Item = ManifestFileInfo>> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return unsupported_in_ic3("looking up manifest files");
+        }
         let snap = self.asset_manager.fetch_snapshot(snapshot_id).await?;
         let files: Vec<_> = snap.manifest_files().try_collect().inject()?;
         Ok(files.into_iter())
@@ -1146,6 +1674,9 @@ impl Repository {
             }
             SpecVersionBin::V2 => {
                 self.reset_branch_v2(branch, to_snapshot_id, from_snapshot_id).await
+            }
+            SpecVersionBin::V3 => {
+                self.reset_branch_v3(branch, to_snapshot_id, from_snapshot_id).await
             }
         }
     }
@@ -1243,6 +1774,7 @@ impl Repository {
             match self.spec_version {
                 SpecVersionBin::V1 => self.delete_branch_v1(branch).await,
                 SpecVersionBin::V2 => self.delete_branch_v2(branch).await,
+                SpecVersionBin::V3 => self.delete_branch_v3(branch).await,
             }
         }
     }
@@ -1298,6 +1830,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.delete_tag_v1(tag).await,
             SpecVersionBin::V2 => self.delete_tag_v2(tag).await,
+            SpecVersionBin::V3 => self.delete_tag_v3(tag).await,
         }
     }
 
@@ -1354,6 +1887,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.create_tag_v1(tag_name, snapshot_id).await,
             SpecVersionBin::V2 => self.create_tag_v2(tag_name, snapshot_id).await,
+            SpecVersionBin::V3 => self.create_tag_v3(tag_name, snapshot_id).await,
         }
     }
 
@@ -1441,6 +1975,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.list_tags_v1().await,
             SpecVersionBin::V2 => self.list_tags_v2().await,
+            SpecVersionBin::V3 => self.list_tags_v3().await,
         }
     }
 
@@ -1487,6 +2022,7 @@ impl Repository {
         match self.spec_version {
             SpecVersionBin::V1 => self.lookup_tag_v1(tag).await,
             SpecVersionBin::V2 => self.lookup_tag_v2(tag, None).await,
+            SpecVersionBin::V3 => self.lookup_tag_v3(tag).await,
         }
     }
 
@@ -1544,7 +2080,31 @@ impl Repository {
         &self,
         version: &VersionInfo,
     ) -> RepositoryResult<SnapshotId> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.resolve_version_v3(version).await;
+        }
         self.resolve_version_using(version, None).await
+    }
+
+    /// The version `name` refers to: a branch of that name, else a tag, else the
+    /// snapshot id it spells. Branches and tags are looked up in one repo info.
+    #[instrument(skip(self))]
+    pub async fn version_named(&self, name: &str) -> RepositoryResult<VersionInfo> {
+        let (is_branch, is_tag) = match self.spec_version {
+            SpecVersionBin::V1 => (
+                ref_found(self.lookup_branch_v1(name).await)?,
+                ref_found(self.lookup_tag_v1(name).await)?,
+            ),
+            SpecVersionBin::V2 => {
+                let (ri, _) = self.get_repo_info().await?;
+                (
+                    ref_found(self.lookup_branch_v2(name, Some(&ri)).await)?,
+                    ref_found(self.lookup_tag_v2(name, Some(&ri)).await)?,
+                )
+            }
+            SpecVersionBin::V3 => return self.version_named_v3(name).await,
+        };
+        version_named_from(name, is_branch, is_tag)
     }
 
     async fn resolve_version_using(
@@ -1565,6 +2125,7 @@ impl Repository {
                 };
                 self.resolve_version_v2(ri, version).await
             }
+            SpecVersionBin::V3 => self.resolve_version_v3(version).await,
         }
     }
 
@@ -1642,12 +2203,12 @@ impl Repository {
     }
 
     #[instrument(skip(self))]
-    /// Compute the diff between `from` and `to` snapshots.
+    /// Compute the diff between `from` and `to` snapshots: the changes in `to` that are
+    /// not in `from`.
     ///
-    /// If `from` is not in the ancestry of `to`, `RepositoryErrorKind::BadSnapshotChainForDiff`
-    /// will be returned.
-    ///
-    /// Result includes the diffs in `to` snapshot but not in `from`.
+    /// Spec version 3: any two snapshots; the net change, with one move per moved root.
+    /// Earlier spec versions: `from` must be in the ancestry of `to`, else
+    /// `SessionErrorKind::BadSnapshotChainForDiff`.
     pub async fn diff(
         &self,
         from: &VersionInfo,
@@ -1656,6 +2217,7 @@ impl Repository {
         let repo_info = match self.spec_version {
             SpecVersionBin::V1 => None,
             SpecVersionBin::V2 => Some(self.get_repo_info().await.inject()?.0),
+            SpecVersionBin::V3 => return self.diff_v3(from, to).await,
         };
 
         let from =
@@ -1756,11 +2318,47 @@ impl Repository {
         }
     }
 
+    async fn diff_v3(&self, from: &VersionInfo, to: &VersionInfo) -> SessionResult<Diff> {
+        self.diff_lazy(from, to).await?.into_diff().await.inject()
+    }
+
+    /// The diff from `from` to `to` (spec version 3 only, any two snapshots) without
+    /// chunk coordinates: reads where the node trees differ and no chunk refs.
+    /// [`LazyDiff::updated_chunks_of`] reads one array's coordinates.
+    #[instrument(skip(self))]
+    pub async fn diff_lazy(
+        &self,
+        from: &VersionInfo,
+        to: &VersionInfo,
+    ) -> SessionResult<LazyDiff> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return requires_spec_version_3("diff_lazy", self.spec_version).inject();
+        }
+        let info = self.repo_info_v3().await.inject()?;
+        let (from, to) = futures::try_join!(
+            self.resolve_in_v3(&info, from),
+            self.resolve_in_v3(&info, to),
+        )
+        .inject()?;
+        let am = &self.asset_manager;
+        let (old, new) =
+            futures::try_join!(am.fetch_snapshot_v3(&from), am.fetch_snapshot_v3(&to))
+                .inject()?;
+        LazyDiff::new(Arc::clone(am), old, new).await.inject()
+    }
+
     #[instrument(skip(self))]
     pub async fn readonly_session(
         &self,
         version: &VersionInfo,
     ) -> RepositoryResult<Session> {
+        if self.spec_version >= SpecVersionBin::V3 {
+            let info = self.repo_info_v3().await?;
+            let snapshot_id = self.resolve_in_v3(&info, version).await?;
+            let session = self.snapshot_session(&snapshot_id);
+            self.preload_manifests(snapshot_id);
+            return Ok(session);
+        }
         self.readonly_session_using(version, None).await
     }
 
@@ -1770,44 +2368,42 @@ impl Repository {
         repo_info: Option<&RepoInfo>,
     ) -> RepositoryResult<Session> {
         let snapshot_id = self.resolve_version_using(version, repo_info).await?;
-        let session = Session::create_readonly_session(
-            self.config.clone(),
-            self.storage_settings.clone(),
-            Arc::clone(&self.storage),
-            Arc::clone(&self.asset_manager),
-            Arc::clone(&self.virtual_resolver),
-            snapshot_id.clone(),
-        );
+        let session = self.snapshot_session(&snapshot_id);
         self.preload_manifests(snapshot_id);
 
         Ok(session)
     }
 
-    async fn fail_unless_online_status(&self, error_msg: &str) -> RepositoryResult<()> {
-        if self.spec_version() >= SpecVersionBin::V2 {
-            let status = self.get_status().await?;
-            if status.availability != RepoAvailability::Online {
-                return Err(RepositoryError::capture(
-                    RepositoryErrorKind::ReadonlyRepository(format!(
-                        "{error_msg}; {0}",
-                        status.error_msg()
-                    )),
-                ));
-            }
+    /// Refuses unless the repository can be modified (see
+    /// [`AssetManager::ensure_modifiable`]). Returns the repo info it checked,
+    /// `None` for spec version 1.
+    async fn fail_unless_modifiable(
+        &self,
+        error_msg: &str,
+    ) -> RepositoryResult<Option<Arc<RepoInfo>>> {
+        if self.spec_version() < SpecVersionBin::V2 {
+            return Ok(None);
         }
-        Ok(())
+        let (repo_info, _) = self.asset_manager().fetch_repo_info().await?;
+        self.asset_manager()
+            .ensure_modifiable(&*repo_info, Modification::Any, Some(error_msg))
+            .await?;
+        Ok(Some(repo_info))
     }
 
     #[instrument(skip(self))]
     pub async fn writable_session(&self, branch: &str) -> RepositoryResult<Session> {
         self.raise_if_cant_write("Cannot create writable session").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.writable_session_v3(branch).await;
+        }
 
-        self.fail_unless_online_status("Cannot create writable session").await?;
+        let checked =
+            self.fail_unless_modifiable("Cannot create writable session").await?;
 
-        let snapshot_id = match self.spec_version() {
-            SpecVersionBin::V1 => self.lookup_branch(branch).await?,
-            SpecVersionBin::V2 => {
-                let (ri, _) = self.asset_manager().fetch_repo_info().await?;
+        let snapshot_id = match checked {
+            None => self.lookup_branch(branch).await?,
+            Some(ri) => {
                 raise_if_feature_flag_disabled(
                     ri.as_ref(),
                     COMMIT_FLAG,
@@ -1834,14 +2430,760 @@ impl Repository {
         Ok(session)
     }
 
+    /// A writable session on `snapshot_id` that no branch follows. Its changes are
+    /// written with [`Session::write_detached`]. Spec version 3 only.
+    #[instrument(skip(self))]
+    pub async fn detached_session(
+        &self,
+        snapshot_id: &SnapshotId,
+    ) -> RepositoryResult<Session> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return requires_spec_version_3("detached sessions", self.spec_version);
+        }
+        self.raise_if_cant_write("Cannot create detached session").await?;
+        let info =
+            self.fail_unless_modifiable_v3("Cannot create detached session").await?;
+        raise_if_feature_flag_disabled(
+            &info.data,
+            COMMIT_FLAG,
+            "create detached session",
+        )
+        .inject()?;
+        self.asset_manager
+            .fetch_snapshot_v3(snapshot_id)
+            .await
+            .map_err(|e| snapshot_not_found(e, snapshot_id))?;
+        Ok(Session::create_writable_session(
+            self.config.clone(),
+            self.storage_settings.clone(),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.asset_manager),
+            Arc::clone(&self.virtual_resolver),
+            None,
+            snapshot_id.clone(),
+            self.default_commit_metadata.clone(),
+        )
+        .into_detached())
+    }
+
+    /// Folds the index deltas of the branch tip that `scope` selects into the index
+    /// trees and records the result as a maintenance snapshot on the branch (N§8.5).
+    /// `indexes` names the indexes to compact, all of them when `None`; a name the
+    /// tip doesn't have is an error. `Ok(None)` when `scope` selects no delta of
+    /// those indexes. A branch that moved during the compaction fails with
+    /// `Conflict`.
+    #[instrument(skip(self))]
+    pub async fn compact_indexes(
+        &self,
+        branch: &str,
+        scope: CompactionScope,
+        indexes: Option<&[&str]>,
+    ) -> RepositoryResult<Option<SnapshotId>> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return requires_spec_version_3("compact_indexes", self.spec_version);
+        }
+        self.raise_if_cant_write("Cannot compact indexes").await?;
+        let info = self.fail_unless_modifiable_v3("Cannot compact indexes").await?;
+        raise_if_feature_flag_disabled(&info.data, COMMIT_FLAG, "compact indexes")
+            .inject()?;
+        let tip_id = Self::branch_tip_v3(&info, branch)?;
+        let tip = self.asset_manager.fetch_snapshot_v3(&tip_id).await?;
+        let Some(data) = ic3::compact::compact(
+            &self.asset_manager,
+            &self.config,
+            &tip,
+            scope,
+            indexes,
+        )
+        .await
+        .map_err(session_to_repository_error)?
+        else {
+            return Ok(None);
+        };
+        let snapshot = self.asset_manager.write_snapshot_v3(&data).await?;
+        do_commit_v3(
+            Arc::clone(&self.asset_manager),
+            branch,
+            &tip_id,
+            &snapshot,
+            None,
+            CommitMethod::NewCommit,
+            &[CommitFlag { id: COMMIT_FLAG, noun: None }],
+            self.config.repo_update_retries(),
+            None,
+        )
+        .await?;
+        Ok(Some(snapshot.id().clone()))
+    }
+
+    /// Adds one commit to `into` with every change of `source` that `into` doesn't
+    /// have (design doc 021). A target that moves during the merge, or a source
+    /// given as a branch that moves, starts it over, at most `options.tries` times.
+    ///
+    /// Checks the `commit` and `merge` feature flags (and
+    /// `set_default_commit_metadata` when default commit metadata is set), not the
+    /// content flags (`create_new_nodes`, `delete_nodes`, `update_chunks`,
+    /// `update_array_metadata`, `update_group_metadata`): the merge brings in the
+    /// changes of commits that passed them (design doc 013, "Flag interactions").
+    #[instrument(skip(self, options))]
+    pub async fn merge(
+        &self,
+        source: &VersionInfo,
+        into: &str,
+        options: MergeOptions,
+    ) -> RepositoryResult<MergeOutcome> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return requires_spec_version_3("merge", self.spec_version);
+        }
+        self.raise_if_cant_write("Cannot merge").await?;
+        let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
+        let required_flags = self.merge_commit_flags();
+        raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
+        let mut source_id = self.resolve_in_v3(&info, source).await?;
+        let message = options.message.unwrap_or_else(|| {
+            let name = match source {
+                VersionInfo::BranchTipRef(name) | VersionInfo::TagRef(name) => {
+                    name.clone()
+                }
+                _ => source_id.to_string(),
+            };
+            format!("Merge {name} into {into}")
+        });
+        // as `Session::commit` does: the given properties override the defaults
+        let mut properties = self.default_commit_metadata.clone();
+        properties.extend(options.properties.unwrap_or_default());
+        let resolver: &dyn MergeConflictResolver =
+            options.resolver.as_deref().unwrap_or(&Strict);
+        // a source given as a branch must still be its tip when the merge commits (a
+        // merge in the opposite direction landing meanwhile would criss-cross)
+        let source_branch = match source {
+            VersionInfo::BranchTipRef(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let mut source_snap = self.asset_manager.fetch_snapshot_v3(&source_id).await?;
+        let mut source_session = self.snapshot_session(&source_id);
+
+        for attempt in 0..options.tries.get() {
+            if attempt > 0 {
+                info = self.repo_info_v3().await?;
+                if let Some(name) = source_branch {
+                    let tip = Self::branch_tip_v3(&info, name)?;
+                    if tip != source_id {
+                        source_snap = self.asset_manager.fetch_snapshot_v3(&tip).await?;
+                        source_session = self.snapshot_session(&tip);
+                        source_id = tip;
+                    }
+                }
+            }
+            let tip = Self::branch_tip_v3(&info, into)?;
+            let mut table =
+                SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+            let base = match snapshots::merge_base(&mut table, &tip, &source_id).await? {
+                MergeBase::AlreadyMerged => return Ok(MergeOutcome::NothingToMerge),
+                MergeBase::Ambiguous(candidates) => {
+                    return Err(RepositoryError::capture(
+                        RepositoryErrorKind::MergeBaseAmbiguous { candidates },
+                    ));
+                }
+                MergeBase::Unique(base) => base,
+            };
+            if base.is_initial()
+                && snapshots::history_missing_on_both_sides(&mut table, &tip, &source_id)
+                    .await?
+            {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::MergeHistoryMissing {
+                        target_snapshot: tip,
+                        source_snapshot: source_id,
+                    },
+                ));
+            }
+            let (base_snap, target_snap) = try_join!(
+                self.asset_manager.fetch_snapshot_v3(&base),
+                self.asset_manager.fetch_snapshot_v3(&tip)
+            )?;
+            let (base_session, target_session) =
+                (self.snapshot_session(&base), self.snapshot_session(&tip));
+            let ctx = SolverContext {
+                base: &base_session,
+                target: &target_session,
+                source: &source_session,
+            };
+            let merged = merge_snapshots(MergeRequest {
+                am: &self.asset_manager,
+                config: &self.config,
+                base: &base_snap,
+                target: &target_snap,
+                source: &source_snap,
+                parent: &tip,
+                resolver,
+                ctx: &ctx,
+                message: &message,
+                properties: properties.clone(),
+            })
+            .await?;
+            let snapshot = match merged {
+                MergeResult::Snapshot(snapshot) => snapshot,
+                MergeResult::Unresolved(conflicts) => {
+                    return Err(RepositoryError::capture(
+                        RepositoryErrorKind::MergeFailed {
+                            source_snapshot: source_id,
+                            target_snapshot: tip,
+                            conflicts,
+                        },
+                    ));
+                }
+            };
+            match do_commit_v3(
+                Arc::clone(&self.asset_manager),
+                into,
+                &tip,
+                &snapshot,
+                Some(source_id.clone()),
+                CommitMethod::NewCommit,
+                &required_flags,
+                self.config.repo_update_retries(),
+                source_branch,
+            )
+            .await
+            {
+                Ok(_) => return Ok(MergeOutcome::Merged(snapshot.id().clone())),
+                Err(ICError { kind: RepositoryErrorKind::Conflict { .. }, .. }) => {
+                    debug!(into, %tip, attempt, "The target branch moved, merging again");
+                }
+                Err(ICError {
+                    kind: RepositoryErrorKind::MergeSourceMoved { .. },
+                    ..
+                }) => {
+                    debug!(into, %source_id, attempt, "The source branch moved, merging again");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(RepositoryError::capture(RepositoryErrorKind::MergeAttemptsExhausted {
+            attempts: options.tries,
+        }))
+    }
+
+    /// The flags a merge commit requires.
+    fn merge_commit_flags(&self) -> Vec<CommitFlag> {
+        let mut flags = vec![
+            CommitFlag { id: COMMIT_FLAG, noun: None },
+            CommitFlag { id: MERGE_FLAG, noun: None },
+        ];
+        if !self.default_commit_metadata.is_empty() {
+            flags.push(CommitFlag {
+                id: SET_DEFAULT_COMMIT_METADATA_FLAG,
+                noun: Some("default commit metadata"),
+            });
+        }
+        flags
+    }
+
+    /// Merges detached snapshots written on `base` (see [`Session::write_detached`])
+    /// into `into` as one commit, in order. A source that keeps conflicts after the
+    /// resolver goes to `policy`. Every source's `parent_id` must be `base`, and
+    /// `base` must be on `into`. Spec version 3 only.
+    ///
+    /// Sources whose changed paths don't overlap (none equals, is above or is below
+    /// another's) are merged together, in one pass. A source that changes index
+    /// definitions, has conflicts, or needs a chunk-by-chunk comparison (of an array
+    /// whose refs both sides changed) is merged on its own. The result is that of
+    /// merging the sources one at a time, in order, except that a resolver asked about
+    /// a source sees a target that may already hold later sources of the batch whose
+    /// changed paths don't overlap its own, and that the generation grows by one per
+    /// group of sources merged together and one per source merged on its own. Of two
+    /// sources with the same commit stamp, the second fails with
+    /// `MergeBatchSourceFailed`.
+    ///
+    /// The merge references the chunk-refs leaf pages of the sources' new arrays
+    /// instead of copying them: the sources' pages must exist and remain. The merge
+    /// doesn't read every one of them, so a source page missing from storage is not
+    /// always detected by the merge.
+    ///
+    /// When `into` moves during the batch, the batch is redone from the new tip:
+    /// the resolver and `policy` run again for the same sources, so both should be
+    /// deterministic and free of side effects.
+    ///
+    /// A missing `base` or source fails with `SnapshotNotFound`. A `base` that is the
+    /// initial snapshot fails with `MergeHistoryMissing` when the tip of `into` and a
+    /// source both come from Icechunk 2 history that expiration may have cut, as in
+    /// [`Repository::merge`]. An index this client
+    /// doesn't understand fails the batch with `UnsupportedIndex` when `base` or the
+    /// tip of `into` has it, before any source is merged. Other per-source
+    /// errors are wrapped in `MergeBatchSourceFailed`, except transient ones (storage
+    /// errors other than a missing object, and the concurrency and I/O kinds), which
+    /// are returned unchanged as they occur so callers can retry; such an error may
+    /// precede an earlier source's failure or abort. A panic while merging a source
+    /// fails the batch with `MergeBatchSourceFailed` or reaches the caller; when it
+    /// happens while sources are merged together, it is logged and those sources are
+    /// merged again one at a time.
+    // FIXME(ic3): per-source base (the tip a task started from) for smaller late merges
+    #[instrument(skip(self, sources, policy, options))]
+    pub async fn merge_batch(
+        &self,
+        into: &str,
+        base: &SnapshotId,
+        sources: &[SnapshotId],
+        policy: &dyn BatchConflictPolicy,
+        options: MergeBatchOptions,
+    ) -> RepositoryResult<BatchOutcome> {
+        self.merge_batch_with(
+            into,
+            base,
+            sources,
+            policy,
+            options,
+            BatchStrategy::Grouped,
+        )
+        .await
+    }
+
+    /// [`Repository::merge_batch`] merging the sources one at a time; for tests.
+    #[doc(hidden)]
+    #[instrument(skip(self, sources, policy, options))]
+    pub async fn merge_batch_one_at_a_time(
+        &self,
+        into: &str,
+        base: &SnapshotId,
+        sources: &[SnapshotId],
+        policy: &dyn BatchConflictPolicy,
+        options: MergeBatchOptions,
+    ) -> RepositoryResult<BatchOutcome> {
+        self.merge_batch_with(
+            into,
+            base,
+            sources,
+            policy,
+            options,
+            BatchStrategy::OneAtATime,
+        )
+        .await
+    }
+
+    async fn merge_batch_with(
+        &self,
+        into: &str,
+        base: &SnapshotId,
+        sources: &[SnapshotId],
+        policy: &dyn BatchConflictPolicy,
+        options: MergeBatchOptions,
+        strategy: BatchStrategy,
+    ) -> RepositoryResult<BatchOutcome> {
+        if self.spec_version < SpecVersionBin::V3 {
+            return requires_spec_version_3("merge_batch", self.spec_version);
+        }
+        self.raise_if_cant_write("Cannot merge").await?;
+        let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
+        let required_flags = self.merge_commit_flags();
+        raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
+        if sources.is_empty() {
+            return Ok(BatchOutcome { tip: None, merged: vec![], skipped: vec![] });
+        }
+        let mut seen = HashSet::new();
+        if let Some(dup) = sources.iter().find(|id| !seen.insert(*id)) {
+            return Err(RepositoryError::capture(
+                RepositoryErrorKind::MergeBatchDuplicateSource {
+                    source_snapshot: dup.clone(),
+                },
+            ));
+        }
+        let (base_snap, source_snaps) = try_join!(
+            async {
+                self.asset_manager
+                    .fetch_snapshot_v3(base)
+                    .await
+                    .map_err(|e| snapshot_not_found(e, base))
+            },
+            try_join_all(sources.iter().map(|id| async move {
+                self.asset_manager
+                    .fetch_snapshot_v3(id)
+                    .await
+                    .map_err(|e| batch_source_failed(snapshot_not_found(e, id), id))
+            }))
+        )?;
+        // here, not in the per-source merges, which would name a source
+        ensure_indexes_supported(&base_snap).map_err(session_to_repository_error)?;
+        // a source on another base would turn the changes between the two into deletes
+        if let Some(wrong) =
+            source_snaps.iter().find(|s| s.data.parent_id.as_ref() != Some(base))
+        {
+            return Err(RepositoryError::capture(
+                RepositoryErrorKind::MergeBatchWrongBase {
+                    source_snapshot: wrong.id().clone(),
+                    base: base.clone(),
+                    parent: wrong.data.parent_id.clone(),
+                },
+            ));
+        }
+        let message = options
+            .message
+            .unwrap_or_else(|| format!("Merge {} snapshots into {into}", sources.len()));
+        // as `Session::commit` does: the given properties override the defaults
+        let mut properties = self.default_commit_metadata.clone();
+        properties.extend(options.properties.unwrap_or_default());
+        let resolver: &dyn MergeConflictResolver =
+            options.resolver.as_deref().unwrap_or(&Strict);
+        let base_session = self.snapshot_session(base);
+
+        for attempt in 0..options.tries.get() {
+            if attempt > 0 {
+                info = self.repo_info_v3().await?;
+            }
+            let tip = Self::branch_tip_v3(&info, into)?;
+            let mut table =
+                SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+            if !snapshots::is_ancestor(&mut table, base, &tip).await? {
+                return Err(RepositoryError::capture(
+                    RepositoryErrorKind::MergeBatchBaseNotInBranch {
+                        base: base.clone(),
+                        branch: into.to_string(),
+                    },
+                ));
+            }
+            if base.is_initial() {
+                // the test of `history_missing_on_both_sides`, source side first: a
+                // source's history is itself and the initial snapshot, the tip's may be
+                // long and is walked at most once
+                let mut tip_reaches = None;
+                for source in sources {
+                    // a source the repo info doesn't list was not converted
+                    if table.get(source).await?.is_none()
+                        || !snapshots::reaches_missing_history(&mut table, source).await?
+                    {
+                        continue;
+                    }
+                    let reaches = match tip_reaches {
+                        Some(reaches) => reaches,
+                        None => *tip_reaches.insert(
+                            snapshots::reaches_missing_history(&mut table, &tip).await?,
+                        ),
+                    };
+                    if reaches {
+                        return Err(RepositoryError::capture(
+                            RepositoryErrorKind::MergeHistoryMissing {
+                                target_snapshot: tip,
+                                source_snapshot: source.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            let mut target = self.asset_manager.fetch_snapshot_v3(&tip).await?;
+            ensure_indexes_supported(&target).map_err(session_to_repository_error)?;
+            let mut merged = Vec::new();
+            let mut skipped = Vec::new();
+            let step = BatchStep {
+                into,
+                base: &base_snap,
+                base_session: &base_session,
+                tip: &tip,
+                resolver,
+                policy,
+                message: &message,
+                properties: &properties,
+            };
+            match strategy {
+                BatchStrategy::OneAtATime => {
+                    self.merge_batch_sources(
+                        &step,
+                        &mut target,
+                        &source_snaps,
+                        &mut merged,
+                        &mut skipped,
+                    )
+                    .await?;
+                }
+                BatchStrategy::Grouped => {
+                    self.merge_batch_grouped(
+                        &step,
+                        &mut target,
+                        &source_snaps,
+                        &mut merged,
+                        &mut skipped,
+                    )
+                    .await?;
+                }
+            }
+            if merged.is_empty() {
+                return Ok(BatchOutcome { tip: None, merged, skipped });
+            }
+            match do_commit_v3(
+                Arc::clone(&self.asset_manager),
+                into,
+                &tip,
+                &target,
+                None,
+                CommitMethod::NewCommit,
+                &required_flags,
+                self.config.repo_update_retries(),
+                None,
+            )
+            .await
+            {
+                Ok(_) => {
+                    return Ok(BatchOutcome {
+                        tip: Some(target.id().clone()),
+                        merged,
+                        skipped,
+                    });
+                }
+                Err(ICError { kind: RepositoryErrorKind::Conflict { .. }, .. }) => {
+                    debug!(into, %tip, attempt, "The target branch moved, merging the batch again");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(RepositoryError::capture(RepositoryErrorKind::MergeAttemptsExhausted {
+            attempts: options.tries,
+        }))
+    }
+
+    /// Merges `sources` into `target` a group at a time; `merged` ends in batch order.
+    async fn merge_batch_grouped(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        sources: &[Arc<SnapshotV3>],
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        let mut members = stream::iter(sources.iter().cloned().enumerate())
+            .map(|(index, source)| {
+                let id = source.id().clone();
+                let task = group::member(
+                    Arc::clone(&self.asset_manager),
+                    Arc::clone(step.base),
+                    index,
+                    source,
+                );
+                group::spawned(task).map_err(move |e| batch_source_failed(e, &id))
+            })
+            .buffered(BATCH_TASKS);
+        let mut group = Group::default();
+        loop {
+            let member = match members.try_next().await {
+                Ok(Some(member)) => member,
+                Ok(None) => break,
+                Err(err) => {
+                    // the sources before the failing one fail or abort first
+                    let members = group.take();
+                    self.merge_batch_group(step, target, members, merged, skipped)
+                        .await?;
+                    return Err(err);
+                }
+            };
+            if group::closes(&group, &member) {
+                let members = group.take();
+                self.merge_batch_group(step, target, members, merged, skipped).await?;
+            }
+            group.push(member);
+        }
+        let members = group.take();
+        self.merge_batch_group(step, target, members, merged, skipped).await?;
+        let position: HashMap<&SnapshotId, usize> =
+            sources.iter().enumerate().map(|(i, s)| (s.id(), i)).collect();
+        merged.sort_by_key(|id| position.get(id).copied());
+        Ok(())
+    }
+
+    /// Merges a group's plain members into `target` in one pass when there are two or
+    /// more, then the others one at a time, in batch order. An error that names a
+    /// source, from the classification or the pass, may come from another member than
+    /// the one it surfaced in: the whole group is then merged one at a time, for the
+    /// one-at-a-time result.
+    async fn merge_batch_group(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        members: Vec<Member>,
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        // in batch order
+        let sources: Vec<Arc<SnapshotV3>> =
+            members.iter().map(|m| Arc::clone(&m.source)).collect();
+        if members.len() < 2 {
+            return self
+                .merge_batch_sources(step, target, &sources, merged, skipped)
+                .await;
+        }
+        let names_a_source = |err: &RepositoryError| {
+            sources.iter().any(|s| names_the_source(&err.kind, s.id()))
+        };
+        let start = Arc::clone(target);
+        let min_stored = group::reuse_threshold(&self.config);
+        let classified: RepositoryResult<Vec<(Member, Option<Plans>)>> =
+            stream::iter(members)
+                .map(|m| {
+                    group::spawned(group::plain_plans(
+                        Arc::clone(&self.asset_manager),
+                        Arc::clone(step.base),
+                        Arc::clone(&start),
+                        m,
+                        min_stored,
+                    ))
+                })
+                .buffered(BATCH_TASKS)
+                .try_collect()
+                .await;
+        let classified = match classified {
+            Ok(classified) => classified,
+            Err(err) if names_a_source(&err) => {
+                warn!(
+                    into = step.into,
+                    sources = sources.len(),
+                    %err,
+                    "Classifying a group of the batch failed, merging the group's sources \
+                     one at a time"
+                );
+                return self
+                    .merge_batch_sources(step, target, &sources, merged, skipped)
+                    .await;
+            }
+            Err(err) => return Err(err),
+        };
+        if classified.iter().filter(|(_, plans)| plans.is_some()).count() < 2 {
+            return self
+                .merge_batch_sources(step, target, &sources, merged, skipped)
+                .await;
+        }
+        let (mut plain, mut rest) = (Vec::new(), Vec::new());
+        for (m, plans) in classified {
+            match plans {
+                Some(plans) => plain.push((m, plans)),
+                None => rest.push(m),
+            }
+        }
+        let req = ApplyRequest {
+            am: &self.asset_manager,
+            config: &self.config,
+            base: step.base,
+            target: &start,
+            parent: step.tip,
+            message: step.message,
+            properties: step.properties.clone(),
+        };
+        let applied = match group::apply(req, plain).await {
+            Ok(applied) => applied,
+            Err(err) if names_a_source(&err) => {
+                warn!(
+                    into = step.into,
+                    sources = sources.len(),
+                    %err,
+                    "Merging a group of the batch in one pass failed, merging the group's \
+                     sources one at a time"
+                );
+                return self
+                    .merge_batch_sources(step, target, &sources, merged, skipped)
+                    .await;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(snapshot) = applied.snapshot {
+            *target = snapshot;
+        }
+        merged.extend(applied.applied);
+        rest.extend(applied.left);
+        rest.sort_by_key(|m| m.index);
+        let rest: Vec<Arc<SnapshotV3>> = rest.into_iter().map(|m| m.source).collect();
+        self.merge_batch_sources(step, target, &rest, merged, skipped).await
+    }
+
+    /// Merges `sources` into `target` one at a time, in order.
+    async fn merge_batch_sources(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        sources: &[Arc<SnapshotV3>],
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        for source in sources {
+            self.merge_batch_source(step, target, source, merged, skipped).await?;
+        }
+        Ok(())
+    }
+
+    /// Merges one source into `target`.
+    async fn merge_batch_source(
+        &self,
+        step: &BatchStep<'_>,
+        target: &mut Arc<SnapshotV3>,
+        source_snap: &Arc<SnapshotV3>,
+        merged: &mut Vec<SnapshotId>,
+        skipped: &mut Vec<(SnapshotId, Vec<UnresolvedConflict>)>,
+    ) -> RepositoryResult<()> {
+        let source = source_snap.id();
+        let source_session = self.snapshot_session(source);
+        let target_session = self.snapshot_session(target.id());
+        let ctx = SolverContext {
+            base: step.base_session,
+            target: &target_session,
+            source: &source_session,
+        };
+        let result = merge_snapshots(MergeRequest {
+            am: &self.asset_manager,
+            config: &self.config,
+            base: step.base,
+            target,
+            source: source_snap,
+            parent: step.tip,
+            resolver: step.resolver,
+            ctx: &ctx,
+            message: step.message,
+            properties: step.properties.clone(),
+        })
+        .await
+        .map_err(|e| batch_source_failed(e, source))?;
+        match result {
+            MergeResult::Snapshot(snapshot) => {
+                *target = snapshot;
+                merged.push(source.clone());
+            }
+            MergeResult::Unresolved(conflicts) => {
+                match step.policy.on_unresolved(source, &conflicts) {
+                    BatchAction::Skip => {
+                        skipped.push((source.clone(), conflicts));
+                    }
+                    BatchAction::Abort => {
+                        return Err(RepositoryError::capture(
+                            RepositoryErrorKind::MergeBatchAborted {
+                                source_snapshot: source.clone(),
+                                target_snapshot: step.tip.clone(),
+                                conflicts,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A read-only session on `snapshot_id`, without checking that it exists.
+    fn snapshot_session(&self, snapshot_id: &SnapshotId) -> Session {
+        Session::create_readonly_session(
+            self.config.clone(),
+            self.storage_settings.clone(),
+            Arc::clone(&self.storage),
+            Arc::clone(&self.asset_manager),
+            Arc::clone(&self.virtual_resolver),
+            snapshot_id.clone(),
+        )
+    }
+
     #[instrument(skip(self))]
     pub async fn rearrange_session(&self, branch: &str) -> RepositoryResult<Session> {
         self.raise_if_cant_write("Cannot create rearrange session").await?;
+        if self.spec_version >= SpecVersionBin::V3 {
+            return self.rearrange_session_v3(branch).await;
+        }
 
-        // this feature is only available in IC2
+        // Icechunk 1 can't represent moves
         self.asset_manager().fail_unless_spec_at_least(SpecVersionBin::V2)?;
 
-        self.fail_unless_online_status("Cannot create rearrange session").await?;
+        self.fail_unless_modifiable("Cannot create rearrange session").await?;
 
         let (ri, _) = self.asset_manager().fetch_repo_info().await?;
 
@@ -1878,6 +3220,11 @@ impl Repository {
 
     #[instrument(skip(self))]
     fn preload_manifests(&self, snapshot_id: SnapshotId) {
+        if self.spec_version >= SpecVersionBin::V3 {
+            // FIXME(ic3): preload pages instead
+            debug!("No manifest preload in ic3");
+            return;
+        }
         debug!("Preloading manifests");
         let asset_manager = Arc::clone(self.asset_manager());
         let preload_config = self.config().manifest().preload().clone();
@@ -2105,9 +3452,41 @@ fn raise_if_invalid_snapshot_id_v2(
     Ok(())
 }
 
+fn ref_found(res: RepositoryResult<SnapshotId>) -> RepositoryResult<bool> {
+    match res {
+        Ok(_) => Ok(true),
+        Err(ICError {
+            kind: RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(_)),
+            ..
+        }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn version_named_from(
+    name: &str,
+    is_branch: bool,
+    is_tag: bool,
+) -> RepositoryResult<VersionInfo> {
+    if is_branch {
+        Ok(VersionInfo::BranchTipRef(name.to_string()))
+    } else if is_tag {
+        Ok(VersionInfo::TagRef(name.to_string()))
+    } else {
+        SnapshotId::try_from(name).map(VersionInfo::SnapshotId).map_err(|_| {
+            RepositoryError::capture(RepositoryErrorKind::Ref(RefErrorKind::RefNotFound(
+                name.to_string(),
+            )))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, iter::zip, num::NonZeroU16, path::PathBuf, sync::Arc};
+    use std::{
+        collections::BTreeMap, error::Error, iter::zip, num::NonZeroU16, path::PathBuf,
+        sync::Arc,
+    };
 
     use bytes::Bytes;
     use icechunk_macros::tokio_test;
@@ -2126,17 +3505,20 @@ mod tests {
         },
         conflicts::basic_solver::BasicConflictSolver,
         format::{
-            ByteRange, ChunkIndices, MANIFESTS_FILE_PATH,
+            ByteRange, ChunkIndices, MANIFESTS_FILE_PATH, Move,
             manifest::{
                 ChunkPayload, ManifestSplits, VirtualChunkLocation, VirtualChunkRef,
             },
             snapshot::{ArrayShape, DimensionName},
         },
+        ic3::test_utils::{put_recent, recent_bytes},
         migrations::migrate_1_to_2,
         ops::manifests::rewrite_manifests,
         session::{CommitMethod, SessionError, get_chunk},
         storage::new_in_memory_storage,
-        test_utils::spec_version_cases,
+        test_utils::{
+            group_zarr_json, ic2_spec_version_cases, spec_version_cases, v2_and_v3,
+        },
     };
 
     use super::*;
@@ -2150,6 +3532,21 @@ mod tests {
                 (acc + *index * stride, stride * *size)
             })
             .0
+    }
+
+    #[test]
+    fn merge_history_missing_says_what_to_do_and_blames_no_source() {
+        let (target, source) = (SnapshotId::random(), SnapshotId::random());
+        let kind = RepositoryErrorKind::MergeHistoryMissing {
+            target_snapshot: target.clone(),
+            source_snapshot: source.clone(),
+        };
+        let text = kind.to_string();
+        assert!(text.contains(&target.to_string()), "{text}");
+        assert!(text.contains(&source.to_string()), "{text}");
+        assert!(text.contains("unchanged"), "{text}");
+        assert!(text.contains("write"), "{text}");
+        assert!(!names_the_source(&kind, &source));
     }
 
     async fn assert_manifest_count(
@@ -2448,7 +3845,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_resize_rewrites_manifests(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -2462,7 +3859,7 @@ mod tests {
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
 
         let array_path: Path = "/array".to_string().try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();
@@ -2635,7 +4032,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn tests_manifest_rewriting_simple(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -2677,7 +4074,7 @@ mod tests {
 
         let commit_method = match spec_version {
             SpecVersionBin::V1 => CommitMethod::NewCommit,
-            SpecVersionBin::V2 => CommitMethod::Amend,
+            SpecVersionBin::V2 | SpecVersionBin::V3 => CommitMethod::Amend,
         };
 
         // make sure data is correct
@@ -2779,7 +4176,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn tests_manifest_splitting_simple(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -3055,7 +4452,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_manifest_splitting_complex_writes(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -3480,7 +4877,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_commits_with_conflicting_manifest_splits(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -3600,7 +4997,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     /// Writes four arrays to a repo, checks preloading of the manifests
     ///
     /// Three of the arrays have a preload name. But on of them (time) is larger
@@ -3740,7 +5137,12 @@ mod tests {
 
         let ops =
             Vec::from_iter(logging.fetch_operations().into_iter().filter(|(_, key)| {
-                key != "repo" && key != "config.yaml" && !key.contains("ref.json")
+                // opening looks for spec version 3 first
+                key != "repo"
+                    && key != "recent"
+                    && key != "catalog/created"
+                    && key != "config.yaml"
+                    && !key.contains("ref.json")
             }));
         assert!(ops.is_empty());
 
@@ -3793,8 +5195,11 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn creation_in_non_empty_directory_fails() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn creation_in_non_empty_directory_fails(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
@@ -3804,8 +5209,17 @@ mod tests {
                 .await
                 .expect("Creating local storage failed");
 
-        Repository::create(Arc::clone(&storage)).execute().await?;
-        assert!(Repository::create(Arc::clone(&storage)).execute().await.is_err());
+        Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
+        assert!(
+            Repository::create(Arc::clone(&storage))
+                .spec_version(spec_version)
+                .execute()
+                .await
+                .is_err()
+        );
 
         let inner_path: PathBuf =
             [repo_dir.path().to_string_lossy().into_owned().as_str(), "snapshots"]
@@ -3816,7 +5230,13 @@ mod tests {
                 .await
                 .expect("Creating local storage failed");
 
-        assert!(Repository::create(Arc::clone(&storage)).execute().await.is_err());
+        assert!(
+            Repository::create(Arc::clone(&storage))
+                .spec_version(spec_version)
+                .execute()
+                .await
+                .is_err()
+        );
 
         Ok(())
     }
@@ -3846,8 +5266,11 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn open_doesnt_create_dir() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn open_doesnt_create_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
@@ -3870,16 +5293,25 @@ mod tests {
             new_local_filesystem_storage(&present)
                 .await
                 .expect("Creating local storage failed");
-        Repository::create(Arc::clone(&storage)).execute().await?;
+        Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         assert!(present.exists());
 
         Ok(())
     }
 
-    #[tokio::test]
-    async fn set_metadata() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn set_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         assert_eq!(repo.get_metadata().await?, Default::default());
 
         let meta =
@@ -3889,10 +5321,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn update_metadata() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn update_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
 
         let meta =
             [("foo".to_string(), "bar".into()), ("number".to_string(), 42.into())].into();
@@ -3932,22 +5370,23 @@ mod tests {
 
         let repo = Repository::create(Arc::clone(&storage))
             .config(config.clone())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0].1, UpdateType::RepoInitializedUpdate));
 
         let snap_id = repo.lookup_branch("main").await?;
         repo.create_branch("test-branch", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 2);
 
         repo.create_tag("test-tag", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 3);
 
@@ -3963,7 +5402,7 @@ mod tests {
             Repository::open(Arc::clone(&storage)).config(config2).execute().await?;
 
         repo.create_tag("test-tag-1", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 4);
         assert!(matches!(ops.last().unwrap().1, UpdateType::RepoInitializedUpdate));
@@ -3977,13 +5416,13 @@ mod tests {
             Repository::open(Arc::clone(&storage)).config(config2).execute().await?;
 
         repo.create_tag("test-tag-2", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 5);
         assert!(matches!(ops.last().unwrap().1, UpdateType::RepoInitializedUpdate));
 
         repo.create_tag("test-tag-3", &snap_id).await?;
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 6);
         assert!(matches!(ops.last().unwrap().1, UpdateType::RepoInitializedUpdate));
@@ -4113,8 +5552,10 @@ mod tests {
     #[tokio_test]
     async fn test_rewrite_manifests_after_rearrange() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): pinned to spec version 2: rewrite_manifests after a move commit;
+        // ic3 has no rewrite_manifests, and the test asserts IC2's amend restriction
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(SpecVersionBin::V2)
             .execute()
             .await?;
 
@@ -4165,21 +5606,23 @@ mod tests {
 
     #[cfg(feature = "object-store-fs")]
     #[tokio_test]
-    async fn test_concurrent_distributer_writers_with_base_state()
-    -> Result<(), Box<dyn Error>> {
+    #[apply(v2_and_v3)]
+    async fn test_concurrent_distributer_writers_with_base_state(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
         let storage: Arc<dyn Storage + Send + Sync> =
             new_local_filesystem_storage(repo_dir.path()).await?;
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         let array_path: Path = "/array".to_string().try_into().unwrap();
         let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
         session
@@ -4304,24 +5747,88 @@ mod tests {
         Ok(())
     }
 
+    /// The nodes of snapshot `snap`, path to node id.
+    async fn node_tree(
+        repo: &Repository,
+        snap: &SnapshotId,
+    ) -> Result<BTreeMap<String, NodeId>, Box<dyn Error>> {
+        let session =
+            repo.readonly_session(&VersionInfo::SnapshotId(snap.clone())).await?;
+        let tree = session
+            .list_nodes(&Path::root())
+            .await?
+            .map(|node| node.map(|node| (node.path.to_string(), node.id)))
+            .collect::<Result<_, _>>()?;
+        Ok(tree)
+    }
+
+    /// The groups of `tip` are those of `parent` at the paths `tree` lists, as
+    /// `(path in tip, path in parent)`, and `repo.diff(parent, tip)` is `others` with
+    /// the `moves`, as `(path in parent, path in tip)`.
+    async fn assert_groups_moved(
+        repo: &Repository,
+        parent: &SnapshotId,
+        tip: &SnapshotId,
+        tree: &[(&str, &str)],
+        moves: &[(&str, &str)],
+        others: Diff,
+    ) -> Result<(), Box<dyn Error>> {
+        let before = node_tree(repo, parent).await?;
+        let want: BTreeMap<String, NodeId> = tree
+            .iter()
+            .map(|(now, then)| (now.to_string(), before[*then].clone()))
+            .collect();
+        assert_eq!(node_tree(repo, tip).await?, want);
+        let moved_nodes = moves
+            .iter()
+            .map(|(from, to)| {
+                Ok(Move {
+                    from: Path::new(from)?,
+                    to: Path::new(to)?,
+                    node_id: before[*from].clone(),
+                    node_type: NodeType::Group,
+                })
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        let diff = repo
+            .diff(
+                &VersionInfo::SnapshotId(parent.clone()),
+                &VersionInfo::SnapshotId(tip.clone()),
+            )
+            .await?;
+        assert_eq!(diff, Diff { moved_nodes, ..others });
+        Ok(())
+    }
+
     #[tokio_test]
-    async fn rearrange_session_amend_on_top_of_amend() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_on_top_of_amend(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/source".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check if group still shows up properly after commit
         let session = repo
@@ -4346,10 +5853,22 @@ mod tests {
             .await?;
         assert!(session.get_group(&"/dest".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/source".try_into().unwrap()).await.is_err());
-        // Check if transaction log has just one move
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Check if transaction log has just one move
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/dest", "/source")],
+                &[("/source", "/dest")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Rearrange session: move node again, amend this time
         let mut session = repo.rearrange_session("main").await?;
@@ -4365,12 +5884,24 @@ mod tests {
             .await?;
         assert!(session.get_group(&"/another_dest".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/dest".try_into().unwrap()).await.is_err());
-        // Transaction log should have just one move,
-        // because the one from previous tx_log overlaps with this one
-        // and so they are collapsed
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Transaction log should have just one move,
+            // because the one from previous tx_log overlaps with this one
+            // and so they are collapsed
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_amend_snap_id,
+                &[("/", "/"), ("/another_dest", "/source")],
+                &[("/source", "/another_dest")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Another rearrange session: move node again, amend again
         let mut session = repo.rearrange_session("main").await?;
@@ -4388,14 +5919,26 @@ mod tests {
         assert!(session.get_group(&"/dest".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/another_dest".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/source".try_into().unwrap()).await.is_err());
-        // Transaction log should have just one move,
-        // because the one from previous tx_log overlaps with this one
-        // and so they are collapsed
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Transaction log should have just one move,
+            // because the one from previous tx_log overlaps with this one
+            // and so they are collapsed
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &second_amend_snap_id,
+                &[("/", "/"), ("/src", "/source")],
+                &[("/source", "/src")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
 
         assert_eq!(ops.len(), 5);
@@ -4433,26 +5976,37 @@ mod tests {
 
     /// What happens when we move a node around, but it ends up in the same place?
     #[tokio_test]
-    async fn rearrange_session_amend_identity_moves() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_identity_moves(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session
-            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check initial group creation worked
         let session = repo
@@ -4476,12 +6030,25 @@ mod tests {
         assert!(session.get_group(&"/foo".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/foo/bar".try_into().unwrap()).await.is_err());
 
-        // Check if transaction log has two moves,
-        // one for parent /foo -> /f
-        // another for child /foo/bar -> /f/bar
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves,
+            // one for parent /foo -> /f
+            // another for child /foo/bar -> /f/bar
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            // the diff lists the moved root only
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/f", "/foo"), ("/f/bar", "/foo/bar")],
+                &[("/foo", "/f")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Rearrange session: move a node
         let mut session = repo.rearrange_session("main").await?;
@@ -4498,10 +6065,22 @@ mod tests {
         assert!(session.get_group(&"/f".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/f/bar".try_into().unwrap()).await.is_err());
 
-        // Check if transaction log has no moves, since everything was moved
-        // back to their initial location.
-        let tx_log = repo.asset_manager.fetch_transaction_log(&amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves, since everything was moved
+            // back to their initial location.
+            let tx_log = repo.asset_manager.fetch_transaction_log(&amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &amend_snap_id,
+                &[("/", "/"), ("/foo", "/foo"), ("/foo/bar", "/foo/bar")],
+                &[],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         let diff = repo
             .diff(
@@ -4516,26 +6095,37 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn rearrange_session_amend_reuse_path() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_reuse_path(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
         session
-            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         session
-            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b""))
+            .add_group("/foo/bar".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
             .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check initial group creation worked
         let session = repo
@@ -4557,12 +6147,24 @@ mod tests {
         assert!(session.get_group(&"/f".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/f/bar".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/foo/bar".try_into().unwrap()).await.is_err());
-        // Check if transaction log has two moves,
-        // one for parent /foo -> /f
-        // another for child /foo/bar -> /f/bar
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves,
+            // one for parent /foo -> /f
+            // another for child /foo/bar -> /f/bar
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/f", "/foo"), ("/f/bar", "/foo/bar")],
+                &[("/foo", "/f")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         // Rearrange session: move node again, amend this time.
         // Reuse previous /foo path
@@ -4580,14 +6182,32 @@ mod tests {
         assert!(session.get_group(&"/foo".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/f".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/f/bar".try_into().unwrap()).await.is_err());
-        // Check if transaction log has two moves,
-        // one for parent /foo -> /f
-        // another for child /foo/bar -> /foo
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves,
+            // one for parent /foo -> /f
+            // another for child /foo/bar -> /foo
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            // in ic3 a group is its path: /foo is the same group on both sides, so
+            // /f is new and /foo/bar deleted rather than moved
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_amend_snap_id,
+                &[("/", "/"), ("/f", "/foo"), ("/foo", "/foo/bar")],
+                &[],
+                Diff {
+                    new_groups: [Path::new("/f")?].into(),
+                    deleted_groups: [Path::new("/foo/bar")?].into(),
+                    ..Diff::default()
+                },
+            )
+            .await?;
+        }
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
 
         assert_eq!(ops.len(), 4);
@@ -4601,38 +6221,57 @@ mod tests {
             } if *previous_snap_id == first_rearr_snap_id && *new_snap_id == first_amend_snap_id
         ));
 
-        let diff = repo
-            .diff(
-                &VersionInfo::SnapshotId(initial_snap_id.clone()),
-                &VersionInfo::SnapshotId(first_amend_snap_id.clone()),
-            )
-            .await?;
+        if v2 {
+            let diff = repo
+                .diff(
+                    &VersionInfo::SnapshotId(initial_snap_id.clone()),
+                    &VersionInfo::SnapshotId(first_amend_snap_id.clone()),
+                )
+                .await?;
 
-        assert_eq!(diff.moved_nodes.len(), 2);
+            assert_eq!(diff.moved_nodes.len(), 2);
+        }
 
         Ok(())
     }
 
     #[tokio_test]
-    async fn rearrange_session_amend_children() -> Result<(), Box<dyn Error>> {
+    #[rstest]
+    #[case::v2(SpecVersionBin::V2)]
+    #[case::v3(SpecVersionBin::V3)]
+    async fn rearrange_session_amend_children(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // FIXME(ic3): the asserts on the moves in transaction logs are spec version 2
+        // only: ic3 doesn't write transaction logs
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
+        let v2 = spec_version == SpecVersionBin::V2;
 
         // Create initial structure.
         // We can't move node into a parent that doesn't exist yet,
         // so we create /b and /c here too.
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
-        session.add_group("/c".try_into().unwrap(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        session
+            .add_group("/a".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        session
+            .add_group("/b".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
+        session
+            .add_group("/c".try_into().unwrap(), Bytes::copy_from_slice(b"{}"))
+            .await?;
         let initial_snap_id = session.commit("init").execute().await?;
-        // Check if transaction log has no moves
-        let tx_log = repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
-        assert!(tx_log.moves().count() == 0);
+        if v2 {
+            // Check if transaction log has no moves
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&initial_snap_id).await?;
+            assert!(tx_log.moves().count() == 0);
+        }
 
         // Check initial group creation worked
         let session = repo
@@ -4656,10 +6295,22 @@ mod tests {
         assert!(session.get_group(&"/b/a".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/b".try_into().unwrap()).await.is_ok());
         assert!(session.get_group(&"/a".try_into().unwrap()).await.is_err());
-        // Check if transaction log has just one move
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
-        assert!(tx_log.moves().count() == 1);
+        if v2 {
+            // Check if transaction log has just one move
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&first_rearr_snap_id).await?;
+            assert!(tx_log.moves().count() == 1);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &first_rearr_snap_id,
+                &[("/", "/"), ("/b", "/b"), ("/b/a", "/a"), ("/c", "/c")],
+                &[("/a", "/b/a")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         debug!("second rearrange session");
         // Rearrange session: move another node, amend this time
@@ -4676,12 +6327,24 @@ mod tests {
         assert!(session.get_group(&"/a".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/b".try_into().unwrap()).await.is_err());
         assert!(session.get_group(&"/b/a".try_into().unwrap()).await.is_err());
-        // Check if transaction log has two moves
-        // one for parent /b -> /d
-        // another for child /a -> /d/a
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            // Check if transaction log has two moves
+            // one for parent /b -> /d
+            // another for child /a -> /d/a
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&second_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &second_amend_snap_id,
+                &[("/", "/"), ("/c", "/c"), ("/d", "/b"), ("/d/a", "/a")],
+                &[("/a", "/d/a"), ("/b", "/d")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
         debug!("third rearrange session");
         // Rearrange session: move child from one top-level node to another
@@ -4704,24 +6367,102 @@ mod tests {
         // one for /b -> /d
         // another for /a -> /c/e
         //   /a -> /d/a -> /c/e is a collapsed move
-        let tx_log =
-            repo.asset_manager.fetch_transaction_log(&third_amend_snap_id).await?;
-        assert!(tx_log.moves().count() == 2);
+        if v2 {
+            let tx_log =
+                repo.asset_manager.fetch_transaction_log(&third_amend_snap_id).await?;
+            assert!(tx_log.moves().count() == 2);
+        } else {
+            assert_groups_moved(
+                &repo,
+                &initial_snap_id,
+                &third_amend_snap_id,
+                &[("/", "/"), ("/c", "/c"), ("/c/e", "/a"), ("/d", "/b")],
+                &[("/a", "/c/e"), ("/b", "/d")],
+                Diff::default(),
+            )
+            .await?;
+        }
 
-        let (stream, _, _) = repo.ops_log().await?;
+        let (stream, _) = repo.ops_log().await?;
         let ops: Vec<_> = stream.try_collect().await?;
         assert_eq!(ops.len(), 5);
 
-        let diff = repo
-            .diff(
-                &VersionInfo::SnapshotId(Snapshot::INITIAL_SNAPSHOT_ID),
-                &VersionInfo::SnapshotId(third_amend_snap_id.clone()),
-            )
-            .await?;
+        if v2 {
+            // ic3 diffs are net changes: from the empty initial snapshot every node
+            // is new, so the net moves are checked from `initial_snap_id` above
+            let diff = repo
+                .diff(
+                    &VersionInfo::SnapshotId(Snapshot::INITIAL_SNAPSHOT_ID),
+                    &VersionInfo::SnapshotId(third_amend_snap_id.clone()),
+                )
+                .await?;
 
-        assert_eq!(diff.moved_nodes.len(), 2);
+            assert_eq!(diff.moved_nodes.len(), 2);
+        }
 
         Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_ic3_merge_batch_source_error_classification() {
+        let source = SnapshotId::random();
+
+        let join = {
+            let handle = tokio::spawn(std::future::pending::<()>());
+            handle.abort();
+            handle.await.expect_err("an aborted task fails")
+        };
+        let panicked = {
+            let handle = tokio::spawn(async { panic!("decode failed") });
+            handle.await.expect_err("a panicked task fails")
+        };
+        let acquire = {
+            let semaphore = tokio::sync::Semaphore::new(0);
+            semaphore.close();
+            semaphore.acquire().await.expect_err("a closed semaphore fails")
+        };
+        let passed_through = [
+            RepositoryErrorKind::StorageError(StorageErrorKind::Throttled {
+                code: "SlowDown".to_string(),
+                message: "slow down".to_string(),
+            }),
+            RepositoryErrorKind::ConcurrencyError(join),
+            RepositoryErrorKind::AcquireError(acquire),
+            RepositoryErrorKind::IOError(std::io::Error::other("io")),
+            RepositoryErrorKind::PoisonLock,
+            RepositoryErrorKind::SnapshotNotFound { id: source.clone() },
+        ];
+        for kind in passed_through {
+            let expected = kind.to_string();
+            let err = batch_source_failed(RepositoryError::capture(kind), &source);
+            assert!(
+                !matches!(err.kind, RepositoryErrorKind::MergeBatchSourceFailed { .. }),
+                "{expected} should pass through, got {}",
+                err.kind
+            );
+            assert_eq!(err.kind.to_string(), expected);
+        }
+
+        let wrapped = [
+            RepositoryErrorKind::FormatError(
+                IcechunkFormatErrorKind::InvalidMagicNumbers,
+            ),
+            RepositoryErrorKind::StorageError(StorageErrorKind::ObjectNotFound),
+            RepositoryErrorKind::MergeResolverError("resolver".to_string()),
+            RepositoryErrorKind::ConcurrencyError(panicked),
+            RepositoryErrorKind::SnapshotNotFound { id: SnapshotId::random() },
+        ];
+        for kind in wrapped {
+            let expected = kind.to_string();
+            let err = batch_source_failed(RepositoryError::capture(kind), &source);
+            match err.kind {
+                RepositoryErrorKind::MergeBatchSourceFailed { source_snapshot, kind } => {
+                    assert_eq!(source_snapshot, source);
+                    assert_eq!(kind.to_string(), expected);
+                }
+                other => panic!("{expected} should be wrapped, got {other}"),
+            }
+        }
     }
 
     /// Without list permission, S3 and GCS answer a read of the missing V1 ref with
@@ -4730,7 +6471,10 @@ mod tests {
     #[tokio_test]
     async fn test_open_ignores_v1_check_error() -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        Repository::create(Arc::clone(&storage)).execute().await?;
+        Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await?;
 
         let settings = storage.default_settings().await?;
         let labels = AttributionLabels::from(&Attribution::default());
@@ -4741,7 +6485,7 @@ mod tests {
                 Bytes::from_static(b"unreadable"),
                 None,
                 Vec::new(),
-                None,
+                storage::WriteHint::default(),
             )
             .await?;
 
@@ -4788,14 +6532,16 @@ mod tests {
             message: "initial".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
         let snapshot_id = snapshot.id.clone();
         let repo_info = Arc::new(RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snapshot,
             100,
             None::<&()>,
             None,
+            &[],
         ));
 
         // The real constructor works and yields the initial snapshot.
@@ -4822,5 +6568,72 @@ mod tests {
             alive.load(Ordering::SeqCst),
             "AncestryIteratorV2 freed its RepoInfo before dropping the iterator that borrows from it"
         );
+    }
+
+    /// Creates an Icechunk 3 repository whose `recent` misses its newest version,
+    /// which created the tag `later`. The tip of `main`.
+    async fn stale_recent_repo(
+        storage: &Arc<dyn Storage + Send + Sync>,
+    ) -> Result<SnapshotId, Box<dyn Error>> {
+        let repo = Repository::create(Arc::clone(storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await?;
+        let tip = session.commit("theirs").execute().await?;
+        let stale = recent_bytes(storage.as_ref()).await?;
+        repo.create_tag("later", &tip).await?;
+        put_recent(storage.as_ref(), stale).await?;
+        Ok(tip)
+    }
+
+    #[tokio_test]
+    async fn recent_mode_writes_are_safe() -> Result<(), Box<dyn Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let theirs = stale_recent_repo(&storage).await?;
+        let repo = Repository::open(Arc::clone(&storage))
+            .freshness(Freshness::Recent)
+            .execute()
+            .await?;
+        assert!(!repo.list_tags().await?.contains("later"));
+        let mut session = repo.writable_session("main").await?;
+        session.add_group("/mine".try_into()?, Bytes::copy_from_slice(b"{}")).await?;
+        let mine = session.commit("mine").execute().await?;
+
+        let current = Repository::open(storage).execute().await?;
+        assert!(current.list_tags().await?.contains("later"));
+        let history: Vec<SnapshotId> = current
+            .ancestry(&VersionInfo::BranchTipRef("main".to_string()))
+            .await?
+            .map_ok(|snap| snap.id)
+            .try_collect()
+            .await?;
+        assert_eq!(history[..2], [mine, theirs]);
+        Ok(())
+    }
+
+    #[cfg(feature = "object-store-fs")]
+    #[tokio_test]
+    async fn freshness_survives_serialization() -> Result<(), Box<dyn Error>> {
+        // in-memory storage doesn't keep its objects across serialization
+        let dir = TempDir::new()?;
+        let storage = crate::new_local_filesystem_storage(dir.path()).await?;
+        stale_recent_repo(&storage).await?;
+        for (freshness, sees_later) in
+            [(Freshness::Recent, false), (Freshness::Current, true)]
+        {
+            let repo = Repository::open(Arc::clone(&storage))
+                .freshness(freshness)
+                .execute()
+                .await?;
+            let repo = Repository::from_bytes(&repo.as_bytes()?)?;
+            assert_eq!(
+                repo.list_tags().await?.contains("later"),
+                sees_later,
+                "{freshness:?}"
+            );
+        }
+        Ok(())
     }
 }

@@ -30,12 +30,13 @@ from icechunk import (
     VirtualChunkContainer,
     in_memory_storage,
 )
+from tests.conftest import fs_storage
 
 
 @pytest.fixture
-def repo() -> Repository:
+def repo(spec_version: int | None) -> Repository:
     """Create an in-memory repository for testing."""
-    return Repository.create(storage=in_memory_storage())
+    return Repository.create(storage=in_memory_storage(), spec_version=spec_version)
 
 
 def assert_repr_roundtrips(obj: object) -> None:
@@ -56,6 +57,11 @@ class TestReprRoundtrip:
     def test_caching_config(self) -> None:
         assert_repr_roundtrips(CachingConfig())
         assert_repr_roundtrips(CachingConfig(num_snapshot_nodes=100, num_chunk_refs=200))
+        assert_repr_roundtrips(
+            CachingConfig(
+                num_bytes_metadata_pages=1_000_000, num_bytes_decoded_metadata_pages=0
+            )
+        )
 
     def test_compression_config(self) -> None:
         assert_repr_roundtrips(CompressionConfig())
@@ -341,14 +347,18 @@ class TestStorageRepr:
         assert "in-memory" in html
         assert '<div class="icechunk-repr">' in html
 
-    def test_local_filesystem(self, tmp_path: object) -> None:
+    def test_local_filesystem(self, tmp_path: object, fs_backend: str) -> None:
         import tempfile
 
+        storage_type = {
+            "local_filesystem": "local filesystem",
+            "filesystem": "filesystem",
+        }[fs_backend]
         with tempfile.TemporaryDirectory() as td:
-            s = icechunk.local_filesystem_storage(td)
+            s = fs_storage(fs_backend, td)
             repr_str = repr(s)
             assert "<icechunk.Storage>" in repr_str
-            assert "type: local filesystem" in repr_str
+            assert f"type: {storage_type}\n" in repr_str
             assert "path:" in repr_str
             assert td in repr_str
 
@@ -543,7 +553,10 @@ class TestReprStructural:
         zarr.open_array(session.store, path="arr", mode="w", shape=(10,), dtype="f8")
         snap1 = session.commit("add array")
         session2 = repo.writable_session("main")
-        zarr.open_array(session2.store, path="arr2", mode="w", shape=(5,), dtype="i4")
+        arr2 = zarr.open_array(
+            session2.store, path="arr2", mode="w", shape=(5,), chunks=(1,), dtype="i4"
+        )
+        arr2[:] = 1
         snap2 = session2.commit("add array2")
         diff = repo.diff(from_snapshot_id=snap1, to_snapshot_id=snap2)
         repr_str = repr(diff)
@@ -551,6 +564,18 @@ class TestReprStructural:
         assert "arr2" in repr_str
         html = diff._repr_html_()
         assert "icechunk.snapshots.Diff" in html
+        assert "Arrays created" in html
+        assert "/arr2" in html
+        # only the sections that hold changes
+        assert "Groups deleted" not in html
+        assert "new_groups" not in html
+        assert "Chunks updated" in html and "1 array" in html
+        # chunks per array once read, collapsed
+        with pytest.warns(DeprecationWarning):
+            assert diff.updated_chunks == {"/arr2": [[i] for i in range(5)]}
+        html = diff._repr_html_()
+        assert "<summary" in html and "Chunks updated" in html
+        assert "5 chunks in 1 array" in html
 
     def test_gc_summary(self, repo: Repository) -> None:
         session = repo.writable_session("main")
@@ -561,6 +586,8 @@ class TestReprStructural:
         assert "<icechunk.ops.GCSummary>" in repr_str
         assert "bytes_deleted:" in repr_str
         assert "chunks_deleted:" in repr_str
+        assert "pages_deleted:" in repr_str
+        assert gc.pages_deleted == 0
         html = gc._repr_html_()
         assert "icechunk.ops.GCSummary" in html
 
@@ -590,6 +617,8 @@ class TestReprStructural:
         html = update._repr_html_()
         assert "icechunk.ops.Update" in html
 
+    # FIXME(ic3): pinned to spec version 2: stats are not supported in ic3
+    @pytest.mark.parametrize("spec_version", [2])
     def test_chunk_storage_stats(self, repo: Repository) -> None:
         stats = repo.chunk_storage_stats()
         repr_str = repr(stats)
@@ -674,9 +703,9 @@ class TestAncestryGraph:
         assert "Feature work" in output
         assert "Initial commit" in output
 
-    def test_empty_repo(self) -> None:
+    def test_empty_repo(self, spec_version: int | None) -> None:
         """A fresh repo with no commits beyond initial should still work."""
-        repo = Repository.create(storage=in_memory_storage())
+        repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
         graph = repo.ancestry_graph(branch="main")
         output = str(graph)
         # Should have at least the initial snapshot

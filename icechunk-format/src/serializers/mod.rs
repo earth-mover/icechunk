@@ -62,6 +62,7 @@ pub fn serialize_snapshot(
 ) -> Result<(), std::io::Error> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => write.write_all(snapshot.bytes()),
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -72,6 +73,7 @@ pub fn serialize_manifest(
 ) -> Result<(), std::io::Error> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => write.write_all(manifest.bytes()),
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -84,6 +86,7 @@ pub fn serialize_transaction_log(
         SpecVersionBin::V1 | SpecVersionBin::V2 => {
             write.write_all(transaction_log.bytes())
         }
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
     }
 }
 
@@ -94,6 +97,7 @@ pub fn serialize_repo_info(
 ) -> Result<(), std::io::Error> {
     match version {
         SpecVersionBin::V2 => write.write_all(info.bytes()),
+        SpecVersionBin::V3 => Err(unsupported_io(version)),
         SpecVersionBin::V1 => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Trying to write to an old Icechunk format version. Aborting.",
@@ -107,6 +111,7 @@ pub fn deserialize_snapshot(
 ) -> Result<Snapshot, IcechunkFormatError> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => Snapshot::from_buffer(version, buffer),
+        SpecVersionBin::V3 => unsupported(version),
     }
 }
 
@@ -116,6 +121,7 @@ pub fn deserialize_manifest(
 ) -> Result<Manifest, IcechunkFormatError> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => Manifest::from_buffer(buffer),
+        SpecVersionBin::V3 => unsupported(version),
     }
 }
 
@@ -125,6 +131,7 @@ pub fn deserialize_transaction_log(
 ) -> Result<TransactionLog, IcechunkFormatError> {
     match version {
         SpecVersionBin::V1 | SpecVersionBin::V2 => TransactionLog::from_buffer(buffer),
+        SpecVersionBin::V3 => unsupported(version),
     }
 }
 
@@ -134,6 +141,7 @@ pub fn deserialize_repo_info(
 ) -> Result<RepoInfo, IcechunkFormatError> {
     match version {
         SpecVersionBin::V2 => RepoInfo::from_buffer(buffer),
+        SpecVersionBin::V3 => unsupported(version),
         SpecVersionBin::V1 => {
             Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
                 version: SpecVersionBin::V1 as u8,
@@ -141,6 +149,21 @@ pub fn deserialize_repo_info(
             .capture()
         }
     }
+}
+
+// FIXME(ic3): spec version 3 objects are not written through these serializers yet.
+fn unsupported<T>(version: SpecVersionBin) -> Result<T, IcechunkFormatError> {
+    Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+        version: version as u8,
+    })
+    .capture()
+}
+
+fn unsupported_io(version: SpecVersionBin) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("Icechunk {version} files are not written by this serializer"),
+    )
 }
 
 /// Files at or above this size should be verified before being written.
@@ -184,6 +207,18 @@ pub fn verify_buffer(
         FileTypeBin::TransactionLog => TransactionLog::verify_buffer(buffer),
         FileTypeBin::RepoInfo => RepoInfo::verify_buffer(buffer),
         FileTypeBin::Attributes | FileTypeBin::Chunk => Ok(()),
+        // Icechunk 3 pages are verified by `v3::page::Page::decode`.
+        FileTypeBin::V3NodeLeaf
+        | FileTypeBin::V3ChunkRefsLeaf
+        | FileTypeBin::V3BTreeLeaf
+        | FileTypeBin::V3BTreeDeltaLeaf
+        | FileTypeBin::V3Internal
+        | FileTypeBin::V3RecordLeaf => {
+            Err(IcechunkFormatErrorKind::V3(crate::v3::V3Error::Invalid(format!(
+                "{file_type:?} is not an Icechunk 2 file type"
+            ))))
+            .capture()
+        }
     }
 }
 
@@ -234,7 +269,7 @@ mod tests {
     }
 
     fn many_chunks_manifest(n: usize, payload: fn(usize) -> ChunkPayload) -> Vec<u8> {
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         let chunks = (0..n)
             .map(|i| ChunkInfo {
                 node: node.clone(),
@@ -269,7 +304,7 @@ mod tests {
                     NodeData::Group
                 };
                 Ok(NodeSnapshot {
-                    id: NodeId::random(),
+                    id: NodeId::random_v2(),
                     path: crate::Path::new(&format!("/node{i:012}")).expect("bad path"),
                     user_data: Bytes::from(vec![b'u'; 100]),
                     node_data,
@@ -279,7 +314,7 @@ mod tests {
         Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "a message",
             None,
             vec![],
@@ -293,8 +328,10 @@ mod tests {
 
     fn many_coords_transaction_log(n: usize) -> Vec<u8> {
         let empty = Vec::<NodeId>::new();
-        let chunks =
-            vec![(NodeId::random(), (0..n).map(|i| ChunkIndices(vec![i as u32, 0, 0])))];
+        let chunks = vec![(
+            NodeId::random_v2(),
+            (0..n).map(|i| ChunkIndices(vec![i as u32, 0, 0])),
+        )];
         TransactionLog::new_from_parts(
             &SnapshotId::random(),
             empty.clone().into_iter(),
@@ -306,12 +343,15 @@ mod tests {
             chunks.into_iter(),
             std::iter::empty(),
         )
+        .unwrap()
         .bytes()
         .to_vec()
     }
 
     fn many_snapshots_repo_info(n: usize) -> Vec<u8> {
-        use crate::repo_info::{RepoAvailability, RepoStatus, UpdateInfo, UpdateType};
+        use crate::repo_info::{
+            RepoAvailability, RepoHeader, RepoStatus, UpdateInfo, UpdateType,
+        };
         let snapshots: Vec<_> = (0..n)
             .map(|i| crate::snapshot::SnapshotInfo {
                 id: SnapshotId::random(),
@@ -320,12 +360,13 @@ mod tests {
                 message: format!("commit number {i}"),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             })
             .collect();
         let branch_target = snapshots[0].id.clone();
         let updates: Vec<crate::repo_info::UpdateTuple<'_>> = vec![];
         RepoInfo::new(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             [],
             [("main", branch_target)],
             [],
@@ -342,11 +383,14 @@ mod tests {
             None,
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoStatus {
-                availability: RepoAvailability::Online,
-                set_at: chrono::Utc::now(),
-                limited_availability_reason: None,
-            },
+            &RepoHeader::new(
+                &[],
+                &RepoStatus {
+                    availability: RepoAvailability::Online,
+                    set_at: chrono::Utc::now(),
+                    limited_availability_reason: None,
+                },
+            ),
         )
         .expect("cannot build repo info")
         .bytes()
@@ -357,7 +401,7 @@ mod tests {
         Manifest::from_sorted_vec(
             &ManifestId::random(),
             vec![ChunkInfo {
-                node: NodeId::random(),
+                node: NodeId::random_v2(),
                 coord: ChunkIndices(vec![0, 0]),
                 payload: ChunkPayload::Ref(ChunkRef {
                     id: ChunkId::random(),
@@ -385,11 +429,12 @@ mod tests {
             no_chunks.into_iter(),
             std::iter::empty(),
         )
+        .unwrap()
     }
 
     fn a_repo_info() -> RepoInfo {
         RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             crate::snapshot::SnapshotInfo {
                 id: SnapshotId::random(),
                 parent_id: None,
@@ -397,17 +442,19 @@ mod tests {
                 message: "initial".to_string(),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             },
             10,
             None::<&()>,
             None,
+            &[],
         )
     }
 
     #[icechunk_macros::test]
     fn verify_buffer_accepts_buffers_we_serialize()
     -> Result<(), Box<dyn std::error::Error>> {
-        let snapshot = Snapshot::initial(SpecVersionBin::current())?;
+        let snapshot = Snapshot::initial(SpecVersionBin::V2)?;
         verify_buffer(FileTypeBin::Snapshot, snapshot.bytes())?;
         verify_buffer(FileTypeBin::Manifest, a_manifest().bytes())?;
         verify_buffer(FileTypeBin::TransactionLog, a_transaction_log().bytes())?;

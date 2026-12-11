@@ -26,6 +26,7 @@ use crate::common::Permission;
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 const SIZE: usize = 10;
@@ -112,6 +113,23 @@ async fn test_distributed_writes_in_minio(
     .await
 }
 
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn test_distributed_writes_in_filesystem() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().to_path_buf();
+    do_test_distributed_writes(SpecVersionBin::V2, |prefix| {
+        let path = root.join(prefix);
+        async move {
+            let storage: Arc<dyn Storage + Send + Sync> =
+                icechunk::storage::new_filesystem_storage(&path).await?;
+            Ok(storage)
+        }
+    })
+    .await
+}
+
 #[tokio_test]
 #[apply(spec_version_cases)]
 #[ignore = "needs credentials from env"]
@@ -182,7 +200,12 @@ where
     let shape =
         ArrayShape::new(vec![(SIZE as u64, SIZE as u32), (SIZE as u64, SIZE as u32)])
             .unwrap();
-    let user_data = Bytes::new();
+    // spec version 3 stores metadata as JSON
+    let user_data = if spec_version >= SpecVersionBin::V3 {
+        Bytes::from_static(b"{}")
+    } else {
+        Bytes::new()
+    };
 
     let new_array_path: Path = "/array".try_into().unwrap();
     ds1.add_array(new_array_path.clone(), shape, None, user_data).await?;

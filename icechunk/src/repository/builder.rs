@@ -16,21 +16,26 @@ use crate::{
     Storage,
     asset_manager::AssetManager,
     change_set::{ChangeSet, transaction_log_from_change_set},
-    config::{Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, RepositoryConfig},
+    config::{
+        Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, Freshness, RepositoryConfig,
+        UndecodableConfig,
+    },
     format::{
+        IcechunkFormatErrorKind,
         format_constants::SpecVersionBin,
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
+    ic3::catalog::RepoInfoV3,
     private,
     refs::{self, Ref},
-    storage::{self, Attribution, AttributionLabels, StorageContext},
+    storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
 use super::{
     DetectedSpecVersion, Repository, RepositoryError, RepositoryErrorKind,
-    RepositoryResult, raise_if_cant_write,
+    RepositoryResult, raise_if_cant_write, refuses_ic3, unsupported_in_ic3,
 };
 
 /// Marker for [`Repository::open`].
@@ -77,6 +82,7 @@ pub struct RepositoryBuilder<M: Mode> {
     config: Option<RepositoryConfig>,
     authorize_virtual_chunk_access: HashMap<String, Option<Credentials>>,
     attribution: Option<Attribution>,
+    freshness: Freshness,
     spec_version: Option<SpecVersionBin>,
     check_clean_root: bool,
     _mode: PhantomData<M>,
@@ -89,6 +95,7 @@ impl<M: Mode> std::fmt::Debug for RepositoryBuilder<M> {
             .field("config", &self.config)
             .field("authorize_virtual_chunk_access", &self.authorize_virtual_chunk_access)
             .field("attribution", &self.attribution)
+            .field("freshness", &self.freshness)
             .field("spec_version", &self.spec_version)
             .field("check_clean_root", &self.check_clean_root)
             .finish_non_exhaustive()
@@ -102,6 +109,7 @@ impl<M: Mode> RepositoryBuilder<M> {
             config: None,
             authorize_virtual_chunk_access: HashMap::new(),
             attribution: None,
+            freshness: Freshness::default(),
             spec_version: None,
             check_clean_root: true,
             _mode: PhantomData,
@@ -130,6 +138,14 @@ impl<M: Mode> RepositoryBuilder<M> {
     /// Attribution for the object store requests this repository makes.
     pub fn attribution(mut self, attribution: Attribution) -> Self {
         self.attribution = Some(attribution);
+        self
+    }
+
+    /// How far reads of an Icechunk 3 repository's repo info go to find the current
+    /// version. Defaults to [`Freshness::Current`]. Runtime only: not persisted in the
+    /// repository.
+    pub fn freshness(mut self, freshness: Freshness) -> Self {
+        self.freshness = freshness;
         self
     }
 }
@@ -165,6 +181,7 @@ impl RepositoryBuilder<Open> {
             self.storage,
             self.authorize_virtual_chunk_access,
             self.attribution,
+            self.freshness,
         )
         .await
     }
@@ -180,6 +197,7 @@ impl RepositoryBuilder<Create> {
             self.spec_version,
             self.check_clean_root,
             self.attribution,
+            self.freshness,
         )
         .await
     }
@@ -197,6 +215,7 @@ impl RepositoryBuilder<OpenOrCreate> {
             Arc::clone(&self.storage),
             Some(settings),
             self.attribution.clone().unwrap_or_default(),
+            self.freshness,
         )
         .await?
         .is_some()
@@ -206,6 +225,7 @@ impl RepositoryBuilder<OpenOrCreate> {
                 self.storage,
                 self.authorize_virtual_chunk_access,
                 self.attribution,
+                self.freshness,
             )
             .await
         } else {
@@ -216,6 +236,7 @@ impl RepositoryBuilder<OpenOrCreate> {
                 self.spec_version,
                 self.check_clean_root,
                 self.attribution,
+                self.freshness,
             )
             .await
         }
@@ -281,6 +302,33 @@ impl Repository {
     ) -> RepositoryBuilder<OpenOrCreate> {
         RepositoryBuilder::new(storage)
     }
+
+    /// A spec version 2 repository over `info`, the repo info inside the replaced
+    /// `repo` object, for the upgrade to finish its switch. [`Repository::open`]
+    /// refuses a repository in that state. Changes of the repo info fail on it.
+    pub(crate) async fn open_replaced(
+        config: Option<RepositoryConfig>,
+        storage: Arc<dyn Storage + Send + Sync>,
+        info: &RepoInfo,
+    ) -> RepositoryResult<Repository> {
+        let storage_defaults = storage.default_settings().await.inject()?;
+        let settings = match config.as_ref().and_then(|c| c.storage().cloned()) {
+            Some(user_storage) => storage_defaults.merge(user_storage),
+            None => storage_defaults,
+        };
+        let stored = stored_config(info.config_bytes_raw().inject()?.as_deref());
+        assemble(
+            SpecVersionBin::V2,
+            config,
+            stored,
+            storage,
+            settings,
+            Attribution::default(),
+            Freshness::Current,
+            HashMap::new(),
+            None,
+        )
+    }
 }
 
 #[instrument(skip_all)]
@@ -291,9 +339,15 @@ async fn create(
     spec_version: Option<SpecVersionBin>,
     check_clean_root: bool,
     attribution: Option<Attribution>,
+    freshness: Freshness,
 ) -> RepositoryResult<Repository> {
     debug!("Creating Repository");
     raise_if_cant_write(storage.as_ref(), "Cannot create repository").await?;
+    let spec_version = spec_version.unwrap_or_default();
+    if spec_version >= SpecVersionBin::V3 && refuses_ic3(storage.as_ref()).await? {
+        return unsupported_in_ic3("filesystem storage");
+    }
+    raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
     if storage.can_create_repository().await.inject()?
         == storage::RepositoryCreation::RefusedEmptyPrefix
     {
@@ -318,8 +372,6 @@ async fn create(
     let attribution = attribution.unwrap_or_default();
     let labels = AttributionLabels::from(&attribution);
 
-    let spec_version = spec_version.unwrap_or_default();
-
     let asset_manager = Arc::new(
         AssetManager::new_with_config(
             Arc::clone(&storage),
@@ -330,7 +382,9 @@ async fn create(
             config.max_concurrent_requests(),
             config.max_concurrent_decodes(),
         )
-        .with_attribution(attribution.clone()),
+        .with_attribution(attribution.clone())
+        .with_ic3_config(*config.ic3())
+        .with_freshness(freshness),
     );
 
     if check_clean_root
@@ -350,34 +404,67 @@ async fn create(
     let labels_ref = &labels;
     let num_updates = config.num_updates_per_repo_info_file();
     let config_ref = &config;
+    let required_features: Vec<_> = if spec_version >= SpecVersionBin::V2 {
+        storage.writer_features().await.inject()?.into_iter().collect()
+    } else {
+        Vec::new()
+    };
     let create_repo_info = async move {
+        if spec_version >= SpecVersionBin::V3 {
+            // Concurrent creators write the same well-known id: the repo info
+            // copies the snapshot that stays.
+            let stored = asset_manager_c.write_initial_snapshot_v3().await?;
+            let config_bytes = if has_overriden_config {
+                let stored_config =
+                    config_ref.to_stored(&UndecodableConfig::default(), None).inject()?;
+                Some(
+                    flexbuffers::to_vec(&stored_config)
+                        .map_err(Box::new)
+                        .capture::<IcechunkFormatErrorKind>()
+                        .inject()?,
+                )
+            } else {
+                None
+            };
+            asset_manager_c
+                .create_repo_info_v3(&stored, config_bytes, &required_features)
+                .await?;
+            return Ok(());
+        }
+
         // On create we need to create the default branch
         let new_snapshot = Arc::new(Snapshot::initial(spec_version).inject()?);
-        let write_snap = asset_manager_c.write_snapshot(Arc::clone(&new_snapshot));
 
         if spec_version >= SpecVersionBin::V2 {
             let empty_tx_log = transaction_log_from_change_set(
                 &Snapshot::INITIAL_SNAPSHOT_ID,
                 &ChangeSet::for_edits(),
-            );
+            )
+            .inject()?;
+            // Concurrent creators all write these fixed names: the first
+            // write wins, and the repo info copies the snapshot that stays.
+            let (stored_snapshot, ()) = try_join!(
+                asset_manager_c.create_snapshot(new_snapshot),
+                asset_manager_c.create_transaction_log(
+                    Snapshot::INITIAL_SNAPSHOT_ID,
+                    Arc::new(empty_tx_log),
+                ),
+            )?;
             let snap_info =
-                SnapshotInfo::from_snapshot_file(new_snapshot.as_ref()).inject()?;
-            let config_to_store =
-                if has_overriden_config { Some(config_ref) } else { None };
+                SnapshotInfo::from_snapshot_file(stored_snapshot.as_ref()).inject()?;
+            let config_to_store = if has_overriden_config {
+                Some(config_ref.to_stored(&UndecodableConfig::default(), None).inject()?)
+            } else {
+                None
+            };
             let repo_info = Arc::new(RepoInfo::initial(
                 spec_version,
                 snap_info,
                 num_updates,
-                config_to_store,
+                config_to_store.as_ref(),
                 None,
+                &required_features,
             ));
-
-            // Write snapshot and transaction log concurrently first
-            let write_tx = asset_manager_c.write_transaction_log(
-                Snapshot::INITIAL_SNAPSHOT_ID,
-                Arc::new(empty_tx_log),
-            );
-            try_join!(write_snap, write_tx)?;
 
             // Only write the repo info after both succeed, since the repo
             // object is the entry point that makes the repository valid.
@@ -385,7 +472,9 @@ async fn create(
             // missing snapshot/tx data.
             asset_manager_c.create_repo_info(Arc::clone(&repo_info)).await?;
         } else {
-            write_snap.await?;
+            asset_manager_c
+                .write_snapshot(Arc::clone(&new_snapshot), WriteHint::Atomic)
+                .await?;
             refs::update_branch(
                 storage_c.as_ref(),
                 &StorageContext::without_node(settings_ref, labels_ref),
@@ -432,18 +521,10 @@ async fn create(
         config_version
     };
 
-    debug_assert!(
-        Repository::fetch_spec_version_labelled(
-            Arc::clone(&storage),
-            None,
-            attribution.clone()
-        )
-        .await
-        .is_ok_and(|v| v.is_some())
-    );
     Repository::new(
         spec_version,
         config,
+        UndecodableConfig::default(),
         config_version,
         storage,
         storage_settings,
@@ -458,6 +539,7 @@ async fn open(
     storage: Arc<dyn Storage + Send + Sync>,
     authorize_virtual_chunk_access: HashMap<String, Option<Credentials>>,
     attribution: Option<Attribution>,
+    freshness: Freshness,
 ) -> RepositoryResult<Repository> {
     debug!("Opening Repository");
 
@@ -480,7 +562,7 @@ async fn open(
     let temp_am = AssetManager::new_no_cache(
         Arc::clone(&storage),
         settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     )
@@ -492,6 +574,7 @@ async fn open(
         storage_c,
         Some(settings_c),
         attribution.clone(),
+        freshness,
     ));
     let fetch_config_yaml = temp_am.fetch_config();
 
@@ -506,20 +589,58 @@ async fn open(
     }?;
     let spec_version = detected.spec_version();
     trace!(%spec_version, "Repository version found");
+    raise_if_ic1_unsupported(storage.as_ref(), spec_version).await?;
 
-    let (persisted_config, config_version) = match detected {
+    let repo_info_v3_seed = match &detected {
+        DetectedSpecVersion::V3(latest) => Some(Arc::clone(latest)),
+        DetectedSpecVersion::V1 | DetectedSpecVersion::V2Plus { .. } => None,
+    };
+    let (persisted_config, undecodable_config, config_version) = match detected {
         DetectedSpecVersion::V2Plus { repo_info, .. } => {
-            (repo_info.config().inject()?, storage::VersionInfo::for_creation())
+            stored_config(repo_info.config_bytes_raw().inject()?.as_deref())
         }
+        DetectedSpecVersion::V3(latest) => stored_config(latest.data.config.as_deref()),
         DetectedSpecVersion::V1 => {
             // V1 repos: use the config.yaml result we already fetched
             match config_yaml_result? {
-                Some((c, v)) => (Some(c), v),
-                None => (None, storage::VersionInfo::for_creation()),
+                Some((c, v)) => (Some(c), UndecodableConfig::default(), v),
+                None => (
+                    None,
+                    UndecodableConfig::default(),
+                    storage::VersionInfo::for_creation(),
+                ),
             }
         }
     };
 
+    assemble(
+        spec_version,
+        config,
+        (persisted_config, undecodable_config, config_version),
+        storage,
+        settings,
+        attribution,
+        freshness,
+        authorize_virtual_chunk_access,
+        repo_info_v3_seed,
+    )
+}
+
+/// The repository over `storage` once its spec version and its stored configuration
+/// are known. `settings` are the backend's defaults with the caller's on top.
+#[expect(clippy::too_many_arguments)]
+fn assemble(
+    spec_version: SpecVersionBin,
+    config: Option<RepositoryConfig>,
+    stored: (Option<RepositoryConfig>, UndecodableConfig, storage::VersionInfo),
+    storage: Arc<dyn Storage + Send + Sync>,
+    settings: storage::Settings,
+    attribution: Attribution,
+    freshness: Freshness,
+    authorize_virtual_chunk_access: HashMap<String, Option<Credentials>>,
+    repo_info_v3_seed: Option<Arc<RepoInfoV3>>,
+) -> RepositoryResult<Repository> {
+    let (persisted_config, undecodable_config, config_version) = stored;
     // Merge three layers of config (In order of preference):
     //   - User-provided config (passed to open())
     //   - Persisted repo config (saved alongside the data, if any)
@@ -529,7 +650,9 @@ async fn open(
         None => RepositoryConfig::default(),
     };
     // merge user config on top of persisted config and library defaults
-    let merged_config = config.map(|c| repo_config.merge(c)).unwrap_or(repo_config);
+    let merged_config =
+        config.map(|c| repo_config.merge(c)).unwrap_or_else(|| repo_config.clone());
+    let undecodable_config = undecodable_config.after_merge(&repo_config, &merged_config);
 
     // Re-merge in case persisted config introduced additional storage
     // settings. Note: the S3 client is already initialized with `settings`
@@ -543,22 +666,27 @@ async fn open(
     let final_config =
         RepositoryConfig { storage: Some(storage_settings.clone()), ..merged_config };
 
-    let asset_manager = Arc::new(
-        AssetManager::new_with_config(
-            Arc::clone(&storage),
-            storage_settings.clone(),
-            spec_version,
-            final_config.caching(),
-            final_config.compression().level(),
-            final_config.max_concurrent_requests(),
-            final_config.max_concurrent_decodes(),
-        )
-        .with_attribution(attribution),
-    );
+    let mut asset_manager = AssetManager::new_with_config(
+        Arc::clone(&storage),
+        storage_settings.clone(),
+        spec_version,
+        final_config.caching(),
+        final_config.compression().level(),
+        final_config.max_concurrent_requests(),
+        final_config.max_concurrent_decodes(),
+    )
+    .with_attribution(attribution)
+    .with_ic3_config(*final_config.ic3())
+    .with_freshness(freshness);
+    if let Some(latest) = repo_info_v3_seed {
+        asset_manager = asset_manager.with_repo_info_v3(latest);
+    }
+    let asset_manager = Arc::new(asset_manager);
 
     Repository::new(
         spec_version,
         final_config,
+        undecodable_config,
         config_version,
         storage,
         storage_settings,
@@ -567,10 +695,36 @@ async fn open(
     )
 }
 
+/// The configuration stored in a repo info.
+fn stored_config(
+    bytes: Option<&[u8]>,
+) -> (Option<RepositoryConfig>, UndecodableConfig, storage::VersionInfo) {
+    let (config, undecodable) = bytes.map(RepositoryConfig::from_stored).unzip();
+    (config, undecodable.unwrap_or_default(), storage::VersionInfo::for_creation())
+}
+
+/// IC1 repositories can't list writer features, so a storage that has any
+/// can't hold them.
+async fn raise_if_ic1_unsupported(
+    storage: &(dyn Storage + Send + Sync),
+    spec_version: SpecVersionBin,
+) -> RepositoryResult<()> {
+    if spec_version < SpecVersionBin::V2
+        && !storage.writer_features().await.inject()?.is_empty()
+    {
+        return Err(RepositoryError::capture(RepositoryErrorKind::StorageRefusesIc1));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::new_in_memory_storage;
+    use crate::test_utils::v2_and_v3;
+    use icechunk_macros::tokio_test;
+    use rstest::rstest;
+    use rstest_reuse::apply;
 
     #[tokio::test]
     async fn builder_defaults() -> Result<(), Box<dyn std::error::Error>> {
@@ -579,18 +733,22 @@ mod tests {
         assert!(builder.config.is_none());
         assert!(builder.authorize_virtual_chunk_access.is_empty());
         assert!(builder.attribution.is_none());
+        assert_eq!(builder.freshness, Freshness::Current);
         assert!(builder.spec_version.is_none());
         assert!(builder.check_clean_root);
         Ok(())
     }
 
-    #[tokio::test]
-    async fn open_or_create_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn open_or_create_round_trip(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let storage = new_in_memory_storage().await?;
         assert!(!Repository::exists(Arc::clone(&storage), None).await?);
 
         let created = Repository::open_or_create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
         assert!(Repository::exists(Arc::clone(&storage), None).await?);
@@ -600,6 +758,23 @@ mod tests {
 
         let reopened = Repository::open_or_create(storage).execute().await?;
         assert_eq!(created.spec_version(), reopened.spec_version());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_in_recent_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let storage = new_in_memory_storage().await?;
+        let created = Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        let opened =
+            Repository::open(storage).freshness(Freshness::Recent).execute().await?;
+        assert_eq!(opened.spec_version(), SpecVersionBin::V3);
+        assert_eq!(
+            opened.lookup_branch("main").await?,
+            created.lookup_branch("main").await?
+        );
         Ok(())
     }
 }

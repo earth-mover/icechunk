@@ -1,6 +1,6 @@
 {
   "name": "@earthmover/icechunk",
-  "version": "2.4.1",
+  "version": "3.0.0-alpha.1",
   "description": "JavaScript/TypeScript bindings for Icechunk",
   "main": "index.js",
   "repository": {
@@ -65,6 +65,7 @@
   ],
   "napi": {
     "binaryName": "icechunk",
+    "dtsHeaderFile": "index-types.d.ts",
     "targets": [
       "x86_64-pc-windows-msvc",
       "x86_64-unknown-linux-gnu",

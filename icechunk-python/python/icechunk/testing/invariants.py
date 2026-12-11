@@ -78,6 +78,18 @@ def assert_moves_sorted_by_final_path(
     )
 
 
+def assert_moves_sorted_by_source_path(
+    moved_nodes: list[tuple[str, str]],
+) -> None:
+    """Assert that moved_nodes are sorted by source path (component-based), as
+    spec version 3 diffs list them."""
+    assert moved_nodes, "Expected non-empty moved_nodes"
+    sources = [source for source, _ in moved_nodes]
+    assert sources == sorted(sources, key=lambda p: p.split("/")), (
+        f"Moves not sorted by source path: {moved_nodes}"
+    )
+
+
 def assert_list_dir_equal(path: str, expected: list[str], actual: list[str]) -> None:
     """Assert two list_dir results match, ignoring the "c" chunk directory.
 

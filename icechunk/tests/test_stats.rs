@@ -25,14 +25,15 @@ use rstest_reuse::{self, *};
 use crate::common;
 use crate::common::Permission;
 
+/// Chunk storage stats are not available in spec version 3.
 #[template]
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
-fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
+fn ic2_spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 #[tokio_test]
-#[apply(spec_version_cases)]
+#[apply(ic2_spec_version_cases)]
 async fn test_repo_chunks_storage_in_memory(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,7 +42,7 @@ async fn test_repo_chunks_storage_in_memory(
 }
 
 #[tokio_test]
-#[apply(spec_version_cases)]
+#[apply(ic2_spec_version_cases)]
 async fn test_repo_chunks_storage_in_minio(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -51,8 +52,17 @@ async fn test_repo_chunks_storage_in_minio(
     do_test_repo_chunks_storage(storage, spec_version).await
 }
 
+#[cfg(all(feature = "fs", unix))]
 #[tokio_test]
-#[apply(spec_version_cases)]
+async fn test_repo_chunks_storage_in_filesystem() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
+    do_test_repo_chunks_storage(storage, SpecVersionBin::V2).await
+}
+
+#[tokio_test]
+#[apply(ic2_spec_version_cases)]
 #[ignore = "needs credentials from env"]
 async fn test_repo_chunks_storage_in_aws(
     #[case] spec_version: SpecVersionBin,
@@ -64,7 +74,7 @@ async fn test_repo_chunks_storage_in_aws(
 }
 
 #[tokio_test]
-#[apply(spec_version_cases)]
+#[apply(ic2_spec_version_cases)]
 #[ignore = "needs credentials from env"]
 async fn test_repo_chunks_storage_in_tigris(
     #[case] spec_version: SpecVersionBin,
@@ -76,7 +86,7 @@ async fn test_repo_chunks_storage_in_tigris(
 }
 
 #[tokio_test]
-#[apply(spec_version_cases)]
+#[apply(ic2_spec_version_cases)]
 #[ignore = "needs credentials from env"]
 async fn test_repo_chunks_storage_in_r2(
     #[case] spec_version: SpecVersionBin,
@@ -111,13 +121,12 @@ async fn do_test_repo_chunks_storage(
 
     let mut session = repo.writable_session("main").await?;
 
-    let user_data = Bytes::new();
-    session.add_group(Path::root(), user_data.clone()).await?;
+    session.add_group(Path::root(), common::group_zarr_json()).await?;
 
     let shape = ArrayShape::new(vec![(100, 100)]).unwrap();
 
     let array_path: Path = "/array".try_into().unwrap();
-    session.add_array(array_path.clone(), shape, None, user_data.clone()).await?;
+    session.add_array(array_path.clone(), shape, None, common::array_zarr_json()).await?;
 
     // we write 50 native chunks, 6 bytes each
     for idx in 0..50 {
@@ -263,7 +272,7 @@ async fn do_test_repo_chunks_storage(
 }
 
 #[tokio_test]
-#[apply(spec_version_cases)]
+#[apply(ic2_spec_version_cases)]
 async fn test_virtual_chunk_deduplication(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -287,11 +296,10 @@ async fn test_virtual_chunk_deduplication(
         .await?;
 
     let mut session = repo.writable_session("main").await?;
-    let user_data = Bytes::new();
-    session.add_group(Path::root(), user_data.clone()).await?;
+    session.add_group(Path::root(), common::group_zarr_json()).await?;
     let shape = ArrayShape::new(vec![(100, 100)]).unwrap();
     let array_path: Path = "/array".try_into().unwrap();
-    session.add_array(array_path.clone(), shape, None, user_data.clone()).await?;
+    session.add_array(array_path.clone(), shape, None, common::array_zarr_json()).await?;
 
     // Write virtual chunks with the same location but different offsets
     for idx in 0u32..10 {

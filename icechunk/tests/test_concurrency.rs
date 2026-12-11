@@ -5,11 +5,22 @@ use chrono::Utc;
 use icechunk::{
     Repository, RepositoryConfig, Storage,
     config::{ManifestConfig, ManifestSplittingConfig},
-    format::{ByteRange, ChunkIndices, Path, snapshot::ArrayShape},
+    format::{
+        ByteRange, ChunkIndices, Path, format_constants::SpecVersionBin,
+        snapshot::ArrayShape,
+    },
     session::{Session, get_chunk},
     storage::new_in_memory_storage,
 };
 use icechunk_macros::tokio_test;
+use rstest::rstest;
+use rstest_reuse::{self, *};
+
+#[template]
+#[rstest]
+#[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
+fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
 use pretty_assertions::assert_eq;
 use rand::{RngExt as _, rng};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -21,41 +32,80 @@ use tokio::{
 
 use futures::TryStreamExt as _;
 
-use crate::common;
+use crate::common::{
+    self,
+    creation_race::{RepoInfoWinner, race_creators},
+};
 
 const N: usize = 20;
 
 #[tokio_test]
-async fn test_concurrency_in_memory() -> Result<(), Box<dyn std::error::Error>> {
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_memory(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    do_test_concurrency(storage).await
+    do_test_concurrency(storage, spec_version).await
+}
+
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn test_concurrency_in_filesystem() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
+    // FIXME(ic3): spec version 2: filesystem storage is not supported in ic3
+    do_test_concurrency(storage, SpecVersionBin::V2).await
 }
 
 #[tokio_test]
 #[ignore = "needs credentials from env"]
-async fn test_concurrency_in_r2() -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("test_concurrency_{}", Utc::now().timestamp_millis());
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_r2(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix =
+        format!("test_concurrency_{spec_version:?}_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_r2_integration_storage(prefix)?;
-    do_test_concurrency(storage).await
+    do_test_concurrency(storage, spec_version).await
 }
 
 #[tokio_test]
 #[ignore = "needs credentials from env"]
-async fn test_concurrency_in_aws() -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("test_concurrency_{}", Utc::now().timestamp_millis());
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_aws(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix =
+        format!("test_concurrency_{spec_version:?}_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_aws_integration_storage(prefix)?;
-    do_test_concurrency(storage).await
+    do_test_concurrency(storage, spec_version).await
 }
 
 #[tokio_test]
 #[ignore = "needs credentials from env"]
-async fn test_concurrency_in_tigris() -> Result<(), Box<dyn std::error::Error>> {
-    let prefix = format!("test_concurrency_{}", Utc::now().timestamp_millis());
+#[apply(v2_and_v3)]
+async fn test_concurrency_in_tigris(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix =
+        format!("test_concurrency_{spec_version:?}_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_tigris_integration_storage(prefix)?;
-    do_test_concurrency(storage).await
+    do_test_concurrency(storage, spec_version).await
+}
+
+/// Whichever creator's repo info lands, its initial `flushed_at` is the
+/// stored snapshot file's, although the other creator wrote that file.
+#[tokio_test]
+async fn concurrent_creators_agree_on_the_initial_snapshot_in_memory()
+-> Result<(), Box<dyn std::error::Error>> {
+    for winner in [RepoInfoWinner::A, RepoInfoWinner::B] {
+        let storage = new_in_memory_storage().await?;
+        race_creators(Arc::clone(&storage), storage, winner).await?;
+    }
+    Ok(())
 }
 
 /// This test starts concurrent tasks to read, write and list a repository.
@@ -66,6 +116,7 @@ async fn test_concurrency_in_tigris() -> Result<(), Box<dyn std::error::Error>> 
 /// all chunks written.
 async fn do_test_concurrency(
     storage: Arc<dyn Storage + Send + Sync>,
+    spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let shape =
         ArrayShape::new(vec![(N as u64, N as u32), (N as u64, N as u32)]).unwrap();
@@ -77,12 +128,16 @@ async fn do_test_concurrency(
         }),
         ..Default::default()
     };
-    let repo = Repository::create(storage).config(config).execute().await?;
+    let repo = Repository::create(storage)
+        .config(config)
+        .spec_version(spec_version)
+        .execute()
+        .await?;
 
     let mut ds = repo.writable_session("main").await?;
 
     let dimension_names = Some(vec!["x".into(), "y".into()]);
-    let user_data = Bytes::new();
+    let user_data = Bytes::from_static(b"{}");
     let new_array_path: Path = "/array".try_into().unwrap();
     ds.add_array(new_array_path.clone(), shape, dimension_names, user_data).await?;
 

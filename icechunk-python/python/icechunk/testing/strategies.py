@@ -153,12 +153,13 @@ def draw_older_than(
             # Already expired out of the repo info, so expiration can't select it.
             return epoch
 
+    # spec version 3 fans snapshot keys out as `xx/yy/<id>`
     created_at_snapshots: dict[str, datetime.datetime] = {
-        obj.key: obj.created_at
+        obj.key.rsplit("/", 1)[-1]: obj.created_at
         for obj in storage.list_objects_metadata(prefix="snapshots")
     }
     created_at_txs: dict[str, datetime.datetime] = {
-        obj.key: obj.created_at
+        obj.key.rsplit("/", 1)[-1]: obj.created_at
         for obj in storage.list_objects_metadata(prefix="transactions")
     }
     created_at_times = sorted(

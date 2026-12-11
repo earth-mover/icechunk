@@ -7,8 +7,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::Stream;
 use icechunk::storage::{
-    ETag, Generation, GetModifiedResult, Storage, StorageError, StorageResult,
-    VersionInfo, VersionedUpdateResult,
+    ETag, Generation, GetIfMatchResult, GetModifiedResult, Storage, StorageError,
+    StorageResult, VersionInfo, VersionedUpdateResult, etag_matches,
 };
 #[cfg(not(browser))]
 use napi_derive::napi;
@@ -17,7 +17,11 @@ use {
     crate::errors::IntoNapiResult,
     futures::StreamExt,
     futures::stream::BoxStream,
-    icechunk::storage::{DeleteObjectsResult, ListInfo, StorageContext, StorageInfo},
+    icechunk::storage::{
+        DeleteObjectsResult, ListInfo, PutCondition, RepositoryCreation, Settings,
+        StorageContext, StorageInfo, StorageWriterFeatures, WriteHint,
+        list_objects_filtered_by_id_prefix, root_is_clean_by_listing,
+    },
     napi::bindgen_prelude::Promise,
     napi::threadsafe_function::ThreadsafeFunction,
     serde::{Deserialize, Deserializer, Serialize, Serializer},
@@ -28,7 +32,22 @@ use std::collections::HashMap;
 
 #[cfg_attr(not(browser), napi(js_name = "Storage"))]
 #[cfg_attr(browser, wasm_bindgen::prelude::wasm_bindgen(js_name = Storage))]
-pub struct JsStorage(pub(crate) Arc<dyn Storage + Send + Sync>);
+pub struct JsStorage {
+    pub(crate) storage: Arc<dyn Storage + Send + Sync>,
+    /// Set by `newFilesystem`, for the operations specific to its format.
+    #[cfg(all(unix, not(browser)))]
+    filesystem: Option<Arc<icechunk::storage::FilesystemStorage>>,
+}
+
+impl JsStorage {
+    pub(crate) fn new(storage: Arc<dyn Storage + Send + Sync>) -> Self {
+        Self {
+            storage,
+            #[cfg(all(unix, not(browser)))]
+            filesystem: None,
+        }
+    }
+}
 
 // Bytes crossing into or out of a JS storage callback: a `Buffer` in node, a
 // `Uint8Array` in the browser. The browser type is imported under the napi name
@@ -44,12 +63,16 @@ pub(crate) fn other_storage_error(s: impl Into<String>) -> StorageError {
     icechunk_storage::other_error(s)
 }
 
-/// Map a JS callback error to the appropriate StorageError.
-/// If the error message contains "ObjectNotFound", return ObjectNotFound.
+/// Map a JS callback error to the appropriate StorageError: an error whose message
+/// contains "ObjectNotFound" is `ObjectNotFound`, "AccessDenied" is `AccessDenied`.
 pub(crate) fn js_storage_error(context: &str, e: impl std::fmt::Display) -> StorageError {
     let msg = e.to_string();
     if msg.contains("ObjectNotFound") {
         StorageError::capture(icechunk_storage::StorageErrorKind::ObjectNotFound)
+    } else if msg.contains("AccessDenied") {
+        StorageError::capture(icechunk_storage::StorageErrorKind::AccessDenied(format!(
+            "{context}: {msg}"
+        )))
     } else {
         other_storage_error(format!("{context}: {msg}"))
     }
@@ -100,10 +123,18 @@ pub(crate) type ObjectStream =
     Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>;
 
 impl JsStorageGetObjectResponse {
-    pub(crate) fn into_rust(self) -> (ObjectStream, VersionInfo) {
+    pub(crate) fn into_stream(self) -> ObjectStream {
         let bytes = Bytes::from(self.data.to_vec());
-        let stream = futures::stream::once(async move { Ok(bytes) });
-        (Box::pin(stream), self.version.into())
+        Box::pin(futures::stream::once(async move { Ok(bytes) }))
+    }
+
+    /// Compares the etag the callback returned: it has no way to send If-Match.
+    pub(crate) fn into_if_match(self, etag: &ETag) -> StorageResult<GetIfMatchResult> {
+        if etag_matches(etag, self.version.etag.as_deref())? {
+            Ok(GetIfMatchResult::Matched(self.into_stream()))
+        } else {
+            Ok(GetIfMatchResult::Modified)
+        }
     }
 }
 
@@ -440,45 +471,9 @@ impl<'de> Deserialize<'de> for JsCallbackStorage {
 }
 
 #[cfg(not(browser))]
-impl icechunk_storage::sealed::Sealed for JsCallbackStorage {}
-
-#[cfg(not(browser))]
-#[icechunk_storage::maybe_send_async_trait]
-#[typetag::serde(name = "js_callback_storage")]
-impl Storage for JsCallbackStorage {
-    fn storage_info(&self) -> StorageInfo {
-        StorageInfo { backend_type: "JsCallback", fields: vec![] }
-    }
-
-    async fn can_write(&self) -> StorageResult<bool> {
-        self.can_write_fn
-            .call_async(Ok(()))
-            .await
-            .map_err(|e| js_storage_error("JS canWrite call failed", e))?
-            .await
-            .map_err(|e| js_storage_error("JS canWrite failed", e))
-    }
-
-    async fn get_object_range(
+impl JsCallbackStorage {
+    async fn call_put_object(
         &self,
-        _ctx: &StorageContext<'_>,
-        path: &str,
-        range: Option<&Range<u64>>,
-    ) -> StorageResult<(ObjectStream, VersionInfo)> {
-        let args = JsStorageGetObjectRangeArgs::new(path, range);
-        let response = self
-            .get_object_range_fn
-            .call_async(Ok(args))
-            .await
-            .map_err(|e| js_storage_error("JS getObjectRange call failed", e))?
-            .await
-            .map_err(|e| js_storage_error("JS getObjectRange failed", e))?;
-        Ok(response.into_rust())
-    }
-
-    async fn put_object(
-        &self,
-        _ctx: &StorageContext<'_>,
         path: &str,
         bytes: Bytes,
         content_type: Option<&str>,
@@ -500,6 +495,138 @@ impl Storage for JsCallbackStorage {
             .await
             .map_err(|e| js_storage_error("JS putObject failed", e))?;
         result.into_rust()
+    }
+}
+
+#[cfg(not(browser))]
+impl icechunk_storage::sealed::Sealed for JsCallbackStorage {}
+
+#[cfg(not(browser))]
+impl JsCallbackStorage {
+    async fn call_get_object_range(
+        &self,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<JsStorageGetObjectResponse> {
+        let args = JsStorageGetObjectRangeArgs::new(path, range);
+        self.get_object_range_fn
+            .call_async(Ok(args))
+            .await
+            .map_err(|e| js_storage_error("JS getObjectRange call failed", e))?
+            .await
+            .map_err(|e| js_storage_error("JS getObjectRange failed", e))
+    }
+}
+
+#[cfg(not(browser))]
+#[icechunk_storage::maybe_send_async_trait]
+#[typetag::serde(name = "js_callback_storage")]
+impl Storage for JsCallbackStorage {
+    fn storage_info(&self) -> StorageInfo {
+        StorageInfo { backend_type: "JsCallback", fields: vec![] }
+    }
+
+    async fn can_write(&self) -> StorageResult<bool> {
+        self.can_write_fn
+            .call_async(Ok(()))
+            .await
+            .map_err(|e| js_storage_error("JS canWrite call failed", e))?
+            .await
+            .map_err(|e| js_storage_error("JS canWrite failed", e))
+    }
+
+    async fn default_settings(&self) -> StorageResult<Settings> {
+        Ok(Settings::default())
+    }
+
+    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
+        Ok(StorageWriterFeatures::new())
+    }
+
+    async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
+        Ok(RepositoryCreation::Allowed)
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        Ok(())
+    }
+
+    async fn list_objects_with_id_prefixes<'a>(
+        &'a self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+        id_prefixes: &[String],
+    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+        list_objects_filtered_by_id_prefix(self, ctx, prefix, id_prefixes).await
+    }
+
+    fn lists_id_prefixes_natively(&self) -> bool {
+        false
+    }
+
+    async fn sweep_leftovers(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _older_than: chrono::DateTime<chrono::Utc>,
+        _dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        Ok(DeleteObjectsResult::default())
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        root_is_clean_by_listing(self, ctx).await
+    }
+
+    async fn get_object_range(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+    ) -> StorageResult<ObjectStream> {
+        Ok(self.call_get_object_range(path, range).await?.into_stream())
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.call_get_object_range(path, range).await?.into_if_match(etag)
+    }
+
+    async fn put_object(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        _hint: WriteHint,
+    ) -> StorageResult<()> {
+        self.call_put_object(path, bytes, content_type, metadata, None)
+            .await?
+            .must_write()
+            .map(|_| ())
+    }
+
+    async fn put_object_conditional(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
+    ) -> StorageResult<VersionedUpdateResult> {
+        let creation = VersionInfo::for_creation();
+        let previous_version = match condition {
+            PutCondition::Create => &creation,
+            PutCondition::IfVersion(v) => v,
+        };
+        self.call_put_object(path, bytes, content_type, metadata, Some(previous_version))
+            .await
     }
 
     async fn copy_object(
@@ -580,6 +707,14 @@ impl Storage for JsCallbackStorage {
             .map_err(|e| js_storage_error("JS getObjectLastModified call failed", e))?
             .await
             .map_err(|e| js_storage_error("JS getObjectLastModified failed", e))
+    }
+
+    async fn server_time(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _path: &str,
+    ) -> StorageResult<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(None)
     }
 
     async fn get_object_conditional(
@@ -1073,7 +1208,7 @@ impl JsStorage {
     #[napi(factory)]
     pub async fn new_in_memory() -> napi::Result<JsStorage> {
         let storage = icechunk::storage::new_in_memory_storage().await.map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     /// Create a Storage backed by a JS object implementing the StorageBackend interface.
@@ -1109,7 +1244,24 @@ impl JsStorage {
             get_object_last_modified_fn,
             get_object_conditional_fn,
         };
-        Ok(JsStorage(Arc::new(storage)))
+        Ok(JsStorage::new(Arc::new(storage)))
+    }
+}
+
+#[cfg(not(browser))]
+fn only_filesystem(method: &str) -> napi::Error {
+    napi::Error::from_reason(format!(
+        "{method} is only available on storage created with Storage.newFilesystem"
+    ))
+}
+
+#[cfg(all(unix, not(browser)))]
+impl JsStorage {
+    fn filesystem(
+        &self,
+        method: &str,
+    ) -> napi::Result<&icechunk::storage::FilesystemStorage> {
+        self.filesystem.as_deref().ok_or_else(|| only_filesystem(method))
     }
 }
 
@@ -1121,13 +1273,105 @@ fn default_s3_options() -> icechunk::config::S3Options {
 #[cfg(not(browser))]
 #[napi]
 impl JsStorage {
+    /// Storage on the local filesystem. Not safe for concurrent commits: a commit
+    /// can be lost. Use `newFilesystem` when several writers may commit.
     #[napi(factory)]
     pub async fn new_local_filesystem(path: String) -> napi::Result<JsStorage> {
         let storage =
             icechunk::storage::new_local_filesystem_storage(std::path::Path::new(&path))
                 .await
                 .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
+    }
+
+    /// Storage on a filesystem, safe for concurrent writers on filesystems that
+    /// meet the requirements in the Icechunk storage guide (hard links, atomic
+    /// rename by name, exclusive directory rename).
+    /// It stores the repository info in the filesystem layout: `repo.d/` holds
+    /// its versions, and there is no `repo` file. Other backends and Icechunk
+    /// before 2.4.0 can't open it; to use it with them, convert it
+    /// with `convertToObjectStoreLayout` first.
+    /// Repositories in the object store layout, as `newLocalFilesystem` and Icechunk
+    /// before 2.4.0 write them, are refused until converted, once, with
+    /// `convertToFilesystemLayout`. Experimental. Unix only.
+    #[napi(factory)]
+    pub async fn new_filesystem(path: String) -> napi::Result<JsStorage> {
+        #[cfg(unix)]
+        {
+            let filesystem = Arc::new(
+                icechunk::storage::FilesystemStorage::new(std::path::Path::new(&path))
+                    .map_napi_err()?,
+            );
+            Ok(JsStorage {
+                storage: Arc::clone(&filesystem) as Arc<dyn Storage + Send + Sync>,
+                filesystem: Some(filesystem),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let storage =
+                icechunk::storage::new_filesystem_storage(std::path::Path::new(&path))
+                    .await
+                    .map_napi_err()?;
+            Ok(JsStorage::new(storage))
+        }
+    }
+
+    /// Converts a repository in the object store layout, as `newLocalFilesystem` and
+    /// Icechunk before 2.4.0 write it, to the filesystem layout of
+    /// `newFilesystem`, which refuses to open it until then. It changes only the
+    /// writer features and the update log, and keeps the repository's status,
+    /// except that a stored offline or undefined status is written as read-only.
+    /// Administrative: run it with nothing else using the repository, no writer
+    /// in any process and no other administrative operation; anything else is
+    /// undefined behavior. If it is interrupted, run it again under the same
+    /// condition: the rerun completes the conversion. Resolves to true if this
+    /// call converted the repository, including when it completed an
+    /// interrupted conversion; false if it was in the filesystem layout
+    /// already. Rejects if there is no repository.
+    #[napi]
+    pub async fn convert_to_filesystem_layout(&self) -> napi::Result<bool> {
+        #[cfg(unix)]
+        {
+            let outcome = self
+                .filesystem("convertToFilesystemLayout")?
+                .convert_to_filesystem_layout()
+                .await
+                .map_napi_err()?;
+            Ok(matches!(outcome, icechunk::storage::ConversionOutcome::Converted))
+        }
+        #[cfg(not(unix))]
+        Err(only_filesystem("convertToFilesystemLayout"))
+    }
+
+    /// Converts a repository in the filesystem layout of `newFilesystem` back to
+    /// the object store layout that `newLocalFilesystem`, other backends and
+    /// Icechunk before 2.4.0 write. It changes only the writer features and the
+    /// update log, and keeps the repository's status, except that a stored
+    /// offline or undefined status is written as read-only.
+    /// Administrative: run it with nothing else using the repository, no writer
+    /// in any process and no other administrative operation; anything else is
+    /// undefined behavior. If it is interrupted, run it again under the same
+    /// condition: the rerun completes the conversion. Until then, every write
+    /// and garbage collection through `newFilesystem` fails, saying that a
+    /// conversion to the object store layout is in progress and to rerun it.
+    /// To copy a filesystem-layout repository to other storage, convert it to
+    /// the object store layout first.
+    /// Resolves to true if this call converted the repository, false if it was
+    /// in the object store layout already; rejects if there is no repository.
+    #[napi]
+    pub async fn convert_to_object_store_layout(&self) -> napi::Result<bool> {
+        #[cfg(unix)]
+        {
+            let outcome = self
+                .filesystem("convertToObjectStoreLayout")?
+                .convert_to_object_store_layout()
+                .await
+                .map_napi_err()?;
+            Ok(matches!(outcome, icechunk::storage::ConversionOutcome::Converted))
+        }
+        #[cfg(not(unix))]
+        Err(only_filesystem("convertToObjectStoreLayout"))
     }
 
     #[napi(factory)]
@@ -1151,7 +1395,7 @@ impl JsStorage {
             None,
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1175,7 +1419,7 @@ impl JsStorage {
             None,
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1200,7 +1444,7 @@ impl JsStorage {
             None,
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1222,7 +1466,7 @@ impl JsStorage {
         )
         .await
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1242,7 +1486,7 @@ impl JsStorage {
             Vec::new(),
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1259,7 +1503,7 @@ impl JsStorage {
         )
         .await
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1270,7 +1514,7 @@ impl JsStorage {
     ) -> napi::Result<JsStorage> {
         let storage = icechunk::storage::new_http_storage(&base_url, config, headers)
             .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     // --- Refreshable credential factory methods ---
@@ -1303,7 +1547,7 @@ impl JsStorage {
             None,
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1336,7 +1580,7 @@ impl JsStorage {
             None,
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1370,7 +1614,7 @@ impl JsStorage {
             None,
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1401,7 +1645,7 @@ impl JsStorage {
         )
         .await
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 
     #[napi(factory)]
@@ -1430,6 +1674,6 @@ impl JsStorage {
             Vec::new(),
         )
         .map_napi_err()?;
-        Ok(JsStorage(storage))
+        Ok(JsStorage::new(storage))
     }
 }

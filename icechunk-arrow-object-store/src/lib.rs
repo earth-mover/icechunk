@@ -20,16 +20,17 @@ use icechunk_storage::Timeout;
 #[cfg(feature = "s3")]
 use icechunk_storage::s3_config::{S3Credentials, S3Options};
 use icechunk_storage::{
-    ConcurrencySettings, DeleteObjectsResult, ETag, Generation, GetModifiedResult,
-    ListInfo, RepositoryCreation, RetriesSettings, Settings, Storage, StorageContext,
-    StorageError, StorageErrorKind, StorageInfo, StorageResult, VersionInfo,
-    VersionedUpdateResult, filter_ids_by_id_prefix, obj_not_found_res, obj_store_error,
-    obj_store_error_res, other_error,
+    ConcurrencySettings, DeleteObjectsResult, ETag, Generation, GetIfMatchResult,
+    GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, RetriesSettings,
+    Settings, Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo,
+    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+    etag_matches, filter_ids_by_id_prefix, obj_not_found_res, obj_store_error,
+    other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
     },
-    sealed,
+    root_is_clean_by_listing, sealed,
 };
 use icechunk_types::ICResultExt as _;
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
@@ -383,7 +384,7 @@ impl ObjectStorage {
         prefix: &StdPath,
     ) -> Result<ObjectStorage, StorageError> {
         tracing::warn!(
-            "The LocalFileSystem storage is not safe for concurrent commits. If more than one thread/process will attempt to commit at the same time, prefer using object stores."
+            "The local filesystem storage is not safe for concurrent commits. If more than one thread or process may commit at the same time, use the filesystem storage (`filesystem_storage` in Python, experimental) or an object store."
         );
         let backend =
             Arc::new(LocalFileSystemObjectStoreBackend { path: prefix.to_path_buf() });
@@ -559,27 +560,114 @@ impl ObjectStorage {
     fn get_put_mode(
         &self,
         settings: &Settings,
-        previous_version: Option<&VersionInfo>,
-    ) -> PutMode {
-        if let Some(previous_version) = previous_version {
-            match (
-                previous_version.is_create(),
-                settings.unsafe_use_conditional_create(),
-                settings.unsafe_use_conditional_update(),
-            ) {
-                (true, true, _) => PutMode::Create,
-                (true, false, _) => PutMode::Overwrite,
-
-                (false, _, true) => PutMode::Update(UpdateVersion {
-                    e_tag: previous_version.etag().cloned(),
-                    version: previous_version.generation().cloned(),
-                }),
-                (false, _, false) => PutMode::Overwrite,
+        condition: Option<PutCondition<'_>>,
+    ) -> StorageResult<PutMode> {
+        match condition {
+            Some(PutCondition::Create) if settings.unsafe_use_conditional_create() => {
+                Ok(PutMode::Create)
             }
-        } else {
-            PutMode::Overwrite
+            Some(PutCondition::IfVersion(v))
+                if settings.unsafe_use_conditional_update() =>
+            {
+                if v.is_create() {
+                    return Err(other_error(
+                        "conditional update requires a version with an etag or generation",
+                    ));
+                }
+                Ok(PutMode::Update(UpdateVersion {
+                    e_tag: v.etag().cloned(),
+                    version: v.generation().cloned(),
+                }))
+            }
+            _ => Ok(PutMode::Overwrite),
         }
     }
+
+    async fn put_object_with(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: Option<PutCondition<'_>>,
+    ) -> StorageResult<VersionedUpdateResult> {
+        let path = self.prefixed_path(path);
+        let mut attributes = Attributes::new();
+        if ctx.settings.unsafe_use_metadata() {
+            if let Some(content_type) = content_type {
+                attributes.insert(
+                    Attribute::ContentType,
+                    AttributeValue::from(content_type.to_string()),
+                );
+            }
+            for (att, value) in self.metadata_to_attributes(ctx.settings, metadata).iter()
+            {
+                attributes.insert(att.clone(), value.clone());
+            }
+        };
+        self.add_storage_class(ctx.settings, &mut attributes);
+
+        let mode = self.get_put_mode(ctx.settings, condition)?;
+        let is_conditional = !matches!(mode, PutMode::Overwrite);
+        let write_id =
+            write_id_for(ctx.settings, is_conditional, || Uuid::new_v4().to_string());
+        if let Some(id) = &write_id {
+            attributes.insert(
+                Attribute::Metadata(std::borrow::Cow::Borrowed(WRITE_ID_METADATA_KEY)),
+                AttributeValue::from(id.clone()),
+            );
+        }
+
+        let options = PutOptions {
+            mode: mode.clone(),
+            attributes,
+            extensions: request_extensions(ctx),
+            ..PutOptions::default()
+        };
+        // FIXME: use multipart
+        let res = self
+            .get_client(ctx.settings, Role::Write)
+            .await?
+            .put_opts(&path, bytes.into(), options)
+            .await;
+        match res {
+            Ok(res) => {
+                let new_version = VersionInfo {
+                    etag: res.e_tag.map(ETag),
+                    generation: res.version.map(Generation),
+                };
+                Ok(VersionedUpdateResult::Updated { new_version })
+            }
+            Err(object_store::Error::Precondition { .. })
+            | Err(object_store::Error::AlreadyExists { .. }) => {
+                let outcome = self
+                    .read_back_after_conditional_failure(ctx, &path, write_id.as_deref())
+                    .await;
+                resolve_precondition(outcome, path.as_ref())
+            }
+            Err(err) if is_update_of_missing_object(&mode, &err) => {
+                Ok(VersionedUpdateResult::NotOnLatestVersion)
+            }
+            // Only `Generic` can hide a landed-but-ack-lost write as a transport
+            // failure; `Precondition`/`AlreadyExists` have their own arm above.
+            // Then only `OurWrite` flips to success; the rest propagate.
+            Err(err) if matches!(err, object_store::Error::Generic { .. }) => {
+                let outcome = self
+                    .read_back_after_conditional_failure(ctx, &path, write_id.as_deref())
+                    .await;
+                resolve_lost_response(outcome, path.as_ref(), obj_store_error(err))
+            }
+            Err(err) => Err(obj_store_error(err)),
+        }
+    }
+}
+
+/// An `IfVersion` put on a missing object, which the `Storage` contract
+/// reports as `NotOnLatestVersion`.
+fn is_update_of_missing_object(mode: &PutMode, err: &object_store::Error) -> bool {
+    matches!(mode, PutMode::Update(_))
+        && matches!(err, object_store::Error::NotFound { .. })
 }
 
 impl Display for ObjectStorage {
@@ -599,6 +687,23 @@ impl Storage for ObjectStorage {
 
     async fn can_write(&self) -> StorageResult<bool> {
         Ok(self.backend.can_write())
+    }
+
+    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
+        Ok(StorageWriterFeatures::new())
+    }
+
+    async fn sweep_leftovers(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _older_than: DateTime<Utc>,
+        _dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        Ok(DeleteObjectsResult::default())
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        root_is_clean_by_listing(self, ctx).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
@@ -628,73 +733,25 @@ impl Storage for ObjectStorage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
-    ) -> StorageResult<VersionedUpdateResult> {
-        let path = self.prefixed_path(path);
-        let mut attributes = Attributes::new();
-        if ctx.settings.unsafe_use_metadata() {
-            if let Some(content_type) = content_type {
-                attributes.insert(
-                    Attribute::ContentType,
-                    AttributeValue::from(content_type.to_string()),
-                );
-            }
-            for (att, value) in self.metadata_to_attributes(ctx.settings, metadata).iter()
-            {
-                attributes.insert(att.clone(), value.clone());
-            }
-        };
-        self.add_storage_class(ctx.settings, &mut attributes);
-
-        let mode = self.get_put_mode(ctx.settings, previous_version);
-        let is_conditional = !matches!(mode, PutMode::Overwrite);
-        let write_id =
-            write_id_for(ctx.settings, is_conditional, || Uuid::new_v4().to_string());
-        if let Some(id) = &write_id {
-            attributes.insert(
-                Attribute::Metadata(std::borrow::Cow::Borrowed(WRITE_ID_METADATA_KEY)),
-                AttributeValue::from(id.clone()),
-            );
-        }
-
-        let options = PutOptions {
-            mode,
-            attributes,
-            extensions: request_extensions(ctx),
-            ..PutOptions::default()
-        };
-        // FIXME: use multipart
-        let res = self
-            .get_client(ctx.settings, Role::Write)
+        _hint: WriteHint,
+    ) -> StorageResult<()> {
+        self.put_object_with(ctx, path, bytes, content_type, metadata, None)
             .await?
-            .put_opts(&path, bytes.into(), options)
-            .await;
-        match res {
-            Ok(res) => {
-                let new_version = VersionInfo {
-                    etag: res.e_tag.map(ETag),
-                    generation: res.version.map(Generation),
-                };
-                Ok(VersionedUpdateResult::Updated { new_version })
-            }
-            Err(object_store::Error::Precondition { .. })
-            | Err(object_store::Error::AlreadyExists { .. }) => {
-                let outcome = self
-                    .read_back_after_conditional_failure(ctx, &path, write_id.as_deref())
-                    .await;
-                resolve_precondition(outcome, path.as_ref())
-            }
-            // Only `Generic` can hide a landed-but-ack-lost write as a transport
-            // failure; `Precondition`/`AlreadyExists` have their own arm above.
-            // Then only `OurWrite` flips to success; the rest propagate.
-            Err(err) if matches!(err, object_store::Error::Generic { .. }) => {
-                let outcome = self
-                    .read_back_after_conditional_failure(ctx, &path, write_id.as_deref())
-                    .await;
-                resolve_lost_response(outcome, path.as_ref(), obj_store_error(err))
-            }
-            Err(err) => Err(obj_store_error(err)),
-        }
+            .must_write()
+            .map(|_| ())
+    }
+
+    async fn put_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
+    ) -> StorageResult<VersionedUpdateResult> {
+        self.put_object_with(ctx, path, bytes, content_type, metadata, Some(condition))
+            .await
     }
 
     async fn copy_object(
@@ -853,16 +910,21 @@ impl Storage for ObjectStorage {
         // because `delete_stream` yields untyped errors per key.
         let res = results
             .fold(DeleteObjectsResult::default(), |mut res, delete_result| {
-                if let Ok(deleted_path) = delete_result {
-                    if let Some(size) = sizes.get(&deleted_path) {
-                        res.deleted_objects += 1;
-                        res.deleted_bytes += *size;
+                match delete_result {
+                    Ok(deleted_path) => {
+                        if let Some(size) = sizes.get(&deleted_path) {
+                            res.deleted_objects += 1;
+                            res.deleted_bytes += *size;
+                        }
                     }
-                } else {
-                    tracing::error!(
-                        error = ?delete_result,
-                        "Error deleting object",
-                    );
+                    // Already gone, as wanted (S3 doesn't report a missing key at
+                    // all; the local store does): not counted, not an error.
+                    Err(object_store::Error::NotFound { path, .. }) => {
+                        tracing::debug!(path, "Object to delete was already gone");
+                    }
+                    Err(err) => {
+                        tracing::error!(error = ?err, "Error deleting object");
+                    }
                 }
                 ready(res)
             })
@@ -892,6 +954,49 @@ impl Storage for ObjectStorage {
         Ok(res.meta.last_modified)
     }
 
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
+    #[instrument(skip(self, ctx))]
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        if !self.backend.reports_server_time() {
+            return Ok(None);
+        }
+        let server_date = attribution::ServerDate::default();
+        let mut extensions = request_extensions(ctx);
+        extensions.insert(server_date.clone());
+        let opts = GetOptions { head: true, extensions, ..Default::default() };
+        let res = self
+            .get_client(ctx.settings, Role::Read)
+            .await?
+            .get_opts(&self.prefixed_path(path), opts)
+            .await;
+        // a response of any status, 404 and 403 included, carries the date
+        match res {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(server_date.get()),
+            Err(err) => match server_date.get() {
+                Some(date) => Ok(Some(date)),
+                None => Err(Box::new(err)).capture_box(),
+            },
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "s3",
+        feature = "gcs",
+        feature = "azure",
+        feature = "http"
+    )))]
+    async fn server_time(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        Ok(None)
+    }
+
     #[instrument(skip(self, ctx))]
     async fn get_object_conditional(
         &self,
@@ -915,17 +1020,37 @@ impl Storage for ObjectStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(
-        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
-        VersionInfo,
-    )> {
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+    {
         self.get_object_range_conditional(ctx, path, range, None).await.map(|v| {
             // If we got a result, then we can unwrap safely here:
             // Errors would be in the other branch, and None is only expected
             // if previous_version was passed in function call, but we set it to None
             #[expect(clippy::expect_used)]
-            v.expect("Logic bug in get_object_range_conditional, should not get None")
+            v.expect("Logic bug in get_object_range_conditional, should not get None").0
         })
+    }
+
+    #[instrument(skip(self, ctx))]
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        // No If-Match: `object_store` compares it verbatim, and its backends
+        // disagree on quoting ETags. The response's ETag is that of its bytes.
+        match self.get_object_range_conditional(ctx, path, range, None).await? {
+            Some((stream, version)) => {
+                if etag_matches(etag, version.etag().map(String::as_str))? {
+                    Ok(GetIfMatchResult::Matched(stream))
+                } else {
+                    Ok(GetIfMatchResult::Modified)
+                }
+            }
+            None => Err(other_error("an unconditional read returned no object")),
+        }
     }
 }
 
@@ -1015,10 +1140,21 @@ impl ObjectStorage {
                 let stream = Box::pin(result.into_stream().map_err(obj_store_error));
                 Ok(Some((stream, version)))
             }
-            Err(object_store::Error::NotFound { .. }) => obj_not_found_res(),
             Err(object_store::Error::NotModified { .. }) => Ok(None),
-            Err(err) => obj_store_error_res(err),
+            Err(err) => Err(map_get_error(err)),
         }
+    }
+}
+
+fn map_get_error(err: object_store::Error) -> StorageError {
+    match err {
+        object_store::Error::NotFound { .. } => {
+            StorageError::capture(StorageErrorKind::ObjectNotFound)
+        }
+        err @ object_store::Error::PermissionDenied { .. } => {
+            StorageError::capture(StorageErrorKind::AccessDenied(err.to_string()))
+        }
+        err => obj_store_error(err),
     }
 }
 
@@ -1082,6 +1218,12 @@ pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
     fn create_location_if_needed(&self) -> Result<(), StorageError> {
         Ok(())
     }
+
+    /// Whether responses carry the server's time in a `Date` header. `false` for
+    /// the backends that make no HTTP requests.
+    fn reports_server_time(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1095,6 +1237,10 @@ impl Display for InMemoryObjectStoreBackend {
 
 #[typetag::serde(name = "in_memory_object_store_provider")]
 impl ObjectStoreBackend for InMemoryObjectStoreBackend {
+    fn reports_server_time(&self) -> bool {
+        false
+    }
+
     fn storage_info(&self) -> StorageInfo {
         StorageInfo { backend_type: "in-memory", fields: vec![] }
     }
@@ -1149,6 +1295,10 @@ impl Display for LocalFileSystemObjectStoreBackend {
 #[cfg(feature = "fs")]
 #[typetag::serde(name = "local_file_system_object_store_provider")]
 impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
+    fn reports_server_time(&self) -> bool {
+        false
+    }
+
     fn storage_info(&self) -> StorageInfo {
         StorageInfo {
             backend_type: "local filesystem",
@@ -1887,11 +2037,75 @@ mod tests {
 
     use super::{
         Attribute, Attributes, Bytes, GetOptions, ObjectPath, ObjectStorage,
-        ReadbackOutcome, Role, Settings, Storage as _, StorageContext,
-        VersionedUpdateResult,
+        PutCondition, PutMode, ReadbackOutcome, Role, Settings, Storage as _,
+        StorageContext, StorageErrorKind, UpdateVersion, VersionInfo,
+        VersionedUpdateResult, WriteHint, is_update_of_missing_object, map_get_error,
     };
     #[cfg(feature = "http")]
     use super::{NonZeroU16, RetriesSettings, Url};
+
+    #[tokio_test]
+    async fn if_version_without_identity_fails_only_when_conditional_update_is_on() {
+        let storage = ObjectStorage::new_in_memory().await.unwrap();
+        let no_identity = VersionInfo::for_creation();
+        let condition = Some(PutCondition::IfVersion(&no_identity));
+        assert!(storage.get_put_mode(&Settings::default(), condition).is_err());
+
+        let disabled = Settings {
+            unsafe_use_conditional_update: Some(false),
+            ..Settings::default()
+        };
+        assert_eq!(
+            storage.get_put_mode(&disabled, condition).unwrap(),
+            PutMode::Overwrite
+        );
+    }
+
+    #[test]
+    fn only_an_update_of_a_missing_object_is_not_on_latest() {
+        let not_found = || object_store::Error::NotFound {
+            path: "repo".to_string(),
+            source: "missing".into(),
+        };
+        let update = PutMode::Update(UpdateVersion {
+            e_tag: Some("etag".to_string()),
+            version: None,
+        });
+        assert!(is_update_of_missing_object(&update, &not_found()));
+        assert!(!is_update_of_missing_object(&PutMode::Create, &not_found()));
+        assert!(!is_update_of_missing_object(&PutMode::Overwrite, &not_found()));
+        let precondition = object_store::Error::Precondition {
+            path: "repo".to_string(),
+            source: "changed".into(),
+        };
+        assert!(!is_update_of_missing_object(&update, &precondition));
+    }
+
+    #[test]
+    fn get_errors_map_to_their_kinds() {
+        let denied = object_store::Error::PermissionDenied {
+            path: "recent".to_string(),
+            source: "forbidden".into(),
+        };
+        let expected = denied.to_string();
+        assert!(matches!(
+            map_get_error(denied).kind,
+            StorageErrorKind::AccessDenied(text) if text == expected
+        ));
+        let missing = object_store::Error::NotFound {
+            path: "recent".to_string(),
+            source: "missing".into(),
+        };
+        assert!(matches!(map_get_error(missing).kind, StorageErrorKind::ObjectNotFound));
+        let unauthenticated = object_store::Error::Unauthenticated {
+            path: "recent".to_string(),
+            source: "no credentials".into(),
+        };
+        assert!(matches!(
+            map_get_error(unauthenticated).kind,
+            StorageErrorKind::ObjectStore(_)
+        ));
+    }
 
     /// GC fans listings out per id prefix only where the store lists a prefix
     /// natively. Backends that filter a full listing client-side must report
@@ -1993,20 +2207,20 @@ mod tests {
         let ctx = StorageContext::unattributed(&settings);
         let path = "conditional-roundtrip";
         let version = match store
-            .put_object(
+            .put_object_conditional(
                 &ctx,
                 path,
                 Bytes::from_static(b"payload"),
                 None,
                 Default::default(),
-                None,
+                PutCondition::Create,
             )
             .await
             .unwrap()
         {
             VersionedUpdateResult::Updated { new_version } => new_version,
             VersionedUpdateResult::NotOnLatestVersion => {
-                panic!("unconditional put must succeed")
+                panic!("create of a new object must succeed")
             }
         };
 
@@ -2056,11 +2270,9 @@ mod tests {
                 Bytes::from_static(b"payload"),
                 Some("application/octet-stream"),
                 vec![("k".to_string(), "v".to_string())],
-                None,
+                WriteHint::Atomic,
             )
             .await
-            .unwrap()
-            .must_write()
             .unwrap();
 
         let attributes = stored_attributes(&store, &settings, path).await;
@@ -2079,10 +2291,15 @@ mod tests {
         let ctx = StorageContext::unattributed(&settings);
         let path = "chunks/without-class";
         store
-            .put_object(&ctx, path, Bytes::from_static(b"payload"), None, vec![], None)
+            .put_object(
+                &ctx,
+                path,
+                Bytes::from_static(b"payload"),
+                None,
+                vec![],
+                WriteHint::Atomic,
+            )
             .await
-            .unwrap()
-            .must_write()
             .unwrap();
 
         let attributes = stored_attributes(&store, &settings, path).await;
@@ -2103,10 +2320,15 @@ mod tests {
         let ctx = StorageContext::unattributed(&settings);
         let path = "chunks/on-disk";
         store
-            .put_object(&ctx, path, Bytes::from_static(b"payload"), None, vec![], None)
+            .put_object(
+                &ctx,
+                path,
+                Bytes::from_static(b"payload"),
+                None,
+                vec![],
+                WriteHint::Atomic,
+            )
             .await
-            .unwrap()
-            .must_write()
             .unwrap();
 
         let on_disk =
@@ -2123,13 +2345,13 @@ mod tests {
         };
         let ctx = StorageContext::unattributed(&settings);
         let version = store
-            .put_object(
+            .put_object_conditional(
                 &ctx,
                 "config",
                 Bytes::from_static(b"payload"),
                 None,
                 vec![],
-                None,
+                PutCondition::Create,
             )
             .await
             .unwrap()
@@ -2180,6 +2402,56 @@ mod tests {
             .await
             .expect_err("HEAD against an unreachable endpoint must fail");
     }
+
+    /// Counts the ERROR events of the thread it's the default subscriber of.
+    struct ErrorEvents(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for ErrorEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Deleting a key that is already gone is what was wanted: no error, not counted.
+    #[tokio_test]
+    async fn deleting_a_missing_key_is_not_an_error() {
+        let tmp_dir = TempDir::new().unwrap();
+        let storage = ObjectStorage::new_local_filesystem(tmp_dir.path()).await.unwrap();
+        let settings = storage.default_settings().await.unwrap();
+        let ctx = StorageContext::unattributed(&settings);
+        storage
+            .put_object(
+                &ctx,
+                "d/1",
+                Bytes::from_static(b"x"),
+                None,
+                Vec::new(),
+                WriteHint::Atomic,
+            )
+            .await
+            .unwrap();
+        let errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _default =
+            tracing::subscriber::set_default(ErrorEvents(std::sync::Arc::clone(&errors)));
+        let res = storage
+            .delete_batch(&ctx, "d", vec![("1".to_string(), 1), ("2".to_string(), 1)])
+            .await
+            .unwrap();
+        assert_eq!((res.deleted_objects, res.deleted_bytes), (1, 1));
+        assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
 }
 
 // Factory functions
@@ -2189,6 +2461,11 @@ pub async fn new_in_memory_storage() -> StorageResult<Arc<dyn Storage + Send + S
     Ok(Arc::new(st))
 }
 
+/// Creates an [`ObjectStorage`] on a local filesystem directory at `path`.
+///
+/// Not safe for concurrent writers: when several writers commit at once, a
+/// commit can be lost. Use `new_filesystem_storage` (`icechunk-fs`) when
+/// several writers may commit at the same time.
 #[cfg(feature = "fs")]
 pub async fn new_local_filesystem_storage(
     path: &StdPath,

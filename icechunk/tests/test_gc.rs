@@ -1,3 +1,8 @@
+// The Icechunk 2 suite: transaction logs, manifests and re-parenting are spec
+// version 2 results. Expiration and GC on spec version 3 are in `test_ic3_gc.rs`;
+// two tests here run on both versions.
+// FIXME(ic3): the diff, rebase and inspect tests here are pinned to spec version 2.
+
 use std::{
     num::{NonZeroU16, NonZeroUsize},
     sync::Arc,
@@ -10,8 +15,9 @@ use icechunk::{
     Repository, RepositoryConfig, Storage,
     asset_manager::AssetManager,
     config::{
-        DEFAULT_MAX_CONCURRENT_REQUESTS, ManifestConfig, ManifestSplitCondition,
-        ManifestSplitDim, ManifestSplitDimCondition, ManifestSplittingConfig,
+        DEFAULT_MAX_CONCURRENT_REQUESTS, Ic3Config, ManifestConfig,
+        ManifestSplitCondition, ManifestSplitDim, ManifestSplitDimCondition,
+        ManifestSplittingConfig,
     },
     format::{
         ByteRange, ChunkIndices, Path, SnapshotId, TRANSACTION_LOGS_FILE_PATH,
@@ -29,6 +35,7 @@ use pretty_assertions::assert_eq;
 
 use crate::common;
 use crate::common::{Permission, cutoff_after_all_listed, listed_snapshots};
+use crate::test_ic3::{array_meta, dims, group_meta, listed, shape, small_tree_config};
 
 #[tokio_test]
 async fn test_gc_in_minio_spec_v1() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,6 +48,14 @@ async fn test_gc_in_minio_spec_v1() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_gc_in_minio_spec_v2() -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("test_gc_v2_{}", Utc::now().timestamp_millis());
     let storage = common::make_minio_integration_storage(prefix, &Permission::Modify)?;
+    do_test_gc(storage, Some(SpecVersionBin::V2)).await
+}
+
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn test_gc_in_filesystem() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
     do_test_gc(storage, Some(SpecVersionBin::V2)).await
 }
 
@@ -95,10 +110,7 @@ async fn do_test_gc(
         manifest: Some(man_config),
         ..Default::default()
     });
-    let builder = match spec_version {
-        Some(v) => builder.spec_version(v),
-        None => builder,
-    };
+    let builder = builder.spec_version(spec_version.unwrap_or(SpecVersionBin::V2));
     let repo = builder.execute().await?;
 
     let mut ds = repo.writable_session("main").await?;
@@ -260,7 +272,10 @@ async fn test_gc_cutoff_inside_listed_second_in_tigris()
 -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("test_cutoff_{}", Utc::now().timestamp_millis());
     let storage = common::make_tigris_integration_storage(prefix)?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let mut session = repo.writable_session("main").await?;
     session.add_group(Path::root(), Bytes::new()).await?;
     session.commit("base").execute().await?;
@@ -414,6 +429,15 @@ async fn test_expire_and_garbage_collect_in_minio()
     do_test_expire_and_garbage_collect(storage).await
 }
 
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn test_expire_and_garbage_collect_in_filesystem()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
+    do_test_expire_and_garbage_collect(storage).await
+}
+
 #[tokio_test]
 #[ignore = "needs credentials from env"]
 async fn test_expire_and_garbage_collect_in_aws() -> Result<(), Box<dyn std::error::Error>>
@@ -455,14 +479,17 @@ async fn do_test_expire_and_garbage_collect(
     storage: Arc<dyn Storage + Send + Sync>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let storage_settings = storage.default_settings().await?;
-    let mut repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let mut repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let expire_older_than = make_design_doc_repo(&mut repo).await?;
 
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -527,7 +554,7 @@ async fn do_test_expire_and_garbage_collect(
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -573,14 +600,17 @@ async fn test_expire_and_garbage_collect_deleting_expired_refs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let mut repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let mut repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let expire_older_than = make_design_doc_repo(&mut repo).await?;
 
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -636,7 +666,10 @@ async fn test_diff_complete_after_expire_and_gc() -> Result<(), Box<dyn std::err
 {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     // The initial (root) snapshot, which survives expiration and becomes the
     // new parent of the boundary commit.
@@ -667,7 +700,7 @@ async fn test_diff_complete_after_expire_and_gc() -> Result<(), Box<dyn std::err
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -740,7 +773,10 @@ async fn test_gc_deletes_only_unreferenced_expired_tx_logs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
     let storage_settings = storage.default_settings().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     commit_group(&repo, "main", "/").await?;
     let a = commit_group(&repo, "main", "/a").await?;
@@ -758,7 +794,7 @@ async fn test_gc_deletes_only_unreferenced_expired_tx_logs()
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings.clone(),
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
@@ -822,7 +858,10 @@ async fn test_gc_retains_snapshot_between_flushed_and_created_at()
     // land in.
     let storage: Arc<dyn Storage + Send + Sync> =
         Arc::new(LatencyStorage::new(inner, 20, 0));
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let a = commit_group(&repo, "main", "/a").await?;
@@ -903,7 +942,10 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
     // cutoff can then land between /b's tx log and /c's files.
     let storage: Arc<dyn Storage + Send + Sync> =
         Arc::new(LatencyStorage::new(inner, 20, 0));
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let a = commit_group(&repo, "main", "/a").await?;
@@ -1095,7 +1137,10 @@ fn clean_all_now() -> GCConfig {
 async fn test_repeated_expiration_accumulates_pruned_logs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     // Run expiration/GC on the repo's own asset manager so its caches stay
     // coherent and we can keep committing without reopening.
     let am = Arc::clone(repo.asset_manager());
@@ -1178,7 +1223,10 @@ async fn test_repeated_expiration_accumulates_pruned_logs()
 async fn test_reparent_accumulates_existing_pruned_logs()
 -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let initial_id = repo
@@ -1257,7 +1305,10 @@ async fn test_reparent_accumulates_existing_pruned_logs()
 #[tokio_test]
 async fn test_amend_preserves_pruned_logs() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let initial_id = repo
@@ -1327,7 +1378,10 @@ async fn test_rebase_detects_conflict_in_pruned_ancestor()
     use icechunk::session::{SessionError, SessionErrorKind};
 
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let conflict_path: Path = "/conflict".try_into().unwrap();
@@ -1397,7 +1451,10 @@ async fn test_rebase_errors_on_missing_pruned_ancestor_log()
     use icechunk::session::{SessionError, SessionErrorKind};
 
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let conflict_path: Path = "/conflict".try_into().unwrap();
@@ -1457,7 +1514,10 @@ async fn test_rebase_errors_on_missing_pruned_ancestor_log()
 #[tokio_test]
 async fn test_diff_skips_missing_pruned_log() -> Result<(), Box<dyn std::error::Error>> {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let initial_id = repo
@@ -1516,7 +1576,10 @@ async fn test_diff_skips_missing_pruned_log() -> Result<(), Box<dyn std::error::
 async fn test_inspect_shows_synthetic_composite() -> Result<(), Box<dyn std::error::Error>>
 {
     let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
     let am = Arc::clone(repo.asset_manager());
 
     let g0 = commit_group(&repo, "main", "/").await?;
@@ -1531,9 +1594,12 @@ async fn test_inspect_shows_synthetic_composite() -> Result<(), Box<dyn std::err
     // pruned-ancestor logs (a, b); /c in c's own log.
     let tip =
         repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?;
-    let a_node = tip.get_node(&Path::try_from("/a").unwrap()).await?.id.to_string();
-    let b_node = tip.get_node(&Path::try_from("/b").unwrap()).await?.id.to_string();
-    let c_node = tip.get_node(&Path::try_from("/c").unwrap()).await?.id.to_string();
+    let a_node =
+        tip.get_node(&Path::try_from("/a").unwrap()).await?.id.to_display_string();
+    let b_node =
+        tip.get_node(&Path::try_from("/b").unwrap()).await?.id.to_display_string();
+    let c_node =
+        tip.get_node(&Path::try_from("/c").unwrap()).await?.id.to_display_string();
 
     let r = expire(
         Arc::clone(&am),
@@ -1602,11 +1668,14 @@ async fn test_gc_reset_branch() -> Result<(), Box<dyn std::error::Error>> {
     let asset_manager = Arc::new(AssetManager::new_no_cache(
         Arc::clone(&storage),
         storage_settings,
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         1,
         DEFAULT_MAX_CONCURRENT_REQUESTS,
     ));
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V2)
+        .execute()
+        .await?;
 
     let mut session = repo.writable_session("main").await?;
     let array_path: Path = "/array".to_string().try_into().unwrap();
@@ -1707,122 +1776,142 @@ async fn test_gc_reset_branch() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio_test]
 async fn test_expire_deletes_branch_sharing_tip_with_main()
 -> Result<(), Box<dyn std::error::Error>> {
-    let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    let storage_settings = storage.default_settings().await?;
-    let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+    for spec_version in [SpecVersionBin::V2, SpecVersionBin::V3] {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let storage_settings = storage.default_settings().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
 
-    let mut session = repo.writable_session("main").await?;
-    let user_data = Bytes::new();
-    session.add_group(Path::root(), user_data.clone()).await?;
-    let commit_1 = session.commit("first").execute().await?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), group_meta(&serde_json::json!({}))).await?;
+        let commit_1 = session.commit("first").execute().await?;
 
-    repo.create_branch("feature", &commit_1).await?;
+        repo.create_branch("feature", &commit_1).await?;
 
-    let branches = repo.list_branches().await?;
-    assert!(branches.contains("main"));
-    assert!(branches.contains("feature"));
+        let branches = repo.list_branches().await?;
+        assert!(branches.contains("main"));
+        assert!(branches.contains("feature"));
 
-    let expire_older_than = Utc::now();
+        let expire_older_than = Utc::now();
 
-    let asset_manager = Arc::new(AssetManager::new_no_cache(
-        Arc::clone(&storage),
-        storage_settings.clone(),
-        SpecVersionBin::current(),
-        1,
-        DEFAULT_MAX_CONCURRENT_REQUESTS,
-    ));
+        let asset_manager = Arc::new(AssetManager::new_no_cache(
+            Arc::clone(&storage),
+            storage_settings.clone(),
+            spec_version,
+            1,
+            DEFAULT_MAX_CONCURRENT_REQUESTS,
+        ));
 
-    let result = expire(
-        Arc::clone(&asset_manager),
-        expire_older_than,
-        ExpiredRefAction::Delete,
-        ExpiredRefAction::Ignore,
-        None,
-        100,
-    )
-    .await?;
+        let result = expire(
+            Arc::clone(&asset_manager),
+            expire_older_than,
+            ExpiredRefAction::Delete,
+            ExpiredRefAction::Ignore,
+            None,
+            100,
+        )
+        .await?;
 
-    assert!(result.deleted_refs.contains(&Ref::Branch("feature".to_string())));
+        assert!(result.deleted_refs.contains(&Ref::Branch("feature".to_string())));
 
-    let repo = Repository::open(Arc::clone(&storage)).execute().await?;
-    let branches = repo.list_branches().await?;
-    assert!(branches.contains("main"));
-    assert!(!branches.contains("feature"));
-
+        let repo = Repository::open(Arc::clone(&storage)).execute().await?;
+        let branches = repo.list_branches().await?;
+        assert!(branches.contains("main"));
+        assert!(!branches.contains("feature"));
+    }
     Ok(())
 }
 
 /// GC deadlocked when freed decode permits went to snapshot fetches nobody polled any more.
+/// On spec version 3 the mark's snapshot and page decodes share the same single slot.
 #[tokio_test]
 async fn test_gc_completes_with_one_decode_slot() -> Result<(), Box<dyn std::error::Error>>
 {
-    let inner: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-    // Without read latency every fetch completes at once and the deadlock never forms.
-    let storage: Arc<dyn Storage + Send + Sync> =
-        Arc::new(LatencyStorage::new(inner, 0, 5));
-    let repo = Repository::create(Arc::clone(&storage))
-        .config(RepositoryConfig {
-            inline_chunk_threshold_bytes: Some(0),
-            ..Default::default()
-        })
-        .execute()
-        .await?;
-    let arrays: Vec<Path> =
-        (0..3).map(|i| format!("/array{i}").try_into().unwrap()).collect();
-    let mut session = repo.writable_session("main").await?;
-    session.add_group(Path::root(), Bytes::new()).await?;
-    for path in &arrays {
-        session
-            .add_array(
-                path.clone(),
-                ArrayShape::new(vec![(100, 100)]).unwrap(),
-                None,
-                Bytes::new(),
-            )
+    for spec_version in [SpecVersionBin::V2, SpecVersionBin::V3] {
+        let inner: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        // Without read latency every fetch completes at once and the deadlock never forms.
+        let storage: Arc<dyn Storage + Send + Sync> =
+            Arc::new(LatencyStorage::new(inner, 0, 5));
+        let repo = Repository::create(Arc::clone(&storage))
+            .config(RepositoryConfig {
+                inline_chunk_threshold_bytes: Some(0),
+                // Spec version 3: the refs go to the chunk-refs tree, so the mark reads pages.
+                ic3: Some(Ic3Config {
+                    in_record_refs_max_bytes: Some(0),
+                    ..small_tree_config()
+                }),
+                ..Default::default()
+            })
+            .spec_version(spec_version)
+            .execute()
             .await?;
-    }
-    session.commit("arrays").execute().await?;
-    for idx in 0..100u32 {
+        let arrays: Vec<Path> =
+            (0..3).map(|i| format!("/array{i}").try_into().unwrap()).collect();
         let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), group_meta(&serde_json::json!({}))).await?;
         for path in &arrays {
-            let payload = session.get_chunk_writer(path, &ChunkIndices(vec![idx]))?(
-                Bytes::from(vec![idx as u8; 8]),
-            )
-            .await?;
             session
-                .set_chunk_ref(path.clone(), ChunkIndices(vec![idx]), Some(payload))
+                .add_array(
+                    path.clone(),
+                    shape(&[100, 1]),
+                    dims(),
+                    array_meta(&[100, 1], &serde_json::json!({})),
+                )
                 .await?;
         }
-        session.commit(format!("commit {idx}")).execute().await?;
-    }
+        session.commit("arrays").execute().await?;
+        for idx in 0..100u32 {
+            let mut session = repo.writable_session("main").await?;
+            for path in &arrays {
+                let payload = session
+                    .get_chunk_writer(path, &ChunkIndices(vec![idx, 0]))?(
+                    Bytes::from(vec![idx as u8; 8]),
+                )
+                .await?;
+                session
+                    .set_chunk_ref(
+                        path.clone(),
+                        ChunkIndices(vec![idx, 0]),
+                        Some(payload),
+                    )
+                    .await?;
+            }
+            session.commit(format!("commit {idx}")).execute().await?;
+        }
+        if spec_version == SpecVersionBin::V3 {
+            assert!(!listed(&storage, "chunk-refs").await?.is_empty());
+        }
 
-    // The writing repository has everything cached; GC must fetch and decode.
-    let repo = Repository::open(Arc::clone(&storage))
-        .config(RepositoryConfig {
-            max_concurrent_decodes: Some(1),
-            ..Default::default()
-        })
-        .execute()
-        .await?;
-    let config = GCConfig::clean_all(
-        Utc::now(),
-        Utc::now(),
-        None,
-        NonZeroU16::new(25).unwrap(),
-        NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
-        NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap(),
-        NonZeroU16::new(8).unwrap(),
-        NonZeroU16::new(10).unwrap(),
-        NonZeroU16::new(50).unwrap(),
-        None,
-        true,
-    );
-    let summary = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        garbage_collect(Arc::clone(repo.asset_manager()), &config, None, 100),
-    )
-    .await??;
-    assert_eq!(summary.snapshots_deleted, 0);
+        // The writing repository has everything cached; GC must fetch and decode.
+        let repo = Repository::open(Arc::clone(&storage))
+            .config(RepositoryConfig {
+                max_concurrent_decodes: Some(1),
+                ..Default::default()
+            })
+            .execute()
+            .await?;
+        let config = GCConfig::clean_all(
+            Utc::now(),
+            Utc::now(),
+            None,
+            NonZeroU16::new(25).unwrap(),
+            NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+            NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap(),
+            NonZeroU16::new(8).unwrap(),
+            NonZeroU16::new(10).unwrap(),
+            NonZeroU16::new(50).unwrap(),
+            None,
+            true,
+        );
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            garbage_collect(Arc::clone(repo.asset_manager()), &config, None, 100),
+        )
+        .await??;
+        assert_eq!(summary.snapshots_deleted, 0);
+    }
     Ok(())
 }
 

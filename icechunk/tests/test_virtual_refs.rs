@@ -17,8 +17,8 @@ use icechunk::{
     repository::VersionInfo,
     session::{SessionError, SessionErrorKind, get_chunk},
     storage::{
-        self, ConcurrencySettings, ETag, ObjectStorage, StorageContext, mk_client,
-        new_s3_storage,
+        self, ConcurrencySettings, ETag, ObjectStorage, StorageContext, WriteHint,
+        mk_client, new_s3_storage,
     },
     store::{StoreError, StoreErrorKind},
     virtual_chunks::VirtualChunkContainer,
@@ -47,6 +47,7 @@ use pretty_assertions::assert_eq;
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 fn minio_s3_config() -> (S3Options, S3Credentials) {
@@ -326,7 +327,7 @@ async fn write_chunks_to_azure(
                 bytes,
                 None,
                 Default::default(),
-                None,
+                WriteHint::Atomic,
             )
             .await
             .unwrap();
@@ -570,7 +571,11 @@ async fn test_repository_with_local_virtual_refs(
     let mut ds = repo.writable_session("main").await.unwrap();
 
     let shape = ArrayShape::new(vec![(1, 1), (1, 1), (2, 2)]).unwrap();
-    let user_data = Bytes::new();
+    // spec version 3 requires a JSON object
+    let user_data = match spec_version {
+        SpecVersionBin::V3 => Bytes::from_static(b"{}"),
+        _ => Bytes::new(),
+    };
     let payload1 = ChunkPayload::Virtual(VirtualChunkRef {
         location: VirtualChunkLocation::from_url(&format!(
             // intentional extra '/'
@@ -667,7 +672,11 @@ async fn test_repository_with_minio_virtual_refs(
     let mut ds = repo.writable_session("main").await.unwrap();
 
     let shape = ArrayShape::new(vec![(1, 1), (1, 1), (2, 2)]).unwrap();
-    let user_data = Bytes::new();
+    // spec version 3 requires a JSON object
+    let user_data = match spec_version {
+        SpecVersionBin::V3 => Bytes::from_static(b"{}"),
+        _ => Bytes::new(),
+    };
     let payload1 = ChunkPayload::Virtual(VirtualChunkRef {
         location: VirtualChunkLocation::from_url(&format!(
             "s3://testbucket{}",

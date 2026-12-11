@@ -25,7 +25,9 @@ use crate::{
         },
         transaction_log::TransactionLog,
     },
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, unsupported_in_ic3,
+    },
     storage::StorageErrorKind,
 };
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
@@ -62,10 +64,15 @@ impl From<FileHeader> for FileHeaderInspect {
                 FileTypeBin::RepoInfo => ICECHUNK_FILE_TYPE_REPO_INFO,
                 FileTypeBin::Attributes => "attributes",
                 FileTypeBin::Chunk => "chunk",
+                FileTypeBin::V3NodeLeaf => "node-leaf",
+                FileTypeBin::V3ChunkRefsLeaf => "chunk-refs-leaf",
+                FileTypeBin::V3BTreeLeaf => "btree-leaf",
+                FileTypeBin::V3BTreeDeltaLeaf => "btree-delta-leaf",
+                FileTypeBin::V3Internal => "internal-page",
+                FileTypeBin::V3RecordLeaf => "record-leaf",
             }
             .to_string(),
             compression: match value.compression {
-                CompressionAlgorithmBin::None => "none",
                 CompressionAlgorithmBin::Zstd => ICECHUNK_COMPRESSION_ZSTD,
             }
             .to_string(),
@@ -127,7 +134,7 @@ pub(crate) struct NodeSnapshotInspect {
 impl From<NodeSnapshot> for NodeSnapshotInspect {
     fn from(value: NodeSnapshot) -> Self {
         Self {
-            id: value.id.to_string(),
+            id: value.id.to_display_string(),
             path: value.path.to_string(),
             node_type: match value.node_type() {
                 NodeType::Group => "group".to_string(),
@@ -188,6 +195,9 @@ pub(crate) async fn inspect_snapshot(
     asset_manager: &AssetManager,
     id: &SnapshotId,
 ) -> RepositoryResult<SnapshotInfoInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting snapshots");
+    }
     let snap = asset_manager.fetch_snapshot(id).await?;
     let header = asset_manager.fetch_snapshot_header(id).await?;
     let res = SnapshotInfoInspect {
@@ -299,6 +309,16 @@ impl From<UpdateType> for UpdateTypeInspect {
                     }),
                 }
             }
+            UpdateType::BranchMergedUpdate { branch, new_snap_id, source_snap_id } => {
+                Self {
+                    type_name: "BranchMergedUpdate".into(),
+                    details: serde_json::json!({
+                        "branch": branch,
+                        "new_snap_id": new_snap_id.to_string(),
+                        "source_snap_id": source_snap_id.to_string(),
+                    }),
+                }
+            }
             UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => Self {
                 type_name: "NewDetachedSnapshotUpdate".into(),
                 details: serde_json::json!({
@@ -350,11 +370,18 @@ struct RepoInfoInspect {
     latest_updates: Vec<UpdateInspect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo_before_updates: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    writer_features: Vec<String>,
+    /// As stored, including availability values this library never writes.
+    status: serde_json::Value,
 }
 
 async fn inspect_repo_info(
     asset_manager: &AssetManager,
 ) -> RepositoryResult<RepoInfoInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting the repo info");
+    }
     let (info, _) = asset_manager.fetch_repo_info().await?;
     let header = asset_manager.fetch_repo_info_header().await?;
 
@@ -407,6 +434,15 @@ async fn inspect_repo_info(
         metadata: info.metadata().inject()?,
         latest_updates,
         repo_before_updates: info.repo_before_updates().inject()?.map(|x| x.to_string()),
+        writer_features: info
+            .raw_writer_features()
+            .inject()?
+            .into_iter()
+            .map(|name| name.as_str().to_string())
+            .collect(),
+        status: serde_json::to_value(info.raw_status().inject()?)
+            .map_err(|e| RepositoryErrorKind::Other(e.to_string()))
+            .capture()?,
     })
 }
 
@@ -460,13 +496,16 @@ async fn inspect_manifest(
     asset_manager: &AssetManager,
     manifest_id: &ManifestId,
 ) -> RepositoryResult<ManifestInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting manifests");
+    }
     let manifest = asset_manager.fetch_manifest_without_node(manifest_id).await?;
     let header = asset_manager.fetch_manifest_header(manifest_id).await?;
     let node_ids: Vec<_> = manifest.arrays().collect();
     let mut arrays = Vec::with_capacity(node_ids.len());
     for node_id in node_ids {
         let (mut num_inline, mut num_native, mut num_virtual) = (0, 0, 0);
-        let node_id_str = node_id.to_string();
+        let node_id_str = node_id.to_display_string();
         for payload in Arc::clone(&manifest).iter(node_id).inject()? {
             match payload.inject()? {
                 (_, ChunkPayload::Inline(_)) => num_inline += 1,
@@ -574,16 +613,16 @@ fn inspect_transaction_log(
 ) -> RepositoryResult<TransactionLogInspect> {
     Ok(TransactionLogInspect {
         header,
-        new_groups: tx.new_groups().map(|id| id.to_string()).collect(),
-        new_arrays: tx.new_arrays().map(|id| id.to_string()).collect(),
-        deleted_groups: tx.deleted_groups().map(|id| id.to_string()).collect(),
-        deleted_arrays: tx.deleted_arrays().map(|id| id.to_string()).collect(),
-        updated_groups: tx.updated_groups().map(|id| id.to_string()).collect(),
-        updated_arrays: tx.updated_arrays().map(|id| id.to_string()).collect(),
+        new_groups: tx.new_groups().map(|id| id.to_display_string()).collect(),
+        new_arrays: tx.new_arrays().map(|id| id.to_display_string()).collect(),
+        deleted_groups: tx.deleted_groups().map(|id| id.to_display_string()).collect(),
+        deleted_arrays: tx.deleted_arrays().map(|id| id.to_display_string()).collect(),
+        updated_groups: tx.updated_groups().map(|id| id.to_display_string()).collect(),
+        updated_arrays: tx.updated_arrays().map(|id| id.to_display_string()).collect(),
         updated_chunks: tx
             .updated_chunks()
             .map(|(node_id, chunks)| UpdatedChunksInspect {
-                node_id: node_id.to_string(),
+                node_id: node_id.to_display_string(),
                 chunks: chunks.map(|c| c.0.clone()).collect(),
             })
             .collect(),
@@ -624,6 +663,9 @@ async fn inspect_snapshot_tx_logs(
     asset_manager: &AssetManager,
     id: &SnapshotId,
 ) -> RepositoryResult<TransactionLogInspect> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("inspecting transaction logs");
+    }
     let own = asset_manager.fetch_transaction_log(id).await?;
     let header: FileHeaderInspect =
         asset_manager.fetch_transaction_log_header(id).await?.into();
@@ -751,6 +793,89 @@ mod tests {
         let compact = repo_info_json(repo.asset_manager(), false).await?;
         assert!(!compact.contains('\n'));
 
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn test_inspect_repo_info_shows_writer_features()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // FIXME(ic3): pinned to spec version 2: inspect is not supported in ic3
+        use crate::format::{
+            repo_info::RepoInfo,
+            snapshot::{Snapshot, SnapshotInfo},
+            writer_features::WriterFeature,
+        };
+
+        let storage = crate::new_in_memory_storage().await?;
+        let manager = AssetManager::new_no_cache(
+            storage,
+            Default::default(),
+            SpecVersionBin::V2,
+            1,
+            100,
+        );
+        let initial = Snapshot::initial(SpecVersionBin::V2)?;
+        let repo_info = RepoInfo::initial(
+            SpecVersionBin::V2,
+            SnapshotInfo::from_snapshot_file(&initial)?,
+            100,
+            None::<&()>,
+            None,
+            &[WriterFeature::FilesystemLayoutV1],
+        );
+        manager.create_repo_info(Arc::new(repo_info)).await?;
+
+        let json: serde_json::Value =
+            serde_json::from_str(&repo_info_json(&manager, true).await?)?;
+        assert_eq!(json["writer_features"], serde_json::json!(["filesystem-layout-v1"]));
+        assert_eq!(json["status"]["availability"], "Online");
+        Ok(())
+    }
+
+    #[icechunk_macros::tokio_test]
+    async fn test_inspect_repo_info_shows_the_raw_availability()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // FIXME(ic3): pinned to spec version 2: inspect is not supported in ic3
+        use crate::format::{
+            flatbuffers::generated,
+            repo_info::{RepoAvailability, RepoInfo, StoredRepoStatus},
+            snapshot::{Snapshot, SnapshotInfo},
+        };
+
+        for (raw, shown) in [(2, serde_json::json!("Offline")), (9, serde_json::json!(9))]
+        {
+            let storage = crate::new_in_memory_storage().await?;
+            let manager = AssetManager::new_no_cache(
+                storage,
+                Default::default(),
+                SpecVersionBin::V2,
+                1,
+                100,
+            );
+            let initial = Snapshot::initial(SpecVersionBin::V2)?;
+            let repo_info = RepoInfo::initial(
+                SpecVersionBin::V2,
+                SnapshotInfo::from_snapshot_file(&initial)?,
+                100,
+                None::<&()>,
+                None,
+                &[],
+            )
+            .with_raw_header_for_tests(
+                vec![],
+                StoredRepoStatus::for_tests(
+                    generated::RepoAvailability(raw),
+                    Utc::now(),
+                    None,
+                ),
+            )?;
+            assert_eq!(repo_info.status()?.availability, RepoAvailability::ReadOnly);
+            manager.create_repo_info(Arc::new(repo_info)).await?;
+
+            let json: serde_json::Value =
+                serde_json::from_str(&repo_info_json(&manager, true).await?)?;
+            assert_eq!(json["status"]["availability"], shown);
+        }
         Ok(())
     }
 }

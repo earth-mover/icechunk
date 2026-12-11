@@ -1,0 +1,231 @@
+// The Icechunk 3 (spec version 3) objects. Generated into
+// ../src/flatbuffers_v3/v3_generated.rs by `just gen-flatbuffers`.
+//
+// Every object is the Icechunk 2 binary header followed by one zstd frame holding
+// one of the root tables below: Snapshot, RepoInfo, or a page (NodeLeaf, ChunkRefsLeaf,
+// BTreeLeaf, BTreeDeltaLeaf, InternalPage, RecordLeaf). The tables are thin containers for byte
+// sections; the encodings inside the sections are described next to each field.
+
+namespace ic3;
+
+struct ObjectId12 { bytes: [ubyte:12]; }
+struct NodeId20 { bytes: [ubyte:20]; }
+struct IndexId20 { bytes: [ubyte:20]; }
+struct WriterId16 { bytes: [ubyte:16]; }
+
+enum SnapshotKind : ubyte { Commit = 0, Maintenance = 1 }
+
+// Front-coded keys: per key varint shared, varint unshared, unshared bytes.
+// Every `interval`-th key, from the first, is a restart point (shared = 0).
+table Keys {
+  entries: [ubyte];
+  restarts: [uint];          // byte offset of every restart point in `entries`
+  count: uint;
+  interval: ubyte = 16;
+}
+
+table InternalPage {
+  level: ubyte;              // 1: children are leaves
+  keys: Keys (required);     // first key of each child
+  children: [ObjectId12];
+  child_entries: [ulong];    // entries under each child
+  child_stored_bytes: [ulong]; // stored bytes of each child's subtree, the child included
+  child_objects: [ulong];    // stored pages of each child's subtree, the child included
+}
+
+// Field `i` is (scopes[i], name item i, value item i); `*_ends` split the blobs.
+// Record `r` is a varint list of field ids, item `r` of `record_ids`.
+table Fields {
+  scopes: [ubyte];           // 0: document member, 1: member of `attributes`
+  names: [ubyte];            // JSON-encoded names
+  name_ends: [uint];
+  values: [ubyte];           // JSON-encoded values
+  value_ends: [uint];
+  record_ids: [ubyte];
+  record_ends: [uint];
+}
+
+// Refs column by column, split into blocks that decode independently.
+// `block_pos` has 7 u32 per block plus an end row: ref ordinal, then the byte
+// position in writers, seqs, locations, offsets and lengths, then the index into
+// `payload_ends`. Kinds: 0 native, 1 virtual, 2 inline, 3 an Icechunk 2 chunk
+// (the object `chunks/<id>`; only the upgrade from Icechunk 2 writes it).
+table PackedRefs {
+  block_pos: [uint];
+  kinds: [ubyte];            // absent: all refs have uniform_kind
+  uniform_kind: ubyte;
+  writers: [ubyte];          // varint writer-table index, native refs
+  seqs: [ubyte];             // zigzag varint deltas, native refs
+  locations: [ubyte];        // varint location-dictionary index, virtual refs
+  offsets: [ubyte];          // native and kind 3: varint; virtual: zigzag delta from the previous end
+  lengths: [ubyte];          // varint, every kind but inline
+  payload_ends: [uint];
+  payloads: [ubyte];         // inline refs
+  // Both absent when no ref has kind 3.
+  v2_chunk_pos: [uint];      // per block, the number of chunk ids before it; plus an end entry
+  v2_chunk_ids: [ubyte];     // 12 bytes per ref of kind 3
+}
+
+// A location dictionary entry: at most one of etag and last_modified.
+table Location { url: string (required); etag: string; last_modified: uint = null; }
+
+table NodeLeaf {
+  keys: Keys (required);     // (parent, name) node keys
+  node_ids: [NodeId20];      // per record
+  types: [ubyte];            // per record: 0 group, 1 array
+  fields: Fields (required); // per record: zarr.json
+  // Per array record, in record order, varints unless noted: ndim; per dimension
+  // dim_length and num_chunks; dimension names (presence byte, count, per name 0 for
+  // "not specified" or 1 + its UTF-8 length followed by the bytes); key order
+  // (presence byte, ndim dimension indexes); refs stamp (presence byte, 16 bytes);
+  // placement byte (0 in tree, 1 dense, 2 sparse); for dense and sparse the block in
+  // `refs`; for sparse the ref count and ndim coordinates per ref, ascending in key
+  // order.
+  array_meta: [ubyte];
+  array_meta_ends: [uint];   // per array record: end of its entry in `array_meta`
+  refs: PackedRefs (required); // blocks of in-record refs
+  writers: [WriterId16];
+  locations: [Location];
+}
+
+table ChunkRefsLeaf {
+  keys: Keys (required);     // node id ‖ coords in key order
+  refs: PackedRefs (required); // block b = keys 16b … 16b+15
+  writers: [WriterId16];
+  locations: [Location];
+}
+
+table BTreeLeaf { keys: Keys (required); }
+
+table BTreeDeltaLeaf {
+  keys: Keys (required);
+  puts: [ubyte];             // bit i (LSB first) = 1: put, 0: tombstone; ceil(count / 8) bytes
+}
+
+// Key → value records. Value i is values[value_ends[i-1] .. value_ends[i]].
+table RecordLeaf {
+  keys: Keys (required);
+  values: [ubyte];           // the values, concatenated
+  value_ends: [uint];        // per record: end of its value in `values`
+}
+
+// Append to the union; never reorder it.
+union Page { NodeLeaf, ChunkRefsLeaf, BTreeLeaf, BTreeDeltaLeaf, InternalPage, RecordLeaf }
+
+table TreeRoot {
+  height: ubyte;             // 0: the embedded root is the only leaf
+  root: Page (required);
+  entry_count: ulong;
+  object_count: ulong;       // stored pages, not counting the embedded root
+  stored_bytes: ulong;
+}
+
+table IndexDef {
+  id: IndexId20 (required);
+  name: string (required);
+  kind: string (required);         // "btree"
+  kind_version: ubyte;             // 1 for btree; 0 is invalid
+  definition: [ubyte] (required);  // JSON; its schema is set by (kind, kind_version)
+}
+
+table BTreeDelta {
+  id: ObjectId12 (required);
+  tier: ubyte;
+  tree: TreeRoot (required);
+  min_key: [ubyte];
+  max_key: [ubyte];
+  puts: ulong;
+  tombstones: ulong;
+}
+table BTreeIndex { tree: TreeRoot (required); deltas: [BTreeDelta]; }  // deltas oldest first
+union IndexData { BTreeIndex }
+table Index { def: IndexDef (required); data: IndexData; }
+
+table MetadataItem {
+  name: string (required);
+  value: [ubyte] (required); // JSON
+}
+
+table Snapshot {
+  id: ObjectId12 (required);
+  flushed_at: ulong;         // µs since the epoch
+  message: string (required);
+  metadata: [MetadataItem];
+  kind: SnapshotKind;
+  generation: ulong;
+  nodes: TreeRoot (required);
+  chunk_refs: TreeRoot (required);
+  indexes: [Index];          // by index id
+  // The snapshot this one was written on: the session's snapshot for a commit,
+  // the target's tip for a merge, the amended commit's parent for an amend,
+  // the branch tip for an index compaction. Absent for the initial snapshot.
+  // The repo info's parent link is authoritative for snapshots in the repo
+  // info; this field also identifies the base of snapshots that are not.
+  parent_id: ObjectId12;
+}
+
+table Ref { name: string (required); snapshot: ObjectId12 (required); }
+
+table RepoStatus {
+  availability: ubyte;       // the Icechunk 2 RepoAvailability code
+  set_at: ulong;             // µs since the epoch
+  limited_availability_reason: string;
+}
+
+// Op kinds. A string is a varint length and UTF-8; an id is 12 bytes.
+//
+// | Kind | UpdateType                | Payload                                              |
+// |------|---------------------------|------------------------------------------------------|
+// | 1    | RepoInitializedUpdate     | none                                                 |
+// | 2    | RepoMigratedUpdate        | from spec version byte, to spec version byte         |
+// | 3    | ConfigChangedUpdate       | none                                                 |
+// | 4    | MetadataChangedUpdate     | none                                                 |
+// | 5    | TagCreatedUpdate          | name                                                 |
+// | 6    | TagDeletedUpdate          | name, previous snapshot id                           |
+// | 7    | BranchCreatedUpdate       | name                                                 |
+// | 8    | BranchDeletedUpdate       | name, previous snapshot id                           |
+// | 9    | BranchResetUpdate         | name, previous snapshot id                           |
+// | 10   | NewCommitUpdate           | branch, new snapshot id                              |
+// | 11   | CommitAmendedUpdate       | branch, previous snapshot id, new snapshot id        |
+// | 12   | NewDetachedSnapshotUpdate | new snapshot id                                      |
+// | 13   | GCRanUpdate               | none                                                 |
+// | 14   | ExpirationRanUpdate       | none                                                 |
+// | 15   | FeatureFlagChanged        | varint flag id; byte: 0 unset, 1 disabled, 2 enabled |
+// | 16   | RepoStatusChangedUpdate   | availability byte, varint set time in µs, byte 0 or  |
+// |      |                           | 1, then the reason string if 1                       |
+// | 17   | BranchMergedUpdate        | branch, new snapshot id, source snapshot id          |
+
+// Version N of the repository's state, stored at catalog/roots/<xx>/<yy>/<N>.
+table RepoInfo {
+  spec_version: ubyte;               // 3
+  nonce: ObjectId12 (required);      // random per write: no two writes store the same bytes
+  status: RepoStatus (required);
+  writer_features: [string];
+  config: [ubyte];                   // flexbuffers, as in Icechunk 2
+  metadata: [MetadataItem];          // by name
+  enabled_feature_flags: [ushort];   // ascending
+  disabled_feature_flags: [ushort];  // ascending
+  branches: [Ref];                   // by name
+  tags: [Ref];                       // by name
+  deleted_tags: [string];            // ascending
+  // The snapshot entries that are not in `snapshot_tree`.
+  // Key: the snapshot id (12 bytes).
+  // Value: flags byte (bit 0: parent, bit 1: merge source, bit 2: merged
+  // ancestors, bit 3: history before this snapshot may be missing; other bits
+  // 0); parent id (12 bytes) if flagged; merge source id
+  // (12 bytes) if flagged; if flagged, varint count (at least 1) of merged
+  // ancestors, then their ids (12 bytes each), ascending, none equal to the
+  // parent or the merge source;
+  // varint flush time in µs; varint generation; varint length and UTF-8 of the
+  // message; varint metadata count, then per item, names ascending: varint length
+  // and UTF-8 of the name, varint length and bytes of the JSON value.
+  snapshots: RecordLeaf (required);
+  snapshot_tree: TreeRoot (required);   // RecordLeaf leaves of the same records
+  // The ops that are not in `ops_tree`.
+  // Key: the version number the change produced (u64, big-endian).
+  // Value: varint update time in µs; kind byte; the kind's payload (see above).
+  ops: RecordLeaf (required);
+  ops_tree: TreeRoot (required);        // RecordLeaf leaves of the same records
+}
+
+root_type Snapshot;

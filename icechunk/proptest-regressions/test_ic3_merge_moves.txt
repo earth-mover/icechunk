@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2268814a82970cfe81b6c438e076bd18b9419d4e4c65e836ae428a6ce40cff5e # shrinks to base = [Create(Index(0), 2, true, 0), Create(Index(0), 0, false, 0), Create(Index(0), 1, false, 0)], on_main = [WriteChunk(Index(1725195712), (1, 1), 106)], on_dev = [Move(Index(5451005407224729499), Index(17861061687131654172), 0), Create(Index(2645371183061742901), 2, true, 37), Move(Index(4867046013187569509), Index(5483019827054932935), 0), WriteChunk(Index(688312630557181540), (0, 1), 165)]

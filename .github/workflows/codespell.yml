@@ -26,5 +26,5 @@ jobs:
         uses: codespell-project/actions-codespell@v2.2
         with:
           skip: .git*,*.svg,*.lock,*lock.json,*.css,.codespellrc,*.cjs,*/assets/illustrated/*
-          ignore_words_list: crate,firs,anc,asend
+          ignore_words_list: crate,firs,anc,asend,ser
           check_hidden: true

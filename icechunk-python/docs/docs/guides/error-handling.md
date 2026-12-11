@@ -57,6 +57,13 @@ except icechunk.ConflictError:
     session.commit("append forecast")
 ```
 
+!!! note "Icechunk 3"
+    In Icechunk 3 repositories, `Session.rebase` raises an `IcechunkError` with
+    `kind == ErrorKind.REBASE_NOT_AVAILABLE`. Rebase inside the commit instead, with
+    `session.commit(..., rebase_with=icechunk.MergeConflictResolver())`. A failed
+    rebase raises `RebaseFailedError`, whose `conflicts` lists
+    `UnresolvedMergeConflict`s, and leaves the session as it was.
+
 ```python
 try:
     session = repo.readonly_session(tag=name)

@@ -32,6 +32,7 @@ pub struct LocationCompressionConfig {
 
 use crate::{
     ChunkId, ChunkIndices, ChunkLength, ChunkOffset, IcechunkResult, ManifestId, NodeId,
+    v3::{V3Error, ids::WriterId},
 };
 use icechunk_types::ICResultExt as _;
 
@@ -232,6 +233,8 @@ pub enum VirtualReferenceErrorKind {
     InvalidCredentials(String),
     #[error("{}", format_unauthorized_vcc(.url_prefix, .name))]
     UnauthorizedVirtualChunkContainer { url_prefix: String, name: Option<String> },
+    #[error("{}", format_undecodable_vcc(.url_prefix, .name))]
+    UndecodableVirtualChunkContainer { url_prefix: String, name: Option<String> },
     #[error("virtual reference has no path segments {0}")]
     NoPathSegments(String),
     #[error("unsupported scheme for virtual chunk refs: {0}")]
@@ -274,6 +277,17 @@ fn format_unauthorized_vcc(url_prefix: &str, name: &Option<String>) -> String {
     )
 }
 
+fn format_undecodable_vcc(url_prefix: &str, name: &Option<String>) -> String {
+    let container = match name {
+        Some(n) => format!(" (container: {n})"),
+        None => String::new(),
+    };
+    format!(
+        "a virtual chunk in this repository resolves to the url prefix {url_prefix}{container}, \
+         whose store settings this Icechunk library can't decode. Its chunks can't be read"
+    )
+}
+
 pub type VirtualReferenceError = ICError<VirtualReferenceErrorKind>;
 
 pub const VCC_RELATIVE_URL_SCHEME: &str = "vcc://";
@@ -293,7 +307,7 @@ impl VirtualChunkLocation {
     /// such as `file://` URLs with `..` segments. Containment within a virtual
     /// chunk container is enforced at fetch time, which re-parses the location
     /// before matching it against container prefixes.
-    fn from_trusted(s: String) -> Self {
+    pub(crate) fn from_trusted(s: String) -> Self {
         VirtualChunkLocation(s)
     }
 
@@ -461,12 +475,23 @@ pub struct ChunkRef {
     pub length: ChunkLength,
 }
 
+/// A chunk written by an Icechunk 3 session; its object key is computed with
+/// [`crate::v3::ids::chunk_name`].
+#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NativeChunkRef {
+    pub writer: WriterId,
+    pub seq: u64,
+    pub offset: ChunkOffset,
+    pub length: ChunkLength,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ChunkPayload {
     Inline(Bytes),
     Virtual(VirtualChunkRef),
     Ref(ChunkRef),
+    Native(NativeChunkRef),
 }
 
 impl ChunkPayload {
@@ -476,6 +501,7 @@ impl ChunkPayload {
             ChunkPayload::Inline(bytes) => bytes.len() as ChunkLength,
             ChunkPayload::Virtual(VirtualChunkRef { length, .. }) => *length,
             ChunkPayload::Ref(ChunkRef { length, .. }) => *length,
+            ChunkPayload::Native(NativeChunkRef { length, .. }) => *length,
         }
     }
 }
@@ -575,10 +601,11 @@ impl Manifest {
             while let Some((chunk, precompressed)) =
                 all.next_if(|(chunk, _)| chunk.node == current_node)
             {
-                refs.push(mk_chunk_ref(&mut builder, chunk, precompressed));
+                refs.push(mk_chunk_ref(&mut builder, chunk, precompressed)?);
             }
 
-            let node_id = Some(generated::ObjectId8::new(&current_node.0));
+            let node_id =
+                Some(generated::ObjectId8::new(&current_node.try_v2_bytes().capture()?));
             let refs = Some(builder.create_vector(refs.as_slice()));
             let array_manifest = generated::ArrayManifest::create(
                 &mut builder,
@@ -669,7 +696,7 @@ impl Manifest {
     }
 
     pub fn arrays(&self) -> impl Iterator<Item = NodeId> {
-        self.root().arrays().iter().map(|am| NodeId::from(am.node_id().0))
+        self.root().arrays().iter().map(|am| NodeId::from(am.node_id()))
     }
 
     pub fn uses_location_compression(&self) -> bool {
@@ -732,7 +759,8 @@ fn lookup_node<'a>(
     manifest: generated::Manifest<'a>,
     node: &NodeId,
 ) -> Option<generated::ArrayManifest<'a>> {
-    manifest.arrays().lookup_by_key(node.0, |am, id| am.node_id().0.cmp(id))
+    let key = node.v2_bytes()?;
+    manifest.arrays().lookup_by_key(key, |am, id| am.node_id().0.cmp(id))
 }
 
 fn lookup_ref<'a>(
@@ -1012,9 +1040,9 @@ fn mk_chunk_ref<'bldr>(
     builder: &mut flatbuffers::FlatBufferBuilder<'bldr>,
     chunk: ChunkInfo,
     precompressed_location: Option<Vec<u8>>,
-) -> flatbuffers::WIPOffset<generated::ChunkRef<'bldr>> {
+) -> IcechunkResult<flatbuffers::WIPOffset<generated::ChunkRef<'bldr>>> {
     let index = Some(builder.create_vector(chunk.coord.0.as_slice()));
-    match chunk.payload {
+    let chunk_ref = match chunk.payload {
         ChunkPayload::Inline(bytes) => {
             let bytes = builder.create_vector(bytes.as_ref());
             let args = generated::ChunkRefArgs {
@@ -1069,7 +1097,14 @@ fn mk_chunk_ref<'bldr>(
             };
             generated::ChunkRef::create(builder, &args)
         }
-    }
+        ChunkPayload::Native(_) => {
+            return Err(IcechunkFormatErrorKind::V3(V3Error::Invalid(
+                "native chunk refs can't be stored in an Icechunk 2 manifest".to_string(),
+            )))
+            .capture();
+        }
+    };
+    Ok(chunk_ref)
 }
 
 static ROOT_OPTIONS: VerifierOptions = VerifierOptions {
@@ -1439,7 +1474,7 @@ mod tests {
     };
 
     fn make_virtual_chunks(n: usize) -> Vec<ChunkInfo> {
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         (0..n)
             .map(|i| ChunkInfo {
                 node: node.clone(),
@@ -1518,7 +1553,7 @@ mod tests {
     #[tokio_test]
     async fn test_compression_mixed_payloads() -> Result<(), Box<dyn Error>> {
         // Mix of virtual, inline, and ref payloads with compression
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         let mut chunks: Vec<ChunkInfo> = (0..30)
             .map(|i| ChunkInfo {
                 node: node.clone(),
@@ -1731,7 +1766,7 @@ mod tests {
             compression_level: 3,
         };
 
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         // "s3://a/" is 7 bytes, below the 8-byte threshold
         let short_chunks: Vec<ChunkInfo> = (0..2)
             .map(|i| ChunkInfo {
@@ -1812,7 +1847,7 @@ mod tests {
     async fn test_compression_reduces_manifest_size() -> Result<(), Box<dyn Error>> {
         // 100 virtual chunks with highly redundant, large location strings.
         // Compression should produce a significantly smaller manifest.
-        let node = NodeId::random();
+        let node = NodeId::random_v2();
         let chunks: Vec<ChunkInfo> = (0..100)
             .map(|i| ChunkInfo {
                 node: node.clone(),

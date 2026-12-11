@@ -22,10 +22,11 @@ use aws_sdk_s3::{
         RuntimeComponents, StalledStreamProtectionConfig,
         interceptors::{
             BeforeDeserializationInterceptorContextMut,
+            BeforeDeserializationInterceptorContextRef,
             BeforeTransmitInterceptorContextMut,
         },
     },
-    error::{BoxError, SdkError},
+    error::{BoxError, DisplayErrorContext, SdkError},
     operation::{copy_object::CopyObjectError, put_object::PutObjectError},
     primitives::ByteStream,
     types::{CompletedMultipartUpload, CompletedPart, Delete, Object, ObjectIdentifier},
@@ -45,15 +46,18 @@ pub use icechunk_storage::s3_config::{
     S3StaticCredentials,
 };
 use icechunk_storage::{
-    DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings,
-    Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult,
-    Timeout, VersionInfo, VersionedUpdateResult, filter_ids_by_id_prefix,
+    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
+    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    StorageErrorKind, StorageInfo, StorageResult, StorageWriterFeatures, Timeout,
+    VersionInfo, VersionedUpdateResult, WriteHint, etag_matches, filter_ids_by_id_prefix,
     obj_not_found_res, obj_store_error, obj_store_error_res, other_error,
+    parse_http_date,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
     },
-    sealed, split_in_multiple_equal_requests, strip_quotes, throttled_error,
+    root_is_clean_by_listing, sealed, split_in_multiple_equal_requests, strip_quotes,
+    throttled_error,
 };
 use icechunk_types::ICResultExt as _;
 use serde::{Deserialize, Serialize};
@@ -62,6 +66,9 @@ use tokio_util::io::StreamReader;
 use tracing::{error, instrument, trace, warn};
 use typed_path::Utf8UnixPath;
 use uuid::Uuid;
+
+mod happy_eyeballs;
+use happy_eyeballs::HappyEyeballsResolver;
 
 /// How object keys are laid out inside the bucket for a given repository.
 ///
@@ -212,6 +219,29 @@ fn attribution_override(ctx: &StorageContext<'_>) -> Builder {
     attribution_override_for(ctx.attribution.user_agent_fragment())
 }
 
+/// Keeps the time in the `Date` header of the last response, whatever its status.
+#[derive(Debug)]
+struct ServerDateInterceptor(Arc<std::sync::Mutex<Option<DateTime<Utc>>>>);
+
+impl Intercept for ServerDateInterceptor {
+    fn name(&self) -> &'static str {
+        "IcechunkServerDate"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let date = context.response().headers().get("date").and_then(parse_http_date);
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = date;
+        }
+        Ok(())
+    }
+}
+
 /// Strips `x-amz-checksum-*` headers from HTTP 304 (Not Modified) responses.
 ///
 /// R2 includes checksum headers (e.g. crc32, crc64nvme) on 304 responses, but
@@ -280,8 +310,11 @@ fn with_timeout(
 }
 
 /// The SDK default HTTPS client, with `pem` as the only trust roots. `None` trusts nothing.
-fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHttpClient {
-    use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
+fn https_client_with_roots(
+    pem: Option<Vec<u8>>,
+    resolver: HappyEyeballsResolver,
+) -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_smithy_http_client::tls;
     let mut trust_store = tls::TrustStore::empty();
     if let Some(pem) = pem {
         trust_store = trust_store.with_pem_certificate(pem);
@@ -291,16 +324,29 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
         .with_trust_store(trust_store)
         .build()
         .expect("TlsContextBuilder::build is infallible");
+    https_client(Some(ctx), resolver)
+}
+
+/// The SDK default HTTPS client. Set explicitly so that clients derived with
+/// `Config::to_builder` share its connection pool instead of building their own.
+/// `resolver` puts a reachable address first, see [`happy_eyeballs`].
+fn https_client(
+    tls_context: Option<aws_smithy_http_client::tls::TlsContext>,
+    resolver: HappyEyeballsResolver,
+) -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
     Builder::new().build_with_connector_fn(move |settings, components| {
         let mut conn = ConnectorBuilder::default()
-            .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
-            .tls_context(ctx.clone());
+            .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc));
+        if let Some(ctx) = &tls_context {
+            conn = conn.tls_context(ctx.clone());
+        }
         conn.set_connector_settings(settings.cloned());
         if let Some(components) = components {
             conn.set_sleep_impl(components.sleep_impl());
         }
         conn.set_proxy_config(Some(ProxyConfig::from_env()));
-        conn.build()
+        conn.build_with_resolver(resolver.clone())
     })
 }
 
@@ -347,16 +393,20 @@ pub async fn mk_client(
     };
     aws_config = aws_config.stalled_stream_protection(stalled_stream);
 
+    let resolver = HappyEyeballsResolver::for_endpoint(config.endpoint_url.as_deref());
     match icechunk_storage::tls::tls_ca_bundle() {
-        Ok(None) => {}
+        Ok(None) => {
+            aws_config = aws_config.http_client(https_client(None, resolver));
+        }
         Ok(Some(pem)) => {
-            aws_config = aws_config.http_client(https_client_with_roots(Some(pem)));
+            aws_config =
+                aws_config.http_client(https_client_with_roots(Some(pem), resolver));
         }
         // S3Storage::new rejects a bad file, so only a deserialized storage gets here.
         // An empty trust store fails every request instead of a silent fallback to system roots.
         Err(err) => {
             tracing::error!("{err}");
-            aws_config = aws_config.http_client(https_client_with_roots(None));
+            aws_config = aws_config.http_client(https_client_with_roots(None, resolver));
         }
     }
 
@@ -525,24 +575,26 @@ pub mod test_util {
 }
 
 /// Conditional header a PUT carries; shared by single-PUT and multipart.
+#[derive(Clone, Copy)]
 enum Conditional<'a> {
     IfNoneMatch,
     IfMatch(&'a str),
 }
 
 fn conditional_for<'a>(
-    previous_version: Option<&'a VersionInfo>,
+    condition: PutCondition<'a>,
     settings: &Settings,
-) -> Option<Conditional<'a>> {
-    let pv = previous_version?;
-    match (
-        pv.etag(),
-        settings.unsafe_use_conditional_create(),
-        settings.unsafe_use_conditional_update(),
-    ) {
-        (None, true, _) => Some(Conditional::IfNoneMatch),
-        (Some(etag), _, true) => Some(Conditional::IfMatch(etag)),
-        (_, _, _) => None,
+) -> StorageResult<Option<Conditional<'a>>> {
+    match condition {
+        PutCondition::Create if settings.unsafe_use_conditional_create() => {
+            Ok(Some(Conditional::IfNoneMatch))
+        }
+        PutCondition::IfVersion(v) if settings.unsafe_use_conditional_update() => {
+            v.etag().map(|e| Some(Conditional::IfMatch(e))).ok_or_else(|| {
+                other_error("conditional update requires a version with an etag")
+            })
+        }
+        _ => Ok(None),
     }
 }
 
@@ -554,6 +606,31 @@ fn is_precondition_code(code: &str) -> bool {
         code,
         "PreconditionFailed" | "ConditionalRequestConflict" | "ConcurrentModification"
     )
+}
+
+/// An `If-Match` PUT on a missing key: S3 answers 404 `NoSuchKey`, which the
+/// `Storage` contract reports as `NotOnLatestVersion`. A 404 without a code
+/// counts too; pass no `status` where it can mean something else
+/// (`NoSuchUpload` on a multipart complete).
+fn is_if_match_on_missing_key(
+    conditional: Option<Conditional<'_>>,
+    status: Option<u16>,
+    code: &str,
+) -> bool {
+    matches!(conditional, Some(Conditional::IfMatch(_)))
+        && (code == "NoSuchKey" || (code.is_empty() && status == Some(404)))
+}
+
+fn is_access_denied(status: Option<u16>) -> bool {
+    status == Some(403)
+}
+
+/// The SDK error's `Display` alone says only "service error"; keep its whole
+/// chain (code, message, request id).
+fn access_denied_error(err: impl std::error::Error) -> StorageError {
+    StorageError::capture(StorageErrorKind::AccessDenied(
+        DisplayErrorContext(err).to_string(),
+    ))
 }
 
 /// Identify a retryable error: any 5xx, HTTP 429, or an S3 code that means "try again"
@@ -698,19 +775,26 @@ impl S3Storage {
         key_prefix: String,
         id_root: String,
     ) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
-        let mut req = self
-            .get_client(ctx.settings)
-            .await
-            .list_objects_v2()
-            .bucket(self.bucket.clone())
-            .prefix(key_prefix);
+        // The SDK paginator drops per-request config, so the attribution
+        // fragment goes into the config of a client for this listing. It shares
+        // the HTTP client, and so the connection pool, set in `mk_client`.
+        let client = self.get_client(ctx.settings).await;
+        let client = Client::from_conf(
+            client
+                .config()
+                .to_builder()
+                .interceptor(AttributionInterceptor {
+                    fragment: ctx.attribution.user_agent_fragment(),
+                })
+                .build(),
+        );
+        let mut req =
+            client.list_objects_v2().bucket(self.bucket.clone()).prefix(key_prefix);
 
         if self.config.requester_pays {
             req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
         }
 
-        // FIXME: The SDK paginator drops per-request config, so listings carry no
-        // attribution fragment.
         req.into_paginator()
             .send()
             .into_stream_03x()
@@ -804,7 +888,7 @@ impl S3Storage {
         bytes: Bytes,
         content_type: Option<impl Into<String>>,
         metadata: I,
-        previous_version: Option<&VersionInfo>,
+        conditional: Option<Conditional<'_>>,
     ) -> StorageResult<VersionedUpdateResult> {
         let mut req = self
             .get_client(ctx.settings)
@@ -833,7 +917,7 @@ impl S3Storage {
             req = req.storage_class(klass);
         }
 
-        let conditional_applied = match conditional_for(previous_version, ctx.settings) {
+        let conditional_applied = match conditional {
             Some(Conditional::IfNoneMatch) => {
                 req = req.if_none_match("*");
                 true
@@ -864,6 +948,12 @@ impl S3Storage {
                 let code = err.err().meta().code().unwrap_or_default();
                 if is_precondition_code(code) {
                     self.recover_precondition(ctx, key, write_id.as_deref()).await
+                } else if is_if_match_on_missing_key(
+                    conditional,
+                    Some(err.raw().status().as_u16()),
+                    code,
+                ) {
+                    Ok(VersionedUpdateResult::NotOnLatestVersion)
                 } else {
                     obj_store_error_res(SdkError::<PutObjectError>::ServiceError(err))
                 }
@@ -874,11 +964,47 @@ impl S3Storage {
                 // see https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html#API_PutObject_RequestSyntax
                 if status == 409 || status == 412 {
                     self.recover_precondition(ctx, key, write_id.as_deref()).await
+                } else if is_if_match_on_missing_key(conditional, Some(status), "") {
+                    Ok(VersionedUpdateResult::NotOnLatestVersion)
                 } else {
                     obj_store_error_res(SdkError::<PutObjectError>::ResponseError(err))
                 }
             }
             Err(err) => obj_store_error_res(err),
+        }
+    }
+
+    async fn put_object_with(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        conditional: Option<Conditional<'_>>,
+    ) -> StorageResult<VersionedUpdateResult> {
+        let layout = self.layout(ctx).await?;
+        let path = self.key_for(layout, path);
+        if bytes.len() >= ctx.settings.minimum_size_for_multipart_upload() as usize {
+            self.put_object_multipart(
+                ctx,
+                path.as_str(),
+                &bytes,
+                content_type,
+                metadata,
+                conditional,
+            )
+            .await
+        } else {
+            self.put_object_single(
+                ctx,
+                path.as_str(),
+                bytes,
+                content_type,
+                metadata,
+                conditional,
+            )
+            .await
         }
     }
 
@@ -891,7 +1017,7 @@ impl S3Storage {
         bytes: &Bytes,
         content_type: Option<impl Into<String>>,
         metadata: I,
-        previous_version: Option<&VersionInfo>,
+        conditional: Option<Conditional<'_>>,
     ) -> StorageResult<VersionedUpdateResult> {
         let mut multi = self
             .get_client(ctx.settings)
@@ -905,9 +1031,7 @@ impl S3Storage {
 
         // Write-id rides as metadata on `create_multipart_upload`, so decide
         // here whether the later `complete` will carry a condition.
-        let will_apply_condition =
-            conditional_for(previous_version, ctx.settings).is_some();
-        let write_id = write_id_for(ctx.settings, will_apply_condition, next_write_id);
+        let write_id = write_id_for(ctx.settings, conditional.is_some(), next_write_id);
 
         if ctx.settings.unsafe_use_metadata() {
             if let Some(ct) = content_type {
@@ -998,7 +1122,7 @@ impl S3Storage {
             //.checksum_type(aws_sdk_s3::types::ChecksumType::FullObject)
             .multipart_upload(completed_parts);
 
-        match conditional_for(previous_version, ctx.settings) {
+        match conditional {
             Some(Conditional::IfNoneMatch) => req = req.if_none_match("*"),
             Some(Conditional::IfMatch(etag)) => req = req.if_match(strip_quotes(etag)),
             None => {}
@@ -1027,6 +1151,8 @@ impl S3Storage {
                         obj_store_error(SdkError::ServiceError(err)),
                     )
                     .await
+                } else if is_if_match_on_missing_key(conditional, None, code) {
+                    Ok(VersionedUpdateResult::NotOnLatestVersion)
                 } else {
                     obj_store_error_res(SdkError::ServiceError(err))
                 }
@@ -1143,8 +1269,33 @@ impl Storage for S3Storage {
         StorageInfo { backend_type: "S3 (native)", fields }
     }
 
+    async fn default_settings(&self) -> StorageResult<Settings> {
+        Ok(Settings::default())
+    }
+
     async fn can_write(&self) -> StorageResult<bool> {
         Ok(self.can_write)
+    }
+
+    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
+        Ok(StorageWriterFeatures::new())
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        Ok(())
+    }
+
+    async fn sweep_leftovers(
+        &self,
+        _ctx: &StorageContext<'_>,
+        _older_than: DateTime<Utc>,
+        _dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        Ok(DeleteObjectsResult::default())
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        root_is_clean_by_listing(self, ctx).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
@@ -1162,31 +1313,25 @@ impl Storage for S3Storage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
+        _hint: WriteHint,
+    ) -> StorageResult<()> {
+        self.put_object_with(ctx, path, bytes, content_type, metadata, None)
+            .await?
+            .must_write()
+            .map(|_| ())
+    }
+
+    async fn put_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
-        let layout = self.layout(ctx).await?;
-        let path = self.key_for(layout, path);
-        if bytes.len() >= ctx.settings.minimum_size_for_multipart_upload() as usize {
-            self.put_object_multipart(
-                ctx,
-                path.as_str(),
-                &bytes,
-                content_type,
-                metadata,
-                previous_version,
-            )
-            .await
-        } else {
-            self.put_object_single(
-                ctx,
-                path.as_str(),
-                bytes,
-                content_type,
-                metadata,
-                previous_version,
-            )
-            .await
-        }
+        let conditional = conditional_for(condition, ctx.settings)?;
+        self.put_object_with(ctx, path, bytes, content_type, metadata, conditional).await
     }
 
     async fn copy_object(
@@ -1458,13 +1603,50 @@ impl Storage for S3Storage {
     }
 
     #[instrument(skip(self, ctx))]
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        let layout = self.layout(ctx).await?;
+        let date = Arc::new(std::sync::Mutex::new(None));
+        let mut req = self
+            .get_client(ctx.settings)
+            .await
+            .head_object()
+            .bucket(self.bucket.clone())
+            .key(self.key_for(layout, path));
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+        let res = req
+            .customize()
+            .config_override(
+                attribution_override(ctx)
+                    .interceptor(ServerDateInterceptor(Arc::clone(&date))),
+            )
+            .send()
+            .await;
+        match res {
+            // a response of any status, 404 and 403 included, carries the date
+            Ok(_) => {}
+            Err(err) if err.raw_response().is_some() => {}
+            Err(err) => return Err(err).capture_box(),
+        }
+        Ok(date.lock().map_or(None, |date| *date))
+    }
+
+    #[instrument(skip(self, ctx))]
     async fn get_object_conditional(
         &self,
         ctx: &StorageContext<'_>,
         path: &str,
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<GetModifiedResult> {
-        match self.get_object_range_conditional(ctx, path, None, previous_version).await {
+        match self
+            .get_object_range_conditional(ctx, path, None, previous_version, None)
+            .await
+        {
             Ok(Some((stream, new_version))) => {
                 let reader = StreamReader::new(stream.map_err(std::io::Error::other));
                 Ok(GetModifiedResult::Modified { data: Box::pin(reader), new_version })
@@ -1479,17 +1661,36 @@ impl Storage for S3Storage {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(
-        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
-        VersionInfo,
-    )> {
-        self.get_object_range_conditional(ctx, path, range, None).await.map(|v| {
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+    {
+        self.get_object_range_conditional(ctx, path, range, None, None).await.map(|v| {
             // If we got a result, then we can unwrap safely here:
             // Errors would be in the other branch, and None is only expected
-            // if previous_version was passed in function call, but we set it to None
+            // if a condition was passed in function call, but we set none
             #[expect(clippy::expect_used)]
-            v.expect("Logic bug in get_object_range_conditional, should not get None")
+            v.expect("Logic bug in get_object_range_conditional, should not get None").0
         })
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        match self
+            .get_object_range_conditional(ctx, path, range, None, Some(etag))
+            .await?
+        {
+            // a server that ignores If-Match still returns the object's ETag
+            Some((stream, version))
+                if etag_matches(etag, version.etag().map(String::as_str))? =>
+            {
+                Ok(GetIfMatchResult::Matched(stream))
+            }
+            _ => Ok(GetIfMatchResult::Modified),
+        }
     }
 }
 
@@ -1500,6 +1701,7 @@ impl S3Storage {
         path: &str,
         range: Option<&Range<u64>>,
         previous_version: Option<&VersionInfo>,
+        if_match: Option<&ETag>,
     ) -> StorageResult<
         Option<(
             Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
@@ -1526,6 +1728,10 @@ impl S3Storage {
         {
             req = req.if_none_match(strip_quotes(etag));
         };
+
+        if let Some(etag) = if_match {
+            req = req.if_match(strip_quotes(&etag.0));
+        }
 
         match req.customize().config_override(attribution_override(ctx)).send().await {
             Ok(output) => match output.e_tag {
@@ -1564,6 +1770,21 @@ impl S3Storage {
                     {
                         trace!("Received 304 (Not Modified). Treating requested object as up-to-date.");
                         Ok(None)
+                    }
+                    Some(_)
+                        if if_match.is_some()
+                            && sdk_err
+                                .raw_response()
+                                .is_some_and(|x| x.status().as_u16() == 412) =>
+                    {
+                        Ok(None)
+                    }
+                    // a bare 403 may not parse into a service error
+                    _ if is_access_denied(
+                        sdk_err.raw_response().map(|x| x.status().as_u16()),
+                    ) =>
+                    {
+                        Err(access_denied_error(&sdk_err))
                     }
                     _ => obj_store_error_res(sdk_err),
                 }
@@ -2085,9 +2306,66 @@ mod tests {
 
     const TEST_CA: &[u8] = include_bytes!("../../icechunk-python/tests/data/tls/ca.pem");
 
+    /// GH2442: a name whose first address drops packets, before a live one of the
+    /// same family. hyper alone tries the dead one until the connect timeout.
+    #[tokio_test]
+    async fn get_object_skips_unreachable_address() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener =
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return, // a resolver probe
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                        .await;
+                });
+            }
+        });
+
+        // RFC 5737 TEST-NET-1, never assigned: with a default route the SYN is dropped.
+        let blackhole = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let resolver = HappyEyeballsResolver::with_static_addrs(
+            port,
+            vec![blackhole, IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        );
+        let sdk_config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://s3.example.invalid:{port}"))
+            .credentials_provider(aws_credential_types::Credentials::for_tests())
+            .http_client(https_client(None, resolver))
+            .timeout_config(
+                TimeoutConfig::builder().connect_timeout(Duration::from_secs(2)).build(),
+            )
+            .retry_config(RetryConfig::disabled())
+            .load()
+            .await;
+        let client =
+            Client::from_conf(Builder::from(&sdk_config).force_path_style(true).build());
+
+        let start = std::time::Instant::now();
+        let object =
+            client.get_object().bucket("bucket").key("key").send().await.unwrap();
+        let body = object.body.collect().await.unwrap().into_bytes();
+        assert_eq!(&body[..], b"hello");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
     #[test]
     fn https_client_with_roots_builds() {
-        https_client_with_roots(Some(TEST_CA.to_vec()));
+        https_client_with_roots(Some(TEST_CA.to_vec()), HappyEyeballsResolver::new(443));
     }
 
     #[test]
@@ -2112,6 +2390,19 @@ mod tests {
         ] {
             assert!(!is_transient_s3_error(status, code), "{status:?} {code}");
         }
+    }
+
+    #[test]
+    fn if_version_without_etag_fails_only_when_conditional_update_is_on() {
+        let no_etag = VersionInfo::for_creation();
+        let condition = PutCondition::IfVersion(&no_etag);
+        assert!(conditional_for(condition, &Settings::default()).is_err());
+
+        let disabled = Settings {
+            unsafe_use_conditional_update: Some(false),
+            ..Settings::default()
+        };
+        assert!(matches!(conditional_for(condition, &disabled), Ok(None)));
     }
 
     fn per_key_error(code: Option<&str>) -> aws_sdk_s3::types::Error {
@@ -2143,6 +2434,54 @@ mod tests {
         }
         assert!(!is_precondition_code("NoSuchUpload"));
         assert!(!is_precondition_code(""));
+    }
+
+    #[test]
+    fn if_match_on_missing_key() {
+        let if_match = Some(Conditional::IfMatch("etag"));
+        assert!(is_if_match_on_missing_key(if_match, Some(404), "NoSuchKey"));
+        assert!(is_if_match_on_missing_key(if_match, Some(404), ""));
+        assert!(is_if_match_on_missing_key(if_match, None, "NoSuchKey"));
+        assert!(!is_if_match_on_missing_key(if_match, None, ""));
+        assert!(!is_if_match_on_missing_key(if_match, None, "NoSuchUpload"));
+        assert!(!is_if_match_on_missing_key(if_match, Some(404), "NoSuchBucket"));
+        assert!(!is_if_match_on_missing_key(if_match, Some(403), "AccessDenied"));
+        for conditional in [None, Some(Conditional::IfNoneMatch)] {
+            assert!(!is_if_match_on_missing_key(conditional, Some(404), "NoSuchKey"));
+        }
+    }
+
+    #[test]
+    fn access_denied_status() {
+        assert!(is_access_denied(Some(403)));
+        for status in [None, Some(401), Some(404), Some(412)] {
+            assert!(!is_access_denied(status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn access_denied_keeps_the_sdk_error_text() {
+        use aws_sdk_s3::{
+            error::ErrorMetadata, operation::get_object::GetObjectError,
+            primitives::SdkBody,
+        };
+        use aws_smithy_runtime_api::http::{Response, StatusCode};
+
+        let meta = ErrorMetadata::builder()
+            .code("AccessDenied")
+            .message("Access Denied")
+            .custom("aws_request_id", "REQ123")
+            .build();
+        let err = SdkError::service_error(
+            GetObjectError::generic(meta),
+            Response::new(StatusCode::try_from(403).unwrap(), SdkBody::empty()),
+        );
+        let StorageErrorKind::AccessDenied(text) = access_denied_error(&err).kind else {
+            panic!("expected AccessDenied");
+        };
+        for part in ["AccessDenied", "Access Denied", "REQ123"] {
+            assert!(text.contains(part), "{part} missing from {text}");
+        }
     }
 
     #[test]
