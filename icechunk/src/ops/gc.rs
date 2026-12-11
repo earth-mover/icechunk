@@ -879,9 +879,7 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     use chrono::Duration;
     #[cfg(not(feature = "shuttle"))]
-    use std::{
-        collections::HashMap as StdHashMap, sync::atomic::Ordering, time::Instant,
-    };
+    use std::{collections::HashMap as StdHashMap, sync::atomic::Ordering};
 
     /// GC must read each snapshot at most once. Snapshots newer than the
     /// metadata cutoff used to be fetched twice: once walking the ref
@@ -1230,7 +1228,9 @@ mod tests {
             FailMode::ThrottleAlways,
         );
 
-        let started = Instant::now();
+        // virtual time: the quiet periods do not depend on runner speed
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
         let result = garbage_collect(Arc::clone(&am), &gc_config_with(2, 4), None, 10)
             .await
             .map(|summary| summary.chunks_deleted);
@@ -1247,7 +1247,11 @@ mod tests {
         // the limit never leaves 1, so the store never sees two at once
         assert_eq!(flaky.peak_deletes(), 1);
         // 10 + 20 + 40 + 40 ms of quiet periods, not the production seconds
-        assert!(elapsed < std::time::Duration::from_millis(200), "{elapsed:?}");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(100)
+                && elapsed < std::time::Duration::from_secs(1),
+            "{elapsed:?}"
+        );
         Ok(())
     }
 
