@@ -183,22 +183,26 @@ mod tests {
     #[icechunk_macros::test]
     fn compress_with_header_verifies_files_at_the_threshold()
     -> Result<(), Box<dyn std::error::Error>> {
-        // below the threshold nothing is checked, even for a buffer we could not read back
-        compress_with_header(
-            unreadable_buffer(1024).as_slice(),
-            SpecVersionBin::current(),
-            FileTypeBin::Manifest,
-            1,
-        )?;
+        // no rstest in this crate
+        for spec_version in [SpecVersionBin::V2, SpecVersionBin::V3] {
+            // below the threshold nothing is checked, even for a buffer we could not read
+            // back
+            compress_with_header(
+                unreadable_buffer(1024).as_slice(),
+                spec_version,
+                FileTypeBin::Manifest,
+                1,
+            )?;
 
-        compress_with_header(
-            unreadable_buffer(VERIFY_THRESHOLD_BYTES).as_slice(),
-            SpecVersionBin::current(),
-            FileTypeBin::Manifest,
-            1,
-        )
-        .map(|compressed| compressed.len())
-        .expect_err("a file at the threshold must be verified before writing");
+            compress_with_header(
+                unreadable_buffer(VERIFY_THRESHOLD_BYTES).as_slice(),
+                spec_version,
+                FileTypeBin::Manifest,
+                1,
+            )
+            .map(|compressed| compressed.len())
+            .expect_err("a file at the threshold must be verified before writing");
+        }
         Ok(())
     }
 

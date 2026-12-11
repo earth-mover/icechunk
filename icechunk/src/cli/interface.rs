@@ -1050,6 +1050,10 @@ mod tests {
     use crate::migrations::v2_to_v3::DirectoryReport;
 
     use regex::Regex;
+    use rstest::rstest;
+    use rstest_reuse::apply;
+
+    use crate::test_utils::v2_and_v3;
 
     #[tokio_test]
     async fn test_repo_create() {
@@ -1107,26 +1111,10 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_ancestry() {
+    #[apply(v2_and_v3)]
+    async fn test_ancestry(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        let repo_alias = RepositoryAlias("test-repo".to_string());
-        let repo = RepositoryDefinition::LocalFileSystem {
-            path: path.clone(),
-            config: RepositoryConfig::default(),
-        };
-
-        let mut repos = HashMap::new();
-        repos.insert(repo_alias.clone(), repo);
-
-        let config = CliConfig { repos };
-
-        let init_cmd = CreateCommand { repo: repo_alias.clone() };
-        repo_create(&init_cmd, &config).await.unwrap();
-
-        let repository = open_repository(&repo_alias, &config).await.unwrap();
-        let main_tip = repository.lookup_branch("main").await.unwrap();
+        let (repo_alias, config, main_tip) = setup_test_repo(&temp, spec_version).await;
 
         let args = AncestryArgs {
             repo: repo_alias.clone(),
@@ -1151,6 +1139,7 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
 
     async fn setup_test_repo(
         temp: &assert_fs::TempDir,
+        spec_version: SpecVersionBin,
     ) -> (RepositoryAlias, CliConfig, SnapshotId) {
         let path = temp.path().to_path_buf();
 
@@ -1164,8 +1153,14 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
         repos.insert(repo_alias.clone(), repo);
         let config = CliConfig { repos };
 
-        let init_cmd = CreateCommand { repo: repo_alias.clone() };
-        repo_create(&init_cmd, &config).await.unwrap();
+        // `repo_create` only creates repositories of the default spec version
+        let storage = get_storage(&config.repos[&repo_alias]).await.unwrap();
+        Repository::create(storage)
+            .config(config.repos[&repo_alias].get_config().clone())
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
 
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let root = repository.lookup_branch("main").await.unwrap();
@@ -1174,9 +1169,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_branch_lifecycle() {
+    #[apply(v2_and_v3)]
+    async fn test_branch_lifecycle(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
 
         create_branch(
             &BranchCreateArgs {
@@ -1214,9 +1210,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_tag_lifecycle() {
+    #[apply(v2_and_v3)]
+    async fn test_tag_lifecycle(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
 
         create_tag(
             &TagCreateArgs {
@@ -1252,9 +1249,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_parse_reference() {
+    #[apply(v2_and_v3)]
+    async fn test_parse_reference(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
 
         create_tag(
@@ -1283,11 +1281,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    #[ignore = "FIXME(ic3): inspect is not supported in ic3"]
     async fn test_inspect() {
-        // Arrange
+        // Arrange: `inspect` is not supported in spec version 3
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, SpecVersionBin::V2).await;
         let args = InspectArgs { repo: repo_alias, reference: "main".to_string() };
         let mut writer = Vec::new();
 
@@ -1302,10 +1299,11 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_diff() {
+    #[apply(v2_and_v3)]
+    async fn test_diff(#[case] spec_version: SpecVersionBin) {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
         session
@@ -1335,10 +1333,11 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_diff_updated_array() {
+    #[apply(v2_and_v3)]
+    async fn test_diff_updated_array(#[case] spec_version: SpecVersionBin) {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, _) = setup_test_repo(&temp).await;
+        let (repo_alias, config, _) = setup_test_repo(&temp, spec_version).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let path: Path = "/array".try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();

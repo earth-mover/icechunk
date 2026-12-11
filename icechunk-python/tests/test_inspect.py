@@ -108,3 +108,21 @@ async def test_inspect_reports_writing_library_version() -> None:
     assert stamped(repo.inspect_repo_info()["header"]) == version
     assert stamped(repo.inspect_snapshot(snap)["header"]) == version
     assert stamped(repo.inspect_transaction_log(snap)["header"]) == version
+
+
+# FIXME(ic3): replace with real tests once inspect supports spec version 3
+def test_inspect_unsupported_in_ic3() -> None:
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=3)
+    snap = repo.lookup_branch("main")
+    with pytest.raises(
+        ic.IcechunkError, match="inspecting the repo info is not supported in ic3"
+    ) as excinfo:
+        repo.inspect_repo_info()
+    assert isinstance(excinfo.value, ic.FormatError)
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION
+    with pytest.raises(
+        ic.IcechunkError, match="inspecting snapshots is not supported in ic3"
+    ) as excinfo:
+        repo.inspect_snapshot(snap)
+    assert isinstance(excinfo.value, ic.FormatError)
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION

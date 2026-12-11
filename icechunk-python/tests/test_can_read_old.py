@@ -58,8 +58,11 @@ def mk_repo(
     store_path: str,
     backend: str,
     config: ic.RepositoryConfig | None = None,
+    spec_version: int | None = None,
 ) -> ic.Repository:
-    """Create a store that can access virtual chunks in localhost MinIO"""
+    """Create a store that can access virtual chunks in localhost MinIO.
+
+    `spec_version` is the version `create` writes, `None` for the default."""
     if create and config is None:
         config = ic.RepositoryConfig.default()
         config.inline_chunk_threshold_bytes = 12
@@ -83,17 +86,21 @@ def mk_repo(
         }
     )
 
-    operation = ic.Repository.create if create else ic.Repository.open
-    repo = operation(
+    if create:
+        return ic.Repository.create(
+            storage=fs_storage(backend, store_path, spec_version),
+            config=config,
+            authorize_virtual_chunk_access=credentials,
+            spec_version=spec_version,
+        )
+    return ic.Repository.open(
         storage=fs_storage(backend, store_path),
         config=config,
         authorize_virtual_chunk_access=credentials,
     )
 
-    return repo
 
-
-async def write_a_split_repo(path: str, *, backend: str) -> None:
+async def write_a_split_repo(path: str, *, backend: str, spec_version: int) -> None:
     """Write the test repository with manifest splitting."""
 
     store_path = path
@@ -112,7 +119,13 @@ async def write_a_split_repo(path: str, *, backend: str) -> None:
     )
 
     print(f"Writing repository to {store_path}")
-    repo = mk_repo(create=True, store_path=store_path, config=config, backend=backend)
+    repo = mk_repo(
+        create=True,
+        store_path=store_path,
+        config=config,
+        backend=backend,
+        spec_version=spec_version,
+    )
     session = repo.writable_session("main")
     store = session.store
 
@@ -197,7 +210,7 @@ async def do_icechunk_can_read_old_repo_with_manifest_splitting(
     assert repo.config.manifest.splitting == UPDATED_SPLITTING_CONFIG
 
 
-async def write_a_test_repo(path: str, *, backend: str) -> None:
+async def write_a_test_repo(path: str, *, backend: str, spec_version: int) -> None:
     """Write the test repository.
 
     This function tries to explore as many icechunk features as possible, to generate
@@ -208,7 +221,9 @@ async def write_a_test_repo(path: str, *, backend: str) -> None:
     """
 
     print(f"Writing repository to {path}")
-    repo = mk_repo(create=True, store_path=path, backend=backend)
+    repo = mk_repo(
+        create=True, store_path=path, backend=backend, spec_version=spec_version
+    )
     session = repo.writable_session("main")
     store = session.store
 
@@ -362,7 +377,7 @@ async def write_a_leftovers_repo(path: str) -> None:
     The leftovers are planted by name, so the generator checks that the current
     code's GC recognizes the ones it must sweep.
     """
-    await write_a_test_repo(path, backend="filesystem")
+    await write_a_test_repo(path, backend="filesystem", spec_version=2)
     root = Path(path)
     repo_d = root / "repo.d"
     current, _ = repo_d_versions(path)
@@ -860,9 +875,11 @@ Writer = Callable[[str], Coroutine[Any, Any, None]]
 # Each set maps the directories under tests/data it holds to their writers.
 FIXTURE_SETS: dict[str, dict[str, Writer]] = {
     "v2": {
-        "test-repo-v2": lambda path: write_a_test_repo(path, backend="local_filesystem"),
+        "test-repo-v2": lambda path: write_a_test_repo(
+            path, backend="local_filesystem", spec_version=2
+        ),
         "split-repo-v2": lambda path: write_a_split_repo(
-            path, backend="local_filesystem"
+            path, backend="local_filesystem", spec_version=2
         ),
     },
     "v2-migrated": {
@@ -874,8 +891,12 @@ FIXTURE_SETS: dict[str, dict[str, Writer]] = {
         ),
     },
     "v2-fs": {
-        "test-repo-v2-fs": lambda path: write_a_test_repo(path, backend="filesystem"),
-        "split-repo-v2-fs": lambda path: write_a_split_repo(path, backend="filesystem"),
+        "test-repo-v2-fs": lambda path: write_a_test_repo(
+            path, backend="filesystem", spec_version=2
+        ),
+        "split-repo-v2-fs": lambda path: write_a_split_repo(
+            path, backend="filesystem", spec_version=2
+        ),
         "leftovers-repo-v2-fs": write_a_leftovers_repo,
     },
 }

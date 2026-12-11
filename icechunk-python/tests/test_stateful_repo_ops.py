@@ -98,7 +98,7 @@ v3_array_metadata = zrst.array_metadata(
     ),  # set min_side to one
     attributes=simple_attrs,
 ).map(lambda x: x.to_buffer_dict(prototype=default_buffer_prototype())["zarr.json"])
-# FIXME(ic3): ic3 rejects zarr.json with lone surrogates, which Python's json writes
+# ic3 intentionally rejects zarr.json with lone surrogates, which Python's json writes
 # as `\ud800`-style escapes
 v3_array_metadata = v3_array_metadata.filter(
     lambda buf: not has_lone_surrogates(buf.to_bytes())

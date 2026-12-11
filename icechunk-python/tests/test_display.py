@@ -34,10 +34,8 @@ from tests.conftest import fs_storage
 
 
 @pytest.fixture
-def repo(request: pytest.FixtureRequest) -> Repository:
+def repo(spec_version: int | None) -> Repository:
     """Create an in-memory repository for testing."""
-    # an indirect parameter pins the spec version
-    spec_version = getattr(request, "param", None)
     return Repository.create(storage=in_memory_storage(), spec_version=spec_version)
 
 
@@ -620,7 +618,7 @@ class TestReprStructural:
         assert "icechunk.ops.Update" in html
 
     # FIXME(ic3): pinned to spec version 2: stats are not supported in ic3
-    @pytest.mark.parametrize("repo", [2], indirect=True)
+    @pytest.mark.parametrize("spec_version", [2])
     def test_chunk_storage_stats(self, repo: Repository) -> None:
         stats = repo.chunk_storage_stats()
         repr_str = repr(stats)
@@ -705,9 +703,9 @@ class TestAncestryGraph:
         assert "Feature work" in output
         assert "Initial commit" in output
 
-    def test_empty_repo(self) -> None:
+    def test_empty_repo(self, spec_version: int | None) -> None:
         """A fresh repo with no commits beyond initial should still work."""
-        repo = Repository.create(storage=in_memory_storage())
+        repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
         graph = repo.ancestry_graph(branch="main")
         output = str(graph)
         # Should have at least the initial snapshot

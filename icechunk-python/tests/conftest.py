@@ -205,6 +205,16 @@ def any_spec_version(request: pytest.FixtureRequest) -> SpecVersion | int | None
     return cast(SpecVersion | int | None, request.param)
 
 
+SPEC_VERSIONS = [2, None]
+SPEC_VERSION_IDS = ["spec-v2", "default"]
+
+
+@pytest.fixture(scope="function", params=SPEC_VERSIONS, ids=SPEC_VERSION_IDS)
+def spec_version(request: pytest.FixtureRequest) -> int | None:
+    """Runs a test on spec version 2 and on the default version."""
+    return cast(int | None, request.param)
+
+
 SHARD_ENV = "ICECHUNK_PYTEST_SHARD"
 
 

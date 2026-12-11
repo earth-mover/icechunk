@@ -26,10 +26,31 @@ mod unsupported_index_tests;
 
 use std::fmt::Display;
 
+use icechunk_types::ICResultExt as _;
+use thiserror::Error;
+
 use crate::{
-    format::{IcechunkFormatErrorKind, v3::V3Error},
+    format::{IcechunkFormatErrorKind, Path, v3::V3Error},
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    session::{SessionErrorKind, SessionResult},
 };
+
+/// Spec version 3 errors in what the caller passed in, not in stored data.
+#[derive(Debug, Error)]
+pub enum InvalidInput {
+    #[error("invalid metadata of {path}: {message}")]
+    Metadata { path: Path, message: String },
+    #[error("invalid query: {0}")]
+    Query(String),
+    #[error("invalid index operation: {0}")]
+    IndexOperation(String),
+    #[error("strict index violation: {0}")]
+    StrictIndex(String),
+}
+
+pub(crate) fn invalid_input<T>(input: InvalidInput) -> SessionResult<T> {
+    Err(SessionErrorKind::InvalidInput(input)).capture()
+}
 
 pub(crate) fn v3_error(e: V3Error) -> RepositoryError {
     RepositoryError::capture(RepositoryErrorKind::FormatError(

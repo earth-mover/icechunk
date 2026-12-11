@@ -320,7 +320,10 @@ async fn merge_batch_needs_spec_version_3() -> TestResult {
         .merge_batch("main", &tip, &[], &SkipConflicting, opts())
         .await
         .expect_err("spec version 2");
-    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err.kind, RepositoryErrorKind::RequiresSpecVersion3 { version: 2, .. }),
+        "{err}"
+    );
     assert!(err.to_string().contains("spec version 2"), "{err}");
     Ok(())
 }

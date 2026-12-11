@@ -14,6 +14,7 @@ use icechunk_types::error::ICResultCtxExt as _;
 use serde_json::Value;
 
 use super::{invalid, snapshot::SnapshotV3};
+use crate::ic3::{InvalidInput, invalid_input};
 use crate::{
     format::{
         IcechunkFormatErrorKind,
@@ -56,7 +57,7 @@ pub(crate) fn btree_data(
 }
 
 pub(crate) fn invalid_def<T>(m: impl Display) -> SessionResult<T> {
-    Err(invalid(format!("index definition: {m}"))).inject()
+    invalid_input(InvalidInput::IndexOperation(m.to_string()))
 }
 
 pub(crate) fn malformed_err(m: impl Display) -> SessionError {

@@ -36,7 +36,7 @@ def test_manifest_splitting_appends(
     any_spec_version: int | None, fs_backend: str
 ) -> None:
     if any_spec_version is None:
-        pytest.skip("FIXME(ic3): manifests are not supported in ic3")
+        pytest.skip("IC2 only: ic3 has no manifests")
     array_condition = ManifestSplitCondition.or_conditions(
         [
             ManifestSplitCondition.name_matches("temperature"),
@@ -133,7 +133,7 @@ def test_manifest_overwrite_splitting_config_on_read(
     any_spec_version: int | None, fs_backend: str
 ) -> None:
     if any_spec_version is None:
-        pytest.skip("FIXME(ic3): manifests are not supported in ic3")
+        pytest.skip("IC2 only: ic3 has no manifests")
     sconfig = ic.ManifestSplittingConfig.from_dict(
         {
             ManifestSplitCondition.name_matches("temperature"): {
@@ -206,7 +206,7 @@ def test_manifest_splitting_sparse_regions(
     any_spec_version: int | None, fs_backend: str
 ) -> None:
     if any_spec_version is None:
-        pytest.skip("FIXME(ic3): manifests are not supported in ic3")
+        pytest.skip("IC2 only: ic3 has no manifests")
     sconfig = ic.ManifestSplittingConfig.from_dict(
         {
             ManifestSplitCondition.name_matches("temperature"): {
@@ -298,7 +298,7 @@ def test_manifest_splitting_complex_config(
     fs_backend: str,
 ) -> None:
     if any_spec_version is None:
-        pytest.skip("FIXME(ic3): manifests are not supported in ic3")
+        pytest.skip("IC2 only: ic3 has no manifests")
     sconfig = ic.ManifestSplittingConfig.from_dict(
         {ManifestSplitCondition.AnyArray(): config}
     )

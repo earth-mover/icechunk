@@ -5,7 +5,7 @@ Prerequisites:
     - `flatc` must be installed (e.g. `brew install flatbuffers` or `apt-get install flatbuffers-compiler`)
     - `flatbuffers` and `zstandard` pip packages
 
-FIXME(ic3): pinned to spec version 2: these check the spec 2 flatbuffer files.
+IC2 only: these check the spec 2 flatbuffer files.
 """
 
 from __future__ import annotations

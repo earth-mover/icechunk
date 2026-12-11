@@ -78,7 +78,14 @@ fn attributed(settings: &storage::Settings) -> StorageContext<'_> {
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
+
+#[template]
+#[rstest]
+#[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
+fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
 
 #[expect(clippy::expect_used)]
 async fn mk_s3_storage(
@@ -159,7 +166,6 @@ async fn mk_azure_blob_storage(
     Ok(storage)
 }
 
-#[expect(clippy::expect_used)]
 async fn with_storage<F, Fut>(
     permission: Permission,
     f: F,
@@ -168,6 +174,22 @@ where
     F: Fn(&'static str, Arc<dyn Storage + Send + Sync>) -> Fut,
     Fut: Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
+    with_storage_for(None, permission, f).await
+}
+
+/// Like [`with_storage`], leaving out the storages that can't hold repositories of
+/// `spec_version`.
+#[expect(clippy::expect_used)]
+async fn with_storage_for<F, Fut>(
+    spec_version: impl Into<Option<SpecVersionBin>>,
+    permission: Permission,
+    f: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: Fn(&'static str, Arc<dyn Storage + Send + Sync>) -> Fut,
+    Fut: Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
+    let spec_version = spec_version.into();
     let s1 =
         mk_s3_storage(common::get_random_prefix("with_storage").as_str(), &permission)
             .await?;
@@ -213,9 +235,14 @@ where
 
     #[cfg(all(feature = "fs", unix))]
     let fs_dir = tempdir().expect("cannot create temp dir");
+    // TODO: drop the skip once filesystem storage supports spec version 3.
     #[cfg(all(feature = "fs", unix))]
-    storages
-        .insert(2, ("filesystem", storage::new_filesystem_storage(fs_dir.path()).await?));
+    if spec_version.is_none_or(|v| v < SpecVersionBin::V3) {
+        storages.insert(
+            2,
+            ("filesystem", storage::new_filesystem_storage(fs_dir.path()).await?),
+        );
+    }
 
     if let Ok(e) = env::var("AWS_BUCKET")
         && !e.is_empty()
@@ -391,7 +418,7 @@ async fn test_object_write_read() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_tag_write_get(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
+    with_storage_for(spec_version, Permission::Modify, |name, storage| async move {
         // FilesystemStorage refuses IC1 repos
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
@@ -416,7 +443,7 @@ async fn test_tag_write_get(
 async fn test_fetch_non_existing_tag(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
+    with_storage_for(spec_version, Permission::Modify, |name, storage| async move {
         // FilesystemStorage refuses IC1 repos
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
@@ -447,7 +474,7 @@ async fn test_fetch_non_existing_tag(
 async fn test_create_existing_tag(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
+    with_storage_for(spec_version, Permission::Modify, |name, storage| async move {
         // FilesystemStorage refuses IC1 repos
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
@@ -473,14 +500,14 @@ async fn test_create_existing_tag(
 }
 
 #[tokio_test]
-async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
+#[apply(v2_and_v3)]
+async fn check_clean_repo(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
     with_storage(Permission::Modify, |name, storage| async move {
         // FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
-        let spec_version = if name == "filesystem" {
-            SpecVersionBin::V2
-        } else {
-            SpecVersionBin::current()
-        };
+        let spec_version =
+            if name == "filesystem" { SpecVersionBin::V2 } else { spec_version };
         let config = with_storage_repo_config(&storage).await?;
         let _repo = Repository::create(Arc::clone(&storage))
             .spec_version(spec_version)
@@ -527,8 +554,10 @@ async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
 /// the test-only escape hatch. The gate runs before any network I/O, so this needs
 /// no live servers (constructing each backend is lazy and does not connect).
 #[tokio_test]
-async fn create_refuses_empty_prefix_on_object_store()
--> Result<(), Box<dyn std::error::Error>> {
+#[apply(v2_and_v3)]
+async fn create_refuses_empty_prefix_on_object_store(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
     fn s3_creds() -> S3Credentials {
         S3Credentials::Static(S3StaticCredentials {
             access_key_id: "key".into(),
@@ -576,7 +605,7 @@ async fn create_refuses_empty_prefix_on_object_store()
         );
         assert!(
             matches!(
-                Repository::create(storage).execute().await,
+                Repository::create(storage).spec_version(spec_version).execute().await,
                 Err(ICError { kind: RepositoryErrorKind::EmptyPrefixCreation, .. })
             ),
             "{name}: Repository::create should fail with EmptyPrefixCreation",
@@ -1297,7 +1326,7 @@ async fn test_delete_objects() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_fetch_non_existing_branch(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
+    with_storage_for(spec_version, Permission::Modify, |name, storage| async move {
         // FilesystemStorage refuses IC1 repos
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             return Ok(());
@@ -2224,7 +2253,7 @@ async fn test_redirect_storage() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_basic_repo_ops(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
+    with_storage_for(spec_version, Permission::Modify, |name, storage| async move {
         if name == "filesystem" && spec_version == SpecVersionBin::V1 {
             let res = Repository::create(Arc::clone(&storage))
                 .spec_version(spec_version)

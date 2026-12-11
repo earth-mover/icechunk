@@ -723,7 +723,9 @@ async fn lazy_diff_needs_v3() -> TestResult {
     assert!(
         matches!(
             err.kind,
-            SessionErrorKind::RepositoryError(RepositoryErrorKind::Unsupported(_))
+            SessionErrorKind::RepositoryError(
+                RepositoryErrorKind::RequiresSpecVersion3 { version: 2, .. }
+            )
         ),
         "{err}"
     );

@@ -237,11 +237,21 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_utils::v2_and_v3;
+    use icechunk_macros::tokio_test;
+    use rstest::rstest;
+    use rstest_reuse::apply;
 
     async fn new_repo() -> Repository {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
         Repository::create(storage).execute().await.unwrap()
+    }
+
+    async fn new_repo_with(spec_version: SpecVersionBin) -> Repository {
+        let storage: Arc<dyn Storage + Send + Sync> =
+            new_in_memory_storage().await.unwrap();
+        Repository::create(storage).spec_version(spec_version).execute().await.unwrap()
     }
 
     async fn new_repo_v2() -> Repository {
@@ -368,15 +378,21 @@ mod tests {
         assert_eq!(feature_description, description);
     }
 
-    #[tokio::test]
-    async fn all_flags_on_new_repo() {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn all_flags_on_new_repo(#[case] spec_version: SpecVersionBin) {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
 
-        let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
 
         let all: Vec<_> = repo.feature_flags().await.unwrap().collect();
-        assert_eq!(all.len(), FEATURE_FLAGS.len());
+        let flag_count = feature_flags_of(spec_version).count();
+        assert_eq!(all.len(), flag_count);
 
         for flag in &all {
             // Every flag should exist in FEATURE_FLAGS
@@ -394,10 +410,7 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            repo.enabled_feature_flags().await.unwrap().count(),
-            FEATURE_FLAGS.len()
-        );
+        assert_eq!(repo.enabled_feature_flags().await.unwrap().count(), flag_count);
         assert_eq!(repo.disabled_feature_flags().await.unwrap().count(), 0);
     }
 
@@ -454,14 +467,20 @@ mod tests {
         assert!(feature_flag_enabled(&ri, MOVE_NODE_FLAG).unwrap());
     }
 
-    #[tokio::test]
-    async fn set_and_unset_flags_on_repo() {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn set_and_unset_flags_on_repo(#[case] spec_version: SpecVersionBin) {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
 
-        let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
 
         let all = repo.feature_flags().await.unwrap().collect::<Vec<_>>();
+        let flag_count = feature_flags_of(spec_version).count();
         assert_eq!(
             all.iter().find(|f| f.name == "move_node").unwrap().id,
             MOVE_NODE_FLAG
@@ -490,10 +509,7 @@ mod tests {
             repo.disabled_feature_flags().await.unwrap().next().unwrap().name,
             "create_tag"
         );
-        assert_eq!(
-            repo.enabled_feature_flags().await.unwrap().count(),
-            FEATURE_FLAGS.len() - 1
-        );
+        assert_eq!(repo.enabled_feature_flags().await.unwrap().count(), flag_count - 1);
         let all = repo.feature_flags().await.unwrap().collect::<Vec<_>>();
         assert!(!all.iter().find(|f| f.name == "create_tag").unwrap().enabled());
 
@@ -507,10 +523,7 @@ mod tests {
         let all = repo.feature_flags().await.unwrap().collect::<Vec<_>>();
         assert!(all.iter().find(|f| f.name == "delete_tag").unwrap().enabled());
         // create tag is still disabled
-        assert_eq!(
-            repo.enabled_feature_flags().await.unwrap().count(),
-            FEATURE_FLAGS.len() - 1
-        );
+        assert_eq!(repo.enabled_feature_flags().await.unwrap().count(), flag_count - 1);
 
         // set create_tag to default
         repo.set_feature_flag("create_tag", None).await.unwrap();
@@ -538,12 +551,17 @@ mod tests {
         assert_eq!(ops_log, updates);
     }
 
-    #[tokio::test]
-    async fn try_tag_ops_without_feature_flag() {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_tag_ops_without_feature_flag(#[case] spec_version: SpecVersionBin) {
         let storage: Arc<dyn Storage + Send + Sync> =
             new_in_memory_storage().await.unwrap();
 
-        let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
 
         repo.create_tag("exists", &Snapshot::INITIAL_SNAPSHOT_ID).await.unwrap();
 
@@ -670,9 +688,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn try_fork_session_with_changes_after_flag_disabled() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_fork_session_with_changes_after_flag_disabled(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
         session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
@@ -691,9 +712,10 @@ mod tests {
         session.fork().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn try_commit_without_commit_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_commit_without_commit_flag(#[case] spec_version: SpecVersionBin) {
+        let repo = new_repo_with(spec_version).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
         session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
@@ -711,9 +733,10 @@ mod tests {
         session.commit("allowed").execute().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn try_flush_without_commit_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_flush_without_commit_flag(#[case] spec_version: SpecVersionBin) {
+        let repo = new_repo_with(spec_version).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
         session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
@@ -763,9 +786,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn try_amend_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_amend_without_feature_flag(#[case] spec_version: SpecVersionBin) {
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -812,9 +836,12 @@ mod tests {
         session.commit("rewrite ok again").rewrite_manifests().execute().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn try_default_commit_metadata_without_feature_flag() {
-        let mut repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_default_commit_metadata_without_feature_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let mut repo = new_repo_with(spec_version).await;
         repo.set_default_commit_metadata(SnapshotProperties::from([(
             "author".to_string(),
             serde_json::Value::from("test"),
@@ -832,9 +859,12 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn try_create_new_nodes_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_create_new_nodes_without_feature_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
         session.add_group(Path::root(), Bytes::copy_from_slice(b"{}")).await.unwrap();
@@ -842,9 +872,10 @@ mod tests {
         assert_commit_gated(&repo, session, "create_new_nodes", "commit new nodes").await;
     }
 
-    #[tokio::test]
-    async fn try_delete_nodes_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_delete_nodes_without_feature_flag(#[case] spec_version: SpecVersionBin) {
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -853,9 +884,12 @@ mod tests {
         assert_commit_gated(&repo, session, "delete_nodes", "commit node delete").await;
     }
 
-    #[tokio::test]
-    async fn try_update_chunks_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_update_chunks_without_feature_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -871,8 +905,11 @@ mod tests {
         assert_commit_gated(&repo, session, "update_chunks", "commit chunk update").await;
     }
 
-    #[tokio::test]
-    async fn try_shrink_array_without_update_chunks() {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_shrink_array_without_update_chunks(
+        #[case] spec_version: SpecVersionBin,
+    ) {
         async fn resize(repo: &Repository, num_chunks: u32) -> crate::session::Session {
             let mut session = repo.writable_session("main").await.unwrap();
             session
@@ -887,7 +924,7 @@ mod tests {
             session
         }
 
-        let repo = new_repo().await;
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         repo.set_feature_flag("update_chunks", Some(false)).await.unwrap();
@@ -903,9 +940,12 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn try_new_array_chunks_without_update_chunks() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_new_array_chunks_without_update_chunks(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
         repo.set_feature_flag("update_chunks", Some(false)).await.unwrap();
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -930,9 +970,12 @@ mod tests {
         session.commit("new array with data").execute().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn try_update_array_metadata_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_update_array_metadata_without_feature_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -955,9 +998,12 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn try_update_group_metadata_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_update_group_metadata_without_feature_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         let mut session = repo.writable_session("main").await.unwrap();
@@ -975,9 +1021,12 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn mixed_change_set_reports_first_disabled_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn mixed_change_set_reports_first_disabled_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
         commit_root_and_array(&repo).await;
 
         // new array plus a chunk write to an existing array: create_new_nodes
@@ -1018,9 +1067,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn try_create_sessions_without_commit_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_create_sessions_without_commit_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
 
         let _ = repo.writable_session("main").await.unwrap();
 
@@ -1110,9 +1162,12 @@ mod tests {
         session.rebase(&ConflictDetector).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn try_create_tag_on_missing_snapshot_without_feature_flag() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_create_tag_on_missing_snapshot_without_feature_flag(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
 
         repo.set_feature_flag("create_tag", Some(false)).await.unwrap();
         assert_flag_disabled_repo(
@@ -1122,9 +1177,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn try_branch_ops_without_feature_flags() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_branch_ops_without_feature_flags(#[case] spec_version: SpecVersionBin) {
+        let repo = new_repo_with(spec_version).await;
         let snap = commit_root_and_array(&repo).await;
 
         repo.create_branch("exists", &Snapshot::INITIAL_SNAPSHOT_ID).await.unwrap();
@@ -1159,9 +1215,12 @@ mod tests {
         repo.delete_branch("exists").await.unwrap();
     }
 
-    #[tokio::test]
-    async fn try_config_and_metadata_ops_without_feature_flags() {
-        let repo = new_repo().await;
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn try_config_and_metadata_ops_without_feature_flags(
+        #[case] spec_version: SpecVersionBin,
+    ) {
+        let repo = new_repo_with(spec_version).await;
         let metadata = SnapshotProperties::from([(
             "owner".to_string(),
             serde_json::Value::from("test"),

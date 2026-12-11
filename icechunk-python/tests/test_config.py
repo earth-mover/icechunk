@@ -387,7 +387,9 @@ def test_hf_storage_options() -> None:
     assert "region: us-east-1" in rendered
 
 
-def test_clear_virtual_chunk_containers_persists_through_reopen() -> None:
+def test_clear_virtual_chunk_containers_persists_through_reopen(
+    spec_version: int | None,
+) -> None:
     """Test that clearing VCCs is respected by reopen().
 
     Regression test for: https://github.com/earth-mover/icechunk/issues/XXX
@@ -395,7 +397,7 @@ def test_clear_virtual_chunk_containers_persists_through_reopen() -> None:
     storage = icechunk.in_memory_storage()
 
     # Create repo and add a VCC
-    repo = icechunk.Repository.create(storage=storage)
+    repo = icechunk.Repository.create(storage=storage, spec_version=spec_version)
     config = repo.config
     store_config = icechunk.s3_store(region="us-east-1")
     container = icechunk.VirtualChunkContainer("s3://testbucket/", store_config)

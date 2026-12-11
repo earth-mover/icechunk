@@ -721,6 +721,10 @@ async fn raise_if_ic1_unsupported(
 mod tests {
     use super::*;
     use crate::storage::new_in_memory_storage;
+    use crate::test_utils::v2_and_v3;
+    use icechunk_macros::tokio_test;
+    use rstest::rstest;
+    use rstest_reuse::apply;
 
     #[tokio::test]
     async fn builder_defaults() -> Result<(), Box<dyn std::error::Error>> {
@@ -735,13 +739,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn open_or_create_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn open_or_create_round_trip(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let storage = new_in_memory_storage().await?;
         assert!(!Repository::exists(Arc::clone(&storage), None).await?);
 
         let created = Repository::open_or_create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
         assert!(Repository::exists(Arc::clone(&storage), None).await?);
