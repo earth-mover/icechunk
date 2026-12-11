@@ -2554,8 +2554,8 @@ impl TryFrom<&PyRepositoryConfig> for RepositoryConfig {
                     .try_collect()
             })
             .transpose()?;
-        Python::attach(|py| {
-            Ok(Self {
+        let config: Self = Python::attach(|py| {
+            Ok::<_, String>(Self {
                 inline_chunk_threshold_bytes: value.inline_chunk_threshold_bytes,
                 get_partial_values_concurrency: value.get_partial_values_concurrency,
                 compression: value.compression.as_ref().map(|c| (&*c.borrow(py)).into()),
@@ -2572,7 +2572,9 @@ impl TryFrom<&PyRepositoryConfig> for RepositoryConfig {
                     .map(|r| (&*r.borrow(py)).into()),
                 num_updates_per_repo_info_file: value.num_updates_per_repo_info_file,
             })
-        })
+        })?;
+        config.manifest().splitting().validate().map_err(|e| e.to_string())?;
+        Ok(config)
     }
 }
 

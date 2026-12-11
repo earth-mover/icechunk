@@ -2406,6 +2406,82 @@ mod tests {
         ));
     }
 
+    #[tokio_test]
+    #[apply(spec_version_cases)]
+    async fn test_zero_split_size_fails_before_upload(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = Repository::create(new_in_memory_storage().await?)
+            .spec_version(spec_version)
+            .execute()
+            .await?;
+        let mut session = repo.writable_session("main").await?;
+        let def = Bytes::from_static(br#"{"this":"array"}"#);
+        session.add_group(Path::root(), def.clone()).await?;
+        let paths: Vec<Path> =
+            ["/a", "/b", "/c"].iter().map(|p| (*p).try_into().unwrap()).collect();
+        for path in &paths {
+            let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
+            session.add_array(path.clone(), shape, None, def.clone()).await?;
+            session
+                .set_chunk_ref(
+                    path.clone(),
+                    ChunkIndices(vec![0]),
+                    Some(ChunkPayload::Inline("0".into())),
+                )
+                .await?;
+        }
+        session.commit("init").execute().await?;
+
+        let any_dim = |num_chunks| {
+            vec![ManifestSplitDim {
+                condition: ManifestSplitDimCondition::Any,
+                num_chunks,
+            }]
+        };
+        let split_sizes = vec![
+            (
+                ManifestSplitCondition::PathMatches { regex: "^/b$".to_string() },
+                any_dim(0),
+            ),
+            (ManifestSplitCondition::AnyArray, any_dim(2)),
+        ];
+        let repo = reopen_repo_with_new_splitting_config(&repo, Some(split_sizes)).await;
+        let tip = repo.lookup_branch("main").await?;
+        let num_manifests =
+            async || repo.asset_manager().list_manifests().await.unwrap().count().await;
+        let manifests_before = num_manifests().await;
+
+        let mut session = repo.writable_session("main").await?;
+        let err =
+            session.commit("rewrite").rewrite_manifests().execute().await.unwrap_err();
+        assert!(
+            matches!(err.kind, SessionErrorKind::InvalidManifestSplitting(_)),
+            "{err}"
+        );
+
+        let mut session = repo.writable_session("main").await?;
+        for path in &paths {
+            session
+                .set_chunk_ref(
+                    path.clone(),
+                    ChunkIndices(vec![1]),
+                    Some(ChunkPayload::Inline("1".into())),
+                )
+                .await?;
+        }
+        let err = session.commit("write").execute().await.unwrap_err();
+        assert!(
+            matches!(err.kind, SessionErrorKind::InvalidManifestSplitting(_)),
+            "{err}"
+        );
+
+        // Neither commit uploaded a manifest or moved the branch.
+        assert_eq!(num_manifests().await, manifests_before);
+        assert_eq!(repo.lookup_branch("main").await?, tip);
+        Ok(())
+    }
+
     async fn reopen_repo_with_new_splitting_config(
         repo: &Repository,
         split_sizes: Option<Vec<(ManifestSplitCondition, Vec<ManifestSplitDim>)>>,

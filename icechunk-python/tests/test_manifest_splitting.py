@@ -31,6 +31,18 @@ def test_splitting_config_dict_roundtrip(data: st.DataObject) -> None:
     assert ic.ManifestSplittingConfig.from_dict(config.to_dict()) == config
 
 
+def test_zero_split_size_is_rejected(any_spec_version: int | None) -> None:
+    sconfig = ic.ManifestSplittingConfig.from_dict(
+        {ManifestSplitCondition.AnyArray(): {ManifestSplitDimCondition.Any(): 0}}
+    )
+    config = ic.RepositoryConfig(manifest=ic.ManifestConfig(splitting=sconfig))
+    storage = ic.in_memory_storage()
+    with pytest.raises(ValueError, match="greater than 0"):
+        ic.Repository.create(storage, config=config, spec_version=any_spec_version)
+    # The failed create wrote nothing, so a valid create still works.
+    ic.Repository.create(storage, spec_version=any_spec_version)
+
+
 def test_manifest_splitting_appends(any_spec_version: int | None) -> None:
     array_condition = ManifestSplitCondition.or_conditions(
         [

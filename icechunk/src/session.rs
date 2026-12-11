@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     future::{Future, ready},
+    num::NonZeroU32,
     ops::Range,
     pin::Pin,
     sync::Arc,
@@ -34,7 +35,7 @@ use crate::{
     },
     config::{
         ManifestConfig, ManifestSplitDimCondition, ManifestSplittingConfig,
-        RepoUpdateRetryConfig, SplitMatcher,
+        RepoUpdateRetryConfig, SplitMatcher, ZeroSplitSize,
     },
     conflicts::{Conflict, ConflictResolution, ConflictSolver},
     diff::{Diff, DiffBuilder},
@@ -172,6 +173,8 @@ pub enum SessionErrorKind {
     },
     #[error("unknown flush error")]
     OtherFlushError,
+    #[error("invalid manifest splitting config: {0}")]
+    InvalidManifestSplitting(#[from] ZeroSplitSize),
     #[error("a concurrent task failed")]
     ConcurrencyError(#[from] JoinError),
     #[error("branch update conflict: `({expected_parent:?}) != ({actual_parent:?})`")]
@@ -3015,10 +3018,17 @@ impl ManifestSplittingConfig {
         shape: &ArrayShape,
         dimension_names: &Option<Vec<DimensionName>>,
     ) -> ManifestSplits {
-        self.compile().get_split_sizes(path, shape, dimension_names)
+        #[expect(clippy::expect_used)]
+        let splitter = self.compile().expect("invalid manifest splitting config");
+        splitter.get_split_sizes(path, shape, dimension_names)
     }
 
-    fn compile(&self) -> ManifestSplitter {
+    /// Returns an error if a split size is 0.
+    pub fn validate(&self) -> Result<(), ZeroSplitSize> {
+        self.compile().map(|_| ())
+    }
+
+    fn compile(&self) -> Result<ManifestSplitter, ZeroSplitSize> {
         #[expect(clippy::expect_used)]
         let split_sizes = self
             .split_sizes
@@ -3030,12 +3040,18 @@ impl ManifestSplittingConfig {
             .map(|(condition, dim_specs)| {
                 let dim_specs = dim_specs
                     .iter()
-                    .map(|spec| (spec.condition.compile(), spec.num_chunks))
-                    .collect();
-                (condition.compile(), dim_specs)
+                    .map(|spec| {
+                        let num_chunks =
+                            NonZeroU32::new(spec.num_chunks).ok_or_else(|| {
+                                ZeroSplitSize { condition: spec.condition.clone() }
+                            })?;
+                        Ok((spec.condition.compile(), num_chunks))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok((condition.compile(), dim_specs))
             })
-            .collect();
-        ManifestSplitter { rules }
+            .collect::<Result<_, _>>()?;
+        Ok(ManifestSplitter { rules })
     }
 }
 
@@ -3043,7 +3059,7 @@ impl ManifestSplittingConfig {
 /// checks it once per array.
 #[derive(Debug)]
 struct ManifestSplitter {
-    rules: Vec<(SplitMatcher, Vec<(DimMatcher, u32)>)>,
+    rules: Vec<(SplitMatcher, Vec<(DimMatcher, NonZeroU32)>)>,
 }
 
 impl ManifestSplitter {
@@ -3085,7 +3101,7 @@ impl ManifestSplitter {
                         if dim_condition.matches(axis, dimname.clone().into()) {
                             edges[axis] = uniform_manifest_split_edges(
                                 num_chunks[axis],
-                                split_size,
+                                &split_size.get(),
                             );
                             already_matched.insert(axis);
                             break;
@@ -3113,7 +3129,8 @@ async fn do_flush(
     commit_method: CommitMethod,
     split_config: &ManifestSplittingConfig,
 ) -> SessionResult<Arc<Snapshot>> {
-    let splitter = &split_config.compile();
+    // Fail before any upload; a stored config can also hold an invalid split size.
+    let splitter = &split_config.compile().capture()?;
     let old_snapshot =
         flush_data.asset_manager.fetch_snapshot(flush_data.parent_id).await.inject()?;
 

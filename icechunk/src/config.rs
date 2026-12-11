@@ -14,6 +14,7 @@ use std::{
 use itertools::Either;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{
     format::Path,
@@ -247,6 +248,13 @@ pub enum ManifestSplitDimCondition {
     // TODO: Since dimension name can be null,
     // i don't think we can have DimensionName(r"*") catch the "Any" case
     Any,
+}
+
+/// A manifest split rule with a split size of 0.
+#[derive(Debug, PartialEq, Eq, Clone, Error)]
+#[error("manifest split size must be greater than 0, got 0 for {condition:?}")]
+pub struct ZeroSplitSize {
+    pub condition: ManifestSplitDimCondition,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
@@ -831,6 +839,35 @@ mod tests {
 
     #[cfg(feature = "object-store-azure")]
     use crate::strategies::azure_static_credentials;
+
+    #[icechunk_macros::test]
+    fn test_manifest_splitting_validate() {
+        use crate::config::{
+            ManifestSplitCondition, ManifestSplitDim, ManifestSplitDimCondition,
+            ManifestSplittingConfig, ZeroSplitSize,
+        };
+
+        assert!(ManifestSplittingConfig::default().validate().is_ok());
+        assert!(ManifestSplittingConfig { split_sizes: None }.validate().is_ok());
+        assert!(ManifestSplittingConfig::with_size(1).validate().is_ok());
+        assert!(ManifestSplittingConfig::with_size(0).validate().is_err());
+
+        // A zero in a later rule and a later dimension is also rejected.
+        let dim = |axis, num_chunks| ManifestSplitDim {
+            condition: ManifestSplitDimCondition::Axis(axis),
+            num_chunks,
+        };
+        let config = ManifestSplittingConfig {
+            split_sizes: Some(vec![
+                (ManifestSplitCondition::AnyArray, vec![dim(0, 4)]),
+                (ManifestSplitCondition::AnyArray, vec![dim(0, 3), dim(1, 0)]),
+            ]),
+        };
+        assert_eq!(
+            config.validate(),
+            Err(ZeroSplitSize { condition: ManifestSplitDimCondition::Axis(1) })
+        );
+    }
 
     #[icechunk_macros::test]
     fn test_max_concurrent_manifest_fetches_during_commit_default_and_merge() {
