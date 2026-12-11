@@ -119,6 +119,8 @@ uuid.workspace = true
 warp.workspace = true
 wiremock.workspace = true
 shuttle.workspace = true
+# test-util gives tests paused, auto-advanced time.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
