@@ -192,25 +192,52 @@ pub enum ManifestSplitCondition {
 impl ManifestSplitCondition {
     // from_yaml?
     pub fn matches(&self, path: &Path) -> bool {
+        self.compile().matches(path)
+    }
+
+    pub(crate) fn compile(&self) -> SplitMatcher {
         use ManifestSplitCondition::*;
         match self {
-            AnyArray => true,
-            Or(vec) => vec.iter().any(|c| c.matches(path)),
-            And(vec) => vec.iter().all(|c| c.matches(path)),
-            // TODO: precompile the regex
-            PathMatches { regex } => Regex::new(regex)
-                .map(|regex| regex.is_match(path.to_string().as_bytes()))
-                .unwrap_or(false),
-            // TODO: precompile the regex
-            NameMatches { regex } => Regex::new(regex)
-                .map(|regex| {
-                    path.name()
-                        .map(|name| regex.is_match(name.as_bytes()))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false),
+            AnyArray => SplitMatcher::AnyArray,
+            Or(vec) => SplitMatcher::Or(vec.iter().map(Self::compile).collect()),
+            And(vec) => SplitMatcher::And(vec.iter().map(Self::compile).collect()),
+            PathMatches { regex } => SplitMatcher::PathMatches(Regex::new(regex).ok()),
+            NameMatches { regex } => SplitMatcher::NameMatches(Regex::new(regex).ok()),
         }
     }
+}
+
+/// A [`ManifestSplitCondition`] with its regexes compiled. Flush checks it once per array.
+/// An invalid regex is `None` and never matches.
+#[derive(Debug)]
+pub(crate) enum SplitMatcher {
+    Or(Vec<SplitMatcher>),
+    And(Vec<SplitMatcher>),
+    PathMatches(Option<Regex>),
+    NameMatches(Option<Regex>),
+    AnyArray,
+}
+
+impl SplitMatcher {
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        match self {
+            SplitMatcher::AnyArray => true,
+            SplitMatcher::Or(vec) => vec.iter().any(|m| m.matches(path)),
+            SplitMatcher::And(vec) => vec.iter().all(|m| m.matches(path)),
+            SplitMatcher::PathMatches(regex) => path_matches(regex.as_ref(), path),
+            SplitMatcher::NameMatches(regex) => name_matches(regex.as_ref(), path),
+        }
+    }
+}
+
+/// True if `regex` is valid and matches the full path.
+pub(crate) fn path_matches(regex: Option<&Regex>, path: &Path) -> bool {
+    regex.is_some_and(|regex| regex.is_match(path.to_string().as_bytes()))
+}
+
+/// True if `regex` is valid and matches the last path segment.
+pub(crate) fn name_matches(regex: Option<&Regex>, path: &Path) -> bool {
+    regex.zip(path.name()).is_some_and(|(regex, name)| regex.is_match(name.as_bytes()))
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Serialize, Deserialize, Clone)]

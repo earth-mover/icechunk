@@ -33,8 +33,8 @@ use crate::{
         ArrayData, ChangeSet, ChunkTable, MovedFrom, transaction_log_from_change_set,
     },
     config::{
-        ManifestConfig, ManifestSplitDim, ManifestSplitDimCondition,
-        ManifestSplittingConfig, RepoUpdateRetryConfig,
+        ManifestConfig, ManifestSplitDimCondition, ManifestSplittingConfig,
+        RepoUpdateRetryConfig, SplitMatcher,
     },
     conflicts::{Conflict, ConflictResolution, ConflictSolver},
     diff::{Diff, DiffBuilder},
@@ -2784,7 +2784,7 @@ async fn flush_existing_node(
     change_set: &ChangeSet,
     parent_id: &SnapshotId,
     old_snapshot: &Snapshot,
-    split_config: &ManifestSplittingConfig,
+    splitter: &ManifestSplitter,
     rewrite_manifests: bool,
     node: NodeSnapshot,
 ) -> SessionResult<Option<NodeFlushResult>> {
@@ -2806,7 +2806,7 @@ async fn flush_existing_node(
         if let NodeData::Array { manifests, shape, dimension_names } = new_node.node_data
         {
             let splits =
-                split_config.get_split_sizes(&new_node.path, &shape, &dimension_names);
+                splitter.get_split_sizes(&new_node.path, &shape, &dimension_names);
 
             let mut result = NodeFlushResult {
                 node_id: node_id.clone(),
@@ -2976,23 +2976,78 @@ async fn flush_new_node(
 }
 
 impl ManifestSplitDimCondition {
+    fn compile(&self) -> DimMatcher {
+        match self {
+            ManifestSplitDimCondition::Axis(ax) => DimMatcher::Axis(*ax),
+            ManifestSplitDimCondition::DimensionName(regex) => {
+                DimMatcher::DimensionName(Regex::new(regex).ok())
+            }
+            ManifestSplitDimCondition::Any => DimMatcher::Any,
+        }
+    }
+}
+
+/// A [`ManifestSplitDimCondition`] with its regex compiled. An invalid regex never matches.
+#[derive(Debug)]
+enum DimMatcher {
+    Axis(usize),
+    DimensionName(Option<Regex>),
+    Any,
+}
+
+impl DimMatcher {
     fn matches(&self, axis: usize, dimname: Option<String>) -> bool {
         match self {
-            ManifestSplitDimCondition::Axis(ax) => ax == &axis,
-            ManifestSplitDimCondition::DimensionName(regex) => dimname
-                .map(|name| {
-                    Regex::new(regex)
-                        .map(|regex| regex.is_match(name.as_bytes()))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false),
-            ManifestSplitDimCondition::Any => true,
+            DimMatcher::Axis(ax) => ax == &axis,
+            DimMatcher::DimensionName(regex) => regex
+                .as_ref()
+                .zip(dimname)
+                .is_some_and(|(regex, name)| regex.is_match(name.as_bytes())),
+            DimMatcher::Any => true,
         }
     }
 }
 
 impl ManifestSplittingConfig {
     pub fn get_split_sizes(
+        &self,
+        path: &Path,
+        shape: &ArrayShape,
+        dimension_names: &Option<Vec<DimensionName>>,
+    ) -> ManifestSplits {
+        self.compile().get_split_sizes(path, shape, dimension_names)
+    }
+
+    fn compile(&self) -> ManifestSplitter {
+        #[expect(clippy::expect_used)]
+        let split_sizes = self
+            .split_sizes
+            .clone()
+            .or_else(|| Self::default().split_sizes)
+            .expect("logic bug in grabbing split sizes from ManifestSplittingConfig");
+        let rules = split_sizes
+            .iter()
+            .map(|(condition, dim_specs)| {
+                let dim_specs = dim_specs
+                    .iter()
+                    .map(|spec| (spec.condition.compile(), spec.num_chunks))
+                    .collect();
+                (condition.compile(), dim_specs)
+            })
+            .collect();
+        ManifestSplitter { rules }
+    }
+}
+
+/// A [`ManifestSplittingConfig`] with its regexes compiled. Flush builds one and
+/// checks it once per array.
+#[derive(Debug)]
+struct ManifestSplitter {
+    rules: Vec<(SplitMatcher, Vec<(DimMatcher, u32)>)>,
+}
+
+impl ManifestSplitter {
+    fn get_split_sizes(
         &self,
         path: &Path,
         shape: &ArrayShape,
@@ -3017,14 +3072,7 @@ impl ManifestSplittingConfig {
         //     - y : 2
         let mut already_matched: HashSet<usize> = HashSet::new();
 
-        #[expect(clippy::expect_used)]
-        let split_sizes = self
-            .split_sizes
-            .clone()
-            .or_else(|| Self::default().split_sizes)
-            .expect("logic bug in grabbing split sizes from ManifestSplittingConfig");
-
-        for (condition, dim_specs) in split_sizes.iter() {
+        for (condition, dim_specs) in self.rules.iter() {
             if condition.matches(path) {
                 let dimension_names = dimension_names
                     .clone()
@@ -3033,11 +3081,7 @@ impl ManifestSplittingConfig {
                     if already_matched.contains(&axis) {
                         continue;
                     }
-                    for ManifestSplitDim {
-                        condition: dim_condition,
-                        num_chunks: split_size,
-                    } in dim_specs.iter()
-                    {
+                    for (dim_condition, split_size) in dim_specs.iter() {
                         if dim_condition.matches(axis, dimname.clone().into()) {
                             edges[axis] = uniform_manifest_split_edges(
                                 num_chunks[axis],
@@ -3069,6 +3113,7 @@ async fn do_flush(
     commit_method: CommitMethod,
     split_config: &ManifestSplittingConfig,
 ) -> SessionResult<Arc<Snapshot>> {
+    let splitter = &split_config.compile();
     let old_snapshot =
         flush_data.asset_manager.fetch_snapshot(flush_data.parent_id).await.inject()?;
 
@@ -3122,7 +3167,7 @@ async fn do_flush(
                     change_set,
                     parent_id,
                     old_snapshot.as_ref(),
-                    split_config,
+                    splitter,
                     rewrite_manifests,
                     node,
                 )
@@ -3147,7 +3192,7 @@ async fn do_flush(
     let new_arrays: Vec<(Path, NodeId, ManifestSplits)> = change_set
         .new_arrays()
         .map(|(node_path, node_id, array_data)| {
-            let splits = split_config.get_split_sizes(
+            let splits = splitter.get_split_sizes(
                 node_path,
                 &array_data.shape,
                 &array_data.dimension_names,
@@ -3701,7 +3746,7 @@ mod tests {
 
     use crate::{
         ObjectStorage, Repository,
-        config::{ManifestConfig, ManifestSplitCondition},
+        config::{ManifestConfig, ManifestSplitCondition, ManifestSplitDim},
         conflicts::{
             basic_solver::{BasicConflictSolver, VersionSelection},
             detector::ConflictDetector,
@@ -3931,6 +3976,48 @@ mod tests {
 
         prop_assert_eq!(from, expected_from);
         prop_assert_eq!(to, expected_to);
+    }
+
+    #[test]
+    fn test_split_sizes_skip_invalid_regexes() {
+        let shape = ArrayShape::new(vec![(10, 10), (10, 10)]).unwrap();
+        let dimension_names = Some(vec!["x".into(), "y".into()]);
+        let path: Path = "/group/temperature".try_into().unwrap();
+        let any_dim = |num_chunks| {
+            vec![ManifestSplitDim {
+                condition: ManifestSplitDimCondition::Any,
+                num_chunks,
+            }]
+        };
+        let split_sizes = vec![
+            (ManifestSplitCondition::PathMatches { regex: "(".to_string() }, any_dim(2)),
+            (ManifestSplitCondition::NameMatches { regex: "(".to_string() }, any_dim(2)),
+            (
+                ManifestSplitCondition::AnyArray,
+                vec![
+                    ManifestSplitDim {
+                        condition: ManifestSplitDimCondition::DimensionName(
+                            "(".to_string(),
+                        ),
+                        num_chunks: 2,
+                    },
+                    ManifestSplitDim {
+                        condition: ManifestSplitDimCondition::DimensionName(
+                            "^y$".to_string(),
+                        ),
+                        num_chunks: 5,
+                    },
+                ],
+            ),
+        ];
+        let split_config = ManifestSplittingConfig { split_sizes: Some(split_sizes) };
+
+        // Only the valid `^y$` rule splits; the invalid regexes never match.
+        let expected = ManifestSplits::from_edges(vec![vec![0, 10], vec![0, 5, 10]]);
+        assert_eq!(
+            split_config.get_split_sizes(&path, &shape, &dimension_names),
+            expected
+        );
     }
 
     #[tokio::test]

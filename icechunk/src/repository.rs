@@ -34,7 +34,7 @@ use crate::{
     asset_manager::{AssetManager, array_label},
     config::{
         Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, ManifestPreloadCondition,
-        RepositoryConfig,
+        RepositoryConfig, name_matches, path_matches,
     },
     diff::{Diff, DiffBuilder},
     display::AncestryGraph,
@@ -2052,13 +2052,8 @@ impl PreloadMatcher {
         match self {
             PreloadMatcher::Or(vec) => vec.iter().any(|m| m.matches(path, info)),
             PreloadMatcher::And(vec) => vec.iter().all(|m| m.matches(path, info)),
-            PreloadMatcher::PathMatches(regex) => regex
-                .as_ref()
-                .is_some_and(|regex| regex.is_match(path.to_string().as_bytes())),
-            PreloadMatcher::NameMatches(regex) => regex
-                .as_ref()
-                .zip(path.name())
-                .is_some_and(|(regex, name)| regex.is_match(name.as_bytes())),
+            PreloadMatcher::PathMatches(regex) => path_matches(regex.as_ref(), path),
+            PreloadMatcher::NameMatches(regex) => name_matches(regex.as_ref(), path),
             PreloadMatcher::NumRefs(from, to) => {
                 (*from, *to).contains(&info.num_chunk_refs)
             }
