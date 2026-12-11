@@ -155,7 +155,7 @@ impl Store {
 
     #[instrument(skip_all)]
     pub async fn as_bytes(&self) -> StoreResult<Bytes> {
-        let session = self.session.write().await;
+        let session = self.session.read().await;
         let bytes = rmp_serde::to_vec(session.deref()).map_err(Box::new).capture()?;
         Ok(Bytes::from(bytes))
     }
@@ -586,8 +586,9 @@ impl Store {
         &self,
         prefix: &str,
     ) -> StoreResult<impl Stream<Item = StoreResult<String>> + Send + use<>> {
-        let meta = self.list_metadata_prefix(prefix, false).await?;
-        let chunks = self.list_chunks_prefix(prefix).await?;
+        let session = self.session.read().await;
+        let meta = Self::list_metadata_prefix(&session, prefix, false).await?;
+        let chunks = Self::list_chunks_prefix(&session, prefix).await?;
         // FIXME: this is wrong, we are realizing all keys in memory
         // it should be lazy instead
         Ok(futures::stream::iter(meta.chain(chunks).collect::<Vec<_>>().await))
@@ -630,7 +631,7 @@ impl Store {
             Ok(NodeSnapshot { node_data: NodeData::Group, .. }) => {
                 // if the prefix is the path to a group we need to discover any nodes with the prefix as node path
                 // listing chunks is unnecessary
-                self.list_metadata_prefix(prefix, true)
+                Self::list_metadata_prefix(&session, prefix, true)
                     .await?
                     .try_filter_map(|x| async move {
                         let x = x.trim_end_matches("/zarr.json").to_string();
@@ -712,8 +713,8 @@ impl Store {
         let session_guard = Arc::clone(&self.session).read_owned().await;
         let session = session_guard.deref();
 
-        let meta = self.list_metadata_prefix(prefix, false).await?;
-        let chunks = self.list_chunks_prefix(prefix).await?;
+        let meta = Self::list_metadata_prefix(session, prefix, false).await?;
+        let chunks = Self::list_chunks_prefix(session, prefix).await?;
         meta.chain(chunks)
             .try_fold(0, move |accum, key| async move {
                 get_key_size(key.as_str(), session).await.map(|n| n + accum)
@@ -770,7 +771,7 @@ impl Store {
     }
 
     async fn list_metadata_prefix<'a, 'b: 'a>(
-        &'a self,
+        session: &'a Session,
         prefix: &'b str,
         strip_prefix: bool,
     ) -> StoreResult<impl Stream<Item = StoreResult<String>> + 'a + use<'a>> {
@@ -784,7 +785,6 @@ impl Store {
             })
             .capture()?;
 
-        let session = Arc::clone(&self.session).read_owned().await;
         if path != Path::root() {
             let _ = session
                 .get_node(&path)
@@ -813,13 +813,11 @@ impl Store {
     }
 
     async fn list_chunks_prefix<'a, 'b: 'a>(
-        &'a self,
+        session: &'a Session,
         prefix: &'b str,
     ) -> StoreResult<impl Stream<Item = StoreResult<String>> + 'a + use<'a>> {
         let prefix = prefix.trim_end_matches('/');
         let res = try_stream! {
-            let session = Arc::clone(&self.session).read_owned().await;
-
             // TODO: Handling preceding "/" is ugly!
             let path = format!("/{}", prefix.trim_start_matches('/') ).try_into().map_err(|_| {
                 StoreErrorKind::BadKeyPrefix {
@@ -2508,6 +2506,61 @@ mod tests {
             store.list_dir("group/").await?.try_collect::<Vec<_>>().await?,
             vec!["zarr.json"]
         );
+        Ok(())
+    }
+
+    /// A list must hold one session read lock. A second read waits for a queued writer,
+    /// and that writer waits for the first read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_list_with_concurrent_writer_does_not_deadlock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = create_memory_store_repository().await;
+        let ds = repo.writable_session("main").await?;
+        let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
+        let group = Bytes::copy_from_slice(br#"{"zarr_format":3, "node_type":"group"}"#);
+        store.set("zarr.json", group.clone()).await?;
+        for i in 0..200 {
+            store.set(&format!("g{i:04}/zarr.json"), group.clone()).await?;
+        }
+        store.session().write().await.commit("groups").execute().await?;
+        let session =
+            repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?;
+        let store = Arc::new(Store::from_session(Arc::new(RwLock::new(session))).await);
+
+        let writer = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                loop {
+                    store.as_bytes().await.unwrap();
+                }
+            })
+        };
+        let lists = async {
+            for _ in 0..2000 {
+                store.list_dir("/").await?.try_collect::<Vec<_>>().await?;
+                store.getsize_prefix("/").await?;
+            }
+            Ok::<_, StoreError>(())
+        };
+        let res = tokio::time::timeout(std::time::Duration::from_secs(60), lists).await;
+        assert!(!writer.is_finished(), "the writer stopped before the lists ended");
+        writer.abort();
+        res.expect("list deadlocked with a concurrent writer")?;
+        Ok(())
+    }
+
+    /// An open chunk iterator holds a session read guard. Serialization must not wait for it.
+    #[tokio::test]
+    async fn test_as_bytes_with_held_read_guard() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let repo = create_memory_store_repository().await;
+        let ds = repo.writable_session("main").await?;
+        let store = Store::from_session(Arc::new(RwLock::new(ds))).await;
+        let session = store.session();
+        let _guard = session.read().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.as_bytes())
+            .await
+            .expect("as_bytes waited for a held read guard")?;
         Ok(())
     }
 
