@@ -158,10 +158,11 @@ async def test_fork_chain(any_spec_version: int | None, fs_backend: str) -> None
 
 
 @pytest.mark.parametrize("use_async", [True, False])
-async def test_fork_merge_into_itself(
+async def test_merge_reads_other_before_locking_self(
     use_async: bool, any_spec_version: int | None
 ) -> None:
-    # merge_async must not wait on its own session lock
+    # A session merged into itself shares one lock with other, so a merge that locks
+    # self before it reads other never returns. No workflow merges a session into itself.
     repo = Repository.create(in_memory_storage(), spec_version=any_spec_version)
     session = repo.writable_session("main")
     zarr.create_group(session.store)
