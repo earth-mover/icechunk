@@ -1228,6 +1228,9 @@ impl Storage for S3Storage {
         content_type: Option<&str>,
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
+        if matches!(self.credentials, S3Credentials::RemoteSigning(_)) {
+            return self.copy_by_rewriting(ctx, from, to, content_type, version).await;
+        }
         let layout = self.layout(ctx).await?;
         let from = format!("{}/{}", self.bucket, self.key_for(layout, from));
         let to = self.key_for(layout, to);
@@ -1525,6 +1528,63 @@ impl Storage for S3Storage {
 }
 
 impl S3Storage {
+    /// `copy_object` without `CopyObject`: reads the source, if still at `version`,
+    /// and writes it to `to`. Remote signers may refuse to sign copies (Lakekeeper
+    /// from 0.13.9 does), because the copy source is a second key to authorize.
+    async fn copy_by_rewriting(
+        &self,
+        ctx: &StorageContext<'_>,
+        from: &str,
+        to: &str,
+        content_type: Option<&str>,
+        version: &VersionInfo,
+    ) -> StorageResult<VersionedUpdateResult> {
+        let layout = self.layout(ctx).await?;
+        let mut req = self
+            .get_client(ctx.settings)
+            .await
+            .get_object()
+            .bucket(self.bucket.clone())
+            .key(self.key_for(layout, from));
+        if ctx.settings.unsafe_use_conditional_update()
+            && let Some(etag) = version.etag()
+        {
+            req = req.if_match(strip_quotes(etag));
+        }
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+        let bytes =
+            match req.customize().config_override(attribution_override(ctx)).send().await
+            {
+                Ok(output) => output
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| {
+                        StorageError::capture(StorageErrorKind::IOError(e.into()))
+                    })?
+                    .into_bytes(),
+                Err(sdk_err) => {
+                    let status = sdk_err.raw_response().map(|r| r.status().as_u16());
+                    return match sdk_err.as_service_error() {
+                        _ if status == Some(412) => {
+                            Ok(VersionedUpdateResult::NotOnLatestVersion)
+                        }
+                        Some(e) if e.is_no_such_key() => obj_not_found_res(),
+                        _ if status == Some(404) => obj_not_found_res(),
+                        _ => obj_store_error_res(sdk_err),
+                    };
+                }
+            };
+        match self.put_object(ctx, to, bytes, content_type, Vec::new(), None).await? {
+            VersionedUpdateResult::Updated { .. } => {
+                Ok(VersionedUpdateResult::Updated { new_version: version.clone() })
+            }
+            not_latest @ VersionedUpdateResult::NotOnLatestVersion => Ok(not_latest),
+        }
+    }
+
     async fn get_object_range_conditional(
         &self,
         ctx: &StorageContext<'_>,

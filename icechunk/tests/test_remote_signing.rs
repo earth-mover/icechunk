@@ -5,7 +5,8 @@ use std::{ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use icechunk::{
-    Storage,
+    Repository, Storage,
+    format::Path,
     storage::{GetModifiedResult, StorageContext, VersionInfo, VersionedUpdateResult},
 };
 use icechunk_macros::tokio_test;
@@ -109,4 +110,41 @@ async fn a_header_the_signer_signed_but_dropped_fails_the_request() {
 
     assert!(result.is_err(), "{result:?}");
     assert_eq!(signer.signed(), 1);
+}
+
+#[tokio_test]
+async fn copies_are_rewritten_because_signers_refuse_copy_object() {
+    let signer = RemoteSigner::start(None, None).await;
+    let storage = signer.storage("copy");
+    let settings = single_try();
+    let ctx = StorageContext::unattributed(&settings);
+    let v1 = put(&storage, &ctx, "repo", b"first", None).await.must_write().unwrap();
+
+    let copied = storage.copy_object(&ctx, "repo", "backup/1", None, &v1).await.unwrap();
+    assert!(matches!(copied, VersionedUpdateResult::Updated { .. }));
+    assert_eq!(read(&storage, &ctx, "backup/1", None).await, b"first");
+
+    put(&storage, &ctx, "repo", b"second", Some(&v1)).await.must_write().unwrap();
+    let stale = storage.copy_object(&ctx, "repo", "backup/2", None, &v1).await.unwrap();
+    assert!(matches!(stale, VersionedUpdateResult::NotOnLatestVersion));
+    assert!(storage.get_object(&ctx, "backup/2", None).await.is_err());
+}
+
+#[tokio_test]
+async fn a_repository_commits_and_branches_through_the_signer() {
+    let signer = RemoteSigner::start(None, None).await;
+    let storage = signer.storage("repository");
+
+    let repo = Repository::create(Arc::clone(&storage)).execute().await.unwrap();
+    let mut session = repo.writable_session("main").await.unwrap();
+    session.add_group(Path::root(), Bytes::new()).await.unwrap();
+    let snapshot = session.commit("first").execute().await.unwrap();
+    // Each update of the repo object backs up the previous one first.
+    repo.create_branch("dev", &snapshot).await.unwrap();
+    repo.create_tag("v1", &snapshot).await.unwrap();
+
+    let reopened = Repository::open(storage).execute().await.unwrap();
+    let branches = reopened.list_branches().await.unwrap();
+    assert!(branches.contains("dev"), "{branches:?}");
+    assert_eq!(reopened.lookup_tag("v1").await.unwrap(), snapshot);
 }

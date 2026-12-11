@@ -145,11 +145,15 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut body = vec![0; length];
     reader.read_exact(&mut body).await.unwrap();
 
-    let (status, body) = if authorized {
-        signed.fetch_add(1, Ordering::SeqCst);
-        ("200 OK", sign_request(&serde_json::from_slice(&body).unwrap(), drops))
-    } else {
+    let request: Value =
+        if authorized { serde_json::from_slice(&body).unwrap() } else { Value::Null };
+    let (status, body) = if !authorized {
         ("401 Unauthorized", json!({"error": "unknown token"}))
+    } else if let Some(header) = unsignable_header(&request) {
+        ("403 Forbidden", json!({"error": format!("cannot sign `{header}`")}))
+    } else {
+        signed.fetch_add(1, Ordering::SeqCst);
+        ("200 OK", sign_request(&request, drops))
     };
     let body = body.to_string();
     let response = format!(
@@ -160,6 +164,41 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut stream = reader.into_inner();
     stream.write_all(response.as_bytes()).await.unwrap();
     let _ = stream.shutdown().await;
+}
+
+/// The `x-` headers Lakekeeper signs since 0.13.9. It refuses any other, so a
+/// request carrying one (`x-amz-user-agent`, `x-amz-copy-source`) fails here too.
+const SIGNABLE_X_HEADERS: &[&str] = &[
+    "x-amz-content-sha256",
+    "x-amz-date",
+    "x-amz-security-token",
+    "x-amzn-trace-id",
+    "x-amz-decoded-content-length",
+    "x-amz-mp-object-size",
+    "x-amz-sdk-checksum-algorithm",
+    "x-amz-te",
+    "x-amz-trailer",
+    "x-amz-expected-bucket-owner",
+    "x-amz-if-match-initiated-time",
+    "x-amz-if-match-last-modified-time",
+    "x-amz-if-match-size",
+    "x-amz-max-parts",
+    "x-amz-object-attributes",
+    "x-amz-part-number-marker",
+    "x-amz-request-payer",
+    "x-amz-write-offset-bytes",
+    "x-amz-storage-class",
+];
+
+fn unsignable_header(request: &Value) -> Option<String> {
+    request["headers"].as_object().unwrap().keys().map(|k| k.to_ascii_lowercase()).find(
+        |name| {
+            name.starts_with("x-")
+                && !SIGNABLE_X_HEADERS.contains(&name.as_str())
+                && !name.starts_with("x-amz-checksum-")
+                && !name.starts_with("x-amz-meta-")
+        },
+    )
 }
 
 fn sign_request(request: &Value, drops: Option<&str>) -> Value {

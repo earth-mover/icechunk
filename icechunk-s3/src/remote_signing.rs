@@ -50,6 +50,11 @@ use tokio::sync::Mutex;
 const CONTENT_SHA256_HEADER: &str = "x-amz-content-sha256";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
+/// Dropped before signing. Signers that only sign listed `x-` headers refuse it
+/// (Lakekeeper from 0.13.9), and S3 requires every `x-amz-` header to be signed.
+/// The `user-agent` header carries the same information.
+const SDK_USER_AGENT_HEADER: &str = "x-amz-user-agent";
+
 #[derive(Debug, Serialize)]
 struct SignRequest<'a> {
     region: &'a str,
@@ -179,6 +184,7 @@ async fn sign_request(
     if !request.headers().contains_key(CONTENT_SHA256_HEADER) {
         request.headers_mut().insert(CONTENT_SHA256_HEADER, UNSIGNED_PAYLOAD);
     }
+    request.headers_mut().remove(SDK_USER_AGENT_HEADER);
 
     let mut headers: HashMap<String, Vec<String>> = HashMap::new();
     for (name, value) in request.headers() {
@@ -476,6 +482,17 @@ mod tests {
         assert_eq!(s3.header("authorization"), Some("signed-0"));
         assert_eq!(s3.header("x-amz-content-sha256"), Some("UNSIGNED-PAYLOAD"));
         assert_eq!(s3.header("x-warehouse"), None);
+    }
+
+    #[tokio_test]
+    async fn the_sdk_user_agent_header_is_neither_signed_nor_sent() {
+        let (http, log) = transport(signs, s3_ok);
+        get(&client(http, static_token())).await.unwrap();
+
+        let log = log.lock().unwrap();
+        assert!(log.signer[0].json()["headers"].get("x-amz-user-agent").is_none());
+        assert_eq!(log.s3[0].header("x-amz-user-agent"), None);
+        assert!(log.s3[0].header("user-agent").is_some());
     }
 
     #[tokio_test]
