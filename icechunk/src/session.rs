@@ -1162,15 +1162,6 @@ impl Session {
         }
     }
 
-    fn get_splits(
-        &mut self,
-        path: &Path,
-        shape: &ArrayShape,
-        dimension_names: &Option<Vec<DimensionName>>,
-    ) -> ManifestSplits {
-        self.config.manifest().splitting().get_split_sizes(path, shape, dimension_names)
-    }
-
     // Helper function that accepts a NodeSnapshot instead of a path,
     // this lets us do bulk sets (and deletes) without repeatedly grabbing the node.
     pub(crate) async fn set_node_chunk_ref(
@@ -1795,20 +1786,6 @@ impl Session {
         properties: Option<SnapshotProperties>,
         commit_method: CommitMethod,
     ) -> SessionResult<SnapshotId> {
-        let nodes = self.list_nodes(&Path::root()).await?.collect::<Vec<_>>();
-        // We need to populate the `splits` before calling `commit`.
-        // In the normal chunk setting workflow, that would've been done by `set_chunk_ref`
-        for node in nodes.into_iter().flatten() {
-            if let NodeSnapshot {
-                path,
-                node_data: NodeData::Array { shape, dimension_names, .. },
-                ..
-            } = node
-            {
-                self.get_splits(&path, &shape, &dimension_names);
-            }
-        }
-
         let splitting_config_serialized =
             serde_json::to_value(self.config.manifest().splitting()).capture()?;
         let mut properties = properties.unwrap_or_default();
@@ -1854,12 +1831,8 @@ impl Session {
         let properties = self.resolve_properties(properties);
         let num_updates = self.config().num_updates_per_repo_info_file();
         {
-            // we need to play this trick because we need to borrow from self twice
-            // once to get the mutable change set, and other to compute
-            // and pass splits
-            // This solution first call the function to trigger any
-            // errors, and then it takes the mutable ref again
-            // without referencing self, only the field
+            // `change_set_mut` fails if the session cannot write. The code below borrows
+            // the field directly, so `do_commit` can borrow other fields of `self`.
             let _ = self.change_set_mut()?;
         }
         let has_default_commit_metadata = !self.default_commit_metadata.is_empty();
@@ -7193,19 +7166,12 @@ mod tests {
     #[icechunk_macros::tokio_test]
     // Test rebase over a commit with a resize.
     //
-    // Error-triggering flow:
-    // 1. Session A starts from snapshot S1 (array shape [5, 1])
-    // 2. Splits are cached for the array with extent [0..5)
-    // 3. Session A writes chunk [3]
-    // 4. Meanwhile, another session resizes array to [20, 1] and writes chunk [10]
-    // 5. Session A rebases to the new snapshot
-    // 6. BUG: Session A's splits are NOT updated (still [0..5))
-    // 7. Session A commits - during flush, verified_node_chunk_iterator filters
-    //    parent chunks by extent, dropping chunk [10] because it's outside [0..5)
-    // 8. Result: chunk [10] is lost
-    //
-    // With IC1, doing this correctly requires updating Session.splits during rebase to match the new
-    // parent snapshot's array shapes.
+    // Flow:
+    // 1. Session A starts from snapshot S1 (array shape [5, 1]).
+    // 2. Session A writes chunk [3].
+    // 3. Another session resizes the array to [20, 1] and writes chunk [10].
+    // 4. Session A rebases to the new snapshot and commits.
+    // 5. The commit must keep chunk [10], which is outside the S1 extent [0..5).
     async fn test_rebase_over_resize() -> Result<(), Box<dyn Error>> {
         struct YoloSolver;
         #[async_trait]
