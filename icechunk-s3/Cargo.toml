@@ -28,11 +28,13 @@ aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
 aws-smithy-runtime.workspace = true
 aws-smithy-runtime-api.workspace = true
+aws-smithy-types.workspace = true
 aws-smithy-types-convert.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
 tracing.workspace = true

@@ -42,7 +42,7 @@ use futures::{
 };
 pub use icechunk_storage::s3_config::{
     S3ChecksumAlgorithm, S3Credentials, S3CredentialsFetcher, S3Options,
-    S3StaticCredentials,
+    S3RemoteSigningConfig, S3StaticCredentials,
 };
 use icechunk_storage::{
     DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings,
@@ -62,6 +62,8 @@ use tokio_util::io::StreamReader;
 use tracing::{error, instrument, trace, warn};
 use typed_path::Utf8UnixPath;
 use uuid::Uuid;
+
+mod remote_signing;
 
 /// How object keys are laid out inside the bucket for a given repository.
 ///
@@ -347,19 +349,23 @@ pub async fn mk_client(
     };
     aws_config = aws_config.stalled_stream_protection(stalled_stream);
 
-    match icechunk_storage::tls::tls_ca_bundle() {
-        Ok(None) => {}
-        Ok(Some(pem)) => {
-            aws_config = aws_config.http_client(https_client_with_roots(Some(pem)));
-        }
+    // A custom CA bundle needs its own HTTPS client; remote signing, when on,
+    // wraps that client rather than replacing it.
+    let ca_client = match icechunk_storage::tls::tls_ca_bundle() {
+        Ok(None) => None,
+        Ok(Some(pem)) => Some(https_client_with_roots(Some(pem))),
         // S3Storage::new rejects a bad file, so only a deserialized storage gets here.
         // An empty trust store fails every request instead of a silent fallback to system roots.
         Err(err) => {
             tracing::error!("{err}");
-            aws_config = aws_config.http_client(https_client_with_roots(None));
+            Some(https_client_with_roots(None))
         }
+    };
+    if let Some(client) = &ca_client {
+        aws_config = aws_config.http_client(client.clone());
     }
 
+    let mut remote_signing = None;
     match credentials {
         S3Credentials::FromEnv => {}
         S3Credentials::Anonymous => aws_config = aws_config.no_credentials(),
@@ -376,6 +382,12 @@ pub async fn mk_client(
         S3Credentials::Refreshable(fetcher) => {
             aws_config =
                 aws_config.credentials_provider(ProvideRefreshableCredentials(fetcher));
+        }
+        S3Credentials::RemoteSigning(signing_config) => {
+            // The SDK sends unsigned requests; our HTTP client wrapper gets them
+            // signed by the remote signer just before transmission.
+            aws_config = aws_config.no_credentials();
+            remote_signing = Some(signing_config);
         }
     }
 
@@ -421,9 +433,28 @@ pub async fn mk_client(
     // Unset fields keep the SDK defaults.
     aws_config = aws_config.timeout_config(timeout_builder.build());
 
-    let mut s3_builder = Builder::from(&aws_config.load().await)
+    let sdk_config = aws_config.load().await;
+    let mut s3_builder = Builder::from(&sdk_config)
         .force_path_style(config.force_path_style)
         .retry_config(retry_config);
+
+    if let Some(signing_config) = remote_signing {
+        // `SdkConfig` doesn't carry the default HTTP client (it's installed later,
+        // when the S3 client is built), so we get the same default and wrap it.
+        #[expect(clippy::expect_used)]
+        let inner = match ca_client {
+            Some(client) => client,
+            None => remote_signing::default_http_client()
+                .expect("default HTTPS client should be available"),
+        };
+        let region = sdk_config
+            .region()
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "us-east-1".to_string());
+        s3_builder = s3_builder.http_client(
+            remote_signing::RemoteSigningHttpClient::new(inner, signing_config, region),
+        );
+    }
 
     // credentials may take a while to refresh, defaults are too strict
     let id_cache = IdentityCache::lazy()
@@ -1197,6 +1228,9 @@ impl Storage for S3Storage {
         content_type: Option<&str>,
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
+        if matches!(self.credentials, S3Credentials::RemoteSigning(_)) {
+            return self.copy_by_rewriting(ctx, from, to, content_type, version).await;
+        }
         let layout = self.layout(ctx).await?;
         let from = format!("{}/{}", self.bucket, self.key_for(layout, from));
         let to = self.key_for(layout, to);
@@ -1494,6 +1528,63 @@ impl Storage for S3Storage {
 }
 
 impl S3Storage {
+    /// `copy_object` without `CopyObject`: reads the source, if still at `version`,
+    /// and writes it to `to`. Remote signers may refuse to sign copies (Lakekeeper
+    /// from 0.13.9 does), because the copy source is a second key to authorize.
+    async fn copy_by_rewriting(
+        &self,
+        ctx: &StorageContext<'_>,
+        from: &str,
+        to: &str,
+        content_type: Option<&str>,
+        version: &VersionInfo,
+    ) -> StorageResult<VersionedUpdateResult> {
+        let layout = self.layout(ctx).await?;
+        let mut req = self
+            .get_client(ctx.settings)
+            .await
+            .get_object()
+            .bucket(self.bucket.clone())
+            .key(self.key_for(layout, from));
+        if ctx.settings.unsafe_use_conditional_update()
+            && let Some(etag) = version.etag()
+        {
+            req = req.if_match(strip_quotes(etag));
+        }
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+        let bytes =
+            match req.customize().config_override(attribution_override(ctx)).send().await
+            {
+                Ok(output) => output
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|e| {
+                        StorageError::capture(StorageErrorKind::IOError(e.into()))
+                    })?
+                    .into_bytes(),
+                Err(sdk_err) => {
+                    let status = sdk_err.raw_response().map(|r| r.status().as_u16());
+                    return match sdk_err.as_service_error() {
+                        _ if status == Some(412) => {
+                            Ok(VersionedUpdateResult::NotOnLatestVersion)
+                        }
+                        Some(e) if e.is_no_such_key() => obj_not_found_res(),
+                        _ if status == Some(404) => obj_not_found_res(),
+                        _ => obj_store_error_res(sdk_err),
+                    };
+                }
+            };
+        match self.put_object(ctx, to, bytes, content_type, Vec::new(), None).await? {
+            VersionedUpdateResult::Updated { .. } => {
+                Ok(VersionedUpdateResult::Updated { new_version: version.clone() })
+            }
+            not_latest @ VersionedUpdateResult::NotOnLatestVersion => Ok(not_latest),
+        }
+    }
+
     async fn get_object_range_conditional(
         &self,
         ctx: &StorageContext<'_>,
