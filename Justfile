@@ -841,7 +841,7 @@ r-toolchain-env:
 [group('r')]
 [doc("Install the R packages used to build, test and check the R package (from the configured repositories, e.g. the RSPM binaries set up by setup-r)")]
 r-deps:
-  Rscript -e 'if (getOption("repos")[["CRAN"]] == "@CRAN@") options(repos = c(CRAN = "https://cloud.r-project.org")); install.packages(c("jsonlite", "R6", "knitr", "rmarkdown", "pizzarr", "zarr", "bit64", "testthat", "withr", "roxygen2", "lintr", "covr"))'
+  Rscript -e 'if (getOption("repos")[["CRAN"]] == "@CRAN@") options(repos = c(CRAN = "https://cloud.r-project.org")); install.packages(c("jsonlite", "R6", "knitr", "rmarkdown", "pizzarr", "zarr", "bit64", "testthat", "withr", "roxygen2", "lintr", "covr")); for (p in c("pizzarr", "zarr", "bit64")) loadNamespace(p)'
 
 [group('r')]
 [doc("Install the R package from icechunk-r/, built against the in-repo icechunk crate, with its test hooks")]
@@ -896,9 +896,9 @@ r-lint: r-install r-local-manifest
   just r-check-deps
 
 [group('r')]
-[doc("Check the dependencies of the source tarball (src/rust/Cargo.lock, crates.io) with cargo-deny")]
+[doc("Check the dependencies of the source tarball (src/rust/Cargo.lock, crates.io) with cargo-deny and the root deny.toml")]
 r-check-deps *args:
-  cargo deny --manifest-path icechunk-r/src/rust/Cargo.toml --locked --all-features check --config "$PWD/deny.toml" "$@"
+  cargo deny --manifest-path icechunk-r/src/rust/Cargo.toml --locked --all-features check "$@"
 
 [group('r')]
 [script]
