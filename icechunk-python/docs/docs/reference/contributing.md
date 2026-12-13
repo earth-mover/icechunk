@@ -542,6 +542,23 @@ The latest official Rust release usually lags a couple of days before it is avai
 As Icechunk starts to be packaged for other distributions and package managers
 we might review this policy to include older Rust releases.
 
+### R Development Workflow
+
+The experimental R bindings live in `icechunk-r/`. They need R 4.2 or later and the Rust toolchain above. The package's crate links against R, so it is its own Cargo workspace rather than a member of Icechunk's; the `just r-*` recipes build it with R's own tools, against the in-repo `icechunk` crate (see `icechunk-r/README.md` for how its source tarball builds against crates.io instead):
+
+```bash
+just r-deps      # install the R packages used to build, test and check
+just rustfs-up   # optional: start RustFS, so that the S3 tests run too
+just r-test      # install the package and run its testthat suite
+just r-lint      # lintr, rustfmt, clippy and cargo-deny
+just r-check     # R CMD check --as-cran on the source tarball (uses icechunk from crates.io)
+just r-coverage  # R and Rust line coverage (R tests and Rust unit tests)
+```
+
+After changing roxygen comments, run `just r-document`. See `icechunk-r/README.md` for details.
+
+R CI (`.github/workflows/r-ci.yaml`) runs on pull requests only when they change `icechunk-r/`. Changes to the core crates run it on `main`, nightly and on demand. Its failures on `main` or nightly do not block core work: the maintainers of the R package (its owners in `.github/CODEOWNERS`) fix them, in the R package or with a separate pull request.
+
 ### Building Documentation
 
 #### Python Documentation

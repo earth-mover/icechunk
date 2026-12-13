@@ -20,11 +20,11 @@ Maintained and released from the main [icechunk repository](https://github.com/e
 
 ## Experimental
 
-Bindings that live in their own repositories, linked below.
-They bind to the Rust implementation but are not officially supported yet, and their APIs change without notice.
+These bind to the Rust implementation but are not officially supported yet, and their APIs change without notice.
 
 | Language | Package | Access | Notes |
 |---|---|---|---|
+| R | [icechunk-r](https://github.com/earth-mover/icechunk/tree/main/icechunk-r) | Read and write | Prototype bindings over extendr, in the main repository. Works with pizzarr and zarr. Not on CRAN. [R docs](reference/icechunk-r.md) |
 | Java | [icechunk-java](https://github.com/earth-mover/icechunk-java) | Read and write | Bindings over JNI, a zarr-java store, and connectors for N5, Fiji and BigDataViewer. Not on Maven Central. |
 | Julia | [Zarrs.jl](https://github.com/earth-mover/Zarrs.jl) | Read and write | Julia bindings to the zarrs Rust crate, with Icechunk support. |
 
@@ -50,8 +50,8 @@ Some community projects implement the spec directly themselves, rather than usin
 
 ## R
 
-Native R bindings are planned.
-Today, R can use the Python library through [reticulate](https://rstudio.github.io/reticulate/):
+The experimental [R package](reference/icechunk-r.md) binds the Rust implementation directly.
+R can also use the Python library through [reticulate](https://rstudio.github.io/reticulate/):
 
 ```r
 library(reticulate)

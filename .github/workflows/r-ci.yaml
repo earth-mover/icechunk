@@ -1,0 +1,250 @@
+name: R CI
+
+# The R bindings in icechunk-r/ are an experimental prototype. Inside this checkout they build
+# against the in-repo icechunk crate (icechunk-r/tools/local-core.R); their source tarball,
+# which `R CMD check` tests, builds against icechunk from crates.io with the committed
+# Cargo.lock.
+#
+# Pull requests run this only when they touch the R package. Changes to the core crates run
+# it on main, nightly and on demand, so that R CI costs nothing on core pull requests.
+# Failures on main and nightly do not block core work; the R package's maintainers fix them
+# (see the contributing guide).
+#
+# Rust: the toolchain of icechunk-python/pixi.lock's default environment (as the other
+# workflows use through pixi) and the R crate's rust-version, read by `just r-toolchain-env`.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "icechunk-r/**"
+      - ".github/workflows/r-ci.yaml"
+  push:
+    branches:
+      - main
+      - "support/**"
+    paths:
+      - "icechunk-r/**"
+      - "icechunk/**"
+      - "icechunk-arrow-object-store/**"
+      - "icechunk-format/**"
+      - "icechunk-macros/**"
+      - "icechunk-s3/**"
+      - "icechunk-storage/**"
+      - "icechunk-types/**"
+      - "Cargo.toml"
+      - "Justfile"
+      - "deny.toml"
+      # the Rust toolchain, and the icechunk-python of the round-trip test
+      - "icechunk-python/pixi.lock"
+      - "icechunk-python/pyproject.toml"
+      - "icechunk-python/Cargo.toml"
+      - "icechunk-python/src/**"
+      - "icechunk-python/python/**"
+      - ".github/workflows/r-ci.yaml"
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  # event_name keeps a push to main from cancelling the running nightly
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # don't cancel main runs: the post-job cache saves only happen there
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  NOT_CRAN: "true"
+
+jobs:
+  lint:
+    name: Lint (lintr, rustfmt, clippy, cargo-deny, MSRV, Rust unit tests)
+    if: github.event_name != 'schedule' || github.repository == 'earth-mover/icechunk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@v2.14.0
+        with:
+          use-public-rspm: true
+      - name: Cache R packages
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: r-lint-${{ runner.os }}-${{ hashFiles('icechunk-r/DESCRIPTION', 'Justfile') }}
+      - name: Install just and cargo-deny
+        uses: taiki-e/install-action@v2.90.11
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: just,cargo-deny
+      - name: Read the Rust toolchain versions
+        run: just r-toolchain-env >> "$GITHUB_ENV"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" "$R_CRATE_MSRV" --profile minimal
+          rustup component add rustfmt clippy --toolchain "$RUST_TOOLCHAIN"
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Cache Dependencies
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: icechunk-r/src/rust
+          key: r-lint-${{ env.RUST_TOOLCHAIN }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install R packages
+        run: just r-deps
+      - name: Lint
+        run: just r-lint
+      - name: MSRV
+        run: just r-msrv
+      - name: Rust unit tests
+        run: just r-rust-test
+
+  test:
+    name: Test (${{ matrix.os }})
+    if: github.event_name != 'schedule' || github.repository == 'earth-mover/icechunk'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows is not tested yet: extendr builds there with the GNU toolchain of Rtools.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install just
+        uses: taiki-e/install-action@v2.90.11
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: just
+      - name: Install cargo-llvm-cov
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2.90.11
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: cargo-llvm-cov
+      - name: Start RustFS
+        # Docker services run on the Linux runners only; elsewhere the S3 tests skip.
+        if: runner.os == 'Linux'
+        run: just services-start rustfs_init
+      - uses: r-lib/actions/setup-r@v2.14.0
+        with:
+          use-public-rspm: true
+      - name: Cache R packages
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: r-test-${{ runner.os }}-${{ hashFiles('icechunk-r/DESCRIPTION', 'Justfile') }}
+      - name: Read the Rust toolchain versions
+        run: just r-toolchain-env >> "$GITHUB_ENV"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          if [ "$RUNNER_OS" = "Linux" ]; then rustup component add llvm-tools; fi
+      - name: Cache Dependencies
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          # the second entry caches the build of icechunk-python on push and nightly runs
+          workspaces: |
+            icechunk-r/src/rust
+            . -> target
+          key: r-test-${{ matrix.os }}-${{ env.RUST_TOOLCHAIN }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-python@v7.1.0
+        if: runner.os == 'Linux'
+        with:
+          python-version: "3.13"
+      - name: icechunk-python for the round-trip test (PyPI)
+        # Pull requests touch only the R package: test it against the released Python package.
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: |
+          python -m pip install icechunk zarr numpy
+          echo "ICECHUNK_R_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: icechunk-python for the round-trip test (this checkout)
+        # On main, nightly and on demand the R package is tested against the in-repo core, so
+        # the round trip uses the in-repo Python package too.
+        if: runner.os == 'Linux' && github.event_name != 'pull_request'
+        env:
+          MATURIN_PEP517_ARGS: "--profile ci-wheel"
+        run: |
+          python -m pip install ./icechunk-python numpy zarr
+          echo "ICECHUNK_R_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Install R packages
+        run: just r-deps
+      - name: Wait for RustFS
+        if: runner.os == 'Linux'
+        run: just rustfs-join
+      - name: Test with coverage
+        # Fails unless every line of R and Rust code is covered (tools/coverage.R).
+        if: runner.os == 'Linux'
+        env:
+          ICECHUNK_R_TEST_NETWORK: "true"
+          R_COVERAGE_DIR: ${{ runner.temp }}/r-coverage
+        run: |
+          mkdir -p "$R_COVERAGE_DIR"
+          just r-coverage
+      - name: Upload coverage report
+        if: runner.os == 'Linux' && always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: r-coverage
+          path: ${{ runner.temp }}/r-coverage/coverage_r.xml
+          if-no-files-found: ignore
+      - name: Test
+        if: runner.os == 'macOS'
+        run: just r-test
+
+  check:
+    # R CMD check of the source tarball, which builds against icechunk from crates.io
+    name: R CMD check (${{ matrix.os }})
+    if: github.event_name != 'schedule' || github.repository == 'earth-mover/icechunk'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      # icechunk is not on CRAN; skip the remote CRAN incoming checks
+      _R_CHECK_CRAN_INCOMING_REMOTE_: "false"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-pandoc@v2.14.0
+      - uses: r-lib/actions/setup-r@v2.14.0
+        with:
+          use-public-rspm: true
+      - name: Cache R packages
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: r-check-${{ runner.os }}-${{ hashFiles('icechunk-r/DESCRIPTION', 'Justfile') }}
+      - name: Install just
+        uses: taiki-e/install-action@v2.90.11
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: just
+      - name: Read the Rust toolchain versions
+        run: just r-toolchain-env >> "$GITHUB_ENV"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Install R packages
+        run: just r-deps
+      - name: R CMD check
+        run: just r-check
