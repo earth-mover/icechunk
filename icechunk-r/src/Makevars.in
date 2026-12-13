@@ -13,7 +13,7 @@ $(SHLIB): $(STATLIB)
 # --print=native-static-libs reports the system libraries the static library needs.
 $(STATLIB):
 	export PATH="$(PATH):$(HOME)/.cargo/bin" && \
-	RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build --lib @CARGO_ARGS@ --target-dir $(TARGET_DIR)
+	@CARGO_ENV@RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build --lib @CARGO_ARGS@ --target-dir $(TARGET_DIR)
 
 rust_clean: $(SHLIB)
 	@CLEAN_TARGET@
