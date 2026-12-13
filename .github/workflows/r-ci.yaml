@@ -98,6 +98,10 @@ jobs:
           workspaces: icechunk-r/src/rust
           key: r-lint-${{ env.RUST_TOOLCHAIN }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install system libraries
+        # libblosc for the zarr package's blosc dependency (Linux binaries link it)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libblosc1
       - name: Install R packages
         run: just r-deps
       - name: Lint
@@ -181,6 +185,10 @@ jobs:
         run: |
           python -m pip install ./icechunk-python numpy zarr
           echo "ICECHUNK_R_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Install system libraries
+        # libblosc for the zarr package's blosc dependency (Linux binaries link it)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libblosc1
       - name: Install R packages
         run: just r-deps
       - name: Wait for RustFS
@@ -244,6 +252,10 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
+      - name: Install system libraries
+        # libblosc for the zarr package's blosc dependency (Linux binaries link it)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libblosc1
       - name: Install R packages
         run: just r-deps
       - name: R CMD check
