@@ -42,6 +42,21 @@ pkg_libs_extra <- if (Sys.info()[["sysname"]] == "Darwin") {
   ""
 }
 
+# macOS: build the C code of dependencies (aws-lc-sys, ...) for the same minimum macOS as the
+# Rust code. Without MACOSX_DEPLOYMENT_TARGET, cc targets the SDK version, which can be newer
+# than the version R links for; the linker then warns, which R CMD check reports.
+cargo_env <- ""
+if (Sys.info()[["sysname"]] == "Darwin" && !nzchar(Sys.getenv("MACOSX_DEPLOYMENT_TARGET"))) {
+  target <- tryCatch(
+    suppressWarnings(
+      system2("rustc", c("--print", "deployment-target"), stdout = TRUE, stderr = FALSE)
+    ),
+    error = function(e) character()
+  )
+  target <- grep("^MACOSX_DEPLOYMENT_TARGET=[0-9.]+$", target, value = TRUE)
+  if (length(target) > 0L) cargo_env <- paste0("export ", target[[1L]], " && ")
+}
+
 is_windows <- .Platform[["OS.type"]] == "windows"
 template <- if (is_windows) "src/Makevars.win.in" else "src/Makevars.in"
 output <- if (is_windows) "src/Makevars.win" else "src/Makevars"
@@ -51,6 +66,7 @@ makevars <- gsub("@CARGO_ARGS@", paste(cargo_args, collapse = " "), makevars, fi
 makevars <- gsub("@PROFILE_DIR@", if (is_debug) "debug" else "release", makevars, fixed = TRUE)
 makevars <- gsub("@CLEAN_TARGET@", clean_target, makevars, fixed = TRUE)
 makevars <- gsub("@PKG_LIBS_EXTRA@", pkg_libs_extra, makevars, fixed = TRUE)
+makevars <- gsub("@CARGO_ENV@", cargo_env, makevars, fixed = TRUE)
 
 con <- file(output, open = "wb")
 writeLines(makevars, con, sep = "\n")
