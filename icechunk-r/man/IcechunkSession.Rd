@@ -8,7 +8,8 @@ A view of a repository at one snapshot. Read-only sessions come from
 \code{repo$readonly_session()}; writable sessions from \code{repo$writable_session()} track
 uncommitted changes until \code{commit()}.
 
-Get a key/value interface with \verb{$store}.
+Get a key/value interface with \verb{$store}, a pizzarr store with
+\code{\link[=as_pizzarr_store]{as_pizzarr_store()}}, or a zarr store with \code{\link[=as_zarr_store]{as_zarr_store()}}.
 
 A commit fails with an \code{icechunk_conflict_error} when the branch moved after the
 session started; see \link{icechunk_conditions}.

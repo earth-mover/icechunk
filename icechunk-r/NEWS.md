@@ -2,7 +2,8 @@
 
 * First prototype, in the Icechunk repository: local, in-memory, S3 and GCS storage;
   repositories with branches, tags and ancestry; read-only and writable sessions with
-  commit; and a Zarr key/value store. Built on the Icechunk Rust crate 2.4.
+  commit; a Zarr key/value store; a pizzarr store adapter, and a read-only store adapter
+  for the zarr package. Built on the Icechunk Rust crate 2.4.
 * Names and arguments follow icechunk-python: `local_filesystem_storage()`,
   `in_memory_storage()`, `s3_storage()` and `gcs_storage()` with credential arguments,
   `s3_static_credentials()`, `s3_from_env_credentials()`, `s3_credentials()`,

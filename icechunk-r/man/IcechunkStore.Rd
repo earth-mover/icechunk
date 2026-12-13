@@ -6,7 +6,7 @@
 \description{
 The Zarr key/value interface over a session: keys are strings such as
 \code{"temperature/zarr.json"} or \code{"temperature/c/0/0"} (no leading slash) and values are
-raw vectors. This class moves bytes only.
+raw vectors. This class moves bytes only; use \code{\link[=as_pizzarr_store]{as_pizzarr_store()}} to decode arrays.
 
 Get one with \code{session$store}. Writes (\code{set()}, \code{set_if_not_exists()}, \code{delete()},
 \code{delete_dir()}) run to completion after a first Ctrl-C (see "Interrupts" in
