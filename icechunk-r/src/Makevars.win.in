@@ -1,0 +1,26 @@
+# Template for src/Makevars.win, written by tools/config.R (run by `configure.win`).
+TARGET = $(subst 64,x86_64,$(subst 32,i686,$(WIN)))-pc-windows-gnu
+
+TARGET_DIR = ./rust/target
+LIBDIR = $(TARGET_DIR)/$(TARGET)/@PROFILE_DIR@
+STATLIB = $(LIBDIR)/libicechunk_r.a
+PKG_LIBS = -L$(LIBDIR) -licechunk_r -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lcrypt32 -lsecur32 -lncrypt -lkernel32 -lole32 -loleaut32 -lpsapi
+
+all: $(SHLIB) rust_clean
+
+.PHONY: $(STATLIB)
+
+$(SHLIB): $(STATLIB)
+
+# Rust's GNU target links libgcc_eh, which Rtools does not ship; an empty one satisfies it.
+$(STATLIB):
+	mkdir -p $(TARGET_DIR)/libgcc_mock
+	touch $(TARGET_DIR)/libgcc_mock/libgcc_eh.a
+	export LIBRARY_PATH="$(LIBRARY_PATH);$(CURDIR)/$(TARGET_DIR)/libgcc_mock" && \
+	RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build --target=$(TARGET) --lib @CARGO_ARGS@ --target-dir=$(TARGET_DIR)
+
+rust_clean: $(SHLIB)
+	@CLEAN_TARGET@
+
+clean:
+	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR)
