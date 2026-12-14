@@ -695,7 +695,7 @@ jobs:
           persist-credentials: false
 
       - name: Install just
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.16
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -751,7 +751,7 @@ jobs:
         run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')" >> "$GITHUB_OUTPUT"
 
       - name: Install just and wasm-bindgen-test-runner
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.16
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:

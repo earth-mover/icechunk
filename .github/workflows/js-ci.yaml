@@ -104,7 +104,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: yarn
@@ -238,7 +238,7 @@ jobs:
           version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install just and wasm-bindgen
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.16
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -283,13 +283,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Install just
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.16
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: just
       - name: Setup node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
       - name: Download artifact
@@ -330,7 +330,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: yarn
