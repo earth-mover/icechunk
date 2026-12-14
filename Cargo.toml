@@ -254,6 +254,10 @@ strip = "symbols"
 [profile.ci.package."*"]
 opt-level = 1
 
+# Its protocol model checks are CPU-bound state-space searches.
+[profile.ci.package.icechunk-fs]
+opt-level = 3
+
 # The docs builder starts from an empty cargo cache on every build and only
 # needs an importable extension module, so nothing here trades compile time
 # for runtime speed.
