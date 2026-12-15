@@ -187,10 +187,97 @@ const arr = await zarr.open(root.resolve('/temperature'), { kind: 'array' })
 const data = await zarr.get(arr)
 ```
 
+The server must honor `Range` headers: a ranged read answered with anything but `206 Partial
+Content` is an error. A bucket read from another origin must allow `GET` and the `Range` header in
+its CORS configuration and expose the `ETag` header. Fetch storage lists objects only
+for repositories written by Icechunk 1; opening and reading newer ones takes only `GET` requests.
+
+#### Private buckets
+
+`createFetchStorage` sends unauthenticated requests. To read a private bucket, implement the storage
+with `Storage.newCustom` (see [Custom storage](#custom-storage)), and authenticate each request in
+it. Reading a repository needs only two callbacks, `getObjectRange` and `getObjectConditional`,
+which both make `GET` requests; the others can throw.
+
+This example reads through short-lived presigned URLs that your own server issues. A presigned
+`GET` URL signs only the `host` header by default, so the same URL serves ranged reads:
+
+```typescript
+import { Repository, Storage } from '@earthmover/icechunk'
+
+const REPO = 'https://my-bucket.s3.us-east-1.amazonaws.com/my-repo.icechunk'
+
+// Ask your server for a short-lived presigned GET URL for one object of the repository
+async function signedUrl(path) {
+  const resp = await fetch(`/api/presign?url=${encodeURIComponent(`${REPO}/${path}`)}`)
+  if (!resp.ok) throw new Error(`Presigning ${path} failed: HTTP ${resp.status}`)
+  return (await resp.json()).url
+}
+
+async function get(path, headers) {
+  const resp = await fetch(await signedUrl(path), { headers })
+  // Icechunk recognizes a missing object by "ObjectNotFound" in the error message
+  if (resp.status === 404) throw new Error(`ObjectNotFound: ${path}`)
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${path}`)
+  return resp
+}
+
+const etag = (resp) => resp.headers.get('ETag') ?? undefined
+const unsupported = async () => {
+  throw new Error('Not supported by this read-only storage')
+}
+
+const storage = Storage.newCustom({
+  canWrite: async () => false,
+  getObjectRange: async (_err, { path, rangeStart, rangeEnd }) => {
+    if (rangeStart == null) {
+      const resp = await get(path)
+      return { data: new Uint8Array(await resp.arrayBuffer()), version: { etag: etag(resp) } }
+    }
+    const end = rangeEnd == null ? '' : rangeEnd - 1
+    const resp = await get(path, { Range: `bytes=${rangeStart}-${end}` })
+    const data = new Uint8Array(await resp.arrayBuffer())
+    // A server or proxy that ignores Range answers 200 with the whole object:
+    // never hand those bytes back as the range
+    if (resp.status !== 206 || (rangeEnd != null && data.byteLength !== rangeEnd - rangeStart)) {
+      throw new Error(`Expected bytes ${rangeStart}-${end} of ${path}, got HTTP ${resp.status} with ${data.byteLength} bytes`)
+    }
+    return { data, version: { etag: etag(resp) } }
+  },
+  getObjectConditional: async (_err, { path }) => {
+    const resp = await get(path)
+    return { kind: 'modified', data: new Uint8Array(await resp.arrayBuffer()), newVersion: { etag: etag(resp) } }
+  },
+  // Not used to read a repository: listing, HEAD and writes
+  listObjects: unsupported,
+  getObjectLastModified: unsupported,
+  putObject: unsupported,
+  copyObject: unsupported,
+  deleteBatch: unsupported,
+})
+
+const repo = await Repository.open(storage)
+const session = await repo.readonlySession({ branch: 'main' })
+```
+
+Other ways to authenticate change only `get`:
+
+- **A token in a header** (a bearer token for a proxy in front of the bucket, or an OAuth token
+  for Google Cloud Storage's XML API): fetch the object's plain URL with an `Authorization` header,
+  and get a fresh token for each request so it never expires mid-session. The bucket's CORS
+  configuration must allow the `Authorization` header.
+- **A token in the query string** (such as an Azure SAS token): append it to the object's URL.
+- **Cookies**: fetch with `credentials: 'include'`.
+
+`getObjectConditional` always fetches the object again. Sending `If-None-Match` and returning
+`{ kind: 'on_latest_version' }` on a `304` saves the download, but the bucket's CORS configuration
+must then allow the `If-None-Match` header.
+
 #### Custom storage
 
 For full control, implement the `StorageBackend` interface. Callbacks use the Node.js error-first
-convention: the first argument is always `null`, and the actual arguments follow.
+convention: the first argument is always `null`, and the actual arguments follow. Throw an error
+whose message contains `ObjectNotFound` for a missing object.
 
 ```typescript
 import { Storage } from '@earthmover/icechunk'
@@ -215,6 +302,10 @@ const storage = Storage.newCustom({
   getObjectConditional: async (_err, { path, previousVersion }) => { /* ... */ },
 })
 ```
+
+`getObjectRange` must return exactly the bytes from `rangeStart` up to (not including) `rangeEnd`.
+An HTTP server that ignores the `Range` header answers `200` with the whole object; check for
+`206` and the length, as in the [private bucket example](#private-buckets).
 
 To support writes, `putObject` must honor `previousVersion`: with no `previousVersion`, overwrite;
 with one that has neither `etag` nor `generation`, create only if the object is missing; otherwise
