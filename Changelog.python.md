@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- An experimental R package was added in `icechunk-r/`. It is versioned separately and is not part of this release; see `icechunk-r/NEWS.md`.
+
 ## Python Icechunk Library 2.4.2
 
 ### Fixes

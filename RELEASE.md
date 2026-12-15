@@ -49,6 +49,12 @@ The npm dist-tag comes from the version in `icechunk-js/package.json`:
 | `2.3.0-alpha.0` | `alpha` |
 | `2.3.0-rc.1` | `rc` |
 
+## The icechunk R package (experimental)
+
+The R package in `icechunk-r/` is a prototype and is not part of the lockstep releases: it keeps its own version in `icechunk-r/DESCRIPTION` and is not published to CRAN or r-universe. Users install it from GitHub with `remotes::install_github("earth-mover/icechunk", subdir = "icechunk-r")`.
+
+A source tarball of the R package builds against the `icechunk` crate from crates.io, at the version `icechunk-r/src/rust/Cargo.toml` requires, with `--locked` and the committed `icechunk-r/src/rust/Cargo.lock`. Inside a checkout it builds against the in-repo crate instead, whatever its version. So after publishing the crates, when the R bindings need the new release: raise that requirement, run `cargo update -p icechunk --manifest-path icechunk-r/src/rust/Cargo.toml` to update the lock file, and run `just r-check`, which checks the tarball against crates.io. Changes to the R package go in `icechunk-r/NEWS.md`, not in the changelog of the release. A release does not wait for R CI: its failures are for the R package's owners in `.github/CODEOWNERS` to fix.
+
 ## Understanding the Python CI workflow options
 
 The [`Python CI and library release` workflow](https://github.com/earth-mover/icechunk/actions/workflows/python-ci.yaml) has three inputs that control what gets built and where it goes:

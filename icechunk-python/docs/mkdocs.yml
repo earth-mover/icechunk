@@ -284,6 +284,7 @@ nav:
       - icechunk.xarray: reference/xarray.md
       - icechunk.dask: reference/dask.md
     - Icechunk JavaScript / TypeScript: reference/icechunk-js.md
+    - Icechunk R (experimental): reference/icechunk-r.md
     - Icechunk Rust: reference/icechunk-rust.md
     - Changelog: reference/changelog.md
     - Contributing: reference/contributing.md

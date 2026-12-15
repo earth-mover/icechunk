@@ -1,0 +1,4 @@
+# The experimental R package and its CI. Its owners fix R CI failures on main and nightly;
+# they do not block core work (see CONTRIBUTING.md).
+/icechunk-r/ @jhamman
+/.github/workflows/r-ci.yaml @jhamman
