@@ -37,11 +37,11 @@ pub const MODES: [Mode; 2] = [Mode::Storage, Mode::Repository];
 /// the first run doesn't hold up the second.
 pub const SECOND_RUN_GO_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// The free space a qualification needs, whatever the hosts and workers:
-/// mostly the backups of the repo info that every change keeps in
-/// `storage/overwritten/`.
-pub const DISK_NEEDED: &str = "It needs up to about 10 GB of free space on the filesystem \
-     under test, usually under 1 GB on network filesystems.";
+/// The free space a qualification needs, whatever the hosts and workers: mostly
+/// the catalog roots, one per change, which GC keeps. A local run on ZFS took
+/// 2.4 GB (4.7 GB allocated), 2.3 GB of it the repository-mode run's roots.
+pub const DISK_NEEDED: &str =
+    "It needs up to about 10 GB of free space on the filesystem under test.";
 
 /// The fixed settings of the runs; every other setting keeps its default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

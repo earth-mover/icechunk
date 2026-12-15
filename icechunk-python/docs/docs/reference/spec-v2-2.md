@@ -58,16 +58,13 @@ A storage system SHOULD support:
 - **Deletes** — deleting files, required for garbage collection.
 - **Listing** — listing the files under a prefix together with their creation times, required for garbage collection.
 
-The storage system is not required to support random-access writes. Once written, all files are immutable until deleted, except for the repo info. How the repo info is created and updated depends on the repository's layout:
+The storage system is not required to support random-access writes. Once written, all files are immutable until deleted, except for the repo info, the single file `$ROOT/repo`. To create and update it, the storage system MUST also support:
 
-- In the **object store layout**, the repo info is the single file `$ROOT/repo`, and the storage system MUST also support:
-    - **Conditional create** — atomically creating a file only if it does not exist, required to initialize a repository.
-    - **Conditional update** — atomically updating a file only if the current version is known to the writer.
-    - **Conditional copy** — copying a file only if its current version is known to the writer, required to back up the repo info before each update.
+- **Conditional create** — atomically creating a file only if it does not exist, required to initialize a repository.
+- **Conditional update** — atomically updating a file only if the current version is known to the writer.
+- **Conditional copy** — copying a file only if its current version is known to the writer, required to back up the repo info before each update.
 
-    Object stores like S3 provide these operations.
-
-- Filesystems generally lack a conditional update. Repositories on them use the **[filesystem layout](./spec-filesystem-layout-v1.md)**, which keeps each version of the repo info as an immutable file in a directory and moves from one to the next with `rename`. Its [requirements](./spec-filesystem-layout-v1.md#requirements) replace the ones of the object store layout. The filesystem layout is a [writer feature](#writer-features).
+Object stores like S3 provide these operations.
 
 ### Consistency and Optimistic Concurrency
 
@@ -122,7 +119,7 @@ Icechunk uses a series of linked metadata files to describe the state of the rep
 - **Transaction log files**, an overview of the operations executed during a session, used for rebase and diffs.
 
 !!! tip "For implementers: read path"
-    1. Read `$ROOT/repo` (in the [object store layout](#storage-operations)) → parse repo info → look up branch → get snapshot id
+    1. Read `$ROOT/repo` → parse repo info → look up branch → get snapshot id
     2. Read `$ROOT/snapshots/{id}` → parse snapshot → list nodes
     3. For each array node, inspect its `ManifestRef` list → get manifest ids and extents
     4. Read `$ROOT/manifests/{id}` → parse manifest → look up `ChunkRef` by coordinates
@@ -173,17 +170,16 @@ flowchart TD
 All data and metadata files MUST be stored within a root directory using the following directory structure.
 
 - `$ROOT` base URI (s3, gcs, local directory, etc.)
-- `$ROOT/repo` repo info file of the object store layout, entry point for all operations
+- `$ROOT/repo` repo info file, entry point for all operations
 - `$ROOT/snapshots/` snapshot files
 - `$ROOT/manifests/` chunk manifests
 - `$ROOT/transactions/` transaction log files
 - `$ROOT/chunks/` chunks
 - `$ROOT/overwritten/` old versions of the repo info object, used as backup and to maintain the ops log
-- `$ROOT/repo.d/` versions of the repo info, only in repositories that use the [filesystem layout](./spec-filesystem-layout-v1.md)
 
-Implementations SHOULD NOT create entries in `$ROOT` other than the ones listed above and those defined by the filesystem layout. [Garbage collection](#garbage-collection-and-expiration) never deletes entries it does not recognize.
+Implementations SHOULD NOT create entries in `$ROOT` other than the ones listed above. [Garbage collection](#garbage-collection-and-expiration) never deletes entries it does not recognize.
 
-A repository [migrated from spec version 1](#repositories-migrated-from-spec-version-1) MAY also contain the spec 1 entries `$ROOT/refs/` and `$ROOT/config.yaml`. They are not used. If `$ROOT/repo` or `$ROOT/repo.d` exists, the repository is a spec 2.x repository, whether or not spec 1 entries exist.
+A repository [migrated from spec version 1](#repositories-migrated-from-spec-version-1) MAY also contain the spec 1 entries `$ROOT/refs/` and `$ROOT/config.yaml`. They are not used. If `$ROOT/repo` exists, the repository is a spec 2.x repository, whether or not spec 1 entries exist.
 
 Tools that copy, move or archive a repository MUST include every entry under `$ROOT`, including entries they do not recognize.
 
@@ -246,10 +242,7 @@ With the exception of chunk files, each type of file is encoded using [flatbuffe
 
 #### Repo Info File
 
-The repo info file is the single entry point for an Icechunk repository and the only mutable object in a V2.x repo. Every read operation starts by fetching it, and every update to the repository (commits, tag creation, configuration changes) replaces it. Where it is stored and how it is replaced depends on the repository's [layout](#storage-operations):
-
-- In the **object store layout**, the repo info MUST be stored at `$ROOT/repo`, and every update is a conditional write on that file.
-- In the **[filesystem layout](./spec-filesystem-layout-v1.md)**, used by repositories that list the `filesystem-layout-v1` [writer feature](#writer-features), the current repo info is a version file in `$ROOT/repo.d/`, and updates are made as that layout describes. `$ROOT/repo` does not exist, except during a [conversion](./spec-filesystem-layout-v1.md#conversions) between the layouts.
+The repo info file is the single entry point for an Icechunk repository and the only mutable object in a V2.x repo. Every read operation starts by fetching it, and every update to the repository (commits, tag creation, configuration changes) replaces it. The repo info MUST be stored at `$ROOT/repo`, and every update is a conditional write on that file.
 
 The repo info file MUST use the [binary file format](#binary-file-format) with file type `RepoInfo`.
 
@@ -318,7 +311,6 @@ Every update of the repo info MUST add exactly one entry at the front of `latest
 | `Repo.config` changed | `ConfigChangedUpdate` |
 | `Repo.metadata` changed | `MetadataChangedUpdate` |
 | Status changed | `RepoStatusChangedUpdate` |
-| [Writer features](#writer-features) added or removed, including conversions between layouts | `RepoStatusChangedUpdate` |
 | Feature flag changed | `FeatureFlagChangedUpdate` |
 | Expiration | `ExpirationRanUpdate` |
 | Garbage collection | `GCRanUpdate` |
@@ -346,38 +338,10 @@ Readers MUST NOT depend on the page size.
 The status says which operations implementations may perform on the repository:
 
 - `Online`: reads and modifications.
-- `ReadOnly`: reads only. Implementations MUST NOT modify the repository, except to change its status, or to add or remove writer features keeping the status (see [Modify a Repository](#modify-a-repository)).
-- `Offline`: reserved. Implementations MUST NOT write it. Implementations of spec 2.2 that find it MUST treat it as not `Online`: no modifications, except to change the status, or to add or remove writer features keeping the status (see [Modify a Repository](#modify-a-repository)). Icechunk libraries up to 2.3 read it as `Online`.
+- `ReadOnly`: reads only. Implementations MUST NOT modify the repository, except to change its status (see [Modify a Repository](#modify-a-repository)).
+- `Offline`: reserved. Implementations MUST NOT write it. Implementations of spec 2.2 that find it MUST treat it as not `Online`: no modifications, except to change the status (see [Modify a Repository](#modify-a-repository)). Icechunk libraries up to 2.3 read it as `Online`.
 
-A `RepoStatusChangedUpdate` entry holds the status the update set. A change of writer features also appends a `RepoStatusChangedUpdate` entry, with the status it kept, or `ReadOnly` where it rewrites an `Offline` or undefined status, as the [filesystem layout conversions](./spec-filesystem-layout-v1.md#conversions) do. The entry alone doesn't tell such a change from a change of the status.
-
-A repo info is malformed if `Repo.writer_features` is not sorted or has duplicates. An empty `writer_features` vector is not malformed: it is read as absent. Readers MAY read a malformed repo info and MUST then treat the repository as not `Online`. Implementations MUST treat it as a format error when modifying the repository.
-
-##### Writer features
-
-A _writer feature_ is a format feature that an implementation must implement to modify a repository without damaging it. `Repo.writer_features` lists the ones a repository uses.
-
-- An implementation MUST NOT modify a repository that lists a writer feature it does not implement. It MUST report the names of the features it lacks.
-- Each feature's definition says what implementing it requires. Whether an implementation implements a feature can depend on the storage backend it uses; implementations decide it per backend.
-- Writer features never prevent reads. An implementation that does not implement a listed feature can still read the repository where it finds the repo info: implementations that do not implement the [filesystem layout](./spec-filesystem-layout-v1.md) find none in a repository that uses it.
-- When rewriting the repo info, implementations MUST copy `writer_features` unchanged, except in the update that adds or removes a feature.
-- The update that first writes data requiring a feature MUST add the feature. A feature MAY be removed only by an update that leaves no data requiring it.
-- The update that adds or removes a feature writes a `RepoStatusChangedUpdate` ops log entry.
-- Each feature's definition MUST keep implementations that predate writer features from modifying a repository that uses it. The filesystem layout does so by keeping no `$ROOT/repo`.
-- Later 2.x versions of this specification MUST define a writer feature for every addition that an implementation of an earlier 2.x version would drop or damage when it modifies the repository.
-
-Names defined by this specification use only lowercase ASCII letters, digits and `-`, and end in a version suffix `-v<n>`. Names that contain `.` are reserved for features defined outside this specification, which a later version may allow. Implementations MUST NOT write names that the specification they implement does not define, and MUST treat every name they do not recognize as a feature they do not implement.
-
-This specification defines these writer features:
-
-| Name | Meaning | First implemented in |
-| --- | --- | --- |
-| `filesystem-layout-v1` | The repo info is stored as described in the [filesystem layout, version 1](./spec-filesystem-layout-v1.md). Experimental. | Icechunk 2.4.0 |
-
-An _experimental_ writer feature may be superseded by a later version under a new name, such as `filesystem-layout-v2`. Implementations that don't implement the new version refuse to modify repositories that list it, as for any writer feature. The definition of an existing version doesn't change. Which versions the Icechunk libraries keep writing is set by the [version policy](./version-policy.md#experimental-writer-features).
-
-!!! tip "For implementers"
-    Icechunk libraries 2.0 to 2.3 don't know writer features. They can't open repositories in the [filesystem layout](./spec-filesystem-layout-v1.md).
+A `RepoStatusChangedUpdate` entry holds the status the update set.
 
 ##### Feature flags
 
@@ -629,12 +593,7 @@ The repo info of a migrated repository has spec version `2` in its header and in
 
 ### Modify a Repository
 
-Before any modification, including commits, ref changes, configuration and metadata changes, expiration and garbage collection, an implementation MUST check, against the repo info it is about to replace:
-
-1. that it implements every feature in `Repo.writer_features`;
-1. that the repository's status is `Online`, unless the modification only changes the status, or only adds or removes writer features and keeps the status.
-
-It MUST fail the modification otherwise.
+Before any modification, including commits, ref changes, configuration and metadata changes, expiration and garbage collection, an implementation MUST check, against the repo info it is about to replace, that the repository's status is `Online`, unless the modification only changes the status. It MUST fail the modification otherwise.
 
 ### Initialize New Repository
 
@@ -646,7 +605,7 @@ encoded in paths using Crockford base 32.
 - The initial snapshot MUST have no nodes and no manifests. Its message SHOULD be `Repository initialized`.
 - The initial transaction log MUST have all lists empty.
 - The repo info MUST have a single snapshot, the initial one, a single branch, `main`, pointing to it, and a single ops log entry, `RepoInitializedUpdate`. Its `config` MAY be absent.
-- Its status MUST be `Online`. A repository created in the [filesystem layout](./spec-filesystem-layout-v1.md) lists `filesystem-layout-v1` in `Repo.writer_features`. Creating a repository is not a change of writer features: `RepoInitializedUpdate` is still the only entry.
+- Its status MUST be `Online`.
 
 ### Read from Repository
 
@@ -705,7 +664,7 @@ Both operations update the repo info with a conditional update, like any other u
 
 Garbage collection decides by a cutoff time, which MUST be earlier than the start of every session that may still commit, so that the objects those sessions use are kept. It MAY remove a snapshot from `Repo.snapshots`, or delete a file in `snapshots/`, `manifests/`, `transactions/` or `chunks/`, only if the creation time the storage reports for the file is earlier than the cutoff.
 
-Garbage collection MUST NOT delete entries it does not recognize, in `$ROOT` or in its subdirectories. In `snapshots/`, `manifests/`, `transactions/` and `chunks/`, a name is recognized only if it is exactly the Crockford base 32 encoding of an object id of the right size, as defined in [Common Types](#common-types). Garbage collection MUST NOT delete anything in `overwritten/` or directly in `$ROOT`, except the leftovers that a layout defines, such as those of the [filesystem layout](./spec-filesystem-layout-v1.md#operations).
+Garbage collection MUST NOT delete entries it does not recognize, in `$ROOT` or in its subdirectories. In `snapshots/`, `manifests/`, `transactions/` and `chunks/`, a name is recognized only if it is exactly the Crockford base 32 encoding of an object id of the right size, as defined in [Common Types](#common-types). Garbage collection MUST NOT delete anything in `overwritten/` or directly in `$ROOT`.
 
 ### Create New Tag
 
@@ -719,16 +678,13 @@ A tag can be created from any snapshot.
 
 ## Changes from spec version 2.1 to 2.2
 
-- Added writer features.
-- Defined the `filesystem-layout-v1` writer feature (experimental) and the [filesystem layout, version 1](./spec-filesystem-layout-v1.md).
-- Defined what modifying a repository means, and the checks required before it.
+- Defined what modifying a repository means, and the check required before it.
 - Reserved the `Offline` status.
 - Defined the feature flag ids `1` to `21`, with `17` reserved. Ids `3` to `5` were already used by Icechunk 2.0.0; the others are new.
 - Added normative rules for garbage collection and expiration.
 - Reserved the `extra` fields for this specification.
 - Froze the flatbuffers enums and unions, and the header values, for all of spec 2.x; tables can still gain fields.
 - Clarified existing behavior: the header values, the repository status, the ops log and its backups, the configuration fields needed to interoperate, feature flags, relative virtual chunk locations and compressed locations, the consistency of `manifest_files_v2` and `SnapshotInfo` with the snapshot file, repository initialization, repositories migrated from spec version 1, and the cases where a transaction log is missing or lists a node more than once. These clarifications describe repositories written under spec versions 2 and 2.1 as well; they do not claim that every older implementation followed the algorithms in [Garbage collection and expiration](#garbage-collection-and-expiration).
-- Repositories in the object store layout stay readable and writable by every 2.x library. Repositories in the filesystem layout have no `$ROOT/repo`, so only implementations of that layout open them, Icechunk 2.4.0 and later with `filesystem_storage`; other libraries and backends can't.
 
 ## Changes from spec version 2 to 2.1
 

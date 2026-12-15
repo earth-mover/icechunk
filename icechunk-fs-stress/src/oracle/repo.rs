@@ -14,14 +14,13 @@ use icechunk::{
     Repository,
     error::ICError,
     format::{
-        ByteRange, CHUNKS_FILE_PATH, ChunkIndices, MANIFESTS_FILE_PATH, Path,
-        SNAPSHOTS_FILE_PATH, SnapshotId,
-        manifest::{ChunkPayload, ChunkRef},
-        snapshot::{NodeData, Snapshot, SnapshotInfo},
+        ByteRange, ChunkIndices, Path, SnapshotId,
+        snapshot::{Snapshot, SnapshotInfo},
+        v3::ids::snapshot_path,
     },
     repository::{RepositoryErrorKind, VersionInfo},
     session::{SessionError, SessionErrorKind, get_chunk},
-    storage::{StorageContext, StorageErrorKind},
+    storage::StorageErrorKind,
 };
 use uuid::Uuid;
 
@@ -32,7 +31,7 @@ use crate::{
         History, Intents, Stats, Verdict, Violation, Warning,
         gc_cutoff::{check_gc_cutoffs, missing_after_gc_cutoff},
         intents,
-        layout::object_exists,
+        references::{ReadMiss, missing_own_objects, object_exists, payload_key},
     },
     repo_mode::{
         MAIN_BRANCH, array_path_on_branch, array_path_on_main, chunk_bytes,
@@ -41,12 +40,13 @@ use crate::{
 };
 
 /// Checks the repository against `history`. `Err` only if the repository's
-/// branches or tags can't be listed, or a snapshot file can't be opened for a
-/// reason other than its absence. The missing snapshot file of a commit that
-/// a GC's cutoff came after, and so its read-back, is no violation: it goes
-/// to the commit's [`Warning::GcCutoffAfterSessionStart`]. So is a read-back
-/// of such a commit's snapshot that finds the manifest or the chunk the
-/// commit wrote missing; M7 still judges a missing manifest.
+/// branches or tags can't be listed, or a snapshot object can't be opened for
+/// a reason other than its absence. The missing snapshot object of a commit
+/// that a GC's cutoff came after, and so its read-back, is no violation: it
+/// goes to the commit's [`Warning::GcCutoffAfterSessionStart`]. So is a
+/// read-back of such a commit's snapshot that finds missing the chunk the
+/// commit wrote, or a page when every missing page it reaches is one the
+/// commit wrote.
 pub async fn check_repo(
     repo: &Repository,
     history: &History,
@@ -58,6 +58,7 @@ pub async fn check_repo(
     let intents = intents(history, verdict);
     let ops = in_log_order(history, &intents);
     count(&ops, verdict);
+    check_corrupted(&ops, verdict);
 
     let branches = repo.list_branches().await.map_err(read_error("listing branches"))?;
     let mut creates: HashMap<&str, Vec<(Uuid, Option<&OpResult>)>> = HashMap::new();
@@ -92,11 +93,15 @@ pub async fn check_repo(
                 continue;
             }
         };
+        if branch == MAIN_BRANCH {
+            verdict.stats.rebased =
+                ancestry.iter().filter(|info| rebase_attempts(info) > 0).count() as u64;
+        }
         for info in &ancestry {
             if opened.insert(info.id.clone())
-                && !snapshot_file_exists(repo, &info.id).await?
+                && !snapshot_object_exists(repo, &info.id).await?
             {
-                let key = format!("{SNAPSHOTS_FILE_PATH}/{}", info.id);
+                let key = snapshot_path(&info.id);
                 if missing_after_gc_cutoff(
                     &mut verdict.warnings,
                     &info.id.to_string(),
@@ -107,7 +112,7 @@ pub async fn check_repo(
                 }
                 verdict.violations.push(Violation::BrokenHistory {
                     detail: format!(
-                        "snapshot {} on {branch} (message {:?}) has no snapshot file",
+                        "snapshot {} on {branch} (message {:?}) has no snapshot object",
                         info.id, info.message
                     ),
                 });
@@ -224,11 +229,10 @@ pub async fn check_repo(
                     );
                 }
             }
-            Op::Cas { .. }
+            Op::Create { .. }
             | Op::Gc { .. }
             | Op::Expire { .. }
-            | Op::SetStatus { .. }
-            | Op::Convert { .. } => {}
+            | Op::SetStatus { .. } => {}
         }
     }
     for (id, result) in landed_deletions.into_values() {
@@ -259,15 +263,20 @@ pub async fn check_repo(
             }
             Ok(None) => format!("no chunk [0] in {array} at {snapshot}, written by {id}"),
             Err(failure) => {
-                let excused = failure.not_found
-                    && match missing_read_back_object(repo, snapshot, &array).await {
-                        Ok(Some(key)) => missing_after_gc_cutoff(
-                            &mut verdict.warnings,
-                            &snapshot.to_string(),
-                            &key,
-                        ),
-                        Ok(None) | Err(_) => false,
-                    };
+                let own = match &failure.miss {
+                    Some(miss) => missing_own_objects(repo, snapshot, miss)
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let mut excused = false;
+                for key in own {
+                    excused |= missing_after_gc_cutoff(
+                        &mut verdict.warnings,
+                        &snapshot.to_string(),
+                        &key,
+                    );
+                }
                 if excused {
                     continue;
                 }
@@ -348,7 +357,8 @@ struct Removals<'a> {
     /// Each branch's commits in the final repository, by log position.
     landed_positions: HashMap<&'a str, Vec<(usize, Uuid)>>,
     /// The log positions of the commits each slot (host tag and slot) made
-    /// to each branch that are on it in the final repository.
+    /// to each branch that are on it in the final repository, except tagged
+    /// ones: expiration keeps a tag's snapshot whatever its age.
     slot_landed: HashMap<(&'a str, &'a str, &'a str), Vec<usize>>,
 }
 
@@ -364,10 +374,23 @@ impl<'a> Removals<'a> {
         let is_landed = |branch: &str, id: &Uuid| {
             landed.get(branch).is_some_and(|c| c.contains_key(id))
         };
+        // every tag logged, whatever its outcome: a failed one may have landed
+        let tagged: HashSet<&str> = ops
+            .iter()
+            .filter_map(|logged| match logged.op {
+                Op::Tag { snapshot, .. } => Some(snapshot.as_str()),
+                _ => None,
+            })
+            .collect();
+        let untagged = |branch: &str, id: &Uuid| {
+            landed.get(branch).and_then(|commits| commits.get(id)).is_some_and(|commit| {
+                !tagged.contains(commit.snapshot.to_string().as_str())
+            })
+        };
         for (index, &LoggedOp { writer, id, op, result, .. }) in ops.iter().enumerate() {
             if matches!(op, Op::BranchCommit { .. } | Op::MainCommit) {
                 let branch = commit_branch(op);
-                if is_landed(branch, &id) {
+                if untagged(branch, &id) {
                     let slot = (writer.tag.as_str(), writer.slot.as_str(), branch);
                     removals.slot_landed.entry(slot).or_default().push(index);
                 }
@@ -409,9 +432,10 @@ impl<'a> Removals<'a> {
     /// branch. Expiration drops only snapshots flushed before its cutoff,
     /// and a commit flushes after its intent, by the same host's clock: it
     /// can't have dropped one whose intent is at or after every cutoff. It
-    /// drops a prefix of an ancestry: it can't have dropped a commit above
-    /// one the same slot made to the same branch before it, which ended
-    /// before its intent, that is still there.
+    /// drops a prefix of an ancestry, apart from the snapshots tags keep: it
+    /// can't have dropped a commit above an untagged one the same slot made to
+    /// the same branch before it, which ended before its intent, that is still
+    /// there.
     fn removed_commit(
         &self,
         index: usize,
@@ -511,9 +535,13 @@ fn failed_but_landed(
     match failed {
         OpResult::Conflict => conflict_but_landed(id, false, network_fs, verdict),
         OpResult::Ack { .. } => {}
+        OpResult::NotApplied { .. } => {
+            verdict.violations.push(Violation::NotAppliedLanded { id });
+        }
         OpResult::Error { .. }
-        | OpResult::ReadOnly { .. }
-        | OpResult::ConversionInProgress { .. } => {
+        | OpResult::OutcomeUnknown { .. }
+        | OpResult::CatalogCorrupted { .. }
+        | OpResult::ReadOnly { .. } => {
             verdict.warnings.push(Warning::AmbiguousErrorLanded { id });
         }
     }
@@ -574,9 +602,44 @@ pub fn count_operations(history: &History) -> Stats {
     verdict.stats
 }
 
+/// Warns when no commit on `main` rebased though several workers committed
+/// to it.
+pub fn check_contention(verdict: &mut Verdict) {
+    let Stats { rebased, main_writers, .. } = verdict.stats;
+    if rebased == 0 && main_writers > 1 {
+        verdict.warnings.push(Warning::NoRebases { main_writers });
+    }
+}
+
+/// The rebases its commit recorded in `info`'s metadata.
+fn rebase_attempts(info: &SnapshotInfo) -> u64 {
+    info.metadata
+        .get("__icechunk")
+        .and_then(|icechunk| icechunk.get("rebase_attempts"))
+        .and_then(|attempts| attempts.as_u64())
+        .unwrap_or(0)
+}
+
+/// An operation that found the catalog's history forked.
+fn check_corrupted(ops: &[LoggedOp<'_>], verdict: &mut Verdict) {
+    for logged in ops {
+        if let Some(OpResult::CatalogCorrupted { message }) = logged.result {
+            verdict.violations.push(Violation::CatalogCorrupted {
+                detail: format!("{} {:?}: {message}", logged.id, logged.op),
+            });
+        }
+    }
+}
+
 fn count(ops: &[LoggedOp<'_>], verdict: &mut Verdict) {
+    let main_writers: HashSet<(&str, &str)> = ops
+        .iter()
+        .filter(|logged| matches!(logged.op, Op::MainCommit))
+        .map(|logged| (logged.writer.tag.as_str(), logged.writer.slot.as_str()))
+        .collect();
+    verdict.stats.main_writers = main_writers.len() as u64;
     for &LoggedOp { id, op, result, .. } in ops {
-        if let Op::Cas { .. } = op {
+        if let Op::Create { .. } = op {
             verdict.violations.push(Violation::Harness {
                 detail: format!("repository-mode intent {id} is {op:?}"),
             });
@@ -584,11 +647,22 @@ fn count(ops: &[LoggedOp<'_>], verdict: &mut Verdict) {
         }
         let stats = &mut verdict.stats;
         stats.intents += 1;
+        if matches!(op, Op::Expire { .. }) && result.is_some_and(|r| r.landed().is_some())
+        {
+            stats.expirations += 1;
+        }
         match result {
             Some(result) if result.landed().is_some() => stats.acks += 1,
             Some(OpResult::Conflict) => stats.conflicts += 1,
             Some(result) if result.is_refusal() => stats.refused += 1,
-            Some(_) => stats.errors += 1,
+            Some(result) => {
+                stats.errors += 1;
+                match result {
+                    OpResult::OutcomeUnknown { .. } => stats.outcome_unknown += 1,
+                    OpResult::NotApplied { .. } => stats.not_applied += 1,
+                    _ => {}
+                }
+            }
             None => stats.unresolved += 1,
         }
     }
@@ -613,7 +687,9 @@ struct Commit {
 type Landed = HashMap<Uuid, Commit>;
 
 /// A worker branch exists, so one of its `CreateBranch` intents landed. If
-/// every one failed, the one that landed reported a failure.
+/// every one failed, the one that landed reported a failure: one that may have
+/// landed (an error or "outcome unknown") is only warned about; only if every
+/// failure was definite is it the last "not applied", else the last create.
 fn check_creation(
     branch: &str,
     creates: Option<&Vec<(Uuid, Option<&OpResult>)>>,
@@ -630,18 +706,20 @@ fn check_creation(
     {
         return;
     }
-    let errored = creates
-        .iter()
-        .rev()
-        .find(|(_, result)| matches!(result, Some(OpResult::Error { .. })));
-    match (errored, creates.last()) {
-        (Some(&(id, Some(error))), _) => {
-            failed_but_landed(id, error, network_fs, verdict);
-        }
-        (_, Some(&(id, _))) => {
+    let last_where = |pick: fn(&OpResult) -> bool| {
+        creates
+            .iter()
+            .rev()
+            .find_map(|&(id, result)| result.filter(|r| pick(r)).map(|r| (id, r)))
+    };
+    let blamed = last_where(|result| !result.is_definite_failure())
+        .or_else(|| last_where(|result| matches!(result, OpResult::NotApplied { .. })));
+    match (blamed, creates.last()) {
+        (Some((id, failure)), _) => failed_but_landed(id, failure, network_fs, verdict),
+        (None, Some(&(id, _))) => {
             failed_but_landed(id, &OpResult::Conflict, network_fs, verdict);
         }
-        _ => {}
+        (None, None) => {}
     }
 }
 
@@ -714,28 +792,20 @@ fn landed_commits(
     landed
 }
 
-/// Whether `snapshots/<id>` exists, by a fresh open of that name: a
+/// Whether the snapshot object of `id` exists, by a fresh open of its name: a
 /// directory listing may be stale on a network filesystem.
-async fn snapshot_file_exists(
+async fn snapshot_object_exists(
     repo: &Repository,
     id: &SnapshotId,
 ) -> anyhow::Result<bool> {
-    let ctx = StorageContext::unattributed(repo.storage_settings());
-    let key = format!("{SNAPSHOTS_FILE_PATH}/{id}");
-    // `object_store` rejects empty ranges; snapshot files are never empty.
-    match repo.storage().get_object_range(&ctx, &key, Some(&(0..1))).await {
-        Ok(_) => Ok(true),
-        Err(err) if matches!(err.kind(), StorageErrorKind::ObjectNotFound) => Ok(false),
-        Err(err) => Err(anyhow::anyhow!("opening {key}: {}", err.kind())),
-    }
+    object_exists(repo, &snapshot_path(id)).await
 }
 
 /// A failed read-back.
 struct ReadFailure {
     err: anyhow::Error,
-    /// The storage found an object missing while locating or reading the
-    /// chunk.
-    not_found: bool,
+    /// What the storage found missing while locating or reading the chunk.
+    miss: Option<ReadMiss>,
 }
 
 async fn read_chunk(
@@ -743,67 +813,46 @@ async fn read_chunk(
     snapshot: &SnapshotId,
     array: &Path,
 ) -> Result<Option<Bytes>, ReadFailure> {
-    let session = repo
-        .readonly_session(&VersionInfo::SnapshotId(snapshot.clone()))
-        .await
-        .map_err(|err| ReadFailure {
-            err: read_error("opening a session")(err),
-            not_found: false,
-        })?;
+    let session =
+        repo.readonly_session(&VersionInfo::SnapshotId(snapshot.clone())).await.map_err(
+            |err| ReadFailure { err: read_error("opening a session")(err), miss: None },
+        )?;
     let index = ChunkIndices(vec![0]);
+    let located = |miss| session_failure("locating the chunk", miss);
+    let Some(payload) =
+        session.get_chunk_ref(array, &index).await.map_err(located(ReadMiss::Page))?
+    else {
+        return Ok(None);
+    };
     let reader = session
         .get_chunk_reader(array, &index, &ByteRange::ALL)
         .await
-        .map_err(session_failure("locating the chunk"))?;
-    get_chunk(reader).await.map_err(session_failure("reading the chunk"))
+        .map_err(located(ReadMiss::Page))?;
+    // The error doesn't name the missing object; the chunk is the only object
+    // the read opens.
+    let miss = payload_key(&payload).map(ReadMiss::Chunk);
+    get_chunk(reader).await.map_err(|err| match miss {
+        Some(miss) => session_failure("reading the chunk", miss)(err),
+        None => ReadFailure { err: read_error("reading the chunk")(err), miss: None },
+    })
 }
 
-fn session_failure(what: &str) -> impl FnOnce(SessionError) -> ReadFailure {
+/// `miss` if the error is a missing object.
+fn session_failure(
+    what: &str,
+    miss: ReadMiss,
+) -> impl FnOnce(SessionError) -> ReadFailure {
     let what = what.to_owned();
     move |err| ReadFailure {
-        not_found: matches!(
+        miss: matches!(
             err.kind(),
             SessionErrorKind::StorageError(StorageErrorKind::ObjectNotFound)
                 | SessionErrorKind::RepositoryError(RepositoryErrorKind::StorageError(
                     StorageErrorKind::ObjectNotFound
                 ))
-        ),
+        )
+        .then_some(miss),
         err: read_error(&what)(err),
-    }
-}
-
-/// The object that the read-back of chunk [0] of `array` at `snapshot` needs
-/// and that is missing: the manifest holding the chunk's reference or, if it
-/// exists, the chunk. The commit that wrote that chunk and made `snapshot`
-/// wrote both.
-async fn missing_read_back_object(
-    repo: &Repository,
-    snapshot: &SnapshotId,
-    array: &Path,
-) -> anyhow::Result<Option<String>> {
-    let session = repo
-        .readonly_session(&VersionInfo::SnapshotId(snapshot.clone()))
-        .await
-        .map_err(read_error("opening a session"))?;
-    let index = ChunkIndices(vec![0]);
-    let node = session.get_node(array).await.map_err(read_error("reading the array"))?;
-    let NodeData::Array { manifests, .. } = node.node_data else { return Ok(None) };
-    for manifest in manifests.iter().filter(|m| m.extents.contains(&index.0)) {
-        let key = format!("{MANIFESTS_FILE_PATH}/{}", manifest.object_id);
-        if !object_exists(repo, &key).await? {
-            return Ok(Some(key));
-        }
-    }
-    let chunk = session
-        .get_chunk_ref(array, &index)
-        .await
-        .map_err(read_error("locating the chunk"))?;
-    match chunk {
-        Some(ChunkPayload::Ref(ChunkRef { id, .. })) => {
-            let key = format!("{CHUNKS_FILE_PATH}/{id}");
-            Ok((!object_exists(repo, &key).await?).then_some(key))
-        }
-        _ => Ok(None),
     }
 }
 
@@ -819,6 +868,34 @@ fn lost(verdict: &mut Verdict, id: Uuid, detail: String) {
 fn read_error<E: Display>(what: &str) -> impl FnOnce(ICError<E>) -> anyhow::Error {
     let what = what.to_owned();
     move |err| anyhow::anyhow!("{what}: {}", err.kind())
+}
+
+/// M4: at the end of every hold of the status `ReadOnly`, the current
+/// version is still the `ReadOnly` change's. A change that landed during the
+/// hold, or right after the `ReadOnly` change, is a violation on any
+/// filesystem: a newer current version is no stale read.
+pub fn check_readonly_holds(history: &History, verdict: &mut Verdict) {
+    for record in history.logs.values().flatten() {
+        let Record::ReadOnlyHeld { version, current, .. } = record else {
+            continue;
+        };
+        verdict.stats.readonly_holds += 1;
+        let detail = match version.as_deref() {
+            None => {
+                "a change landed right after the ReadOnly change, before the toggler \
+                     read its version"
+                    .to_owned()
+            }
+            Some(version) if current != version => {
+                format!("a change landed: the current version was {current}")
+            }
+            Some(_) => continue,
+        };
+        verdict.violations.push(Violation::ChangeDuringReadOnlyHold {
+            version: version.clone(),
+            detail,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -840,10 +917,13 @@ mod tests {
         repo_mode::{
             MAIN_BRANCH, RepoWorker, array_path_on_branch, array_path_on_main,
             branch_name, chunk_bytes, commit_message, expire_snapshots, open_repo,
-            tag_name,
-            tests::{repo_root, repo_worker, who},
+            rebase_resolver, tag_name,
+            tests::{files_under, repo_root, repo_worker, who},
         },
     };
+    use icechunk::format::v3::ids::CHUNKS_DIR;
+
+    use crate::oracle::references::tests::chunk_key_at;
 
     fn step(result: anyhow::Result<Option<OpResult>>) -> String {
         match result.unwrap() {
@@ -1057,7 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_snapshot_file_breaks_history() {
+    async fn missing_snapshot_object_breaks_history() {
         let (_dir, root, config) = repo_root().await;
         clean_run(&root, &config).await;
         let first = read_log(&root.worker_log("h", "0", 0))
@@ -1070,7 +1150,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let file = root.storage().join("snapshots").join(&first);
+        let id = SnapshotId::try_from(first.as_str()).unwrap();
+        let file = root.storage().join(snapshot_path(&id));
         assert!(file.exists(), "{}", file.display());
         fs::remove_file(&file).unwrap();
         let verdict = check(&root, &config, false).await;
@@ -1084,11 +1165,11 @@ mod tests {
         );
     }
 
-    /// The snapshot file of an acked commit that a GC's cutoff came after,
+    /// The snapshot object of an acked commit that a GC's cutoff came after,
     /// missing: part of the commit's warning, and so is its read-back; if
     /// the commit started after the cutoff, both are violations.
     #[tokio::test]
-    async fn the_snapshot_file_of_a_commit_a_gc_cutoff_came_after_is_warned() {
+    async fn the_snapshot_object_of_a_commit_a_gc_cutoff_came_after_is_warned() {
         use crate::oracle::gc_cutoff::tests::{CUTOFF_MS, GC_INTENT_MS};
         for (intent_ms, excused) in [(973_998, true), (CUTOFF_MS + 1, false)] {
             let (_dir, root, config) = repo_root().await;
@@ -1111,7 +1192,7 @@ mod tests {
             collector
                 .append(&Record::Outcome { t_ms: 1_064_705, id: gc, result })
                 .unwrap();
-            let key = format!("{SNAPSHOTS_FILE_PATH}/{snapshot}");
+            let key = snapshot_path(&SnapshotId::try_from(snapshot.as_str()).unwrap());
             fs::remove_file(root.storage().join(&key)).unwrap();
 
             let verdict = check(&root, &config, false).await;
@@ -1138,36 +1219,20 @@ mod tests {
 
     /// A branch commit acked as the returned snapshot, logged as starting at
     /// `intent_ms`, and an acked GC whose cutoff came after that by more than
-    /// ε for the incident's 973998, with the keys of the manifest and the
-    /// chunk the commit wrote.
+    /// ε for the incident's 973998, with the key of the chunk the commit wrote.
     async fn commit_and_gc(
         intent_ms: i64,
-    ) -> (tempfile::TempDir, RunRoot, RunConfig, String, [String; 2]) {
+    ) -> (tempfile::TempDir, RunRoot, RunConfig, String, String) {
         use crate::oracle::gc_cutoff::tests::{CUTOFF_MS, GC_INTENT_MS};
         let (dir, root, config) = repo_root().await;
         let mut worker = repo_worker(&root, &config, &who("h", "0", 0)).await;
         assert!(worker.ensure_branch().await.unwrap());
         step(worker.branch_commit().await);
-        let manifests = root.storage().join(MANIFESTS_FILE_PATH);
-        let before: HashSet<_> = fs::read_dir(&manifests)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
         let id = Uuid::new_v4();
         let snapshot = unlogged_commit(&root, &config, "0", id).await;
-        let [manifest]: [_; 1] = fs::read_dir(&manifests)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| !before.contains(name))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-        let manifest = format!("{MANIFESTS_FILE_PATH}/{}", manifest.to_str().unwrap());
-        let chunk = chunk_file(&root, &config, id);
-        let chunk = format!(
-            "{CHUNKS_FILE_PATH}/{}",
-            chunk.file_name().unwrap().to_str().unwrap()
-        );
+        let repo = open_repo(&root, &config, None).await.unwrap();
+        let array = array_path_on_branch("h", "0").unwrap();
+        let chunk = chunk_key_at(&repo, &snapshot, &array).await;
         let commit = forged_log(&root, "0", 1);
         let op = branch_op("0");
         commit.append(&Record::Intent { t_ms: intent_ms, id, op }).unwrap();
@@ -1179,34 +1244,28 @@ mod tests {
         collector.append(&Record::Intent { t_ms: GC_INTENT_MS, id: gc, op }).unwrap();
         let result = OpResult::Ack { snapshot: None };
         collector.append(&Record::Outcome { t_ms: 1_064_705, id: gc, result }).unwrap();
-        (dir, root, config, snapshot, [manifest, chunk])
+        (dir, root, config, snapshot, chunk)
     }
 
     /// The `FSx` run: GC deleted the chunk of a commit its cutoff came after
-    /// and kept the snapshot file. A read-back that finds the commit's own
-    /// manifest or chunk missing is part of the commit's warning; one that
-    /// finds wrong bytes, or of a commit that started after the cutoff, is a
-    /// violation.
+    /// and kept the snapshot object. A read-back that finds the commit's own
+    /// chunk missing is part of the commit's warning; one that finds wrong
+    /// bytes, or of a commit that started after the cutoff, is a violation.
     #[tokio::test]
-    async fn the_missing_chunk_or_manifest_of_a_commit_a_gc_cutoff_came_after_is_warned()
-    {
+    async fn the_missing_chunk_of_a_commit_a_gc_cutoff_came_after_is_warned() {
         use crate::oracle::gc_cutoff::tests::CUTOFF_MS;
-        for deleted in 0..2 {
-            let (_dir, root, config, snapshot, objects) = commit_and_gc(973_998).await;
-            let key = &objects[deleted];
-            fs::remove_file(root.storage().join(key)).unwrap();
-            let verdict = check(&root, &config, false).await;
-            assert_eq!(verdict.violations, [], "{key}");
-            assert!(
-                matches!(&verdict.warnings[..], [Warning::GcCutoffAfterSessionStart {
-                    snapshot: Some(warned), missing, ..
-                }] if *warned == snapshot && missing == std::slice::from_ref(key)),
-                "{key}: {verdict:?}"
-            );
-        }
+        let (_dir, root, config, snapshot, chunk) = commit_and_gc(973_998).await;
+        fs::remove_file(root.storage().join(&chunk)).unwrap();
+        let verdict = check(&root, &config, false).await;
+        assert_eq!(verdict.violations, []);
+        assert!(
+            matches!(&verdict.warnings[..], [Warning::GcCutoffAfterSessionStart {
+                snapshot: Some(warned), missing, ..
+            }] if *warned == snapshot && *missing == [chunk.clone()]),
+            "{verdict:?}"
+        );
 
-        let (_dir, root, config, snapshot, [_, chunk]) =
-            commit_and_gc(CUTOFF_MS + 1).await;
+        let (_dir, root, config, snapshot, chunk) = commit_and_gc(CUTOFF_MS + 1).await;
         fs::remove_file(root.storage().join(chunk)).unwrap();
         let verdict = check(&root, &config, false).await;
         assert_eq!(verdict.warnings, []);
@@ -1216,7 +1275,7 @@ mod tests {
             "{verdict:?}"
         );
 
-        let (_dir, root, config, snapshot, [_, chunk]) = commit_and_gc(973_998).await;
+        let (_dir, root, config, snapshot, chunk) = commit_and_gc(973_998).await;
         overwrite(&root.storage().join(chunk));
         let verdict = check(&root, &config, false).await;
         assert!(
@@ -1246,6 +1305,58 @@ mod tests {
             (8, 8, 0, 0, 0)
         );
         assert_eq!(stats.chain_len, 5);
+    }
+
+    /// A main commit that rebased over another worker's counts as contention.
+    #[tokio::test]
+    async fn main_commits_that_rebased_are_counted() {
+        let (_dir, root, config) = repo_root().await;
+        let (_, mut one) = clean_run(&root, &config).await;
+        let verdict = check(&root, &config, false).await;
+        assert_eq!((verdict.stats.rebased, verdict.stats.main_writers), (0, 2));
+
+        let id = Uuid::new_v4();
+        let repo = open_repo(&root, &config, None).await.unwrap();
+        let mut stale = repo.writable_session(MAIN_BRANCH).await.unwrap();
+        let array = array_path_on_main("h", "0").unwrap();
+        let index = ChunkIndices(vec![0]);
+        let payload = stale.get_chunk_writer(&array, &index).unwrap()(chunk_bytes(
+            id,
+            config.chunk_bytes,
+        ))
+        .await
+        .unwrap();
+        stale.set_chunk_ref(array, index, Some(payload)).await.unwrap();
+        step(one.main_commit().await);
+        let resolver = rebase_resolver();
+        let snapshot = stale
+            .commit(commit_message(id))
+            .rebase_with_resolver(&resolver, 3)
+            .execute()
+            .await
+            .unwrap();
+        let log = forged_log(&root, "0", 1);
+        log.append(&intent(id, Op::MainCommit)).unwrap();
+        log.append(&ack(id, &snapshot.to_string())).unwrap();
+
+        let verdict = check(&root, &config, false).await;
+        assert_eq!(verdict.violations, []);
+        assert_eq!((verdict.stats.rebased, verdict.stats.main_writers), (1, 2));
+    }
+
+    #[test]
+    fn no_rebase_among_several_main_writers_is_warned() {
+        for (rebased, main_writers, warned) in
+            [(0, 2, true), (0, 1, false), (1, 2, false)]
+        {
+            let mut verdict = Verdict::default();
+            verdict.stats.rebased = rebased;
+            verdict.stats.main_writers = main_writers;
+            check_contention(&mut verdict);
+            let expected =
+                if warned { vec![Warning::NoRebases { main_writers }] } else { vec![] };
+            assert_eq!(verdict.warnings, expected, "{rebased} {main_writers}");
+        }
     }
 
     #[tokio::test]
@@ -1300,7 +1411,15 @@ mod tests {
         clean_run(&root, &config).await;
         let repo = open_repo(&root, &config, None).await.unwrap();
         let mut session = repo.writable_session(MAIN_BRANCH).await.unwrap();
-        session.add_group("/g".try_into().unwrap(), Bytes::new()).await.unwrap();
+        session
+            .add_group(
+                "/g".try_into().unwrap(),
+                Bytes::from_static(
+                    br#"{"attributes":{},"node_type":"group","zarr_format":3}"#,
+                ),
+            )
+            .await
+            .unwrap();
         session.commit("hand-made").execute().await.unwrap();
         let verdict = check(&root, &config, false).await;
         assert!(
@@ -1464,8 +1583,7 @@ mod tests {
     async fn overwritten_chunk_is_a_data_mismatch() {
         let (_dir, root, config) = repo_root().await;
         clean_run(&root, &config).await;
-        let chunks = root.storage().join("chunks");
-        overwrite_all(&chunks);
+        overwrite_all(&root.storage(), CHUNKS_DIR);
         let verdict = check(&root, &config, false).await;
         // One per acked commit: 3 branch and 2 main commits.
         assert_eq!(verdict.violations.len(), 5, "{verdict:?}");
@@ -1546,20 +1664,20 @@ mod tests {
     /// The chunk file holding the chunk `id` wrote.
     fn chunk_file(root: &RunRoot, config: &RunConfig, id: Uuid) -> PathBuf {
         let expected = chunk_bytes(id, config.chunk_bytes);
-        fs::read_dir(root.storage().join("chunks"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
+        let storage = root.storage();
+        files_under(&storage, CHUNKS_DIR)
+            .into_iter()
+            .map(|key| storage.join(key))
             .find(|path| fs::read(path).unwrap() == expected)
             .unwrap_or_else(|| panic!("no chunk file of {id}"))
     }
 
-    fn overwrite_all(dir: &FsPath) {
-        let mut overwritten = 0;
-        for entry in fs::read_dir(dir).unwrap() {
-            overwrite(&entry.unwrap().path());
-            overwritten += 1;
+    fn overwrite_all(storage: &FsPath, dir: &str) {
+        let keys = files_under(storage, dir);
+        assert!(!keys.is_empty());
+        for key in keys {
+            overwrite(&storage.join(key));
         }
-        assert!(overwritten > 0);
     }
 
     fn overwrite(path: &FsPath) {
@@ -1569,6 +1687,37 @@ mod tests {
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions).unwrap();
         fs::write(path, vec![b'!'; usize::try_from(len).unwrap()]).unwrap();
+    }
+
+    /// A branch that exists though every create failed: a create that may have
+    /// landed is only a warning, whatever the others reported.
+    #[test]
+    fn a_landed_branch_blames_a_possible_landing_before_a_not_applied() {
+        let [unknown, not_applied, conflict] = [(); 3].map(|()| Uuid::new_v4());
+        let unknown_result = OpResult::OutcomeUnknown { message: "EIO".to_owned() };
+        let not_applied_result = OpResult::NotApplied { message: "gone".to_owned() };
+        let judged = |creates: Vec<(Uuid, Option<&OpResult>)>| {
+            let mut verdict = Verdict::default();
+            check_creation("w.h-0", Some(&creates), false, &mut verdict);
+            verdict
+        };
+        let verdict = judged(vec![
+            (unknown, Some(&unknown_result)),
+            (not_applied, Some(&not_applied_result)),
+            (conflict, Some(&OpResult::Conflict)),
+        ]);
+        assert_eq!(verdict.violations, []);
+        assert_eq!(verdict.warnings, [Warning::AmbiguousErrorLanded { id: unknown }]);
+        let verdict = judged(vec![
+            (not_applied, Some(&not_applied_result)),
+            (conflict, Some(&OpResult::Conflict)),
+        ]);
+        assert_eq!(verdict.violations, [Violation::NotAppliedLanded { id: not_applied }]);
+        let verdict = judged(vec![(conflict, Some(&OpResult::Conflict))]);
+        assert_eq!(
+            verdict.violations,
+            [Violation::FalseConflict { id: conflict, landed_twice: false }]
+        );
     }
 
     #[tokio::test]
@@ -1724,6 +1873,7 @@ mod tests {
         log.append(&outcome(id, OpResult::Ack { snapshot: None })).unwrap();
         let verdict = check(&root, &config, false).await;
         assert_eq!(verdict.violations, []);
+        assert_eq!(verdict.stats.expirations, 1);
     }
 
     /// Expiration drops a prefix of each ancestry, so a missing commit whose
@@ -1766,6 +1916,34 @@ mod tests {
         let mut expected = vec![branch, main];
         expected.sort();
         assert_eq!(lost_ids(&verdict), expected, "{verdict:?}");
+    }
+
+    /// A tag keeps its snapshot through expiration, below commits expiration
+    /// dropped: a tagged commit still on the branch doesn't prove that those
+    /// above it weren't expired.
+    #[tokio::test]
+    async fn a_tagged_commit_kept_by_expiration_excuses_the_expired_above_it() {
+        let (_dir, root, config) = repo_root().await;
+        let mut worker = repo_worker(&root, &config, &who("h", "0", 0)).await;
+        assert!(worker.ensure_branch().await.unwrap());
+        for _ in 0..2 {
+            step(worker.branch_commit().await);
+        }
+        step(worker.tag().await);
+        for _ in 0..2 {
+            step(worker.branch_commit().await);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let older_than_ms = crate::log::now_ms();
+        let repo = open_repo(&root, &config, None).await.unwrap();
+        let expired = expire_snapshots(&repo, &config, older_than_ms).await.unwrap();
+        // the first commit, and the third, between the tagged one and the tip
+        assert_eq!(expired.released_snapshots.len(), 2, "{expired:?}");
+        let log = forged_log(&root, "gc", 0);
+        let id = Uuid::new_v4();
+        log.append(&intent(id, Op::Expire { older_than_ms })).unwrap();
+        log.append(&outcome(id, OpResult::Ack { snapshot: None })).unwrap();
+        assert_eq!(check(&root, &config, false).await.violations, []);
     }
 
     /// Expiration drops only what was flushed before its cutoff: a missing
@@ -1822,16 +2000,56 @@ mod tests {
     async fn storage_mode_intent_is_a_harness_error() {
         let (_dir, root, config) = repo_root().await;
         let log = forged_log(&root, "0", 0);
-        let op = Op::Cas {
-            base: "a".to_owned(),
-            new: "b".to_owned(),
-            backup: "repo.1.X".to_owned(),
-        };
+        let op = Op::Create { n: 1 };
         log.append(&intent(Uuid::new_v4(), op)).unwrap();
         let verdict = check(&root, &config, false).await;
         assert!(
             matches!(&verdict.violations[..], [Violation::Harness { .. }]),
             "{verdict:?}"
         );
+    }
+
+    fn one_log(records: Vec<Record>) -> History {
+        let name =
+            LogName { tag: "h".to_owned(), slot: "0".to_owned(), incarnation: Some(0) };
+        History { logs: BTreeMap::from([(name, records)]), ..History::default() }
+    }
+
+    /// M4 on forged records.
+    #[test]
+    fn a_change_during_a_read_only_hold_is_a_violation() {
+        let held = |version: Option<&str>, current: &str| Record::ReadOnlyHeld {
+            t_ack_ms: 1000,
+            version: version.map(str::to_owned),
+            t_end_ms: 4000,
+            current: current.to_owned(),
+        };
+        let check = |records| {
+            let mut verdict = Verdict::default();
+            check_readonly_holds(&one_log(records), &mut verdict);
+            verdict
+        };
+
+        let fine = check(vec![held(Some("h"), "h"), held(Some("i"), "i")]);
+        assert_eq!(fine.violations, []);
+        assert_eq!(fine.stats.readonly_holds, 2);
+
+        for (case, record, expected) in [
+            (
+                "during the hold",
+                held(Some("h"), "later"),
+                "the current version was later",
+            ),
+            ("right after the ReadOnly change", held(None, "later"), "right after"),
+        ] {
+            let verdict = check(vec![held(Some("h"), "h"), record]);
+            assert!(
+                matches!(&verdict.violations[..], [Violation::ChangeDuringReadOnlyHold {
+                    detail, ..
+                }] if detail.contains(expected)),
+                "{case}: {verdict:?}"
+            );
+            assert_eq!(verdict.stats.readonly_holds, 2, "{case}");
+        }
     }
 }

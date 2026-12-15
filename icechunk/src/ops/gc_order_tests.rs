@@ -1,11 +1,10 @@
 //! The order of GC's change, the sweep and the deletes, through real
-//! repositories on in-memory storage and a wrapper that records those calls
-//! and can report the filesystem layout's writer feature.
+//! repositories on in-memory storage and a wrapper that records those calls.
 //!
 //! Compiled only for tests, and not with the `shuttle` feature.
 //!
-//! FIXME(ic3): pinned to spec version 2: the filesystem layout is not supported
-//! in ic3.
+//! FIXME(ic3): pinned to spec version 2: the wrapper records writes of the spec 2
+//! `repo` object.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -24,7 +23,6 @@ use crate::{
         format_constants::SpecVersionBin,
         repo_info::{RepoAvailability, RepoStatus, UpdateType},
         snapshot::ArrayShape,
-        writer_features::WriterFeature,
     },
     ops::{
         GCError,
@@ -33,7 +31,7 @@ use crate::{
     repository::RepositoryErrorKind,
     storage::{
         DeleteObjectsResult, ListInfo, PutCondition, StorageContext, StorageResult,
-        StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
+        VersionInfo, VersionedUpdateResult, WriteHint,
         intercepting::{Intercept, InterceptingStorage},
         new_in_memory_storage,
     },
@@ -61,20 +59,17 @@ impl std::fmt::Debug for OnFirstListing {
 }
 
 /// Records [`Event`]s of the storage [`GcTestStorage::wrapped`] makes.
-/// Implements and requires `filesystem-layout-v1` when `layout`.
 #[derive(Debug)]
 struct GcTestStorage {
     backend: Arc<dyn Storage + Send + Sync>,
-    layout: bool,
     events: Mutex<Vec<Event>>,
     on_first_listing: OnFirstListing,
 }
 
 impl GcTestStorage {
-    fn new(backend: Arc<dyn Storage + Send + Sync>, layout: bool) -> Arc<Self> {
+    fn new(backend: Arc<dyn Storage + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             backend,
-            layout,
             events: Mutex::new(Vec::new()),
             on_first_listing: OnFirstListing::default(),
         })
@@ -108,17 +103,6 @@ impl GcTestStorage {
 
 #[async_trait::async_trait]
 impl Intercept for GcTestStorage {
-    async fn writer_features(
-        &self,
-        _backend: &(dyn Storage + Send + Sync),
-    ) -> StorageResult<StorageWriterFeatures> {
-        Ok(if self.layout {
-            StorageWriterFeatures::from([WriterFeature::FilesystemLayoutV1])
-        } else {
-            StorageWriterFeatures::new()
-        })
-    }
-
     async fn put_object_conditional(
         &self,
         backend: &(dyn Storage + Send + Sync),
@@ -295,62 +279,56 @@ fn only_change(events: &[Event]) -> VersionInfo {
 
 const ALL_PREFIXES: [&str; 4] = ["snapshots", "transactions", "manifests", "chunks"];
 
-/// In both layouts: the change, the sweep, then the deletes.
+/// The change, the sweep, then the deletes.
 #[tokio_test]
 async fn gc_changes_then_sweeps_then_deletes() -> TestResult {
-    for layout in [true, false] {
-        let storage = GcTestStorage::new(new_in_memory_storage().await?, layout);
-        let repo = repo_with_garbage(Arc::clone(&storage)).await?;
-        storage.take_events();
+    let storage = GcTestStorage::new(new_in_memory_storage().await?);
+    let repo = repo_with_garbage(Arc::clone(&storage)).await?;
+    storage.take_events();
 
-        let summary = gc(&repo, &clean_all(false)).await?;
-        assert_eq!(summary.snapshots_deleted, 1, "layout={layout}");
-        assert_eq!(summary.chunks_deleted, 4, "layout={layout}");
+    let summary = gc(&repo, &clean_all(false)).await?;
+    assert_eq!(summary.snapshots_deleted, 1);
+    assert_eq!(summary.chunks_deleted, 4);
 
-        let events = storage.take_events();
-        let mut expected =
-            vec![Event::RepoInfoWritten(only_change(&events)), Event::Sweep];
-        expected.extend(deletes(&ALL_PREFIXES));
-        assert_eq!(events, expected, "layout={layout}");
-        assert_eq!(latest_update(&repo).await?, UpdateType::GCRanUpdate);
-    }
+    let events = storage.take_events();
+    let mut expected = vec![Event::RepoInfoWritten(only_change(&events)), Event::Sweep];
+    expected.extend(deletes(&ALL_PREFIXES));
+    assert_eq!(events, expected);
+    assert_eq!(latest_update(&repo).await?, UpdateType::GCRanUpdate);
     Ok(())
 }
 
-/// In both layouts, GC that keeps every snapshot makes no change, whether it
-/// deletes chunks and leftovers or only leftovers.
+/// GC that keeps every snapshot makes no change, whether it deletes chunks and
+/// leftovers or only leftovers.
 #[tokio_test]
 async fn gc_that_keeps_snapshots_makes_no_change() -> TestResult {
-    for layout in [true, false] {
-        for chunks in [true, false] {
-            let storage = GcTestStorage::new(new_in_memory_storage().await?, layout);
-            let repo = repo_with_garbage(Arc::clone(&storage)).await?;
-            // the kept snapshots keep their chunks: give GC one to delete
-            storage
-                .backend
-                .put_object(
-                    &repo.storage_context(),
-                    &format!("{CHUNKS_FILE_PATH}/{}", ChunkId::random()),
-                    Bytes::from_static(b"x"),
-                    None,
-                    Vec::new(),
-                    WriteHint::default(),
-                )
-                .await?;
-            let (_, version_before) = repo.asset_manager().fetch_repo_info().await?;
-            storage.take_events();
+    for chunks in [true, false] {
+        let storage = GcTestStorage::new(new_in_memory_storage().await?);
+        let repo = repo_with_garbage(Arc::clone(&storage)).await?;
+        // the kept snapshots keep their chunks: give GC one to delete
+        storage
+            .backend
+            .put_object(
+                &repo.storage_context(),
+                &format!("{CHUNKS_FILE_PATH}/{}", ChunkId::random()),
+                Bytes::from_static(b"x"),
+                None,
+                Vec::new(),
+                WriteHint::default(),
+            )
+            .await?;
+        let (_, version_before) = repo.asset_manager().fetch_repo_info().await?;
+        storage.take_events();
 
-            let summary = gc(&repo, &config(chunks, false, false)).await?;
-            let case = format!("layout={layout} chunks={chunks}");
-            assert_eq!(summary.chunks_deleted, u64::from(chunks), "{case}");
-            let mut expected = vec![Event::Sweep];
-            if chunks {
-                expected.extend(deletes(&["chunks"]));
-            }
-            assert_eq!(storage.take_events(), expected, "{case}");
-            let (_, version_after) = repo.asset_manager().fetch_repo_info().await?;
-            assert_eq!(version_after, version_before, "{case}");
+        let summary = gc(&repo, &config(chunks, false, false)).await?;
+        assert_eq!(summary.chunks_deleted, u64::from(chunks), "chunks={chunks}");
+        let mut expected = vec![Event::Sweep];
+        if chunks {
+            expected.extend(deletes(&["chunks"]));
         }
+        assert_eq!(storage.take_events(), expected, "chunks={chunks}");
+        let (_, version_after) = repo.asset_manager().fetch_repo_info().await?;
+        assert_eq!(version_after, version_before, "chunks={chunks}");
     }
     Ok(())
 }
@@ -374,54 +352,49 @@ fn is_not_online(err: &GCError) -> bool {
 /// landed between GC's checks and its change; nothing is changed or deleted.
 #[tokio_test]
 async fn read_only_status_refuses_gc() -> TestResult {
-    for layout in [true, false] {
-        let storage = GcTestStorage::new(new_in_memory_storage().await?, layout);
-        let repo = repo_with_garbage(Arc::clone(&storage)).await?;
-        let before = object_count(&repo).await?;
-        repo.set_status(&read_only()).await?;
-        storage.take_events();
-        let err = gc(&repo, &clean_all(false)).await.err().ok_or("GC succeeded")?;
-        assert!(is_not_online(&err), "{err}");
-        assert_eq!(storage.take_events(), vec![], "layout={layout}");
-        assert_eq!(object_count(&repo).await?, before);
+    let storage = GcTestStorage::new(new_in_memory_storage().await?);
+    let repo = repo_with_garbage(Arc::clone(&storage)).await?;
+    let before = object_count(&repo).await?;
+    repo.set_status(&read_only()).await?;
+    storage.take_events();
+    let err = gc(&repo, &clean_all(false)).await.err().ok_or("GC succeeded")?;
+    assert!(is_not_online(&err), "{err}");
+    assert_eq!(storage.take_events(), vec![]);
+    assert_eq!(object_count(&repo).await?, before);
 
-        let storage = GcTestStorage::new(new_in_memory_storage().await?, layout);
-        let repo = repo_with_garbage(Arc::clone(&storage)).await?;
-        let before = object_count(&repo).await?;
-        let other = Repository::open(
-            GcTestStorage::new(Arc::clone(&storage.backend), layout).wrapped(),
-        )
-        .execute()
-        .await?;
-        *storage.on_first_listing.0.lock().await = Some(Box::pin(async move {
-            other.set_status(&read_only()).await.expect("set_status failed");
-        }));
-        storage.take_events();
-        let err = gc(&repo, &clean_all(false)).await.err().ok_or("GC succeeded")?;
-        assert!(is_not_online(&err), "{err}");
-        assert_eq!(storage.take_events(), vec![], "layout={layout}");
-        assert_eq!(object_count(&repo).await?, before);
-        assert_eq!(repo.get_status().await?.availability, RepoAvailability::ReadOnly);
-    }
+    let storage = GcTestStorage::new(new_in_memory_storage().await?);
+    let repo = repo_with_garbage(Arc::clone(&storage)).await?;
+    let before = object_count(&repo).await?;
+    let other =
+        Repository::open(GcTestStorage::new(Arc::clone(&storage.backend)).wrapped())
+            .execute()
+            .await?;
+    *storage.on_first_listing.0.lock().await = Some(Box::pin(async move {
+        other.set_status(&read_only()).await.expect("set_status failed");
+    }));
+    storage.take_events();
+    let err = gc(&repo, &clean_all(false)).await.err().ok_or("GC succeeded")?;
+    assert!(is_not_online(&err), "{err}");
+    assert_eq!(storage.take_events(), vec![]);
+    assert_eq!(object_count(&repo).await?, before);
+    assert_eq!(repo.get_status().await?.availability, RepoAvailability::ReadOnly);
     Ok(())
 }
 
 /// A dry run changes nothing and deletes nothing.
 #[tokio_test]
 async fn dry_runs_change_nothing() -> TestResult {
-    for layout in [true, false] {
-        let storage = GcTestStorage::new(new_in_memory_storage().await?, layout);
-        let repo = repo_with_garbage(Arc::clone(&storage)).await?;
-        let before = object_count(&repo).await?;
-        let (_, version_before) = repo.asset_manager().fetch_repo_info().await?;
-        storage.take_events();
+    let storage = GcTestStorage::new(new_in_memory_storage().await?);
+    let repo = repo_with_garbage(Arc::clone(&storage)).await?;
+    let before = object_count(&repo).await?;
+    let (_, version_before) = repo.asset_manager().fetch_repo_info().await?;
+    storage.take_events();
 
-        let summary = gc(&repo, &clean_all(true)).await?;
-        assert_eq!(summary.chunks_deleted, 4, "layout={layout}");
-        assert_eq!(storage.take_events(), vec![Event::Sweep], "layout={layout}");
-        assert_eq!(object_count(&repo).await?, before);
-        let (_, version_after) = repo.asset_manager().fetch_repo_info().await?;
-        assert_eq!(version_after, version_before);
-    }
+    let summary = gc(&repo, &clean_all(true)).await?;
+    assert_eq!(summary.chunks_deleted, 4);
+    assert_eq!(storage.take_events(), vec![Event::Sweep]);
+    assert_eq!(object_count(&repo).await?, before);
+    let (_, version_after) = repo.asset_manager().fetch_repo_info().await?;
+    assert_eq!(version_after, version_before);
     Ok(())
 }

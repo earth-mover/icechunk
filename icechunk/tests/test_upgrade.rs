@@ -19,12 +19,9 @@ use icechunk::{
         v3::ids::v2_node_id_of,
     },
     ic3::merge::batch::SkipConflicting,
-    migrations::{
-        MigrationErrorKind,
-        v2_to_v3::{
-            CheckScope, CleanupOptions, UpgradeOptions, UpgradeOutcome,
-            cleanup::delete_icechunk_2_files, migrate_2_to_3,
-        },
+    migrations::v2_to_v3::{
+        CheckScope, CleanupOptions, UpgradeOptions, UpgradeOutcome,
+        cleanup::delete_icechunk_2_files, migrate_2_to_3,
     },
     new_in_memory_storage, new_local_filesystem_storage,
     ops::gc::ExpiredRefAction,
@@ -594,7 +591,7 @@ fn fixture_copy(name: &str) -> TestResult<(tempfile::TempDir, std::path::PathBuf
 }
 
 /// Upgrades a copy of the fixture with every snapshot checked; every snapshot and
-/// every ref then reads as before.
+/// every ref then reads as before, also through `FilesystemStorage`.
 async fn fixture_upgrades(name: &str) -> TestResult {
     let (_dir, at) = fixture_copy(name)?;
     let storage = new_local_filesystem_storage(&at).await?;
@@ -616,6 +613,14 @@ async fn fixture_upgrades(name: &str) -> TestResult {
     assert_eq!(repo.spec_version(), SpecVersionBin::V3, "{name}");
     assert_eq!(views_at(&repo, &ids).await?, expected, "{name}");
     assert_eq!(refs(&repo).await?, tips, "{name}");
+
+    #[cfg(all(feature = "fs", unix))]
+    {
+        let storage = icechunk::storage::new_filesystem_storage(&at).await?;
+        let repo = Repository::open(storage).execute().await?;
+        assert_eq!(views_at(&repo, &ids).await?, expected, "{name}");
+        assert_eq!(refs(&repo).await?, tips, "{name}");
+    }
     Ok(())
 }
 
@@ -647,21 +652,4 @@ async fn fixture_test_repo_v2_migrated_upgrades() -> TestResult {
 #[tokio_test]
 async fn fixture_split_repo_v2_migrated_upgrades() -> TestResult {
     fixture_upgrades("split-repo-v2-migrated").await
-}
-
-#[tokio_test]
-async fn filesystem_layout_fixtures_are_refused() -> TestResult {
-    for name in ["test-repo-v2-fs", "split-repo-v2-fs", "leftovers-repo-v2-fs"] {
-        let (_dir, at) = fixture_copy(name)?;
-        let storage = icechunk::storage::new_filesystem_storage(&at).await?;
-        let repo = Repository::open(Arc::clone(&storage)).execute().await?;
-        let err = migrate_2_to_3(repo, options(CheckScope::Tips)).await.expect_err(name);
-        assert!(
-            matches!(err.kind, MigrationErrorKind::UnsupportedStorage),
-            "{name}: {err}"
-        );
-        let repo = Repository::open(storage).execute().await?;
-        assert_eq!(repo.spec_version(), SpecVersionBin::V2, "{name}");
-    }
-    Ok(())
 }

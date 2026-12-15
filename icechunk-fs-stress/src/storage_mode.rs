@@ -1,282 +1,266 @@
-//! Storage mode: workers race conditional updates of `repo` directly through
-//! the [`Storage`] API. Each update is a real repo info: its base with a
-//! `MetadataChangedUpdate` whose stress metadata names the writer and the
-//! base, made as icechunk makes a change. Before each attempt a worker backs
-//! up the base it read to a spec-named file in `overwritten/`, which the new
-//! repo info's ops log names, so the oracle can rebuild the chain of repo
-//! infos from the backups.
+//! Storage mode: writers race to create Icechunk 3 catalog roots directly through
+//! the [`Storage`] API, with the protocol of Icechunk 3's catalog on filesystems,
+//! and readers search for the current root the same way. Each root holds a
+//! [`RootPayload`] naming its writer, its change, its base (the root before it) and
+//! the tokens that chain them.
+//!
+//! The protocol:
+//! - Find the current root: start from the root found before, or from the one
+//!   `recent` names if that is newer, else from `catalog/created`; read the roots
+//!   above it up to the first missing one, each built on the token of the one below;
+//!   confirm the newest, else use the one below it.
+//! - Update: create root `n + 1` create-only with a fresh token, then confirm it.
+//!   Ours is acknowledged and copied to `recent`; another's is a conflict; none is
+//!   created again, then "not applied", or "outcome unknown" if a create failed.
+//!
+//! Storage mode's own sabotages ([`Sabotage::storage_mode_only`]) break these steps.
+//!
+//! A test of the storage, not a copy of the catalog (`icechunk/src/ic3/catalog/store.rs`):
+//! the confirm, the walk-down and the retry bounds match, but here
+//! - roots are probed one at a time, not in batches;
+//! - `recent` is read again on every try of the search;
+//! - there is no change id tracking: every attempt is a new update;
+//! - readers have no fallback to `recent` when directory fsync is unsupported;
+//! - `catalog/created` naming a missing root is an error, not an unfinished creation.
 
 use std::{
+    fmt,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, bail};
 use bytes::Bytes;
 use icechunk::{
     asset_manager::async_reader_to_bytes,
-    format::{
-        IcechunkFormatError, OVERWRITTEN_FILES_PATH,
-        envelope::DEFAULT_COMPRESSION_LEVEL,
-        format_constants::SpecVersionBin,
-        repo_info::{RepoInfo, UpdateType},
-        repo_info_file,
-        snapshot::{Snapshot, SnapshotInfo, SnapshotProperties},
-        writer_features::WriterFeature,
-    },
+    format::v3::ids::{CATALOG_CREATED, RECENT, catalog_root_path},
     storage::{
-        GetModifiedResult, PutCondition, Settings, Storage, StorageContext,
-        StorageErrorKind, StorageResult, VersionInfo, VersionedUpdateResult, WriteHint,
-        new_local_filesystem_storage,
+        Confirmed, Confirmer, GetModifiedResult, PutCondition, Settings, Storage,
+        StorageContext, StorageErrorKind, StorageResult, VersionedUpdateResult,
+        WriteHint,
     },
 };
 use icechunk_fs::{FilesystemStorage, fault_injection::ProtocolHooks};
 use rand::{Rng, RngExt as _, rngs::StdRng};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    config::{Backend, RunConfig, WorkerId},
+    config::{RunConfig, Sabotage, WorkerId},
     control::StopCheck,
     faults::FaultHooks,
     layout::RunRoot,
     log::{LogWriter, Op, OpResult, Record, now_ms, start_worker_log},
 };
 
-pub const REPO_KEY: &str = "repo";
+/// The slot of each host's reader in storage mode.
+pub const READER_SLOT: &str = "reader";
 
-/// Where workers back up the base of each attempt.
-pub const BACKUP_DIR: &str = OVERWRITTEN_FILES_PATH;
+/// The writer named in the first root, which `init` creates.
+pub const INIT_WRITER: &str = "init";
 
-/// The key of a backup whose spec name, relative to [`BACKUP_DIR`], is
-/// `backup_path`.
-pub fn backup_key(backup_path: &str) -> String {
-    format!("{BACKUP_DIR}/{backup_path}")
-}
-
-/// The metadata key of a [`Payload`].
-pub const METADATA_KEY: &str = "stress";
-
-/// Ops-log entries per repo info file: few, so that paging the ops log out to
-/// `repo_before_updates` is exercised.
-pub const NUM_UPDATES_PER_FILE: u16 = 50;
-
-/// The stress metadata of every repo info a worker writes.
+/// What every root of a storage-mode run holds, as JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Payload {
-    pub id: Uuid,
-    /// The etag of the repo info this one replaced.
-    pub parent: String,
-    pub host: String,
-    pub slot: String,
-    pub incarnation: u32,
-    pub seq: u64,
+pub struct RootPayload {
+    /// `<tag>.<slot>.<incarnation>`, or [`INIT_WRITER`].
+    pub writer: String,
+    /// The change that wrote it, logged as an intent: nil for the first root.
+    pub intent: Uuid,
+    /// The root it was built on: `None` only for the first root.
+    pub base: Option<u64>,
+    /// The intent of the root it was built on, nil for the first root: the oracle
+    /// checks the chain by changes, not only by tokens.
+    pub base_intent: Uuid,
+    /// Fresh for every create of a root.
+    pub token: Uuid,
+    /// The token of the root it was built on, or `catalog/created`'s for the first.
+    pub base_token: Uuid,
     pub padding: String,
 }
 
-/// The etag of a repo info: the lowercase sha256 hex of its bytes, which is
-/// also the etag `FilesystemStorage` gives them: the `h` of `repo.d/<N>.<h>`.
-pub fn payload_etag(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+impl RootPayload {
+    pub fn encode(&self) -> anyhow::Result<Bytes> {
+        Ok(serde_json::to_vec(self)?.into())
+    }
 
-/// A repo info file a storage-mode run wrote.
-#[derive(Debug)]
-pub struct Decoded {
-    pub info: RepoInfo,
-    /// `None` for the initial repo info, whose ops log is only its
-    /// `RepoInitializedUpdate`.
-    pub payload: Option<Payload>,
-    /// The backup path the update that made this repo info named on its
-    /// predecessor entry, as the filesystem storage's lost-reply check reads
-    /// it; `None` for the initial repo info.
-    pub attempt: Option<String>,
-}
-
-/// Decodes a repo info file a storage-mode run wrote.
-pub fn decode(bytes: &[u8]) -> anyhow::Result<Decoded> {
-    let info = repo_info_file::decode(bytes).map_err(format_error("decoding"))?;
-    let payload = match info
-        .metadata()
-        .map_err(format_error("reading metadata"))?
-        .remove(METADATA_KEY)
-    {
-        Some(value) => {
-            Some(serde_json::from_value(value).context("parsing the stress metadata")?)
-        }
-        None => {
-            ensure!(
-                is_initial(&info)?,
-                "no {METADATA_KEY:?} metadata in a repo info after the initial one"
-            );
-            None
-        }
-    };
-    let attempt = attempt(&info)?;
-    ensure!(
-        payload.is_some() == attempt.is_some(),
-        "a repo info with{} stress metadata names {} predecessor backup",
-        if payload.is_some() { "" } else { "out" },
-        if attempt.is_some() { "a" } else { "no" },
-    );
-    Ok(Decoded { info, payload, attempt })
-}
-
-/// The backup path the update that made `info` wrote on its predecessor
-/// entry, `layout_v1::Attempt::id`, without decoding the file again: when
-/// paging moved the predecessor out of this file, the file's
-/// `repo_before_updates`.
-fn attempt(info: &RepoInfo) -> anyhow::Result<Option<String>> {
-    let read = || format_error("reading the attempt");
-    let mut entries = info.latest_updates().map_err(read())?;
-    // The newest entry is this update's own.
-    entries.next().transpose().map_err(read())?;
-    Ok(match entries.next().transpose().map_err(read())? {
-        Some((_, _, backup_path)) => backup_path.map(str::to_owned),
-        None => info.repo_before_updates().map_err(read())?.map(str::to_owned),
-    })
-}
-
-/// Whether the ops log is only a `RepoInitializedUpdate`.
-fn is_initial(info: &RepoInfo) -> anyhow::Result<bool> {
-    let mut updates =
-        info.latest_updates().map_err(format_error("reading the ops log"))?;
-    let first =
-        updates.next().transpose().map_err(format_error("reading the ops log"))?;
-    let only = matches!(first, Some((UpdateType::RepoInitializedUpdate, ..)))
-        && updates.next().is_none()
-        && info
-            .repo_before_updates()
-            .map_err(format_error("reading the ops log"))?
-            .is_none();
-    Ok(only)
-}
-
-/// The initial repo info, listing `writer_features`, as icechunk creates it.
-pub fn initial_repo_info(writer_features: &[WriterFeature]) -> anyhow::Result<Bytes> {
-    let spec_version = SpecVersionBin::V2;
-    let snapshot = Snapshot::initial(spec_version)
-        .map_err(format_error("building the initial snapshot"))?;
-    let snapshot = SnapshotInfo::from_snapshot_file(&snapshot)
-        .map_err(format_error("building the initial snapshot"))?;
-    let info = RepoInfo::initial(
-        spec_version,
-        snapshot,
-        NUM_UPDATES_PER_FILE,
-        None::<&()>,
-        None,
-        writer_features,
-    );
-    encode(&info)
-}
-
-/// `base` with `payload` as its metadata and its newest ops-log entry naming
-/// `backup_path`, as icechunk changes the metadata.
-pub fn next_repo_info(
-    base: &RepoInfo,
-    payload: &Payload,
-    backup_path: &str,
-) -> anyhow::Result<Bytes> {
-    let spec_version =
-        base.spec_version().map_err(format_error("reading the spec version"))?;
-    let metadata = SnapshotProperties::from([(
-        METADATA_KEY.to_owned(),
-        serde_json::to_value(payload)?,
-    )]);
-    let info = base
-        .set_metadata(spec_version, &metadata, backup_path, NUM_UPDATES_PER_FILE)
-        .map_err(format_error("setting the metadata"))?;
-    encode(&info)
-}
-
-fn encode(info: &RepoInfo) -> anyhow::Result<Bytes> {
-    let spec_version =
-        info.spec_version().map_err(format_error("reading the spec version"))?;
-    let bytes = repo_info_file::encode(info, spec_version, DEFAULT_COMPRESSION_LEVEL)
-        .map_err(format_error("encoding"))?;
-    Ok(bytes.into())
-}
-
-/// Leaves out the error's span trace.
-fn format_error(what: &str) -> impl FnOnce(IcechunkFormatError) -> anyhow::Error {
-    let what = what.to_owned();
-    move |err| anyhow::anyhow!("{what}: {}", err.kind())
-}
-
-/// The outcome of a failed storage operation: the layout's refusal, or an
-/// error.
-pub fn classify_storage(kind: &StorageErrorKind) -> OpResult {
-    let message = kind.to_string();
-    match kind {
-        StorageErrorKind::LayoutConversionInProgress(_) => {
-            OpResult::ConversionInProgress { message }
-        }
-        _ => OpResult::Error { message },
+    pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
+        serde_json::from_slice(bytes).context("parsing a root")
     }
 }
 
-/// The run's storage. `hooks` are installed on the filesystem backend only;
-/// [`RunConfig::validate`] rules out a legacy-local run whose hooks would
-/// ever fire.
+/// `catalog/created`: the first root's number and the token it is built on, as
+/// `<number> <token>` with the token in 32 lowercase hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Created {
+    pub n: u64,
+    pub token: Uuid,
+}
+
+impl Created {
+    pub fn encode(&self) -> Bytes {
+        format!("{} {}", self.n, self.token.simple()).into()
+    }
+
+    /// Only the form [`Self::encode`] writes.
+    pub fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.split_once(' '))
+            .and_then(|(n, token)| {
+                let n = n.parse::<u64>().ok().filter(|v| v.to_string() == n)?;
+                let parsed = Uuid::try_parse(token).ok()?;
+                (parsed.simple().to_string() == token)
+                    .then_some(Self { n, token: parsed })
+            })
+            .with_context(|| {
+                format!("{CATALOG_CREATED} holds {bytes:?}, not a number and a token")
+            })
+    }
+}
+
+/// A root as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub n: u64,
+    pub bytes: Bytes,
+    pub payload: RootPayload,
+}
+
+impl Root {
+    fn decode(n: u64, bytes: Bytes) -> anyhow::Result<Self> {
+        let payload =
+            RootPayload::decode(&bytes).with_context(|| format!("decoding root {n}"))?;
+        Ok(Self { n, bytes, payload })
+    }
+}
+
+/// The number of the root a payload read from `recent` is, given the first root's.
+pub fn root_number(payload: &RootPayload, first: u64) -> anyhow::Result<u64> {
+    match payload.base {
+        None => Ok(first),
+        Some(base) => base.checked_add(1).context("a root built on root u64::MAX"),
+    }
+}
+
+/// The run's storage, with `hooks` if given.
 pub async fn storage(
     root: &RunRoot,
     config: &RunConfig,
     hooks: Option<Arc<dyn ProtocolHooks>>,
 ) -> anyhow::Result<Arc<dyn Storage + Send + Sync>> {
-    match config.backend {
-        Backend::Filesystem => {
-            let storage =
-                FilesystemStorage::new(&root.storage())?.with_fsync(config.fsync);
-            Ok(Arc::new(match hooks {
-                Some(hooks) => storage.with_protocol_hooks(hooks),
-                None => storage,
-            }))
+    let storage = FilesystemStorage::new(&root.storage())?.with_fsync(config.fsync);
+    Ok(Arc::new(match hooks {
+        Some(hooks) => storage.with_protocol_hooks(hooks),
+        None => storage,
+    }))
+}
+
+/// The bytes of `key`, `None` if it doesn't exist.
+pub async fn read_object(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    key: &str,
+) -> anyhow::Result<Option<Bytes>> {
+    match storage.get_object_conditional(ctx, key, None).await {
+        Ok(GetModifiedResult::Modified { data, .. }) => {
+            Ok(Some(async_reader_to_bytes(data, 0).await?))
         }
-        Backend::LegacyLocal => Ok(new_local_filesystem_storage(&root.storage()).await?),
+        Ok(GetModifiedResult::OnLatestVersion) => {
+            bail!("storage answered an unconditional read of {key} with no data")
+        }
+        Err(err) if matches!(err.kind(), StorageErrorKind::ObjectNotFound) => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {key}")),
     }
 }
 
-/// The current content of `repo`, read through `storage`: with
-/// `FilesystemStorage` the current version in `repo.d`.
-pub async fn read_repo(storage: &(dyn Storage + Send + Sync)) -> anyhow::Result<Bytes> {
-    let settings = storage.default_settings().await?;
-    let ctx = StorageContext::unattributed(&settings);
-    let reader = storage.get_object(&ctx, REPO_KEY, None).await?;
-    Ok(async_reader_to_bytes(reader, 0).await?)
+/// `catalog/created`.
+pub async fn read_created(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+) -> anyhow::Result<Created> {
+    let bytes = read_object(storage, ctx, CATALOG_CREATED)
+        .await?
+        .with_context(|| format!("{CATALOG_CREATED} is missing"))?;
+    Created::parse(&bytes)
 }
 
-/// Creates `repo` with the initial repo info, the root of every chain,
-/// listing the writer features the storage requires, as icechunk does.
+/// The root `recent` names, `None` if it is missing or doesn't parse: it is only a
+/// hint, as in Icechunk 3.
+async fn read_recent(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    created: Created,
+) -> anyhow::Result<Option<Root>> {
+    let Some(bytes) = read_object(storage, ctx, RECENT).await? else { return Ok(None) };
+    Ok(RootPayload::decode(&bytes).ok().and_then(|payload| {
+        let n = root_number(&payload, created.n).ok()?;
+        Some(Root { n, bytes, payload })
+    }))
+}
+
+/// A writer's confirm of `key` that must find it.
+async fn confirm_present(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    key: &str,
+) -> anyhow::Result<()> {
+    match storage
+        .confirm(ctx, key, Confirmer::Writer)
+        .await
+        .with_context(|| format!("confirming {key}"))?
+    {
+        Confirmed::Present(_) => Ok(()),
+        Confirmed::Absent => bail!("{key} is missing"),
+        Confirmed::Changed => bail!("{key} changed while it was confirmed"),
+    }
+}
+
+/// Creates `catalog/created` with a random first root number, then the first root,
+/// built on it, then `recent`, all create-only, as Icechunk 3's creation does.
 pub async fn init(root: &RunRoot, config: &RunConfig) -> anyhow::Result<()> {
     let storage = storage(root, config, None).await?;
     let settings = storage.default_settings().await?;
     let ctx = StorageContext::unattributed(&settings);
     storage.create_location_if_needed().await?;
-    let required: Vec<WriterFeature> =
-        storage.writer_features().await?.into_iter().collect();
-    let bytes = initial_repo_info(&required)?;
-    match storage
-        .put_object_conditional(
-            &ctx,
-            REPO_KEY,
-            bytes,
-            None,
-            Vec::new(),
-            PutCondition::Create,
-        )
-        .await?
-    {
-        VersionedUpdateResult::Updated { .. } => Ok(()),
-        VersionedUpdateResult::NotOnLatestVersion => {
-            bail!("a repository already exists in {}", root.storage().display())
-        }
+    let created = Created { n: rand::rng().random_range(0..1000), token: Uuid::new_v4() };
+    if !create(&*storage, &ctx, CATALOG_CREATED, created.encode()).await? {
+        bail!("a repository already exists in {}", root.storage().display());
     }
+    confirm_present(&*storage, &ctx, CATALOG_CREATED).await?;
+    let payload = RootPayload {
+        writer: INIT_WRITER.to_owned(),
+        intent: Uuid::nil(),
+        base: None,
+        base_intent: Uuid::nil(),
+        token: Uuid::new_v4(),
+        base_token: created.token,
+        padding: padding(config),
+    };
+    let bytes = payload.encode()?;
+    let first = catalog_root_path(created.n);
+    if !create(&*storage, &ctx, &first, bytes.clone()).await? {
+        bail!("the first root of {} already exists", root.storage().display());
+    }
+    confirm_present(&*storage, &ctx, &first).await?;
+    create(&*storage, &ctx, RECENT, bytes).await?;
+    Ok(())
 }
 
-/// Random characters, which compression can't shrink much: repo info files
-/// are compressed, and the padding is there to make them bigger.
+/// A create-only write: whether the storage answered that it created `key`.
+async fn create(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    key: &str,
+    bytes: Bytes,
+) -> anyhow::Result<bool> {
+    let created = storage
+        .put_object_conditional(ctx, key, bytes, None, Vec::new(), PutCondition::Create)
+        .await?;
+    Ok(matches!(created, VersionedUpdateResult::Updated { .. }))
+}
+
+/// Random characters: padding that makes roots bigger.
 fn padding(config: &RunConfig) -> String {
     let rng: StdRng = rand::make_rng();
     rng.sample_iter(rand::distr::Alphanumeric)
@@ -285,19 +269,249 @@ fn padding(config: &RunConfig) -> String {
         .collect()
 }
 
+/// Searches before "the newest roots kept changing".
+const FIND_TRIES: u32 = 3;
+/// Confirms of a new root while its reads disagree.
+const CONFIRM_TRIES: u32 = 3;
+/// The waits before the creates of a root a confirm found missing.
+const ABSENT_RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40)];
+
+/// Where a search starts.
+#[derive(Debug, Clone)]
+enum Start {
+    /// The root this process found before.
+    Cached(Root),
+    /// The root `recent` names.
+    Recent(Root),
+    /// No root: the first is built on `catalog/created`.
+    Created(Created),
+}
+
+impl Start {
+    fn root(&self) -> Option<&Root> {
+        match self {
+            Self::Cached(root) | Self::Recent(root) => Some(root),
+            Self::Created(_) => None,
+        }
+    }
+
+    /// The first number to read, and the token its root must carry as its base.
+    fn above(&self) -> anyhow::Result<(u64, Uuid)> {
+        match self {
+            Self::Cached(root) | Self::Recent(root) => Ok((
+                root.n.checked_add(1).context("root u64::MAX exists")?,
+                root.payload.token,
+            )),
+            Self::Created(created) => Ok((created.n, created.token)),
+        }
+    }
+}
+
+/// What a search for the current root found.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub root: Root,
+    /// The root `recent` named, if the last search read one.
+    pub recent: Option<u64>,
+    /// The root the search started from, found before, is no longer in the history.
+    pub dropped: bool,
+}
+
+/// A writer found the history forked: root `n` isn't built on the confirmed root
+/// below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Corrupted {
+    pub n: u64,
+}
+
+impl fmt::Display for Corrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "root {} isn't built on the root below it, which is confirmed: the history \
+             forks there",
+            self.n
+        )
+    }
+}
+
+impl std::error::Error for Corrupted {}
+
+enum Searched {
+    Found(Root),
+    /// A root changed while it was read: search again, without the cached root if
+    /// `dropped`.
+    Again {
+        dropped: bool,
+    },
+}
+
+enum Fork {
+    /// Use the roots below it.
+    Stop,
+    Again {
+        dropped: bool,
+    },
+}
+
+/// The current root, as `who` finds it: from `cached`, or from `recent` if that is
+/// newer, else from `catalog/created`. A writer that finds the history forked fails
+/// with [`Corrupted`].
+pub async fn find_current(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    created: Created,
+    cached: Option<&Root>,
+    who: Confirmer,
+    hooks: Option<&FaultHooks>,
+) -> anyhow::Result<Found> {
+    let mut cached = cached.cloned();
+    let mut dropped = false;
+    for _ in 0..FIND_TRIES {
+        let recent = read_recent(storage, ctx, created).await?;
+        let recent_n = recent.as_ref().map(|root| root.n);
+        let start = match (cached.take(), recent) {
+            (Some(cached), Some(recent)) if recent.n > cached.n => Start::Recent(recent),
+            (Some(cached), _) => Start::Cached(cached),
+            (None, Some(recent)) => Start::Recent(recent),
+            (None, None) => Start::Created(created),
+        };
+        match search(storage, ctx, &start, who, hooks).await? {
+            Searched::Found(root) => {
+                return Ok(Found { root, recent: recent_n, dropped });
+            }
+            Searched::Again { dropped: again } => dropped |= again,
+        }
+    }
+    bail!("the newest roots kept changing while they were read")
+}
+
+async fn search(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    start: &Start,
+    who: Confirmer,
+    hooks: Option<&FaultHooks>,
+) -> anyhow::Result<Searched> {
+    let (mut next, mut below_token) = start.above()?;
+    // the newest root above the start, and the one below it unless that is the start
+    let mut top: Option<Root> = None;
+    let mut prev: Option<Root> = None;
+    while let Some(bytes) = read_object(storage, ctx, &catalog_root_path(next)).await? {
+        let root = Root::decode(next, bytes)?;
+        if root.payload.base_token != below_token {
+            match fork(storage, ctx, start, top.as_ref(), next, who).await? {
+                Fork::Stop => break,
+                Fork::Again { dropped } => return Ok(Searched::Again { dropped }),
+            }
+        }
+        below_token = root.payload.token;
+        prev = top.replace(root);
+        next = next.checked_add(1).context("root u64::MAX exists")?;
+    }
+    let Some(top) = top else {
+        return match start {
+            Start::Recent(recent) => Ok(Searched::Found(recent.clone())),
+            // a writer builds only on a root a writer confirmed
+            Start::Cached(cached) if who == Confirmer::Writer => {
+                if confirms(storage, ctx, cached, who).await? {
+                    Ok(Searched::Found(cached.clone()))
+                } else {
+                    Ok(Searched::Again { dropped: true })
+                }
+            }
+            Start::Cached(cached) => Ok(Searched::Found(cached.clone())),
+            Start::Created(created) => {
+                bail!("{CATALOG_CREATED} names root {}, which doesn't exist", created.n)
+            }
+        };
+    };
+    if let Some(hooks) = hooks.filter(|hooks| hooks.sabotage_on(Sabotage::SkipTopConfirm))
+    {
+        hooks.applied_own(Sabotage::SkipTopConfirm);
+        return Ok(Searched::Found(top));
+    }
+    if confirms(storage, ctx, &top, who).await? {
+        return Ok(Searched::Found(top));
+    }
+    // gone or replaced: its writer confirmed the root below before building on it
+    Ok(match prev.or_else(|| start.root().cloned()) {
+        Some(below) => Searched::Found(below),
+        None => Searched::Again { dropped: false },
+    })
+}
+
+/// Root `n` doesn't carry the token of the root below it: `below`, else the start's.
+async fn fork(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    start: &Start,
+    below: Option<&Root>,
+    n: u64,
+    who: Confirmer,
+) -> anyhow::Result<Fork> {
+    let from_cache = below.is_none() && matches!(start, Start::Cached(_));
+    match who {
+        Confirmer::Reader => {
+            // a root read before may be one a crash replaced
+            if let (true, Start::Cached(cached)) = (from_cache, start)
+                && !confirms(storage, ctx, cached, who).await?
+            {
+                return Ok(Fork::Again { dropped: true });
+            }
+            tracing::warn!(
+                n,
+                "root {n} isn't built on the root below it; reading below it"
+            );
+            Ok(Fork::Stop)
+        }
+        Confirmer::Writer => {
+            let holds = match (below, start) {
+                (Some(below), _) => confirms(storage, ctx, below, who).await?,
+                (None, Start::Cached(root) | Start::Recent(root)) => {
+                    confirms(storage, ctx, root, who).await?
+                }
+                (None, Start::Created(created)) => matches!(
+                    storage.confirm(ctx, CATALOG_CREATED, who).await?,
+                    Confirmed::Present(bytes) if Created::parse(&bytes).ok() == Some(*created)
+                ),
+            };
+            if holds {
+                Err(Corrupted { n }.into())
+            } else {
+                Ok(Fork::Again { dropped: from_cache })
+            }
+        }
+    }
+}
+
+/// Whether a confirm of `root` finds it as it was read.
+async fn confirms(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    root: &Root,
+    who: Confirmer,
+) -> StorageResult<bool> {
+    Ok(matches!(
+        storage.confirm(ctx, &catalog_root_path(root.n), who).await?,
+        Confirmed::Present(bytes) if bytes == root.bytes
+    ))
+}
+
 const ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const CONFLICT_BACKOFF_MIN: Duration = Duration::from_millis(1);
 const CONFLICT_BACKOFF_MAX: Duration = Duration::from_millis(10);
+const READ_EVERY: Duration = Duration::from_millis(20);
 
-/// How long to wait after losing a race. Without it, losers on a fast
-/// filesystem retry within microseconds, and each attempt writes a backup
-/// and two log records.
+/// How long to wait after losing a race. Without it, losers on a fast filesystem
+/// retry within microseconds, each attempt writing two log records.
 fn conflict_backoff(rng: &mut impl Rng) -> Duration {
     rng.random_range(CONFLICT_BACKOFF_MIN..=CONFLICT_BACKOFF_MAX)
 }
 
-/// Updates `repo` in a loop until `until` or a `stop` control. Storage errors
-/// are logged and retried; only failing to write our own log is fatal.
+/// Runs a writer, or on [`READER_SLOT`] a reader, until `until` or a `stop` control.
+/// Storage errors are logged and retried; only failing to write our own log is fatal.
 pub async fn worker(
     root: &RunRoot,
     config: &RunConfig,
@@ -305,21 +519,29 @@ pub async fn worker(
     until: SystemTime,
 ) -> anyhow::Result<()> {
     let log = Arc::new(start_worker_log(root, who)?);
-    let hooks = FaultHooks::new(&config.faults, config.sabotage, Arc::clone(&log));
-    let storage = storage(root, config, Some(Arc::new(hooks))).await?;
-    let mut updater = Updater::new(storage, who, config).await?;
+    if who.slot == READER_SLOT {
+        return reader(root, config, log, until).await;
+    }
+    let hooks =
+        Arc::new(FaultHooks::new(&config.faults, config.sabotage, Arc::clone(&log)));
+    let storage =
+        storage(root, config, Some(Arc::clone(&hooks) as Arc<dyn ProtocolHooks>)).await?;
+    let mut writer = Writer::new(storage, who, config).await?.with_hooks(hooks);
     let mut stop = StopCheck::new(root, until);
     let mut rng: StdRng = rand::make_rng();
     while !stop.stopped() {
-        let backoff = match updater.attempt(&log).await? {
-            Attempt::Raced | Attempt::Logged(OpResult::Conflict) => {
-                conflict_backoff(&mut rng)
-            }
-            Attempt::Failed(err) => {
-                tracing::warn!("{err}");
-                log.append(&Record::Failure { t_ms: now_ms(), message: err })?;
+        let backoff = match writer.attempt(&log).await? {
+            Attempt::Failed(message) => {
+                tracing::warn!("{message}");
+                log.append(&Record::Failure { t_ms: now_ms(), message })?;
                 ERROR_BACKOFF
             }
+            Attempt::Corrupted(message) => {
+                tracing::error!("{message}");
+                log.append(&Record::Corrupted { t_ms: now_ms(), message })?;
+                ERROR_BACKOFF
+            }
+            Attempt::Logged(OpResult::Conflict) => conflict_backoff(&mut rng),
             Attempt::Logged(result) if result.landed().is_some() => continue,
             Attempt::Logged(_) => ERROR_BACKOFF,
         };
@@ -328,40 +550,98 @@ pub async fn worker(
     Ok(())
 }
 
-/// What one [`Updater::attempt`] did.
+/// Finds the current root and logs it, until `until` or a `stop` control. Each
+/// search starts from the root the last one found.
+async fn reader(
+    root: &RunRoot,
+    config: &RunConfig,
+    log: Arc<LogWriter>,
+    until: SystemTime,
+) -> anyhow::Result<()> {
+    let hooks = Arc::new(FaultHooks::sabotage_only(config.sabotage, Arc::clone(&log)));
+    let storage =
+        storage(root, config, Some(Arc::clone(&hooks) as Arc<dyn ProtocolHooks>)).await?;
+    let settings = storage.default_settings().await?;
+    let ctx = StorageContext::unattributed(&settings);
+    let mut stop = StopCheck::new(root, until);
+    let mut created = None;
+    let mut last: Option<Root> = None;
+    while !stop.stopped() {
+        let t_start_ms = now_ms();
+        let found = async {
+            let created = match created {
+                Some(created) => created,
+                None => *created.insert(read_created(&*storage, &ctx).await?),
+            };
+            read(&*storage, &ctx, created, last.as_ref(), &hooks).await
+        };
+        match found.await {
+            Ok(found) => {
+                log.append(&Record::Read {
+                    t_ms: now_ms(),
+                    t_start_ms,
+                    recent: found.recent,
+                    n: found.root.n,
+                    intent: found.root.payload.intent,
+                    dropped: found.dropped,
+                })?;
+                last = Some(found.root);
+            }
+            Err(err) => {
+                let message = format!("finding the current root: {err:#}");
+                tracing::warn!("{message}");
+                log.append(&Record::Failure { t_ms: now_ms(), message })?;
+            }
+        }
+        tokio::time::sleep(READ_EVERY).await;
+    }
+    Ok(())
+}
+
+/// A reader's search for the current root, starting from `last`.
+pub async fn read(
+    storage: &(dyn Storage + Send + Sync),
+    ctx: &StorageContext<'_>,
+    created: Created,
+    last: Option<&Root>,
+    hooks: &FaultHooks,
+) -> anyhow::Result<Found> {
+    if hooks.sabotage_on(Sabotage::ReaderNoProbe) {
+        hooks.applied_own(Sabotage::ReaderNoProbe);
+        let root = read_recent(storage, ctx, created)
+            .await?
+            .with_context(|| format!("{RECENT} is missing or doesn't name a root"))?;
+        return Ok(Found { recent: Some(root.n), root, dropped: false });
+    }
+    find_current(storage, ctx, created, last, Confirmer::Reader, Some(hooks)).await
+}
+
+/// What one [`Writer::attempt`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attempt {
-    /// `repo` changed while it was backed up; nothing was logged.
-    Raced,
-    /// Reading or backing up `repo` failed; no intent was logged.
+    /// Finding the current root failed; no intent was logged.
     Failed(String),
-    /// The update's intent and this outcome were logged.
+    /// Finding the current root found the history forked; no intent was logged.
+    Corrupted(String),
+    /// The attempt's intent and this outcome were logged.
     Logged(OpResult),
 }
 
-/// One writer's conditional updates of `repo`, each on top of the version it
-/// last saw.
+/// One writer's attempts to create the root after the current one.
 #[derive(Debug)]
-pub struct Updater {
+pub struct Writer {
     storage: Arc<dyn Storage + Send + Sync>,
+    hooks: Option<Arc<FaultHooks>>,
     settings: Settings,
-    backend: Backend,
-    who: WorkerId,
+    name: String,
     padding: String,
-    cached: Option<Base>,
-    seq: u64,
+    created: Option<Created>,
+    /// The newest root this writer found or confirmed.
+    known: Option<Root>,
 }
 
-/// A version of `repo` with its bytes and their [`payload_etag`].
-#[derive(Debug, Clone)]
-struct Base {
-    version: VersionInfo,
-    etag: String,
-    bytes: Bytes,
-}
-
-impl Updater {
-    /// Writes with the storage's own default settings, as icechunk does.
+impl Writer {
+    /// Writes with the storage's own default settings, as Icechunk does.
     pub async fn new(
         storage: Arc<dyn Storage + Send + Sync>,
         who: &WorkerId,
@@ -370,159 +650,214 @@ impl Updater {
         let settings = storage.default_settings().await?;
         Ok(Self {
             storage,
+            hooks: None,
             settings,
-            backend: config.backend,
-            who: who.clone(),
+            name: format!("{}.{}.{}", who.tag, who.slot, who.incarnation),
             padding: padding(config),
-            cached: None,
-            seq: 0,
+            created: None,
+            known: None,
         })
     }
 
-    /// Backs up the current `repo`, logs an intent and tries to replace
-    /// `repo` with a new repo info. `Err` only if `log` can't be written.
-    pub async fn attempt(&mut self, log: &LogWriter) -> anyhow::Result<Attempt> {
-        let ctx = StorageContext::unattributed(&self.settings);
-        let storage = &*self.storage;
-        let base = match latest(storage, &ctx, self.cached.take(), self.backend).await {
-            Ok(base) => base,
-            Err(err) => {
-                return Ok(Attempt::Failed(format!("reading {REPO_KEY}: {err:#}")));
-            }
-        };
-        let id = Uuid::new_v4();
-        let payload = Payload {
-            id,
-            parent: base.etag.clone(),
-            host: self.who.tag.clone(),
-            slot: self.who.slot.clone(),
-            incarnation: self.who.incarnation,
-            seq: self.seq,
-            padding: self.padding.clone(),
-        };
-        let backup = repo_info_file::new_backup_path();
-        let bytes = match repo_info_file::decode(&base.bytes)
-            .map_err(format_error("decoding"))
-            .and_then(|info| next_repo_info(&info, &payload, &backup))
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Ok(Attempt::Failed(format!("updating {REPO_KEY}: {err:#}")));
-            }
-        };
-        let new = payload_etag(&bytes);
+    /// Applies storage mode's own sabotage in `hooks`, if any.
+    #[must_use]
+    pub fn with_hooks(self, hooks: Arc<FaultHooks>) -> Self {
+        Self { hooks: Some(hooks), ..self }
+    }
 
-        match back_up(storage, &ctx, self.backend, &backup, &base).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(Attempt::Raced),
-            Err(err) => {
-                return Ok(Attempt::Failed(format!("backing up {REPO_KEY}: {err}")));
+    /// Whether `sabotage` is on; if so, records that it is applied.
+    fn sabotaged(&self, sabotage: Sabotage) -> bool {
+        match &self.hooks {
+            Some(hooks) if hooks.sabotage_on(sabotage) => {
+                hooks.applied_own(sabotage);
+                true
             }
+            _ => false,
         }
+    }
 
-        log.append(&Record::Intent {
-            t_ms: now_ms(),
-            id,
-            op: Op::Cas { base: base.etag, new: new.clone(), backup },
-        })?;
-        let put = storage
-            .put_object_conditional(
-                &ctx,
-                REPO_KEY,
-                bytes.clone(),
-                None,
-                Vec::new(),
-                PutCondition::IfVersion(&base.version),
-            )
-            .await;
-        let result = match put {
-            Ok(VersionedUpdateResult::Updated { new_version }) => {
-                self.cached = Some(Base { version: new_version, etag: new, bytes });
-                OpResult::Ack { snapshot: None }
+    /// Finds the current root, logs an intent and creates the root after it. `Err`
+    /// only if `log` can't be written.
+    pub async fn attempt(&mut self, log: &LogWriter) -> anyhow::Result<Attempt> {
+        let settings = self.settings.clone();
+        let ctx = StorageContext::unattributed(&settings);
+        let base = match self.current(&ctx).await {
+            Ok(base) => base,
+            Err(err) if err.downcast_ref::<Corrupted>().is_some() => {
+                return Ok(Attempt::Corrupted(format!("{err:#}")));
             }
-            Ok(VersionedUpdateResult::NotOnLatestVersion) => OpResult::Conflict,
-            Err(err) => classify_storage(err.kind()),
+            Err(err) => {
+                return Ok(Attempt::Failed(format!("finding the current root: {err:#}")));
+            }
         };
-        log.append(&Record::Outcome { t_ms: now_ms(), id, result: result.clone() })?;
-        self.seq += 1;
+        let Some(n) = base.n.checked_add(1) else {
+            return Ok(Attempt::Failed("root u64::MAX exists".to_owned()));
+        };
+        let intent = Uuid::new_v4();
+        log.append(&Record::Intent { t_ms: now_ms(), id: intent, op: Op::Create { n } })?;
+        let result = self.link(&ctx, &base, n, intent, log).await?;
+        log.append(&Record::Outcome {
+            t_ms: now_ms(),
+            id: intent,
+            result: result.clone(),
+        })?;
         Ok(Attempt::Logged(result))
     }
-}
 
-/// `repo` as it is now: `cached` if it still is, otherwise read afresh.
-async fn latest(
-    storage: &(dyn Storage + Send + Sync),
-    ctx: &StorageContext<'_>,
-    cached: Option<Base>,
-    backend: Backend,
-) -> anyhow::Result<Base> {
-    let previous = cached.as_ref().map(|base| &base.version);
-    match storage.get_object_conditional(ctx, REPO_KEY, previous).await? {
-        GetModifiedResult::Modified { data, new_version } => {
-            let bytes = async_reader_to_bytes(data, 0).await?;
-            let etag = payload_etag(&bytes);
-            // The version we update must be the content we read. Only
-            // `FilesystemStorage` derives its etags from the content, and it
-            // checks them on every read, so this holds by construction.
-            if backend == Backend::Filesystem && new_version.etag() != Some(&etag) {
-                bail!(
-                    "read {REPO_KEY} with content hashing to {etag} as {new_version:?}"
-                );
+    /// The current root, as a writer finds it.
+    async fn current(&mut self, ctx: &StorageContext<'_>) -> anyhow::Result<Root> {
+        let storage = Arc::clone(&self.storage);
+        let storage = &*storage;
+        let created = match self.created {
+            Some(created) => created,
+            None => *self.created.insert(read_created(storage, ctx).await?),
+        };
+        let found = find_current(
+            storage,
+            ctx,
+            created,
+            self.known.as_ref(),
+            Confirmer::Writer,
+            self.hooks.as_deref(),
+        )
+        .await?;
+        self.known = Some(found.root.clone());
+        Ok(found.root)
+    }
+
+    /// Creates root `n` on `base` until a confirm finds a root there: ours is
+    /// acknowledged, another's is a conflict. Logs the storage's answer to each
+    /// create. `Err` only if `log` can't be written.
+    async fn link(
+        &mut self,
+        ctx: &StorageContext<'_>,
+        base: &Root,
+        n: u64,
+        intent: Uuid,
+        log: &LogWriter,
+    ) -> anyhow::Result<OpResult> {
+        let storage = Arc::clone(&self.storage);
+        let storage = &*storage;
+        let path = catalog_root_path(n);
+        let mut delays = ABSENT_RETRY_DELAYS.into_iter();
+        // a create that failed may still land
+        let mut failed = None;
+        let bytes = loop {
+            let token = if self.sabotaged(Sabotage::FixedToken) {
+                fixed_token(n)
+            } else {
+                Uuid::new_v4()
+            };
+            let payload = RootPayload {
+                writer: self.name.clone(),
+                intent,
+                base: Some(base.n),
+                base_intent: base.payload.intent,
+                token,
+                base_token: base.payload.token,
+                padding: self.padding.clone(),
+            };
+            match create(storage, ctx, &path, payload.encode()?).await {
+                Ok(created) => {
+                    log.append(&Record::CreateAnswer {
+                        t_ms: now_ms(),
+                        id: intent,
+                        created,
+                    })?;
+                }
+                Err(err) => failed = Some(format!("creating root {n}: {err:#}")),
             }
-            Ok(Base { version: new_version, etag, bytes })
+            match confirm_landed(storage, ctx, &path).await {
+                Ok(Confirmed::Present(bytes)) => break bytes,
+                Ok(Confirmed::Absent) => {}
+                Ok(Confirmed::Changed) => {
+                    return Ok(OpResult::OutcomeUnknown {
+                        message: format!("root {n} kept changing while it was confirmed"),
+                    });
+                }
+                Err(err) => {
+                    return Ok(OpResult::OutcomeUnknown {
+                        message: format!("confirming root {n}: {err}"),
+                    });
+                }
+            }
+            let Some(delay) = delays.next() else {
+                return Ok(match failed {
+                    Some(message) => OpResult::OutcomeUnknown { message },
+                    None => OpResult::NotApplied {
+                        message: format!(
+                            "root {n} was missing after each of {} create-only writes",
+                            ABSENT_RETRY_DELAYS.len() + 1
+                        ),
+                    },
+                });
+            };
+            tokio::time::sleep(delay).await;
+        };
+        let root = match Root::decode(n, bytes) {
+            Ok(root) => root,
+            Err(err) => return Ok(OpResult::Error { message: format!("{err:#}") }),
+        };
+        let ours = root.payload.intent == intent;
+        if ours {
+            // best effort, as in Icechunk 3: a stale `recent` only costs reads
+            if let Err(err) = storage
+                .put_object(
+                    ctx,
+                    RECENT,
+                    root.bytes.clone(),
+                    None,
+                    Vec::new(),
+                    WriteHint::Atomic,
+                )
+                .await
+            {
+                tracing::warn!("writing {RECENT}: {err}");
+            }
         }
-        GetModifiedResult::OnLatestVersion => {
-            cached.context("storage reported an unchanged version without one to compare")
-        }
+        self.known = Some(root);
+        Ok(if ours { OpResult::Ack { snapshot: None } } else { OpResult::Conflict })
     }
 }
 
-/// Backs up `base` to `overwritten/<backup_path>`; `false` if `repo` changed
-/// first.
-async fn back_up(
+/// The token of every root `n` under [`Sabotage::FixedToken`]: roots of different
+/// changes at `n` share it, so a root replaced after a crash passes the base-token
+/// check of the root built on the one it replaced.
+fn fixed_token(n: u64) -> Uuid {
+    Uuid::from_u128(u128::from(n))
+}
+
+/// A writer's confirm of a root it created, again while its reads disagree.
+async fn confirm_landed(
     storage: &(dyn Storage + Send + Sync),
     ctx: &StorageContext<'_>,
-    backend: Backend,
-    backup_path: &str,
-    base: &Base,
-) -> StorageResult<bool> {
-    let key = backup_key(backup_path);
-    match backend {
-        Backend::Filesystem => {
-            let copied =
-                storage.copy_object(ctx, REPO_KEY, &key, None, &base.version).await?;
-            Ok(matches!(copied, VersionedUpdateResult::Updated { .. }))
-        }
-        // The legacy copy is unconditional, so it could back up a newer
-        // `repo` than the one read and leave the chain without this base.
-        Backend::LegacyLocal => {
-            let bytes = base.bytes.clone();
-            storage
-                .put_object(ctx, &key, bytes, None, Vec::new(), WriteHint::Atomic)
-                .await?;
-            Ok(true)
+    path: &str,
+) -> StorageResult<Confirmed> {
+    let mut confirmed = Confirmed::Changed;
+    for _ in 0..CONFIRM_TRIES {
+        confirmed = storage.confirm(ctx, path, Confirmer::Writer).await?;
+        if !matches!(confirmed, Confirmed::Changed) {
+            break;
         }
     }
+    Ok(confirmed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{HashMap, HashSet},
         fs,
+        path::PathBuf,
+        sync::atomic::{AtomicBool, Ordering},
     };
 
-    use icechunk::format::layout_v1;
+    use icechunk_fs::fault_injection::{Point, Sabotage as ProtocolSabotage};
 
     use super::*;
     use crate::{
-        config::{Backend, Mode},
+        config::Mode,
         control::{Control, write_control},
-        log::{read_all_logs, read_log},
-        oracle::{
-            History, Verdict,
-            storage::{check_chain, read_backups},
-        },
+        log::{FaultAction, read_log},
     };
 
     fn run_root() -> (tempfile::TempDir, RunRoot, RunConfig) {
@@ -531,6 +866,7 @@ mod tests {
         fs::create_dir_all(root.logs_dir()).unwrap();
         let mut config = RunConfig::defaults(Mode::Storage, 1);
         config.faults.points = vec![];
+        config.payload_bytes = 16;
         (dir, root, config)
     }
 
@@ -538,257 +874,405 @@ mod tests {
         WorkerId { tag: "h".to_owned(), slot: slot.to_owned(), incarnation: 0 }
     }
 
-    /// Checks the log is `Start`, then intents each followed by its outcome
-    /// (ignoring `Observed` records), and returns the
-    /// `new` etag of every acknowledged update.
-    fn acked(root: &RunRoot, who: &WorkerId) -> Vec<String> {
-        let records =
-            read_log(&root.worker_log(&who.tag, &who.slot, who.incarnation)).unwrap();
-        let (start, ops) = records.split_first().unwrap();
-        assert!(
-            matches!(start, Record::Start { host, slot, incarnation: 0, pid, .. }
-                if *host == who.tag && *slot == who.slot && *pid == std::process::id()),
-            "{start:?}"
-        );
-        let ops: Vec<_> = ops
-            .iter()
-            .filter(|record| !matches!(record, Record::Observed { .. }))
-            .cloned()
-            .collect();
-        assert_eq!(ops.len() % 2, 0, "{ops:?}");
-        ops.chunks(2)
-            .filter_map(|pair| match pair {
-                [
-                    Record::Intent { id, op: Op::Cas { base, new, .. }, .. },
-                    Record::Outcome { id: outcome_id, result, .. },
-                ] => {
-                    assert_eq!(id, outcome_id);
-                    assert_ne!(base, new);
-                    match result {
-                        OpResult::Ack { snapshot: None } => Some(new.clone()),
-                        OpResult::Conflict => None,
-                        other => panic!("unexpected outcome {other:?}"),
-                    }
-                }
-                other => panic!("expected intent then outcome, got {other:?}"),
-            })
-            .collect()
+    fn root_path(root: &RunRoot, n: u64) -> PathBuf {
+        root.storage().join(catalog_root_path(n))
     }
 
-    async fn repo_bytes(root: &RunRoot, config: &RunConfig) -> Bytes {
-        read_repo(&*storage(root, config, None).await.unwrap()).await.unwrap()
+    fn root_at(root: &RunRoot, n: u64) -> RootPayload {
+        RootPayload::decode(&fs::read(root_path(root, n)).unwrap()).unwrap()
     }
 
-    /// Follows `repo`'s parents through the backups down to the initial repo
-    /// info and returns the etags of the whole chain. Each repo info's
-    /// attempt names the backup of its parent.
-    async fn chain(root: &RunRoot, config: &RunConfig) -> HashSet<String> {
-        let overwritten = root.storage().join(BACKUP_DIR);
-        // The etag of every backup by name: attempts on the same base back
-        // it up under different names.
-        let backups: HashMap<String, String> = fs::read_dir(&overwritten)
-            .unwrap()
-            .map(|entry| {
-                let entry = entry.unwrap();
-                let bytes = fs::read(entry.path()).unwrap();
-                (entry.file_name().into_string().unwrap(), payload_etag(&bytes))
-            })
-            .collect();
-        let backed_up = |attempt: &str| backups.get(attempt);
-        let bytes = repo_bytes(root, config).await;
-        let mut etags = HashSet::from([payload_etag(&bytes)]);
-        let mut decoded = decode(&bytes).unwrap();
-        while let Some(payload) = &decoded.payload {
-            let parent = payload.parent.clone();
-            assert!(etags.insert(parent.clone()), "cycle at {parent}");
-            let attempt = decoded.attempt.as_deref().unwrap();
-            assert_eq!(backed_up(attempt), Some(&parent), "{attempt}");
-            decoded = decode(&fs::read(overwritten.join(attempt)).unwrap()).unwrap();
-        }
-        assert_eq!(decoded.attempt, None);
-        etags
+    fn created(root: &RunRoot) -> Created {
+        Created::parse(&fs::read(root.storage().join(CATALOG_CREATED)).unwrap()).unwrap()
     }
 
-    fn has_ack(root: &RunRoot, who: &WorkerId) -> bool {
-        // The log may not exist yet.
-        read_log(&root.worker_log(&who.tag, &who.slot, who.incarnation)).is_ok_and(
-            |records| {
-                records.iter().any(|record| {
-                    matches!(record, Record::Outcome { result: OpResult::Ack { .. }, .. })
-                })
-            },
-        )
-    }
-
-    /// Runs one worker per slot until every one has an acknowledged update,
-    /// then stops them through `control`. The protocol has no fairness,
-    /// so a fixed time budget could leave a slot without a single win.
-    async fn run_until_each_acks(root: &RunRoot, config: &RunConfig, slots: &[&str]) {
-        init(root, config).await.unwrap();
-        let until = SystemTime::now() + Duration::from_secs(600);
-        let mut workers = tokio::task::JoinSet::new();
-        for slot in slots {
-            let (root, config, who) = (root.clone(), config.clone(), who(slot));
-            workers.spawn(async move { worker(&root, &config, &who, until).await });
-        }
-        let run = async {
-            while !slots.iter().all(|slot| has_ack(root, &who(slot))) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            write_control(root, &Control::Stop).unwrap();
-            workers.join_all().await
+    /// Writes root `n`, built on `base_token`, by hand: another writer's.
+    fn put_root(root: &RunRoot, n: u64, base_token: Uuid) -> RootPayload {
+        let below = root_path(root, n - 1);
+        let base_intent =
+            if below.exists() { root_at(root, n - 1).intent } else { Uuid::nil() };
+        let payload = RootPayload {
+            writer: "other".to_owned(),
+            intent: Uuid::new_v4(),
+            base: Some(n - 1),
+            base_intent,
+            token: Uuid::new_v4(),
+            base_token,
+            padding: String::new(),
         };
-        let results = tokio::time::timeout(Duration::from_secs(60), run)
-            .await
-            .unwrap_or_else(|_| panic!("workers {slots:?} didn't all ack within 60 s"));
-        for result in results {
-            result.unwrap();
-        }
+        let path = root_path(root, n);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, payload.encode().unwrap()).unwrap();
+        payload
+    }
+
+    fn set_recent(root: &RunRoot, n: u64) {
+        fs::copy(root_path(root, n), root.storage().join(RECENT)).unwrap();
+    }
+
+    fn log(root: &RunRoot, slot: &str) -> LogWriter {
+        LogWriter::create(&root.worker_log("h", slot, 0)).unwrap()
+    }
+
+    async fn writer(root: &RunRoot, config: &RunConfig, slot: &str) -> Writer {
+        let storage = storage(root, config, None).await.unwrap();
+        Writer::new(storage, &who(slot), config).await.unwrap()
+    }
+
+    fn ack() -> Attempt {
+        Attempt::Logged(OpResult::Ack { snapshot: None })
     }
 
     #[tokio::test]
-    async fn one_worker_builds_a_chain_covered_by_backups() {
-        let (_dir, root, config) = run_root();
-        run_until_each_acks(&root, &config, &["0"]).await;
-        let acked = acked(&root, &who("0"));
-        assert!(!acked.is_empty());
-        let chain = chain(&root, &config).await;
-        assert!(acked.iter().all(|etag| chain.contains(etag)));
-    }
-
-    #[tokio::test]
-    async fn one_worker_on_the_legacy_backend_builds_a_valid_chain() {
-        let (_dir, root, mut config) = run_root();
-        config.backend = Backend::LegacyLocal;
-        config.faults.kill_probability = 0.0;
-        config.faults.pause_probability = 0.0;
-        config.validate().unwrap();
-        run_until_each_acks(&root, &config, &["0"]).await;
-        assert!(!acked(&root, &who("0")).is_empty());
-
-        let final_repo = repo_bytes(&root, &config).await;
-        let backups = read_backups(&root.storage()).unwrap();
-        let history =
-            History { logs: read_all_logs(&root).unwrap(), ..History::default() };
-        let mut verdict = Verdict::default();
-        check_chain(Some(&final_repo), &backups, &history, false, &mut verdict);
-        assert_eq!(verdict.violations, [], "{verdict:?}");
-        assert!(verdict.stats.acks > 0 && verdict.stats.chain_len > 1, "{verdict:?}");
-    }
-
-    #[tokio::test]
-    async fn two_workers_both_commit() {
-        let (_dir, root, config) = run_root();
-        run_until_each_acks(&root, &config, &["0", "1"]).await;
-        let chain = chain(&root, &config).await;
-        for slot in ["0", "1"] {
-            let acked = acked(&root, &who(slot));
-            assert!(!acked.is_empty(), "slot {slot}");
-            assert!(acked.iter().all(|etag| chain.contains(etag)));
-        }
-    }
-
-    #[tokio::test]
-    async fn init_refuses_an_existing_repo() {
+    async fn init_creates_the_first_root_and_recent_and_refuses_to_run_twice() {
         let (_dir, root, config) = run_root();
         init(&root, &config).await.unwrap();
-        let initial = repo_bytes(&root, &config).await;
+        let created = created(&root);
+        let payload = root_at(&root, created.n);
+        assert_eq!(
+            (payload.writer.as_str(), payload.intent, payload.base, payload.base_token),
+            (INIT_WRITER, Uuid::nil(), None, created.token)
+        );
+        assert_eq!(payload.padding.len(), 16);
+        assert_eq!(
+            fs::read(root.storage().join(RECENT)).unwrap(),
+            fs::read(root_path(&root, created.n)).unwrap()
+        );
         assert!(init(&root, &config).await.is_err());
-        assert_eq!(repo_bytes(&root, &config).await, initial);
-        let decoded = decode(&initial).unwrap();
-        assert_eq!((decoded.payload, decoded.attempt), (None, None));
     }
 
-    /// The initial repo info lists the storage's required writer features,
-    /// as icechunk's creation does: `filesystem-layout-v1` on
-    /// the filesystem backend, nothing on the legacy one.
     #[tokio::test]
-    async fn init_lists_the_writer_features_the_storage_requires() {
-        use icechunk::format::repo_info::RepoAvailability;
-        for (backend, features) in [
-            (Backend::Filesystem, vec![layout_v1::FEATURE]),
-            (Backend::LegacyLocal, vec![]),
-        ] {
+    async fn writers_create_a_chain_of_roots_and_log_every_attempt() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        let mut a = writer(&root, &config, "0").await;
+        let mut b = writer(&root, &config, "1").await;
+        let (log_a, log_b) = (log(&root, "0"), log(&root, "1"));
+        for _ in 0..3 {
+            assert_eq!(a.attempt(&log_a).await.unwrap(), ack());
+            assert_eq!(b.attempt(&log_b).await.unwrap(), ack());
+        }
+        for (k, writer) in (1..=6).zip(["h.0.0", "h.1.0"].iter().cycle()) {
+            let payload = root_at(&root, first + k);
+            assert_eq!(
+                (payload.writer.as_str(), payload.base, payload.base_token),
+                (*writer, Some(first + k - 1), root_at(&root, first + k - 1).token)
+            );
+        }
+        assert_eq!(
+            fs::read(root.storage().join(RECENT)).unwrap(),
+            fs::read(root_path(&root, first + 6)).unwrap()
+        );
+        let records = read_log(&root.worker_log("h", "0", 0)).unwrap();
+        let ns: Vec<u64> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Intent { op: Op::Create { n }, .. } => Some(*n - first),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ns, [1, 3, 5]);
+        let answers = records
+            .iter()
+            .filter(|record| matches!(record, Record::CreateAnswer { created: true, .. }))
+            .count();
+        assert_eq!(answers, 3);
+    }
+
+    /// A writer probes past a stale `recent`, and past the root it found before.
+    #[tokio::test]
+    async fn a_writer_builds_on_the_newest_root() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        let mut a = writer(&root, &config, "0").await;
+        let log = log(&root, "0");
+        assert_eq!(a.attempt(&log).await.unwrap(), ack());
+        set_recent(&root, first);
+        let theirs = put_root(&root, first + 2, root_at(&root, first + 1).token);
+        assert_eq!(a.attempt(&log).await.unwrap(), ack());
+        assert_eq!(root_at(&root, first + 3).base_token, theirs.token);
+    }
+
+    /// Plants another writer's root at `key` when a write to it is staged, once.
+    #[derive(Debug)]
+    struct PlantAtStaged {
+        path: PathBuf,
+        bytes: Bytes,
+        key: String,
+        planted: AtomicBool,
+    }
+
+    impl ProtocolHooks for PlantAtStaged {
+        fn at(&self, point: Point, key: &str) {
+            if point == Point::Staged
+                && key == self.key
+                && !self.planted.swap(true, Ordering::Relaxed)
+            {
+                fs::write(&self.path, &self.bytes).unwrap();
+            }
+        }
+
+        fn sabotage(&self) -> Option<ProtocolSabotage> {
+            None
+        }
+    }
+
+    /// Removes every root as soon as it is placed.
+    #[derive(Debug)]
+    struct RemoveAtPlaced(PathBuf);
+
+    impl ProtocolHooks for RemoveAtPlaced {
+        fn at(&self, point: Point, key: &str) {
+            if point == Point::Placed && key.starts_with("catalog/roots/") {
+                fs::remove_file(self.0.join(key)).unwrap();
+            }
+        }
+
+        fn sabotage(&self) -> Option<ProtocolSabotage> {
+            None
+        }
+    }
+
+    async fn hooked_writer(
+        root: &RunRoot,
+        config: &RunConfig,
+        hooks: Arc<dyn ProtocolHooks>,
+    ) -> Writer {
+        let storage = storage(root, config, Some(hooks)).await.unwrap();
+        Writer::new(storage, &who("0"), config).await.unwrap()
+    }
+
+    /// The root another writer creates between the search and the create: the
+    /// storage answers "exists", and the confirm finds theirs.
+    #[tokio::test]
+    async fn losing_a_race_is_a_conflict_and_the_next_attempt_builds_on_the_winner() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        let mut theirs = put_root(&root, first + 1, root_at(&root, first).token);
+        fs::remove_file(root_path(&root, first + 1)).unwrap();
+        theirs.padding = "theirs".to_owned();
+        let hooks = Arc::new(PlantAtStaged {
+            path: root_path(&root, first + 1),
+            bytes: theirs.encode().unwrap(),
+            key: catalog_root_path(first + 1),
+            planted: AtomicBool::new(false),
+        });
+        let mut a = hooked_writer(&root, &config, hooks).await;
+        let log = log(&root, "0");
+        assert_eq!(a.attempt(&log).await.unwrap(), Attempt::Logged(OpResult::Conflict));
+        assert_eq!(root_at(&root, first + 1), theirs);
+        assert_eq!(a.attempt(&log).await.unwrap(), ack());
+        assert_eq!(root_at(&root, first + 2).base_token, theirs.token);
+        let answers: Vec<bool> = read_log(&root.worker_log("h", "0", 0))
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::CreateAnswer { created, .. } => Some(created),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [false, true]);
+    }
+
+    /// Without `fsync` every create of a root that vanishes succeeds: not applied.
+    /// With it, the write's own check fails the create, which may still land.
+    #[tokio::test]
+    async fn a_root_missing_after_every_create_is_not_applied_or_unknown() {
+        for fsync in [false, true] {
             let (_dir, root, mut config) = run_root();
-            config.backend = backend;
+            config.fsync = fsync;
             init(&root, &config).await.unwrap();
-            let info = decode(&repo_bytes(&root, &config).await).unwrap().info;
-            let listed = info.raw_writer_features().unwrap();
-            let listed: Vec<&str> = listed.iter().map(|name| name.as_str()).collect();
-            assert_eq!(listed, features, "{backend:?}");
-            assert_eq!(info.status().unwrap().availability, RepoAvailability::Online);
-            info.check_writable_shape().unwrap();
+            let hooks = Arc::new(RemoveAtPlaced(root.storage()));
+            let mut a = hooked_writer(&root, &config, hooks).await;
+            let attempt = a.attempt(&log(&root, "0")).await.unwrap();
+            let Attempt::Logged(result) = &attempt else { panic!("{attempt:?}") };
+            if fsync {
+                assert!(
+                    matches!(result, OpResult::OutcomeUnknown { message }
+                        if message.contains("is missing right after it was written")),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, OpResult::NotApplied { message }
+                        if message.contains("4 create-only writes")),
+                    "{result:?}"
+                );
+            }
         }
     }
 
-    #[test]
-    fn next_repo_info_names_the_backup_and_carries_the_payload() {
-        let initial = initial_repo_info(&[WriterFeature::FilesystemLayoutV1]).unwrap();
-        let mut bytes = initial.clone();
-        let mut backups = Vec::new();
-        // Past one ops-log file, so the predecessor entry is paged out.
-        for seq in 0..u64::from(NUM_UPDATES_PER_FILE) + 2 {
-            let payload = Payload {
-                id: Uuid::new_v4(),
-                parent: payload_etag(&bytes),
-                host: "h".to_owned(),
-                slot: "0".to_owned(),
-                incarnation: 0,
-                seq,
-                padding: "xx".to_owned(),
-            };
-            let backup = repo_info_file::new_backup_path();
-            let base = repo_info_file::decode(&bytes).unwrap();
-            bytes = next_repo_info(&base, &payload, &backup).unwrap();
-            let decoded = decode(&bytes).unwrap();
-            assert_eq!(decoded.payload, Some(payload));
-            assert_eq!(decoded.attempt.as_ref(), Some(&backup));
-            // The filesystem storage's lost-reply check reads the same.
-            let info = layout_v1::change_info(&bytes).unwrap();
-            assert_eq!(decoded.attempt, info.attempt.map(|attempt| attempt.id));
-            assert!(info.lists_feature);
-            backups.push(backup);
-        }
-        let info = decode(&bytes).unwrap().info;
-        assert!(info.repo_before_updates().unwrap().is_some());
-        assert!(backups.iter().all(|backup| backup.starts_with("repo.")), "{backups:?}");
-    }
-
-    /// With one entry per file the predecessor entry is paged out at once,
-    /// and the attempt is the file's `repo_before_updates`.
-    #[test]
-    fn the_attempt_of_a_paged_out_predecessor_is_repo_before_updates() {
-        let initial = initial_repo_info(&[WriterFeature::FilesystemLayoutV1]).unwrap();
-        let mut info = repo_info_file::decode(&initial).unwrap();
-        let spec_version = info.spec_version().unwrap();
-        for backup in ["repo.1.A", "repo.2.B"] {
-            info = info
-                .set_metadata(spec_version, &SnapshotProperties::new(), backup, 1)
+    /// A root not built on the confirmed root below it: writers stop, readers read
+    /// below it.
+    #[tokio::test]
+    async fn a_forked_history_stops_writers_and_readers_read_below_it() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        put_root(&root, first + 1, Uuid::new_v4());
+        let mut a = writer(&root, &config, "0").await;
+        let attempt = a.attempt(&log(&root, "0")).await.unwrap();
+        assert!(
+            matches!(&attempt, Attempt::Corrupted(message)
+                if message.contains(&format!("root {}", first + 1))),
+            "{attempt:?}"
+        );
+        let storage = storage(&root, &config, None).await.unwrap();
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let found =
+            find_current(&*storage, &ctx, created(&root), None, Confirmer::Reader, None)
+                .await
                 .unwrap();
-            let bytes = repo_info_file::encode(&info, spec_version, 3).unwrap();
-            assert_eq!(info.latest_updates().unwrap().count(), 1);
-            assert_eq!(attempt(&info).unwrap().as_deref(), Some(backup));
-            let read = layout_v1::change_info(&bytes).unwrap().attempt;
-            assert_eq!(attempt(&info).unwrap(), read.map(|attempt| attempt.id));
+        assert_eq!(found.root.n, first);
+    }
+
+    /// A reader whose last root was replaced, as a crash can, drops it.
+    #[tokio::test]
+    async fn a_reader_drops_a_root_that_was_replaced() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        let storage = storage(&root, &config, None).await.unwrap();
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let created = created(&root);
+        let base = root_at(&root, first).token;
+        let seen = put_root(&root, first + 1, base);
+        let last = find_current(&*storage, &ctx, created, None, Confirmer::Reader, None)
+            .await
+            .unwrap();
+        assert_eq!((last.root.n, last.root.payload.intent), (first + 1, seen.intent));
+        fs::remove_file(root_path(&root, first + 1)).unwrap();
+        let replaced = put_root(&root, first + 1, base);
+        put_root(&root, first + 2, replaced.token);
+        let found = find_current(
+            &*storage,
+            &ctx,
+            created,
+            Some(&last.root),
+            Confirmer::Reader,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((found.root.n, found.dropped), (first + 2, true));
+    }
+
+    fn sabotage_records(root: &RunRoot, slot: &str) -> usize {
+        read_log(&root.worker_log("h", slot, 0))
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                matches!(record, Record::Fault { action: FaultAction::Sabotage, .. })
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_reader_probes_past_recent_unless_sabotaged() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        put_root(&root, first + 1, root_at(&root, first).token);
+        let storage = storage(&root, &config, None).await.unwrap();
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        for (slot, sabotage, n) in
+            [("0", None, first + 1), ("1", Some(Sabotage::ReaderNoProbe), first)]
+        {
+            let log = Arc::new(log(&root, slot));
+            let hooks = FaultHooks::sabotage_only(sabotage, log);
+            let found =
+                read(&*storage, &ctx, created(&root), None, &hooks).await.unwrap();
+            assert_eq!((found.root.n, found.recent), (n, Some(first)), "{sabotage:?}");
+            assert_eq!(sabotage_records(&root, slot), usize::from(sabotage.is_some()));
         }
     }
 
-    #[test]
-    fn decode_rejects_repo_infos_a_run_never_writes() {
-        let initial = initial_repo_info(&[]).unwrap();
-        let base = repo_info_file::decode(&initial).unwrap();
-        let spec_version = base.spec_version().unwrap();
-        let foreign = SnapshotProperties::from([("other".to_owned(), 1.into())]);
-        let foreign = base.set_metadata(spec_version, &foreign, "repo.1.X", 10).unwrap();
-        let foreign = repo_info_file::encode(&foreign, spec_version, 3).unwrap();
-        let err = format!("{:#}", decode(&foreign).unwrap_err());
-        assert!(err.contains("no \"stress\" metadata"), "{err}");
+    #[tokio::test]
+    async fn fixed_tokens_and_skipped_top_confirms_are_recorded() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        for (slot, sabotage) in
+            [("0", Sabotage::FixedToken), ("1", Sabotage::SkipTopConfirm)]
+        {
+            if sabotage == Sabotage::SkipTopConfirm {
+                // a root above `recent`, for the search to take unconfirmed
+                put_root(&root, first + 2, root_at(&root, first + 1).token);
+            }
+            let log = Arc::new(log(&root, slot));
+            let hooks =
+                Arc::new(FaultHooks::sabotage_only(Some(sabotage), Arc::clone(&log)));
+            let mut a = writer(&root, &config, slot).await.with_hooks(hooks);
+            assert_eq!(a.attempt(&log).await.unwrap(), ack(), "{sabotage:?}");
+            assert_eq!(sabotage_records(&root, slot), 1, "{sabotage:?}");
+        }
+        let fixed = root_at(&root, first + 1);
+        assert_eq!(fixed.token, fixed_token(first + 1));
+        assert_eq!(fixed.base_intent, Uuid::nil());
+        assert_eq!(
+            root_at(&root, first + 3).base_intent,
+            root_at(&root, first + 2).intent
+        );
+    }
 
-        let odd = SnapshotProperties::from([(METADATA_KEY.to_owned(), 1.into())]);
-        let odd = base.set_metadata(spec_version, &odd, "repo.1.X", 10).unwrap();
-        let odd = repo_info_file::encode(&odd, spec_version, 3).unwrap();
-        assert!(decode(&odd).is_err());
-        assert!(decode(b"garbage").is_err());
+    #[tokio::test]
+    async fn the_reader_logs_what_it_found() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        let first = created(&root).n;
+        let until = SystemTime::now() + Duration::from_secs(600);
+        let reader = tokio::spawn({
+            let root = root.clone();
+            let config = config.clone();
+            async move { worker(&root, &config, &who(READER_SLOT), until).await }
+        });
+        let path = root.worker_log("h", READER_SLOT, 0);
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(records) = read_log(&path)
+                    && let Some(read) =
+                        records.into_iter().find(|r| matches!(r, Record::Read { .. }))
+                {
+                    break read;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        write_control(&root, &Control::Stop).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(read, Record::Read { t_start_ms, t_ms, recent, n, intent, dropped }
+                if t_start_ms <= t_ms && recent == Some(first) && n == first
+                    && intent.is_nil() && !dropped),
+            "{read:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_control_ends_the_writer() {
+        let (_dir, root, config) = run_root();
+        init(&root, &config).await.unwrap();
+        write_control(&root, &Control::Stop).unwrap();
+        let until = SystemTime::now() + Duration::from_secs(600);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            worker(&root, &config, &who("0"), until),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     #[test]
@@ -802,18 +1286,22 @@ mod tests {
         assert!(draws.iter().any(|draw| *draw > Duration::from_millis(9)));
     }
 
-    #[tokio::test]
-    async fn stop_control_ends_the_worker() {
-        let (_dir, root, config) = run_root();
-        init(&root, &config).await.unwrap();
-        write_control(&root, &Control::Stop).unwrap();
-        let until = SystemTime::now() + Duration::from_secs(600);
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            worker(&root, &config, &who("0"), until),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    #[test]
+    fn created_is_a_canonical_number_and_token() {
+        let token = Uuid::new_v4();
+        let created = Created { n: 42, token };
+        assert_eq!(Created::parse(&created.encode()).unwrap(), created);
+        let hex = token.simple().to_string();
+        for bad in [
+            "42".to_owned(),
+            format!("042 {hex}"),
+            format!("42 {}", token.hyphenated()),
+            format!("42 {}", hex.to_uppercase()),
+            format!("42  {hex}"),
+            format!("-1 {hex}"),
+            format!("42 {hex} "),
+        ] {
+            assert!(Created::parse(bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 }

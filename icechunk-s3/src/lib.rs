@@ -46,12 +46,12 @@ pub use icechunk_storage::s3_config::{
     S3StaticCredentials,
 };
 use icechunk_storage::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageErrorKind, StorageInfo, StorageResult, StorageWriterFeatures, Timeout,
-    VersionInfo, VersionedUpdateResult, WriteHint, etag_matches, filter_ids_by_id_prefix,
-    obj_not_found_res, obj_store_error, obj_store_error_res, other_error,
-    parse_http_date,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult, Timeout,
+    VersionInfo, VersionedUpdateResult, WriteHint, confirm_by_get, etag_matches,
+    filter_ids_by_id_prefix, obj_not_found_res, obj_store_error, obj_store_error_res,
+    other_error, parse_http_date,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -1277,8 +1277,21 @@ impl Storage for S3Storage {
         Ok(self.can_write)
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        Ok(StorageWriterFeatures::new())
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        Ok(SpecVersionBin::V1)
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        _who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        confirm_by_get(self, ctx, path).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {

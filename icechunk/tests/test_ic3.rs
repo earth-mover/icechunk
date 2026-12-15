@@ -282,20 +282,6 @@ async fn unsupported_operations() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(all(feature = "fs", unix))]
-#[tokio_test]
-async fn filesystem_storage_is_refused() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
-    let err = Repository::create(storage)
-        .spec_version(SpecVersionBin::V3)
-        .execute()
-        .await
-        .expect_err("ic3 refuses filesystem storage");
-    assert_eq!(err.kind.to_string(), "filesystem storage is not supported in ic3");
-    Ok(())
-}
-
 pub(crate) fn path(p: &str) -> Path {
     Path::new(p).expect("valid path")
 }

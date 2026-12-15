@@ -29,7 +29,8 @@ pub const INDEX_BASE_DIR: &str = "indexes/base";
 pub const INDEX_DELTA_DIR: &str = "indexes/delta";
 pub const CHUNKS_DIR: &str = "chunks";
 pub const CATALOG_ROOTS_DIR: &str = "catalog/roots";
-/// Holds the repository's first version number, in canonical decimal.
+/// Holds the repository's first version number, in canonical decimal, a space and the
+/// token its first root is built on, in hex.
 pub const CATALOG_CREATED: &str = "catalog/created";
 /// A copy of a recent root.
 pub const RECENT: &str = "recent";

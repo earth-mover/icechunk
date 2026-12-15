@@ -779,6 +779,8 @@ pub enum Freshness {
     #[default]
     Current,
     /// The copy in `recent`: one round trip, possibly stale. Writes stay safe.
+    /// On filesystem storage `recent` can lag, so this checks for newer versions
+    /// like `Current`.
     Recent,
 }
 

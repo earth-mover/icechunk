@@ -101,7 +101,7 @@ rlimit.workspace = true
 icechunk-macros.workspace = true
 # test-util exposes write-id injection for the lost-response regression tests.
 icechunk-s3 = { workspace = true, features = ["test-util"] }
-# fault-injection writes test-only writer features.
+# fault-injection stores repo statuses this implementation never writes.
 icechunk-format = { workspace = true, features = ["fault-injection"] }
 # test-util pauses the clock: latency tests count read rounds, not CPU speed.
 tokio = { workspace = true, features = ["test-util"] }

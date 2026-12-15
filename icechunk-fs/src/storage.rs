@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fmt,
     io::{self, Cursor},
     ops::Range,
@@ -19,82 +20,70 @@ use futures::{
     stream::{self, BoxStream},
 };
 use icechunk_storage::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageErrorKind, StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
-    VersionedUpdateResult, WriteHint, list_objects_filtered_by_id_prefix, other_error,
-    root_is_clean_by_listing, sealed, split_in_multiple_requests,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult,
+    VersionInfo, VersionedUpdateResult, WriteHint, list_objects_filtered_by_id_prefix,
+    other_error, root_is_clean_by_listing, sealed,
 };
 use icechunk_types::ICResultExt as _;
 use serde::{Deserialize, Serialize};
-use tokio::{io::AsyncBufRead, sync::OnceCell};
 
+#[cfg(feature = "fault-injection")]
+use crate::hooks::ProtocolHooks;
 use crate::{
     FilesystemSettings,
-    hooks::{NoHooks, ProtocolHooks},
+    confirm::confirm,
+    hooks::{Hooks, Sabotage},
     list::{delete_files, list_recursive},
-    names::{REPO, Version, sha256_hex},
-    path::{key_path, prefix_path},
-    read::{last_modified, read_all, read_range, slice_range},
-    repo_d::{
-        ProtocolError, RepoD,
-        commit::{UpdateOutcome, check_change_bytes},
-        convert::ConversionOutcome,
-        lifecycle::{CreateOutcome as RepoCreateOutcome, FEATURES, check_in_layout},
-        read::{Current, Since},
-        sweep::sweep,
+    nudge::{nudge_ancestors, read_or_nudge},
+    path::{is_staging_name, key_path, prefix_path},
+    read::{last_modified, read_all, read_range, sha256_hex},
+    sweep::sweep,
+    trace::{Step, traced},
+    write::{
+        CreateOutcome, create_exclusive, create_root_durably, server_time, write_new,
+        write_staged,
     },
-    write::{CreateOutcome, create_exclusive, sync_data_dirs, write_new, write_staged},
 };
 
-/// A [`Storage`] on a local or shared distributed filesystem, safe for concurrent
-/// writers, including writers on different hosts of a network filesystem, under
-/// the conditions below. See design document 020
-/// (`design-docs/020-filesystem-storage.md`) and the filesystem layout v1 page
-/// of the specification.
+/// A [`Storage`] on a local or shared filesystem for Icechunk 3
+/// repositories, safe for concurrent writers, including writers on different
+/// hosts of a network filesystem, if the filesystem meets the requirements
+/// below. See "Filesystem Storage" in the storage guide
+/// (`icechunk-python/docs/docs/guides/storage.md#filesystem-storage`).
 ///
-/// - The repo info is stored in the filesystem layout v1: `repo.d/` holds its
-///   versions and a marker naming the current one, and lists the writer
-///   feature `filesystem-layout-v1`. There is no `repo` file, so other
-///   backends and Icechunk versions before 2.4 can't open it. To use
-///   the repository with them, convert it with
-///   [`FilesystemStorage::convert_to_object_store_layout`] first.
-/// - Writing `repo` with anything that doesn't implement the layout (Icechunk
-///   2.0 to 2.3 or another backend creating a repository without checking
-///   that the root is clean, `force_write_repo_info`, other tools) puts an
-///   unrelated repository in the object store layout next to `repo.d`, which
-///   is unsupported: its garbage collection can delete objects `repo.d`
-///   references.
-/// - Repositories in the object store layout, as `new_local_filesystem_storage`
-///   and older Icechunk versions write them, are refused until converted,
-///   once, with [`FilesystemStorage::convert_to_filesystem_layout`].
-///   [`FilesystemStorage::convert_to_object_store_layout`] converts back.
-/// - The filesystem must provide hard links, atomic rename by name and
-///   exclusive directory rename.
-/// - Repositories in the Icechunk 1 format are refused.
+/// - Keys are ordinary files under the root; no key is special.
+/// - A create-only write ([`PutCondition::Create`]) stages the content next
+///   to its target and hard-links it into place.
+/// - There are no conditional updates ([`PutCondition::IfVersion`]), which
+///   Icechunk 1 and 2 commit with: it holds Icechunk 3 repositories only.
+/// - Listings hide its temporary files: staging, settle and time files.
+/// - With `fsync`, on by default, each object and every directory on its path
+///   are fsynced, the object's directory is settled and the object checked to
+///   be there before the write returns, and [`Storage::confirm`] answers only
+///   what survives a crash. Turning it off risks losing recent writes, or
+///   leaving references to missing objects, after an OS crash or power loss; it
+///   never affects safety between concurrent writers.
 /// - `unsafe_use_conditional_create` and `unsafe_use_conditional_update` are
 ///   ignored, with a warning.
-/// - Only available on Unix platforms.
+/// - Requirements: hard links, with `link` failing with `EEXIST` when the
+///   target exists (decided by the server on network filesystems), atomic
+///   `rename` over an existing file, and Unix.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilesystemStorage {
     root: PathBuf,
     fsync: bool,
     #[serde(skip)]
-    repo_checked: OnceCell<()>,
-    #[serde(skip)]
     warned_unsafe_settings: AtomicBool,
-    #[serde(skip, default = "no_hooks")]
-    hooks: Arc<dyn ProtocolHooks>,
-}
-
-fn no_hooks() -> Arc<dyn ProtocolHooks> {
-    Arc::new(NoHooks)
+    #[serde(skip)]
+    hooks: Hooks,
 }
 
 impl FilesystemStorage {
-    /// Leftovers younger than this are never swept, whatever cutoff the
-    /// caller gives: a write that stalled for a long time, such as one on a
-    /// suspended machine, may still be using them.
+    /// Temporary files younger than this are never swept, in any directory,
+    /// whatever cutoff the caller gives: a write that stalled for a long time,
+    /// such as one on a suspended machine, may still be using them.
     pub const SWEEP_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
     /// A storage rooted at `root`, made absolute against the current
@@ -107,134 +96,29 @@ impl FilesystemStorage {
         Ok(Self {
             root: std::path::absolute(root).capture()?,
             fsync: settings.fsync,
-            repo_checked: OnceCell::new(),
             warned_unsafe_settings: AtomicBool::new(false),
-            hooks: no_hooks(),
+            hooks: Hooks::default(),
         })
     }
 
-    /// Whether data files are fsynced, and their directories before every
-    /// change. On by default; without it, a power loss can leave `repo`
-    /// pointing at empty or missing files. The fsyncs of the change itself
-    /// always run: those of `repo.d` and the root directory, of a conversion's
-    /// backup and of the `repo` file it writes.
+    /// Sets [`FilesystemSettings::fsync`], on by default: fsync each object and
+    /// every directory on its path before the write returns, and confirm only
+    /// what survives a crash. Turning it off risks losing recent writes, or
+    /// leaving references to missing objects, after an OS crash or power loss;
+    /// it never affects safety between concurrent writers.
     pub fn with_fsync(self, fsync: bool) -> Self {
         Self { fsync, ..self }
     }
 
+    /// Testing only: installs hooks at the steps of every write. Not serialized.
     #[cfg(feature = "fault-injection")]
-    #[doc(hidden)]
-    /// Testing only: installs hooks into the `repo` protocol. Not serialized.
     pub fn with_protocol_hooks(self, hooks: Arc<dyn ProtocolHooks>) -> Self {
-        Self { hooks, ..self }
+        Self { hooks: Hooks::new(hooks), ..self }
     }
 
     /// The absolute directory holding the repository.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Converts a repository in the object store layout, as
-    /// `new_local_filesystem_storage` and older Icechunk versions write it, to
-    /// the filesystem layout v1. It backs `repo` up to `overwritten/`, builds
-    /// `repo.d` whose first version is that repo info with the writer feature
-    /// `filesystem-layout-v1` added, then deletes `repo`. Only the writer
-    /// features and the ops log change; the status is kept, except that a
-    /// stored `Offline` or undefined status is written as `ReadOnly`.
-    ///
-    /// Administrative: run it with nothing else using the repository, no
-    /// writer in any process and no other administrative operation; anything
-    /// else is undefined behaviour.
-    /// If it is interrupted, run it again under the same condition: the rerun
-    /// completes the conversion. It returns
-    /// [`ConversionOutcome::NothingToConvert`] for a repository in the
-    /// filesystem layout, and [`StorageErrorKind::ObjectNotFound`] if there is
-    /// no repository.
-    ///
-    /// Refuses, writing nothing, a repository that lists writer features this
-    /// storage doesn't implement ([`StorageErrorKind::MissingWriterFeatures`]),
-    /// a malformed repo info, and an interrupted conversion to the object store
-    /// layout ([`StorageErrorKind::LayoutConversionInProgress`]). A rerun that
-    /// finds `repo.d` next to a `repo` it can't attribute to its earlier run
-    /// keeps both, stops and names the manual recovery.
-    pub async fn convert_to_filesystem_layout(&self) -> StorageResult<ConversionOutcome> {
-        self.sync_data_dirs().await?;
-        self.on_repo(|repo| repo.convert_from_object_store())
-            .await?
-            .ok_or_else(repo_not_found)
-    }
-
-    /// Converts a repository in the filesystem layout v1 back to the object store
-    /// layout that `new_local_filesystem_storage` and older Icechunk versions
-    /// write. It backs the current version up to `overwritten/`, changes the
-    /// repo info to that version with the writer feature
-    /// `filesystem-layout-v1` removed, writes it as `repo`, then renames
-    /// `repo.d` aside and deletes it. `repo` is created exclusively, never
-    /// replaced. Only the writer features and the ops log change; the status
-    /// is kept, except that a stored `Offline` or undefined status is written
-    /// as `ReadOnly`.
-    ///
-    /// Administrative: run it with nothing else using the repository, no
-    /// writer in any process and no other administrative operation; anything
-    /// else is undefined behaviour. If it is interrupted, run it again under
-    /// the same condition: the rerun completes the conversion. It keeps a
-    /// `repo` it finds in the object store layout; anything else stops for
-    /// manual recovery. Until then, every write and GC through this storage
-    /// refuses with [`StorageErrorKind::LayoutConversionInProgress`]. It
-    /// returns [`ConversionOutcome::NothingToConvert`] for a repository in the
-    /// object store layout, and [`StorageErrorKind::ObjectNotFound`] if there
-    /// is no repository.
-    ///
-    /// Refuses, changing nothing, a repository that lists writer features this
-    /// storage doesn't implement ([`StorageErrorKind::MissingWriterFeatures`]),
-    /// a malformed repo info, and a `repo` next to `repo.d`, which an
-    /// interrupted [`FilesystemStorage::convert_to_filesystem_layout`] leaves.
-    /// A `repo` that appears after the check fails the conversion after its
-    /// change landed, keeping `repo.d`.
-    pub async fn convert_to_object_store_layout(
-        &self,
-    ) -> StorageResult<ConversionOutcome> {
-        self.sync_data_dirs().await?;
-        self.on_repo(|repo| repo.convert_to_object_store())
-            .await?
-            .ok_or_else(repo_not_found)
-    }
-
-    /// The `open` classification, the first time this instance touches
-    /// `repo`. With `repo.d` it doesn't read the file `repo`. Only success is
-    /// cached; a root without a repository is checked again.
-    async fn check_repo_once(&self) -> StorageResult<()> {
-        if self.repo_checked.initialized() {
-            return Ok(());
-        }
-        if self.on_repo(|repo| repo.opens()).await? {
-            let _ = self.repo_checked.set(());
-        }
-        Ok(())
-    }
-
-    /// The barrier before `repo` can name a new version: data files are
-    /// fsynced, but the names of data files only here. Skipped without fsync.
-    async fn sync_data_dirs(&self) -> StorageResult<()> {
-        if !self.fsync {
-            return Ok(());
-        }
-        let root = self.root.clone();
-        blocking(move || sync_data_dirs(&root).map_err(write_error)).await
-    }
-
-    /// Runs `f` on the `repo` protocol, on a blocking thread.
-    async fn on_repo<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(RepoD<'_>) -> Result<T, ProtocolError> + Send + 'static,
-    ) -> StorageResult<T> {
-        let root = self.root.clone();
-        let hooks = Arc::clone(&self.hooks);
-        blocking(move || {
-            f(RepoD { root: &root, hooks: &*hooks })
-                .map_err(|err| protocol_error(&root, err))
-        })
-        .await
     }
 
     fn warn_if_unsafe_settings(&self, settings: &Settings) {
@@ -244,7 +128,7 @@ impl FilesystemStorage {
             tracing::warn!(
                 root = %self.root.display(),
                 "FilesystemStorage ignores unsafe_use_conditional_create and \
-                 unsafe_use_conditional_update: it always uses its conditional-write protocol"
+                 unsafe_use_conditional_update: its create-only writes always hold"
             );
         }
     }
@@ -257,32 +141,16 @@ impl fmt::Display for FilesystemStorage {
 }
 
 /// Creates a [`FilesystemStorage`] at `path` with the default
-/// [`FilesystemSettings`].
-///
-/// Unlike `new_local_filesystem_storage`, it is safe for concurrent writers,
-/// as long as every writer of the repository uses it: older Icechunk versions
-/// and `new_local_filesystem_storage` overwrite `repo` unconditionally, so
-/// they must never write to a repository in this backend's format. Their
-/// repositories must first be converted with
-/// [`FilesystemStorage::convert_to_filesystem_layout`]. Requires a filesystem that
-/// meets the requirements (hard links, atomic rename
-/// by name and exclusive directory rename).
+/// [`FilesystemSettings`]. Safe for concurrent writers on a filesystem that
+/// meets the requirements of [`FilesystemStorage`].
 pub async fn new_filesystem_storage(
     path: &Path,
 ) -> StorageResult<Arc<dyn Storage + Send + Sync>> {
     new_filesystem_storage_with(path, FilesystemSettings::default()).await
 }
 
-/// Creates a [`FilesystemStorage`] at `path` with the given settings.
-///
-/// Unlike `new_local_filesystem_storage`, it is safe for concurrent writers,
-/// as long as every writer of the repository uses it: older Icechunk versions
-/// and `new_local_filesystem_storage` overwrite `repo` unconditionally, so
-/// they must never write to a repository in this backend's format. Their
-/// repositories must first be converted with
-/// [`FilesystemStorage::convert_to_filesystem_layout`]. Requires a filesystem that
-/// meets the requirements (hard links, atomic rename
-/// by name and exclusive directory rename).
+/// Creates a [`FilesystemStorage`] at `path` with the given settings, see
+/// [`new_filesystem_storage`].
 pub async fn new_filesystem_storage_with(
     path: &Path,
     settings: FilesystemSettings,
@@ -306,7 +174,7 @@ pub(crate) fn is_missing(err: &io::Error) -> bool {
 }
 
 /// For reads, listing, deletes and last-modified.
-fn io_error(err: io::Error) -> StorageError {
+pub(crate) fn io_error(err: io::Error) -> StorageError {
     if is_missing(&err) {
         StorageError::capture(StorageErrorKind::ObjectNotFound)
     } else {
@@ -314,53 +182,18 @@ fn io_error(err: io::Error) -> StorageError {
     }
 }
 
+/// File creation refused by permissions or a read-only mount, or for lack of space
+/// or quota.
+fn cant_create_files(err: &io::Error) -> bool {
+    err.raw_os_error().is_some_and(|code| {
+        [libc::EACCES, libc::EPERM, libc::EROFS, libc::ENOSPC, libc::EDQUOT]
+            .contains(&code)
+    })
+}
+
 /// For writes, where a missing path is a failure, not a missing object.
-fn write_error(err: io::Error) -> StorageError {
+pub(crate) fn write_error(err: io::Error) -> StorageError {
     StorageError::capture(StorageErrorKind::IOError(err))
-}
-
-/// Errors that need a remedy name it in their message.
-fn protocol_error(root: &Path, err: ProtocolError) -> StorageError {
-    match err {
-        ProtocolError::Io(err) => write_error(err),
-        ProtocolError::Other(msg) | ProtocolError::Corrupt(msg) => {
-            other_error(format!("FilesystemStorage: {msg}"))
-        }
-        ProtocolError::NoConsistentView(cause) => other_error(format!(
-            "FilesystemStorage: no consistent view of {}/repo.d: {cause}",
-            root.display()
-        )),
-        ProtocolError::MissingFeatures { missing, min_version } => {
-            StorageError::capture(StorageErrorKind::MissingWriterFeatures {
-                missing,
-                min_version,
-            })
-        }
-        ProtocolError::ConversionInProgress(detail) => {
-            StorageError::capture(StorageErrorKind::LayoutConversionInProgress(detail))
-        }
-    }
-}
-
-fn parse_version(version: &VersionInfo) -> Result<Version, ProtocolError> {
-    Version::from_version_info(version).map_err(ProtocolError::Other)
-}
-
-/// A read of `repo`, where a missing `repo.d` is classified as `open` does:
-/// `None` if there is no repository.
-fn classified<T>(repo: RepoD<'_>, read: Option<T>) -> Result<Option<T>, ProtocolError> {
-    if read.is_none() {
-        repo.opens()?;
-    }
-    Ok(read)
-}
-
-fn repo_not_found() -> StorageError {
-    StorageError::capture(StorageErrorKind::ObjectNotFound)
-}
-
-fn unconditional_write_of_repo() -> StorageError {
-    other_error("FilesystemStorage: repo can only be written with put_object_conditional")
 }
 
 impl sealed::Sealed for FilesystemStorage {}
@@ -387,18 +220,40 @@ impl Storage for FilesystemStorage {
         Ok(RepositoryCreation::Allowed)
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        Ok(StorageWriterFeatures::from(FEATURES))
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        Ok(SpecVersionBin::V3)
     }
 
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        Ok(false)
+    }
+
+    /// With `fsync`: read, sync (the file and every directory up to the root),
+    /// settle the directory, read again and list the directory. `Present` only if
+    /// both reads and the listing agree on the bytes and the inode. A filesystem
+    /// that can't fsync a directory is a `DirectoryFsyncUnsupported` error. A reader
+    /// without write permission, space or quota in the directory confirms without
+    /// the settle. Without `fsync`, one read.
+    async fn confirm(
+        &self,
+        _ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        let root = self.root.clone();
+        let path = key_path(&root, path)?;
+        let fsync = self.fsync;
+        let hooks = self.hooks.clone();
+        blocking(move || confirm(&root, &path, who, fsync, &hooks)).await
+    }
+
+    /// With `fsync`, the root and every directory above it are durable.
     async fn create_location_if_needed(&self) -> StorageResult<()> {
         let root = self.root.clone();
-        blocking(move || std::fs::create_dir_all(&root).capture()).await
+        let fsync = self.fsync;
+        blocking(move || create_root_durably(&root, fsync).capture()).await
     }
 
-    /// `repo` is the current version of the repository, read whole and then
-    /// sliced. A repository in the object store layout is an error naming the
-    /// remedy.
     async fn get_object_range(
         &self,
         _ctx: &StorageContext<'_>,
@@ -407,26 +262,13 @@ impl Storage for FilesystemStorage {
     ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
     {
         let range = range.cloned();
-        let bytes = if path == REPO {
-            self.check_repo_once().await?;
-            let repo = self.root.join(REPO);
-            self.on_repo(move |repo_d| {
-                let Some(Current { bytes, .. }) =
-                    classified(repo_d, repo_d.read_latest()?)?
-                else {
-                    return Ok(None);
-                };
-                Ok(Some(match &range {
-                    Some(range) => slice_range(&bytes, range, &repo)?,
-                    None => bytes,
-                }))
-            })
-            .await?
-            .ok_or_else(repo_not_found)?
-        } else {
-            let path = key_path(&self.root, path)?;
-            blocking(move || read_range(&path, range.as_ref()).map_err(io_error)).await?
-        };
+        let root = self.root.clone();
+        let path = key_path(&root, path)?;
+        let bytes = blocking(move || {
+            read_or_nudge(&root, &path, || read_range(&path, range.as_ref()))
+                .map_err(io_error)
+        })
+        .await?;
         Ok(stream::once(ready(Ok(bytes))).boxed())
     }
 
@@ -441,33 +283,7 @@ impl Storage for FilesystemStorage {
         Err(other_error("filesystem storage can't verify ETags"))
     }
 
-    /// `repo` is one read, whatever the length of `range`: reads split into
-    /// several requests could each see a different version.
-    async fn get_object_concurrently(
-        &self,
-        ctx: &StorageContext<'_>,
-        key: &str,
-        range: &Range<u64>,
-    ) -> StorageResult<Pin<Box<dyn AsyncBufRead + Send>>> {
-        if key == REPO {
-            return self.get_object_range_read(ctx, key, Some(range)).await;
-        }
-        let concurrency = ctx.settings.concurrency();
-        let parts = split_in_multiple_requests(
-            range,
-            concurrency.ideal_concurrent_request_size().get(),
-            concurrency.max_concurrent_requests_for_object().get(),
-        )
-        .collect::<Vec<_>>();
-        if parts.len() > 1 {
-            self.get_object_concurrently_multiple(ctx, key, parts).await
-        } else {
-            self.get_object_range_read(ctx, key, Some(range)).await
-        }
-    }
-
-    /// `repo` can't be written unconditionally. `content_type`, `metadata` and
-    /// storage-class settings are ignored.
+    /// `content_type`, `metadata` and storage-class settings are ignored.
     async fn put_object(
         &self,
         _ctx: &StorageContext<'_>,
@@ -477,38 +293,27 @@ impl Storage for FilesystemStorage {
         _metadata: Vec<(String, String)>,
         hint: WriteHint,
     ) -> StorageResult<()> {
-        if path == REPO {
-            return Err(unconditional_write_of_repo());
-        }
-        let path = key_path(&self.root, path)?;
+        let root = self.root.clone();
+        let path = key_path(&root, path)?;
         let fsync = self.fsync;
+        let hooks = self.hooks.clone();
         blocking(move || {
             match hint {
-                WriteHint::Atomic => write_staged(&path, &bytes, fsync),
-                WriteHint::NewObject => write_new(&path, &bytes, fsync),
+                WriteHint::Atomic => write_staged(&root, &path, &bytes, fsync, &hooks),
+                WriteHint::NewObject => write_new(&root, &path, &bytes, fsync, &hooks),
             }
             .map_err(write_error)
         })
         .await
     }
 
-    /// On `repo`, `Create` creates the repository, whose repo info must list
-    /// `filesystem-layout-v1`: `repo.d` with its first version, numbered with
-    /// the Unix time in milliseconds. It is `NotOnLatestVersion` if `repo.d`
-    /// or the file `repo` exists, and an error naming the remedy if `repo` is
-    /// a repository in the object store layout. `IfVersion` changes the repo
-    /// info to a new version on top of the given one, which needs both its
-    /// etag and its generation. Its bytes must list `filesystem-layout-v1`,
-    /// otherwise it is [`StorageErrorKind::LayoutConversionInProgress`] and
-    /// nothing is written.
+    /// Only `Create` is supported. It stages the content and hard-links it
+    /// into place, so the object appears complete or not at all, and returns
+    /// `Updated` if the object already holds exactly these bytes. Its version
+    /// is the sha256 of the content. `IfVersion` is an error.
     ///
-    /// On other keys only `Create` is supported. It stages the content and
-    /// hard-links it into place, so the object appears complete or not at
-    /// all, and returns `Updated` if the object already holds exactly these
-    /// bytes. Its version is the sha256 of the content.
-    ///
-    /// The conditions always hold: settings that disable them are ignored,
-    /// with a warning. `content_type` and `metadata` are ignored.
+    /// Settings that disable the conditions are ignored, with a warning.
+    /// `content_type` and `metadata` are ignored.
     async fn put_object_conditional(
         &self,
         ctx: &StorageContext<'_>,
@@ -520,49 +325,14 @@ impl Storage for FilesystemStorage {
     ) -> StorageResult<VersionedUpdateResult> {
         self.warn_if_unsafe_settings(ctx.settings);
         match condition {
-            PutCondition::Create if path == REPO => {
-                check_in_layout(&bytes).map_err(|err| protocol_error(&self.root, err))?;
-                self.sync_data_dirs().await?;
-                self.on_repo(move |repo| {
-                    Ok(match repo.create(&bytes)? {
-                        RepoCreateOutcome::Created(version) => {
-                            VersionedUpdateResult::Updated {
-                                new_version: version.to_version_info(),
-                            }
-                        }
-                        RepoCreateOutcome::AlreadyExists => {
-                            VersionedUpdateResult::NotOnLatestVersion
-                        }
-                    })
-                })
-                .await
-            }
-            PutCondition::IfVersion(version) if path == REPO => {
-                let (base, change) = parse_version(version)
-                    .and_then(|base| Ok((base, check_change_bytes(bytes)?)))
-                    .map_err(|err| protocol_error(&self.root, err))?;
-                self.check_repo_once().await?;
-                self.sync_data_dirs().await?;
-                self.on_repo(move |repo| {
-                    Ok(match repo.change(&change, &base)? {
-                        UpdateOutcome::Updated(version) => {
-                            VersionedUpdateResult::Updated {
-                                new_version: version.to_version_info(),
-                            }
-                        }
-                        UpdateOutcome::NotOnLatestVersion => {
-                            VersionedUpdateResult::NotOnLatestVersion
-                        }
-                    })
-                })
-                .await
-            }
             PutCondition::Create => {
-                let path = key_path(&self.root, path)?;
+                let root = self.root.clone();
+                let path = key_path(&root, path)?;
                 let fsync = self.fsync;
+                let hooks = self.hooks.clone();
                 blocking(move || {
-                    let outcome =
-                        create_exclusive(&path, &bytes, fsync).map_err(write_error)?;
+                    let outcome = create_exclusive(&root, &path, &bytes, fsync, &hooks)
+                        .map_err(write_error)?;
                     Ok(match outcome {
                         CreateOutcome::Created => VersionedUpdateResult::Updated {
                             new_version: VersionInfo {
@@ -577,19 +347,15 @@ impl Storage for FilesystemStorage {
                 })
                 .await
             }
-            PutCondition::IfVersion(_) => Err(other_error(format!(
-                "FilesystemStorage: conditional updates are only supported for `repo`, not {path:?}"
-            ))),
+            PutCondition::IfVersion(_) => {
+                Err(other_error("FilesystemStorage has no conditional updates"))
+            }
         }
     }
 
-    /// From `repo`, copies the bytes of `version`, which needs both its etag
-    /// and its generation, or returns `NotOnLatestVersion` once a listing of
-    /// `repo.d` shows a later version or a later commit has deleted them. From
-    /// other keys, copies the content if it hashes to
-    /// `version`'s etag, which is required; a missing `from` is
-    /// `ObjectNotFound`. The copy is staged and renamed into place, and
-    /// returns `version` unchanged. `to` can't be `repo`. The check always
+    /// Copies the content of `from` if it hashes to `version`'s etag, which is
+    /// required; a missing `from` is `ObjectNotFound`. The copy is staged and
+    /// renamed into place, and returns `version` unchanged. The check always
     /// runs: a setting that disables it is ignored, with a warning.
     /// `content_type` is ignored.
     async fn copy_object(
@@ -601,26 +367,10 @@ impl Storage for FilesystemStorage {
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
         self.warn_if_unsafe_settings(ctx.settings);
-        if to == REPO {
-            return Err(unconditional_write_of_repo());
-        }
-        let to = key_path(&self.root, to)?;
+        let root = self.root.clone();
+        let to = key_path(&root, to)?;
         let fsync = self.fsync;
         let updated = VersionedUpdateResult::Updated { new_version: version.clone() };
-        if from == REPO {
-            let base =
-                parse_version(version).map_err(|err| protocol_error(&self.root, err))?;
-            self.check_repo_once().await?;
-            return self
-                .on_repo(move |repo| {
-                    let Some(bytes) = repo.read_backup_source(&base)? else {
-                        return Ok(VersionedUpdateResult::NotOnLatestVersion);
-                    };
-                    write_staged(&to, &bytes, fsync)?;
-                    Ok(updated)
-                })
-                .await;
-        }
         let etag = version
             .etag()
             .ok_or_else(|| {
@@ -628,30 +378,41 @@ impl Storage for FilesystemStorage {
             })?
             .clone();
         let from = key_path(&self.root, from)?;
+        let hooks = self.hooks.clone();
         blocking(move || {
             let bytes = read_all(&from).map_err(io_error)?;
             if sha256_hex(&bytes) != etag {
                 return Ok(VersionedUpdateResult::NotOnLatestVersion);
             }
-            write_staged(&to, &bytes, fsync).map_err(write_error)?;
+            write_staged(&root, &to, &bytes, fsync, &hooks).map_err(write_error)?;
             Ok(updated)
         })
         .await
     }
 
-    /// The order is unspecified: it is the directory walk order. The listing
-    /// is physical: `repo.d`, `repo.d.tmp.*` and staging files are not
-    /// listed, so the repo info of a repository in the filesystem layout
-    /// isn't either; a file `repo` at the root is. Non-UTF-8 names are
-    /// skipped with a warning; `created_at` is the file's mtime.
+    /// The order is unspecified: it is the directory walk order. Temporary
+    /// files are not listed. Non-UTF-8 names are skipped with a warning;
+    /// `created_at` is the file's mtime.
     async fn list_objects<'a>(
         &'a self,
         _ctx: &StorageContext<'_>,
         prefix: &str,
     ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
         let dir = prefix_path(&self.root, prefix)?;
-        let is_root = dir == self.root;
-        Ok(list_recursive(dir, is_root).map(|info| info.map_err(io_error)).boxed())
+        let show_staging = self.hooks.sabotage_on(Sabotage::ListingShowsStaging);
+        let hooks = self.hooks.clone();
+        Ok(list_recursive(dir, show_staging)
+            .inspect(move |info| {
+                let name = info.as_ref().map(|info| info.id.rsplit('/').next());
+                if let Ok(Some(name)) = name
+                    && show_staging
+                    && is_staging_name(OsStr::new(name))
+                {
+                    hooks.applied(Sabotage::ListingShowsStaging);
+                }
+            })
+            .map(|info| info.map_err(io_error))
+            .boxed())
     }
 
     async fn list_objects_with_id_prefixes<'a>(
@@ -673,9 +434,8 @@ impl Storage for FilesystemStorage {
         root_is_clean_by_listing(self, ctx).await
     }
 
-    /// A missing object counts as deleted. `repo` is never deleted: like
-    /// objects that fail to delete, it is logged and left out of the result.
-    /// Empty directories are kept.
+    /// A missing object counts as deleted. Objects that fail to delete are
+    /// logged and left out of the result. Empty directories are kept.
     async fn delete_batch(
         &self,
         _ctx: &StorageContext<'_>,
@@ -686,31 +446,16 @@ impl Storage for FilesystemStorage {
         let paths = batch
             .into_iter()
             .map(|(id, size)| {
-                (if prefix.is_empty() { id } else { format!("{prefix}/{id}") }, size)
+                let key = if prefix.is_empty() { id } else { format!("{prefix}/{id}") };
+                Ok((key_path(&self.root, &key)?, size))
             })
-            .filter(|(key, _)| {
-                let is_repo = key == REPO;
-                if is_repo {
-                    tracing::error!(
-                        root = %self.root.display(),
-                        "Error deleting object: FilesystemStorage never deletes repo"
-                    );
-                }
-                !is_repo
-            })
-            .map(|(key, size)| Ok((key_path(&self.root, &key)?, size)))
             .collect::<StorageResult<Vec<_>>>()?;
         blocking(move || Ok(delete_files(paths))).await
     }
 
-    /// Sweeps the version files of `repo` that its current version proves
-    /// dead, whatever their age, and staging files and abandoned creation
-    /// directories last modified before the cutoff, which is never later than
-    /// [`FilesystemStorage::SWEEP_MIN_AGE`] ago: `repo.d/stage.*`, and in the
-    /// root `repo.d.tmp.*` and staging files, `repo.staging.*` included.
-    /// Subdirectories other than `repo.d` aren't visited. Per-file failures
-    /// are logged and left out of the result. See design document 020,
-    /// "Sweep".
+    /// Sweeps the temporary files in every directory last modified before the
+    /// cutoff, which is never later than [`FilesystemStorage::SWEEP_MIN_AGE`]
+    /// ago. Per-file failures are logged and left out of the result.
     async fn sweep_leftovers(
         &self,
         _ctx: &StorageContext<'_>,
@@ -722,76 +467,81 @@ impl Storage for FilesystemStorage {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let cutoff = SystemTime::from(older_than).min(floor);
         let root = self.root.clone();
-        let hooks = Arc::clone(&self.hooks);
-        blocking(move || sweep(&root, cutoff, dry_run, &*hooks).map_err(write_error))
-            .await
+        if !self.hooks.sabotage_on(Sabotage::SweepIgnoresCutoff) {
+            return blocking(move || sweep(&root, cutoff, dry_run).map_err(write_error))
+                .await;
+        }
+        let hooks = self.hooks.clone();
+        blocking(move || {
+            let honest = sweep(&root, cutoff, true).map_err(write_error)?;
+            // later than every staging file, in flight or not
+            let ignored = SystemTime::now() + Duration::from_secs(3600);
+            let swept = sweep(&root, ignored, dry_run).map_err(write_error)?;
+            if swept.deleted_objects > honest.deleted_objects {
+                hooks.applied(Sabotage::SweepIgnoresCutoff);
+            }
+            Ok(swept)
+        })
+        .await
     }
 
-    /// For `repo`, the modification time of the current version's file: the
-    /// object `get_object` returns.
     async fn get_object_last_modified(
         &self,
         _ctx: &StorageContext<'_>,
         path: &str,
     ) -> StorageResult<DateTime<Utc>> {
-        if path == REPO {
-            self.check_repo_once().await?;
-            let modified = self
-                .on_repo(|repo| classified(repo, repo.current_modified()?))
-                .await?
-                .ok_or_else(repo_not_found)?;
-            return Ok(modified.into());
-        }
-        let path = key_path(&self.root, path)?;
-        blocking(move || last_modified(&path).map_err(io_error)).await
+        let root = self.root.clone();
+        let path = key_path(&root, path)?;
+        blocking(move || {
+            read_or_nudge(&root, &path, || last_modified(&path)).map_err(io_error)
+        })
+        .await
     }
 
+    /// The mtime of a new file in `path`'s directory, which must exist; on NFS
+    /// the server stamps it. The file is removed. `None` where this process
+    /// can't create files there: no permission, a read-only mount, or no space or
+    /// quota left.
     async fn server_time(
         &self,
         _ctx: &StorageContext<'_>,
-        _path: &str,
+        path: &str,
     ) -> StorageResult<Option<DateTime<Utc>>> {
-        Ok(None)
+        let path = key_path(&self.root, path)?;
+        blocking(move || {
+            let dir = path.parent().unwrap_or(&path);
+            match server_time(dir) {
+                Ok(time) => Ok(Some(time.into())),
+                Err(err) if cant_create_files(&err) => {
+                    tracing::debug!(
+                        dir = %dir.display(),
+                        error = %err,
+                        "Can't create a time file, no server time"
+                    );
+                    Ok(None)
+                }
+                Err(err) => Err(write_error(err)),
+            }
+        })
+        .await
     }
 
-    /// On `repo`, the version is the current version's hash as the etag and
-    /// its number as the generation, and `OnLatestVersion` means the current
-    /// version is `previous_version` or an older one than it: a listing can
-    /// lag. A `previous_version` without both is never on the latest version.
-    /// A repository in the object store layout is an error naming the remedy.
-    ///
-    /// On other keys, the version's etag is the sha256 of the content, and
-    /// `OnLatestVersion` means the content is `previous_version`'s.
+    /// The version's etag is the sha256 of the content, and `OnLatestVersion`
+    /// means the content is `previous_version`'s. Every directory on the key's
+    /// path is nudged before the read, which the catalog's reads rely on.
     async fn get_object_conditional(
         &self,
         _ctx: &StorageContext<'_>,
         path: &str,
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<GetModifiedResult> {
-        if path == REPO {
-            self.check_repo_once().await?;
-            let previous = previous_version.and_then(|v| parse_version(v).ok());
-            let read = self
-                .on_repo(move |repo| {
-                    let read = match &previous {
-                        Some(previous) => repo.read_since(previous)?,
-                        None => repo.read_latest()?.map(Since::Modified),
-                    };
-                    classified(repo, read)
-                })
-                .await?;
-            return Ok(match read.ok_or_else(repo_not_found)? {
-                Since::NotModified => GetModifiedResult::OnLatestVersion,
-                Since::Modified(Current { bytes, version }) => {
-                    GetModifiedResult::Modified {
-                        data: Box::pin(Cursor::new(bytes)),
-                        new_version: version.to_version_info(),
-                    }
-                }
-            });
-        }
-        let path = key_path(&self.root, path)?;
-        let bytes = blocking(move || read_all(&path).map_err(io_error)).await?;
+        let root = self.root.clone();
+        let path = key_path(&root, path)?;
+        let bytes = blocking(move || {
+            nudge_ancestors(&root, &path);
+            traced(Step::Read, &path, || read_all(&path)).map_err(io_error)
+        })
+        .await?;
         let new_version =
             VersionInfo { etag: Some(ETag(sha256_hex(&bytes))), generation: None };
         if previous_version.and_then(VersionInfo::etag) == new_version.etag() {
@@ -807,7 +557,10 @@ impl Storage for FilesystemStorage {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
     use super::*;
+    use crate::trace;
 
     #[test]
     fn from_settings_applies_settings() -> StorageResult<()> {
@@ -818,6 +571,108 @@ mod tests {
         )?;
         assert!(!st.fsync);
         assert!(FilesystemStorage::new(dir.path())?.fsync);
+        Ok(())
+    }
+
+    /// The catalog reads its roots, `recent` and `catalog/created` through
+    /// `get_object_conditional`: each read is nudged first, found or not.
+    #[icechunk_macros::tokio_test]
+    async fn conditional_gets_nudge_before_reading() -> StorageResult<()> {
+        let dir = tempfile::tempdir().capture()?;
+        let root = dir.path();
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let st = FilesystemStorage::new(root)?;
+        for key in ["catalog/roots/x/5", "catalog/created", "recent"] {
+            let path = root.join(key);
+            fs::create_dir_all(path.parent().unwrap_or(root)).capture()?;
+            fs::write(&path, key).capture()?;
+            trace::take(root);
+            st.get_object_conditional(&ctx, key, None).await?;
+            assert_eq!(
+                trace::take(root),
+                [(Step::Nudge, path.clone()), (Step::Read, path.clone())],
+                "{key}"
+            );
+            fs::remove_file(&path).capture()?;
+            let missing = st.get_object_conditional(&ctx, key, None).await.map(drop);
+            assert!(
+                matches!(&missing, Err(err) if matches!(err.kind, StorageErrorKind::ObjectNotFound)),
+                "{key}: {missing:?}"
+            );
+            assert_eq!(trace::take(root), [(Step::Nudge, path)], "{key}");
+        }
+        Ok(())
+    }
+
+    /// A directory this process can't create files in, for lack of permission,
+    /// space or quota, has no server time; a missing one, or another failure, is an
+    /// error.
+    #[icechunk_macros::tokio_test]
+    async fn server_time_is_none_where_files_cant_be_created() -> StorageResult<()> {
+        let dir = tempfile::tempdir().capture()?;
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        let st = FilesystemStorage::new(dir.path())?;
+        assert!(st.server_time(&ctx, "obj").await?.is_some());
+        let missing = st.server_time(&ctx, "missing/obj").await;
+        assert!(
+            matches!(&missing, Err(err) if matches!(err.kind, StorageErrorKind::IOError(_))),
+            "{missing:?}"
+        );
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).capture()?;
+        // root ignores permissions
+        let writable = fs::File::create(dir.path().join("probe")).is_ok();
+        let time = st.server_time(&ctx, "obj").await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).capture()?;
+        if !writable {
+            assert!(matches!(time, Ok(None)), "{time:?}");
+        }
+
+        for errno in [libc::EACCES, libc::EPERM, libc::EROFS, libc::ENOSPC, libc::EDQUOT]
+        {
+            trace::fail(Step::Time, dir.path(), errno);
+            let time = st.server_time(&ctx, "obj").await;
+            trace::clear(dir.path());
+            assert!(matches!(time, Ok(None)), "{errno}: {time:?}");
+        }
+        trace::fail(Step::Time, dir.path(), libc::EIO);
+        let time = st.server_time(&ctx, "obj").await;
+        trace::clear(dir.path());
+        let eio = |err: &StorageError| {
+            matches!(&err.kind, StorageErrorKind::IOError(io)
+                if io.raw_os_error() == Some(libc::EIO))
+        };
+        assert!(matches!(&time, Err(err) if eio(err)), "{time:?}");
+        Ok(())
+    }
+
+    /// Nudging directories that don't exist, the root included, fails; the
+    /// read still answers from its second attempt.
+    #[icechunk_macros::tokio_test]
+    async fn misses_stay_not_found_when_nudges_fail() -> StorageResult<()> {
+        let dir = tempfile::tempdir().capture()?;
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        for root in [dir.path().to_path_buf(), dir.path().join("missing-root")] {
+            let st = FilesystemStorage::new(&root)?;
+            for key in ["obj", "a/b/obj"] {
+                let not_found = |result: StorageResult<()>| match result {
+                    Err(err) => assert!(
+                        matches!(err.kind, StorageErrorKind::ObjectNotFound),
+                        "{root:?} {key}: {err}"
+                    ),
+                    Ok(()) => panic!("{root:?} {key}: found"),
+                };
+                not_found(st.get_object_range(&ctx, key, None).await.map(drop));
+                not_found(st.get_object_range(&ctx, key, Some(&(0..1))).await.map(drop));
+                not_found(st.get_object_conditional(&ctx, key, None).await.map(drop));
+                not_found(st.get_object_last_modified(&ctx, key).await.map(drop));
+                let confirmed = st.confirm(&ctx, key, Confirmer::Writer).await;
+                assert!(matches!(confirmed, Ok(Confirmed::Absent)), "{confirmed:?}");
+            }
+        }
         Ok(())
     }
 }

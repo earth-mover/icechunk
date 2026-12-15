@@ -677,22 +677,6 @@ def test_a_repository_brings_its_own_config() -> None:
     assert repo.spec_version == 2
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="filesystem storage needs hard links")
-def test_filesystem_storage_is_refused(tmp_path: pathlib.Path) -> None:
-    storage = ic.filesystem_storage(str(tmp_path))
-    repo = make_v2_repo(storage)
-    before = storage_keys(storage)
-
-    with pytest.raises(
-        ic.IcechunkError, match="can't be upgraded to Icechunk 3"
-    ) as excinfo:
-        ic.upgrade_icechunk_repository(repo, dry_run=False)
-
-    assert excinfo.value.kind == ic.ErrorKind.UPGRADE_UNSUPPORTED_STORAGE
-    assert storage_keys(storage) == before
-    assert ic.Repository.open(storage).spec_version == 2
-
-
 def test_a_second_upgrade_is_refused() -> None:
     storage = ic.in_memory_storage()
     upgraded = ic.upgrade_icechunk_repository(make_v2_repo(storage), dry_run=False)

@@ -3054,25 +3054,20 @@ impl PyMeteredStorage {
     }
 }
 
-/// The `Storage` returned by `filesystem_storage`, with the operations
-/// specific to its repository format.
+/// The `Storage` returned by `filesystem_storage`. It holds Icechunk 3
+/// repositories only.
 #[pyclass(name = "FilesystemStorage", extends = PyStorage)]
 #[derive(Debug)]
-pub(crate) struct PyFilesystemStorage {
-    #[cfg(unix)]
-    filesystem: Arc<storage::FilesystemStorage>,
-}
+pub(crate) struct PyFilesystemStorage {}
 
 impl PyFilesystemStorage {
     #[cfg(unix)]
     fn new(path: PathBuf, fsync: bool) -> PyResult<PyClassInitializer<Self>> {
-        let filesystem = Arc::new(
-            storage::FilesystemStorage::new(&path)
-                .map_err(PyIcechunkStoreError::StorageError)?
-                .with_fsync(fsync),
-        );
-        let base = PyStorage(Arc::clone(&filesystem) as Arc<dyn Storage + Send + Sync>);
-        Ok(PyClassInitializer::from(base).add_subclass(Self { filesystem }))
+        let filesystem = storage::FilesystemStorage::new(&path)
+            .map_err(PyIcechunkStoreError::StorageError)?
+            .with_fsync(fsync);
+        Ok(PyClassInitializer::from(PyStorage(Arc::new(filesystem)))
+            .add_subclass(Self {}))
     }
 
     /// Fails with the platform error of `new_filesystem_storage_with`.
@@ -3086,57 +3081,6 @@ impl PyFilesystemStorage {
             .map_err(PyIcechunkStoreError::StorageError)?;
         Ok(PyClassInitializer::from(PyStorage(storage)).add_subclass(Self {}))
     }
-}
-
-#[cfg(unix)]
-#[pymethods]
-impl PyFilesystemStorage {
-    fn convert_to_filesystem_layout(&self, py: Python<'_>) -> PyResult<bool> {
-        let filesystem = Arc::clone(&self.filesystem);
-        py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                converted(filesystem.convert_to_filesystem_layout().await)
-            })
-        })
-    }
-
-    fn convert_to_filesystem_layout_async<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, pyo3::PyAny>> {
-        let filesystem = Arc::clone(&self.filesystem);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            converted(filesystem.convert_to_filesystem_layout().await)
-        })
-    }
-
-    fn convert_to_object_store_layout(&self, py: Python<'_>) -> PyResult<bool> {
-        let filesystem = Arc::clone(&self.filesystem);
-        py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                converted(filesystem.convert_to_object_store_layout().await)
-            })
-        })
-    }
-
-    fn convert_to_object_store_layout_async<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, pyo3::PyAny>> {
-        let filesystem = Arc::clone(&self.filesystem);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            converted(filesystem.convert_to_object_store_layout().await)
-        })
-    }
-}
-
-/// Whether the call converted the repository.
-#[cfg(unix)]
-fn converted(
-    outcome: storage::StorageResult<storage::ConversionOutcome>,
-) -> PyResult<bool> {
-    let outcome = outcome.map_err(PyIcechunkStoreError::StorageError)?;
-    Ok(matches!(outcome, storage::ConversionOutcome::Converted))
 }
 
 /// Effective `(read, write)` extra-header vecs.

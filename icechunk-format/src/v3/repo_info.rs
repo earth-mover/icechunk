@@ -19,12 +19,8 @@ use crate::{
     IcechunkFormatErrorKind, IcechunkResult, SnapshotId,
     flatbuffers_v3::ic_3 as fb,
     format_constants::SpecVersionBin,
-    repo_info::{
-        RepoState, RepoStatus, StoredRepoStatus, UpdateType, check_writer_features_shape,
-        status_as_read,
-    },
+    repo_info::{RepoState, RepoStatus, StoredRepoStatus, UpdateType},
     snapshot::SnapshotProperties,
-    writer_features::FeatureName,
 };
 
 fn malformed(m: impl std::fmt::Display) -> V3Error {
@@ -462,12 +458,64 @@ impl Op {
     }
 }
 
+macro_rules! random_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        /// All zeros by default, a placeholder until a root is written.
+        #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+        pub struct $name(pub [u8; 12]);
+
+        impl $name {
+            pub fn random() -> Self {
+                Self(rand::random())
+            }
+
+            /// The 24 lowercase hex digits of [`Display`](std::fmt::Display).
+            pub fn parse(hex: &str) -> Option<Self> {
+                if hex.len() != 24 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return None;
+                }
+                let mut bytes = [0u8; 12];
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+                }
+                Some(Self(bytes))
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}({self})", stringify!($name))
+            }
+        }
+    };
+}
+
+random_id!(
+    /// The random id of one catalog update, the same in each of its attempts.
+    ChangeId
+);
+
+random_id!(
+    /// A root's random token, fresh for every create attempt of the root. Each root
+    /// records the token of the root it was built on.
+    RootToken
+);
+
 /// The contents of one version of the repo info.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepoInfoData {
-    pub nonce: [u8; 12],
+    pub token: RootToken,
+    pub change_id: ChangeId,
+    /// The token of version `N - 1`; for the first version, `catalog/created`'s.
+    pub base_token: RootToken,
     pub status: StoredRepoStatus,
-    pub writer_features: Vec<FeatureName>,
     pub config: Option<Vec<u8>>,
     pub metadata: SnapshotProperties,
     pub enabled_feature_flags: Vec<u16>,
@@ -554,16 +602,8 @@ impl RepoState for RepoInfoData {
         })
     }
 
-    fn writer_features(&self) -> IcechunkResult<BTreeSet<FeatureName>> {
-        Ok(self.writer_features.iter().cloned().collect())
-    }
-
-    fn check_writable_shape(&self) -> IcechunkResult<()> {
-        check_writer_features_shape(&self.writer_features)
-    }
-
     fn status(&self) -> IcechunkResult<RepoStatus> {
-        Ok(status_as_read(&self.status, &self.writer_features))
+        Ok(self.status.repo_status())
     }
 }
 
@@ -638,9 +678,6 @@ pub fn encode_repo_info(info: &RepoInfoData) -> V3Result<Vec<u8>> {
             limited_availability_reason: reason,
         },
     );
-    let writer_features: Vec<_> =
-        info.writer_features.iter().map(|f| fbb.create_string(f.as_str())).collect();
-    let writer_features = fbb.create_vector(&writer_features);
     let config = info.config.as_ref().map(|c| fbb.create_vector(c));
     let metadata = info
         .metadata
@@ -672,9 +709,10 @@ pub fn encode_repo_info(info: &RepoInfoData) -> V3Result<Vec<u8>> {
         &mut fbb,
         &fb::RepoInfoArgs {
             spec_version: SpecVersionBin::V3 as u8,
-            nonce: Some(&fb::ObjectId12(info.nonce)),
+            token: Some(&fb::ObjectId12(info.token.0)),
+            change_id: Some(&fb::ObjectId12(info.change_id.0)),
+            base_token: Some(&fb::ObjectId12(info.base_token.0)),
             status: Some(status),
-            writer_features: Some(writer_features),
             config,
             metadata: Some(metadata),
             enabled_feature_flags: Some(enabled_feature_flags),
@@ -714,12 +752,10 @@ pub fn decode_repo_info(payload: &[u8]) -> V3Result<RepoInfoData> {
     let flags =
         |v: Option<Vector<'_, u16>>| v.map(|v| v.iter().collect()).unwrap_or_default();
     Ok(RepoInfoData {
-        nonce: r.nonce().0,
+        token: RootToken(r.token().0),
+        change_id: ChangeId(r.change_id().0),
+        base_token: RootToken(r.base_token().0),
         status,
-        writer_features: r
-            .writer_features()
-            .map(|v| v.iter().map(FeatureName::new).collect())
-            .unwrap_or_default(),
         config: r.config().map(|c| c.bytes().to_vec()),
         metadata,
         enabled_feature_flags: flags(r.enabled_feature_flags()),
@@ -771,7 +807,6 @@ mod tests {
             },
             varint::put_uvarint,
         },
-        writer_features::FeatureName,
     };
 
     fn id(b: u8) -> SnapshotId {
@@ -1097,9 +1132,10 @@ mod tests {
 
     fn minimal_info() -> RepoInfoData {
         RepoInfoData {
-            nonce: [0; 12],
+            token: RootToken([0; 12]),
+            change_id: ChangeId([0; 12]),
+            base_token: RootToken([0; 12]),
             status: StoredRepoStatus::from_stored(0, t(1), None),
-            writer_features: Vec::new(),
             config: None,
             metadata: SnapshotProperties::new(),
             enabled_feature_flags: Vec::new(),
@@ -1126,13 +1162,14 @@ mod tests {
             })
             .collect();
         RepoInfoData {
-            nonce: [7; 12],
+            token: RootToken([7; 12]),
+            change_id: ChangeId([8; 12]),
+            base_token: RootToken([9; 12]),
             status: StoredRepoStatus::from_stored(
                 1,
                 t(5_000_000),
                 Some("maintenance".into()),
             ),
-            writer_features: vec![FeatureName::new("a-v1"), FeatureName::new("b-v1")],
             config: Some(vec![1, 2, 3, 0, 255]),
             metadata: props(&[("owner", json!("team")), ("size", json!(3))]),
             enabled_feature_flags: vec![1, 5],
@@ -1187,6 +1224,21 @@ mod tests {
     }
 
     #[test]
+    fn random_ids_print_and_parse_as_hex() {
+        let token = RootToken([0xab; 12]);
+        assert_eq!(token.to_string(), "ab".repeat(12));
+        assert_eq!(RootToken::parse(&token.to_string()), Some(token));
+        let change = ChangeId::random();
+        assert_eq!(ChangeId::parse(&change.to_string()), Some(change));
+        assert_ne!(ChangeId::random(), ChangeId::random());
+        for bad in
+            ["", &"ab".repeat(11), &"AB".repeat(12), &"ab".repeat(13), &"g0".repeat(12)]
+        {
+            assert_eq!(RootToken::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn repo_infos_round_trip() {
         let info = full_info();
         assert_eq!(decode_repo_info(&encode_repo_info(&info).unwrap()).unwrap(), info);
@@ -1231,7 +1283,9 @@ mod tests {
             &mut fbb,
             &fb::RepoInfoArgs {
                 spec_version,
-                nonce: Some(&fb::ObjectId12([0; 12])),
+                token: Some(&fb::ObjectId12([0; 12])),
+                change_id: Some(&fb::ObjectId12([0; 12])),
+                base_token: Some(&fb::ObjectId12([0; 12])),
                 status: Some(status),
                 branches: Some(branches),
                 snapshots: Some(snapshots),
@@ -1280,14 +1334,7 @@ mod tests {
         assert_eq!(info.feature_flag_enabled(5).unwrap(), Some(true));
         assert_eq!(info.feature_flag_enabled(2).unwrap(), Some(false));
         assert_eq!(info.feature_flag_enabled(3).unwrap(), None);
-        assert!(info.check_writable_shape().is_ok());
 
-        let raw = vec![
-            FeatureName::new("b-v1"),
-            FeatureName::new("a-v1"),
-            FeatureName::new("a-v1"),
-        ];
-        let malformed = RepoInfoData { writer_features: raw.clone(), ..full_info() };
         let ic2 = RepoInfo::initial(
             SpecVersionBin::V2,
             SnapshotInfo {
@@ -1302,27 +1349,10 @@ mod tests {
             100,
             None::<&()>,
             Some(t(1)),
-            &[],
         )
-        .with_raw_header_for_tests(raw, malformed.status.clone())
+        .with_raw_status_for_tests(&info.status)
         .unwrap();
-        let shape = |r: IcechunkResult<()>| r.map_err(|e| format!("{:?}", e.kind()));
-        assert!(matches!(
-            malformed.check_writable_shape().unwrap_err().kind(),
-            IcechunkFormatErrorKind::MalformedRepoInfo(_)
-        ));
-        assert_eq!(
-            shape(malformed.check_writable_shape()),
-            shape(ic2.check_writable_shape())
-        );
-        assert_eq!(
-            RepoState::writer_features(&malformed).unwrap(),
-            RepoState::writer_features(&ic2).unwrap()
-        );
-        assert_eq!(
-            RepoState::status(&malformed).unwrap(),
-            RepoState::status(&ic2).unwrap()
-        );
+        assert_eq!(RepoState::status(&info).unwrap(), RepoState::status(&ic2).unwrap());
         assert_eq!(
             RepoState::status(&full_info()).unwrap(),
             full_info().status.repo_status()

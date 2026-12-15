@@ -5542,7 +5542,6 @@ mod tests {
             100,
             None::<&()>,
             None,
-            &[],
         )
         .add_snapshot(
             SpecVersionBin::V2,

@@ -7,7 +7,6 @@ use std::{
 
 use chrono::{DateTime, SubsecRound as _, Utc};
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
-use rand::RngExt as _;
 
 use super::{
     Generations, Upgrade,
@@ -24,7 +23,10 @@ use crate::{
         timestamp_after,
         v3::{
             page::{LeafEntries, TreeRootData},
-            repo_info::{Op, RepoInfoData, SnapshotEntry, op_key, snapshot_key},
+            repo_info::{
+                ChangeId, Op, RepoInfoData, RootToken, SnapshotEntry, op_key,
+                snapshot_key,
+            },
         },
     },
     ic3::{
@@ -39,7 +41,7 @@ use crate::{
 /// Everything of the Icechunk 3 repo info that doesn't depend on `N0`.
 #[derive(Debug, Clone)]
 pub(crate) struct Converted {
-    /// The repo info without its ops, its ops tree and its nonce.
+    /// The repo info without its ops and its ops tree.
     pub(crate) data: RepoInfoData,
     /// The Icechunk 2 ops log, oldest first.
     pub(crate) ops: Vec<Op>,
@@ -71,9 +73,10 @@ pub(crate) async fn convert_repo_info(
     let deleted_tags = info.deleted_tags().inject()?.map(str::to_string).collect();
 
     let mut data = RepoInfoData {
-        nonce: [0; 12],
+        token: RootToken::default(),
+        change_id: ChangeId::default(),
+        base_token: RootToken::default(),
         status: info.raw_status().inject()?,
-        writer_features: info.raw_writer_features().inject()?,
         config: info.config_bytes_raw().inject()?,
         metadata,
         enabled_feature_flags,
@@ -201,8 +204,8 @@ async fn v2_ops(up: &Upgrade, info: &Arc<RepoInfo>) -> MigrationResult<Vec<Op>> 
 }
 
 /// The first Icechunk 3 repo info, at version `n0`: the Icechunk 2 ops numbered
-/// `n0 − k … n0 − 1` in the ops tree, the migration at `n0` in the repo info, and a
-/// fresh nonce. Writes the pages of the ops tree.
+/// `n0 − k … n0 − 1` in the ops tree and the migration at `n0` in the repo info. Writes
+/// the pages of the ops tree.
 pub(crate) async fn first_repo_info(
     up: &Upgrade,
     converted: &Converted,
@@ -243,12 +246,7 @@ pub(crate) async fn first_repo_info(
             to_version: SpecVersionBin::V3,
         },
     };
-    Ok(RepoInfoData {
-        nonce: rand::rng().random(),
-        ops: [(n0, op)].into(),
-        ops_tree,
-        ..converted.data.clone()
-    })
+    Ok(RepoInfoData { ops: [(n0, op)].into(), ops_tree, ..converted.data.clone() })
 }
 
 #[cfg(test)]
@@ -423,7 +421,6 @@ mod tests {
         assert_eq!(data.metadata, [("owner".to_string(), json!("team"))].into());
         assert_eq!(data.status, history.info.raw_status()?);
         assert_eq!(data.config, history.info.config_bytes_raw()?);
-        assert_eq!(data.writer_features, history.info.raw_writer_features()?);
         // the two flags are back to what they were, the others are copied
         assert_eq!(data.disabled_feature_flags, vec![CREATE_TAG_FLAG]);
         assert!(data.enabled_feature_flags.is_empty());
@@ -737,8 +734,6 @@ mod tests {
         assert!(data.snapshots.is_empty());
         assert_eq!(data.snapshot_tree, converted.data.snapshot_tree);
         assert_eq!(data.branches, converted.data.branches);
-        let again = first_repo_info(&up, &converted, N0, now).await?;
-        assert_ne!(data.nonce, again.nonce);
 
         let info = Arc::new(RepoInfoV3 { n: N0, data });
         let log: Vec<_> = ops_log(Arc::clone(&up.v3), Arc::clone(&info))

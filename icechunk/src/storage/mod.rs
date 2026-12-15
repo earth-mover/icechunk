@@ -11,13 +11,14 @@ use crate::storage::redirect::RedirectStorage;
 
 // Re-export everything from icechunk-storage
 pub use icechunk_storage::{
-    Attribution, AttributionError, AttributionLabels, ConcurrencySettings,
-    DeleteObjectsResult, ETag, Generation, GetIfMatchResult, GetModifiedResult, ICError,
-    ListInfo, PutCondition, RepositoryCreation, RequestAttribution, RetriesSettings,
-    Settings, Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo,
-    StorageResult, StorageWriterFeatures, TimeoutSettings, UNATTRIBUTED_LABELS,
-    VersionInfo, VersionedUpdateResult, WriteHint, etag_matches,
-    list_objects_filtered_by_id_prefix, root_is_clean_by_listing,
+    Attribution, AttributionError, AttributionLabels, ConcurrencySettings, Confirmed,
+    Confirmer, DeleteObjectsResult, ETag, Generation, GetIfMatchResult,
+    GetModifiedResult, ICError, ListInfo, PutCondition, RepositoryCreation,
+    RequestAttribution, RetriesSettings, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult,
+    TimeoutSettings, UNATTRIBUTED_LABELS, VersionInfo, VersionedUpdateResult, WriteHint,
+    confirm_by_get, etag_matches, list_objects_filtered_by_id_prefix,
+    root_is_clean_by_listing,
     s3_config::{S3Credentials, S3CredentialsFetcher, S3Options, S3StaticCredentials},
     split_in_multiple_equal_requests, split_in_multiple_requests, strip_quotes, tls,
 };
@@ -30,7 +31,7 @@ pub use icechunk_s3::{
 };
 
 #[cfg(all(feature = "fs", unix))]
-pub use icechunk_fs::{ConversionOutcome, FilesystemStorage};
+pub use icechunk_fs::FilesystemStorage;
 #[cfg(feature = "fs")]
 pub use icechunk_fs::{
     FilesystemSettings, new_filesystem_storage, new_filesystem_storage_with,
@@ -112,9 +113,10 @@ mod tests {
     use proptest::prelude::*;
 
     #[icechunk_macros::tokio_test]
-    async fn writer_features_default_to_none() {
+    async fn in_memory_storage_holds_every_spec_version_with_conditional_updates() {
         let storage = new_in_memory_storage().await.unwrap();
-        assert!(storage.writer_features().await.unwrap().is_empty());
+        assert_eq!(storage.minimum_spec_version().await.unwrap(), SpecVersionBin::V1);
+        assert!(storage.supports_conditional_updates().await.unwrap());
     }
 
     #[cfg(feature = "object-store-fs")]

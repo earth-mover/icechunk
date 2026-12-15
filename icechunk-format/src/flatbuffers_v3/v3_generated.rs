@@ -4880,20 +4880,21 @@ pub mod ic_3 {
 
     impl<'a> RepoInfo<'a> {
         pub const VT_SPEC_VERSION: ::flatbuffers::VOffsetT = 4;
-        pub const VT_NONCE: ::flatbuffers::VOffsetT = 6;
-        pub const VT_STATUS: ::flatbuffers::VOffsetT = 8;
-        pub const VT_WRITER_FEATURES: ::flatbuffers::VOffsetT = 10;
-        pub const VT_CONFIG: ::flatbuffers::VOffsetT = 12;
-        pub const VT_METADATA: ::flatbuffers::VOffsetT = 14;
-        pub const VT_ENABLED_FEATURE_FLAGS: ::flatbuffers::VOffsetT = 16;
-        pub const VT_DISABLED_FEATURE_FLAGS: ::flatbuffers::VOffsetT = 18;
-        pub const VT_BRANCHES: ::flatbuffers::VOffsetT = 20;
-        pub const VT_TAGS: ::flatbuffers::VOffsetT = 22;
-        pub const VT_DELETED_TAGS: ::flatbuffers::VOffsetT = 24;
-        pub const VT_SNAPSHOTS: ::flatbuffers::VOffsetT = 26;
-        pub const VT_SNAPSHOT_TREE: ::flatbuffers::VOffsetT = 28;
-        pub const VT_OPS: ::flatbuffers::VOffsetT = 30;
-        pub const VT_OPS_TREE: ::flatbuffers::VOffsetT = 32;
+        pub const VT_TOKEN: ::flatbuffers::VOffsetT = 6;
+        pub const VT_CHANGE_ID: ::flatbuffers::VOffsetT = 8;
+        pub const VT_BASE_TOKEN: ::flatbuffers::VOffsetT = 10;
+        pub const VT_STATUS: ::flatbuffers::VOffsetT = 12;
+        pub const VT_CONFIG: ::flatbuffers::VOffsetT = 14;
+        pub const VT_METADATA: ::flatbuffers::VOffsetT = 16;
+        pub const VT_ENABLED_FEATURE_FLAGS: ::flatbuffers::VOffsetT = 18;
+        pub const VT_DISABLED_FEATURE_FLAGS: ::flatbuffers::VOffsetT = 20;
+        pub const VT_BRANCHES: ::flatbuffers::VOffsetT = 22;
+        pub const VT_TAGS: ::flatbuffers::VOffsetT = 24;
+        pub const VT_DELETED_TAGS: ::flatbuffers::VOffsetT = 26;
+        pub const VT_SNAPSHOTS: ::flatbuffers::VOffsetT = 28;
+        pub const VT_SNAPSHOT_TREE: ::flatbuffers::VOffsetT = 30;
+        pub const VT_OPS: ::flatbuffers::VOffsetT = 32;
+        pub const VT_OPS_TREE: ::flatbuffers::VOffsetT = 34;
 
         #[inline]
         pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -4943,14 +4944,17 @@ pub mod ic_3 {
             if let Some(x) = args.config {
                 builder.add_config(x);
             }
-            if let Some(x) = args.writer_features {
-                builder.add_writer_features(x);
-            }
             if let Some(x) = args.status {
                 builder.add_status(x);
             }
-            if let Some(x) = args.nonce {
-                builder.add_nonce(x);
+            if let Some(x) = args.base_token {
+                builder.add_base_token(x);
+            }
+            if let Some(x) = args.change_id {
+                builder.add_change_id(x);
+            }
+            if let Some(x) = args.token {
+                builder.add_token(x);
             }
             builder.add_spec_version(args.spec_version);
             builder.finish()
@@ -4964,11 +4968,25 @@ pub mod ic_3 {
             unsafe { self._tab.get::<u8>(RepoInfo::VT_SPEC_VERSION, Some(0)).unwrap() }
         }
         #[inline]
-        pub fn nonce(&self) -> &'a ObjectId12 {
+        pub fn token(&self) -> &'a ObjectId12 {
             // Safety:
             // Created from valid Table for this object
             // which contains a valid value in this slot
-            unsafe { self._tab.get::<ObjectId12>(RepoInfo::VT_NONCE, None).unwrap() }
+            unsafe { self._tab.get::<ObjectId12>(RepoInfo::VT_TOKEN, None).unwrap() }
+        }
+        #[inline]
+        pub fn change_id(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<ObjectId12>(RepoInfo::VT_CHANGE_ID, None).unwrap() }
+        }
+        #[inline]
+        pub fn base_token(&self) -> &'a ObjectId12 {
+            // Safety:
+            // Created from valid Table for this object
+            // which contains a valid value in this slot
+            unsafe { self._tab.get::<ObjectId12>(RepoInfo::VT_BASE_TOKEN, None).unwrap() }
         }
         #[inline]
         pub fn status(&self) -> RepoStatus<'a> {
@@ -4982,20 +5000,6 @@ pub mod ic_3 {
                         None,
                     )
                     .unwrap()
-            }
-        }
-        #[inline]
-        pub fn writer_features(
-            &self,
-        ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>>
-        {
-            // Safety:
-            // Created from valid Table for this object
-            // which contains a valid value in this slot
-            unsafe {
-                self._tab.get::<::flatbuffers::ForwardsUOffset<
-                    ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
-                >>(RepoInfo::VT_WRITER_FEATURES, None)
             }
         }
         #[inline]
@@ -5155,9 +5159,10 @@ pub mod ic_3 {
         ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
             v.visit_table(pos)?
      .visit_field::<u8>("spec_version", Self::VT_SPEC_VERSION, false)?
-     .visit_field::<ObjectId12>("nonce", Self::VT_NONCE, true)?
+     .visit_field::<ObjectId12>("token", Self::VT_TOKEN, true)?
+     .visit_field::<ObjectId12>("change_id", Self::VT_CHANGE_ID, true)?
+     .visit_field::<ObjectId12>("base_token", Self::VT_BASE_TOKEN, true)?
      .visit_field::<::flatbuffers::ForwardsUOffset<RepoStatus>>("status", Self::VT_STATUS, true)?
-     .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>>>("writer_features", Self::VT_WRITER_FEATURES, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("config", Self::VT_CONFIG, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<MetadataItem>>>>("metadata", Self::VT_METADATA, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u16>>>("enabled_feature_flags", Self::VT_ENABLED_FEATURE_FLAGS, false)?
@@ -5175,13 +5180,10 @@ pub mod ic_3 {
     }
     pub struct RepoInfoArgs<'a> {
         pub spec_version: u8,
-        pub nonce: Option<&'a ObjectId12>,
+        pub token: Option<&'a ObjectId12>,
+        pub change_id: Option<&'a ObjectId12>,
+        pub base_token: Option<&'a ObjectId12>,
         pub status: Option<::flatbuffers::WIPOffset<RepoStatus<'a>>>,
-        pub writer_features: Option<
-            ::flatbuffers::WIPOffset<
-                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
-            >,
-        >,
         pub config: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
         pub metadata: Option<
             ::flatbuffers::WIPOffset<
@@ -5220,9 +5222,10 @@ pub mod ic_3 {
         fn default() -> Self {
             RepoInfoArgs {
                 spec_version: 0,
-                nonce: None,  // required field
-                status: None, // required field
-                writer_features: None,
+                token: None,      // required field
+                change_id: None,  // required field
+                base_token: None, // required field
+                status: None,     // required field
                 config: None,
                 metadata: None,
                 enabled_feature_flags: None,
@@ -5248,26 +5251,23 @@ pub mod ic_3 {
             self.fbb_.push_slot::<u8>(RepoInfo::VT_SPEC_VERSION, spec_version, 0);
         }
         #[inline]
-        pub fn add_nonce(&mut self, nonce: &ObjectId12) {
-            self.fbb_.push_slot_always::<&ObjectId12>(RepoInfo::VT_NONCE, nonce);
+        pub fn add_token(&mut self, token: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(RepoInfo::VT_TOKEN, token);
+        }
+        #[inline]
+        pub fn add_change_id(&mut self, change_id: &ObjectId12) {
+            self.fbb_.push_slot_always::<&ObjectId12>(RepoInfo::VT_CHANGE_ID, change_id);
+        }
+        #[inline]
+        pub fn add_base_token(&mut self, base_token: &ObjectId12) {
+            self.fbb_
+                .push_slot_always::<&ObjectId12>(RepoInfo::VT_BASE_TOKEN, base_token);
         }
         #[inline]
         pub fn add_status(&mut self, status: ::flatbuffers::WIPOffset<RepoStatus<'b>>) {
             self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<RepoStatus>>(
                 RepoInfo::VT_STATUS,
                 status,
-            );
-        }
-        #[inline]
-        pub fn add_writer_features(
-            &mut self,
-            writer_features: ::flatbuffers::WIPOffset<
-                ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
-            >,
-        ) {
-            self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
-                RepoInfo::VT_WRITER_FEATURES,
-                writer_features,
             );
         }
         #[inline]
@@ -5397,7 +5397,9 @@ pub mod ic_3 {
         #[inline]
         pub fn finish(self) -> ::flatbuffers::WIPOffset<RepoInfo<'a>> {
             let o = self.fbb_.end_table(self.start_);
-            self.fbb_.required(o, RepoInfo::VT_NONCE, "nonce");
+            self.fbb_.required(o, RepoInfo::VT_TOKEN, "token");
+            self.fbb_.required(o, RepoInfo::VT_CHANGE_ID, "change_id");
+            self.fbb_.required(o, RepoInfo::VT_BASE_TOKEN, "base_token");
             self.fbb_.required(o, RepoInfo::VT_STATUS, "status");
             self.fbb_.required(o, RepoInfo::VT_SNAPSHOTS, "snapshots");
             self.fbb_.required(o, RepoInfo::VT_SNAPSHOT_TREE, "snapshot_tree");
@@ -5411,9 +5413,10 @@ pub mod ic_3 {
         fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
             let mut ds = f.debug_struct("RepoInfo");
             ds.field("spec_version", &self.spec_version());
-            ds.field("nonce", &self.nonce());
+            ds.field("token", &self.token());
+            ds.field("change_id", &self.change_id());
+            ds.field("base_token", &self.base_token());
             ds.field("status", &self.status());
-            ds.field("writer_features", &self.writer_features());
             ds.field("config", &self.config());
             ds.field("metadata", &self.metadata());
             ds.field("enabled_feature_flags", &self.enabled_feature_flags());

@@ -9,16 +9,11 @@ use std::{
 };
 
 use anyhow::Context as _;
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use icechunk::{
-    Repository, Storage,
-    asset_manager::async_reader_to_bytes,
-    format::{
-        repo_info::{RepoAvailability, RepoStatus, UpdateType},
-        repo_info_file,
-    },
-    storage::{GetModifiedResult, StorageContext},
+    Repository,
+    format::repo_info::{RepoAvailability, RepoStatus, UpdateType},
+    ic3::catalog::RepoInfoV3,
 };
 use icechunk_fs::fault_injection::ProtocolHooks;
 use uuid::Uuid;
@@ -30,7 +25,6 @@ use crate::{
     layout::RunRoot,
     log::{Availability, LogWriter, Op, OpResult, Record, now_ms, start_worker_log},
     repo_mode::{classify_repository, open_until_stopped},
-    storage_mode::{self, REPO_KEY},
 };
 
 /// The slot of the status toggler.
@@ -57,11 +51,14 @@ pub async fn toggler(
     let hooks: Arc<dyn ProtocolHooks> =
         Arc::new(FaultHooks::sabotage_only(config.sabotage, Arc::clone(&log)));
     let mut stop = StopCheck::new(root, until);
-    let Some(repo) = open_until_stopped(root, config, &hooks, &mut stop).await else {
+    let Some(repo) = open_until_stopped(root, config, Some(&hooks), &mut stop).await
+    else {
         return Ok(());
     };
-    let storage = storage_mode::storage(root, config, None).await?;
-    let toggler = Toggler::new(repo, storage, log);
+    let Some(reader) = open_until_stopped(root, config, None, &mut stop).await else {
+        return Ok(());
+    };
+    let toggler = Toggler::new(repo, reader, log);
     let mut next = Instant::now() + readonly.every;
     let mut online = false;
     while !stop.stopped() {
@@ -104,17 +101,13 @@ pub struct ReadOnlySet {
 pub struct Toggler {
     repo: Repository,
     /// Without hooks, to read the current version.
-    storage: Arc<dyn Storage + Send + Sync>,
+    reader: Repository,
     log: Arc<LogWriter>,
 }
 
 impl Toggler {
-    pub fn new(
-        repo: Repository,
-        storage: Arc<dyn Storage + Send + Sync>,
-        log: Arc<LogWriter>,
-    ) -> Self {
-        Self { repo, storage, log }
+    pub fn new(repo: Repository, reader: Repository, log: Arc<LogWriter>) -> Self {
+        Self { repo, reader, log }
     }
 
     /// Sets the status `Online` unless it is. Whether it is `Online` now;
@@ -165,27 +158,18 @@ impl Toggler {
         Ok(acked.then(|| ReadOnlySet { t_ack_ms: now_ms(), set_at }))
     }
 
-    /// The etag of the current version if it is the `ReadOnly` change `set`
-    /// made: its newest ops-log entry is that status change. `None` if
-    /// another change landed after it.
+    /// The number of the current version if it is the `ReadOnly` change `set`
+    /// made: its op is that status change. `None` if another change landed
+    /// after it.
     pub async fn own_version(&self, set: &ReadOnlySet) -> anyhow::Result<Option<String>> {
-        let (etag, bytes) = self.current().await?;
-        let info = repo_info_file::decode(&bytes).map_err(|err| {
-            anyhow::anyhow!("decoding the current version: {}", err.kind())
-        })?;
-        let newest = info
-            .latest_updates()
-            .and_then(|mut updates| updates.next().transpose())
-            .map_err(|err| {
-                anyhow::anyhow!("reading the current version's ops log: {}", err.kind())
-            })?;
-        let ours = match newest {
-            Some((UpdateType::RepoStatusChangedUpdate { status }, ..)) => {
+        let (version, info) = self.current().await?;
+        let ours = match info.data.ops.get(&info.n).map(|op| &op.update_type) {
+            Some(UpdateType::RepoStatusChangedUpdate { status }) => {
                 status.repo_status() == read_only(set.set_at)
             }
             _ => false,
         };
-        Ok(ours.then_some(etag))
+        Ok(ours.then_some(version))
     }
 
     async fn set(&self, availability: Availability) -> anyhow::Result<bool> {
@@ -219,22 +203,14 @@ impl Toggler {
         Ok(acked)
     }
 
-    /// The etag and the bytes of the current version.
-    async fn current(&self) -> anyhow::Result<(String, Bytes)> {
-        let settings = self.storage.default_settings().await?;
-        let ctx = StorageContext::unattributed(&settings);
-        match self.storage.get_object_conditional(&ctx, REPO_KEY, None).await? {
-            GetModifiedResult::Modified { data, new_version } => {
-                let etag = new_version
-                    .etag()
-                    .cloned()
-                    .context("the current version has no etag")?;
-                Ok((etag, async_reader_to_bytes(data, 0).await?))
-            }
-            GetModifiedResult::OnLatestVersion => {
-                anyhow::bail!("reading {REPO_KEY} without a version returned no version")
-            }
-        }
+    /// The number and the content of the current version, the newest catalog
+    /// root.
+    async fn current(&self) -> anyhow::Result<(String, Arc<RepoInfoV3>)> {
+        let info =
+            self.reader.asset_manager().fetch_current_repo_info_v3().await.map_err(
+                |err| anyhow::anyhow!("reading the current version: {}", err.kind()),
+            )?;
+        Ok((info.n.to_string(), info))
     }
 }
 
@@ -245,24 +221,26 @@ mod tests {
 
     use crate::{
         log::read_log,
-        oracle::{History, Verdict, Violation, layout::check_readonly_holds},
-        repo_mode::tests::{repo_root, repo_worker, who},
+        oracle::{History, Verdict, Violation, repo::check_readonly_holds},
+        repo_mode::{
+            open_repo,
+            tests::{repo_root, repo_worker, who},
+        },
+        storage_mode,
     };
 
     async fn toggler_of(root: &RunRoot, config: &RunConfig) -> (Toggler, PathBuf) {
         let who = who("h", TOGGLER_SLOT, 0);
         let log = Arc::new(start_worker_log(root, &who).unwrap());
         let hooks = FaultHooks::sabotage_only(None, Arc::clone(&log));
-        let repo = crate::repo_mode::open_repo(root, config, Some(Arc::new(hooks)))
-            .await
-            .unwrap();
-        let storage = storage_mode::storage(root, config, None).await.unwrap();
+        let repo = open_repo(root, config, Some(Arc::new(hooks))).await.unwrap();
+        let reader = open_repo(root, config, None).await.unwrap();
         let path = root.worker_log(&who.tag, &who.slot, who.incarnation);
-        (Toggler::new(repo, storage, log), path)
+        (Toggler::new(repo, reader, log), path)
     }
 
     async fn availability(root: &RunRoot, config: &RunConfig) -> RepoAvailability {
-        let repo = crate::repo_mode::open_repo(root, config, None).await.unwrap();
+        let repo = open_repo(root, config, None).await.unwrap();
         repo.get_status().await.unwrap().availability
     }
 
@@ -346,36 +324,48 @@ mod tests {
     }
 
     /// Lands a change the way a writer that skips the status check would:
-    /// a metadata change through the storage, conditional on the current
-    /// version.
+    /// a metadata change as the next catalog root, created through the
+    /// storage.
     async fn land_a_change_past_the_status(root: &RunRoot, config: &RunConfig) {
+        use chrono::SubsecRound as _;
         use icechunk::{
-            format::snapshot::SnapshotProperties,
-            storage::{PutCondition, VersionedUpdateResult},
+            format::{
+                snapshot::SnapshotProperties,
+                v3::{
+                    ids::catalog_root_path,
+                    page::{ObjectKind, encode_object},
+                    repo_info::{ChangeId, Op, RootToken, encode_repo_info},
+                },
+            },
+            storage::{PutCondition, StorageContext, VersionedUpdateResult},
         };
+        let repo = open_repo(root, config, None).await.unwrap();
+        let current = repo.asset_manager().fetch_current_repo_info_v3().await.unwrap();
+        let mut data = current.data.clone();
+        data.token = RootToken::random();
+        data.change_id = ChangeId::random();
+        data.base_token = current.data.token;
+        data.metadata =
+            SnapshotProperties::from([("x".to_owned(), serde_json::json!(1))]);
+        let n = current.n + 1;
+        let op = Op {
+            updated_at: Utc::now().trunc_subsecs(6),
+            update_type: UpdateType::MetadataChangedUpdate,
+        };
+        data.ops.insert(n, op);
+        let payload = encode_repo_info(&data).unwrap();
+        let bytes = encode_object(ObjectKind::RepoInfo, &payload, 3).unwrap();
         let storage = storage_mode::storage(root, config, None).await.unwrap();
         let settings = storage.default_settings().await.unwrap();
         let ctx = StorageContext::unattributed(&settings);
-        let GetModifiedResult::Modified { data, new_version } =
-            storage.get_object_conditional(&ctx, REPO_KEY, None).await.unwrap()
-        else {
-            panic!("no current version");
-        };
-        let info = repo_info_file::decode(&async_reader_to_bytes(data, 0).await.unwrap())
-            .unwrap();
-        let spec_version = info.spec_version().unwrap();
-        let metadata = SnapshotProperties::from([("x".to_owned(), serde_json::json!(1))]);
-        let backup = repo_info_file::new_backup_path();
-        let changed = info.set_metadata(spec_version, &metadata, &backup, 50).unwrap();
-        let bytes = repo_info_file::encode(&changed, spec_version, 3).unwrap();
         let put = storage
             .put_object_conditional(
                 &ctx,
-                REPO_KEY,
+                &catalog_root_path(n),
                 bytes.into(),
                 None,
                 Vec::new(),
-                PutCondition::IfVersion(&new_version),
+                PutCondition::Create,
             )
             .await
             .unwrap();
@@ -383,8 +373,7 @@ mod tests {
     }
 
     /// The version read after the `ReadOnly` change is the toggler's only if
-    /// its newest ops-log entry is that change: a change landing in between
-    /// is caught.
+    /// its op is that change: a change landing in between is caught.
     #[tokio::test]
     async fn a_change_right_after_the_read_only_change_is_caught() {
         let (_dir, root, config) = repo_root().await;
@@ -437,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn a_read_only_status_left_behind_is_set_online() {
         let (_dir, root, config) = repo_root().await;
-        let repo = crate::repo_mode::open_repo(&root, &config, None).await.unwrap();
+        let repo = open_repo(&root, &config, None).await.unwrap();
         let status = RepoStatus {
             availability: RepoAvailability::ReadOnly,
             set_at: Utc::now(),

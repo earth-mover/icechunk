@@ -68,7 +68,7 @@ async fn prepare(
     let reserved =
         store::reserved_first(up.v3.storage().as_ref(), &ctx).await.inject()?;
     let n0 = match reserved {
-        Some(n0) => n0,
+        Some(created) => created.n,
         None => u64::try_from(now.timestamp_millis())
             .map_err(|_| invalid("the clock is before 1970"))
             .inject()?,
@@ -84,26 +84,28 @@ async fn publish(up: &Upgrade, prepared: Prepared) -> MigrationResult<u64> {
     let storage = up.v3.storage().as_ref();
     let ctx = up.v3.storage_context();
     let cap = up.v3.ic3_decoded_cap();
-    if store::first_root_exists(storage, &ctx, cap).await.inject()? {
-        return Ok(prepared.n0);
+    if let Some(n0) = store::first_root_number(storage, &ctx, cap).await.inject()? {
+        return Ok(n0);
     }
-    let n0 = store::reserve_first(storage, &ctx, prepared.n0).await.inject()?;
-    let info = if n0 == prepared.n0 {
+    let created = store::reserve_first(storage, &ctx, prepared.n0).await.inject()?;
+    let info = if created.n == prepared.n0 {
         prepared.info
     } else {
         // another attempt reserved its number first: the ops are numbered from it
-        first_repo_info(up, &prepared.converted, n0, prepared.now).await?
+        first_repo_info(up, &prepared.converted, created.n, prepared.now).await?
     };
-    let stored =
-        store::encode_version(&info, up.v3.ic3_config().zstd_level()).inject()?;
-    // `Some`: an earlier attempt wrote version `n0` from this replaced `repo` object
-    // and stopped before `recent`. That version stands.
-    let root = store::claim_version(storage, &ctx, n0, stored.clone())
-        .await
-        .inject()?
-        .unwrap_or(stored);
-    store::write_recent(storage, &ctx, root).await;
-    Ok(n0)
+    let zstd_level = up.v3.ic3_config().zstd_level();
+    // another run of the upgrade from this replaced `repo` object may have created the
+    // first root and stopped before `recent`: that version stands
+    let root =
+        match store::create_first_root(storage, &ctx, cap, zstd_level, &created, info)
+            .await
+            .inject()?
+        {
+            store::Linked::Ours(root) | store::Linked::Theirs(root) => root,
+        };
+    store::create_recent(storage, &ctx, root.bytes).await;
+    Ok(created.n)
 }
 
 /// Whether `repo` is still the Icechunk 2 repo info `history` was read from.
@@ -415,7 +417,7 @@ mod tests {
         assert!(first(Req::Put, "catalog/ops/")? < replaced);
         let created = first(Req::Create, "catalog/created")?;
         let version = first(Req::Create, "catalog/roots/")?;
-        let recent_put = first(Req::Put, "recent")?;
+        let recent_put = first(Req::Create, "recent")?;
         assert!(replaced < created && created < version && version < recent_put);
         assert_eq!(writes.len(), recent_put + 1);
 
@@ -452,8 +454,9 @@ mod tests {
             let history = History::read(&up).await?;
             let generations = generations_of(&history);
 
-            recorder.arm(Fault { req, prefix, after: None });
+            recorder.crash(Fault { req, prefix, after: None });
             assert!(switch(&up, &history, &generations).await.is_err(), "{prefix}");
+            recorder.disarm();
             assert_eq!(recent(&up).await?, None, "{prefix}");
 
             // the second run, as the upgrade does it
@@ -500,7 +503,7 @@ mod tests {
         let refs = refs_of(&up.repo).await?;
         let history = History::read(&up).await?;
 
-        recorder.arm(Fault { req: Req::Put, prefix: "recent", after: None });
+        recorder.arm(Fault { req: Req::Create, prefix: "recent", after: None });
         done(&up, &history).await?;
         assert_eq!(recent(&up).await?, None);
         let upgraded = Repository::open(Arc::clone(&storage)).execute().await?;
@@ -650,8 +653,13 @@ mod tests {
         let history = History::read(&up).await?;
         let generations = generations_of(&history);
 
-        recorder.arm(Fault { req: Req::Create, prefix: "catalog/created", after: None });
+        recorder.crash(Fault {
+            req: Req::Create,
+            prefix: "catalog/created",
+            after: None,
+        });
         assert!(switch(&up, &history, &generations).await.is_err());
+        recorder.disarm();
         let ctx = up.v2.storage_context();
         let RepoObject::Replaced { info, version } =
             read_repo_object(storage.as_ref(), &ctx).await?
@@ -722,12 +730,32 @@ mod tests {
         let ctx = up.v3.storage_context();
         let other = proposed + 1000;
         assert_eq!(
-            store::reserve_first(up.v3.storage().as_ref(), &ctx, other).await?,
+            store::reserve_first(up.v3.storage().as_ref(), &ctx, other).await?.n,
             other
         );
         let n0 = super::publish(&up, prepared).await?;
         assert_eq!(n0, other);
         first_version_is_keyed_n0(&up, n0).await?;
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn a_first_version_another_attempt_published_after_step_5_is_reported()
+    -> TestResult {
+        let (storage, _recorder) = recorded_storage().await;
+        let up = upgrade_on(&storage, tiny_catalog(), UpgradeOptions::new(false)).await?;
+        let history = History::read(&up).await?;
+        let generations = generations_of(&history);
+        let prepared = super::prepare(&up, &history, &generations).await?;
+        // another attempt reserves a different number and publishes it
+        let ctx = up.v3.storage_context();
+        let other = prepared.n0 + 1000;
+        store::reserve_first(up.v3.storage().as_ref(), &ctx, other).await?;
+        let theirs = super::prepare(&up, &history, &generations).await?;
+        assert_eq!(super::publish(&up, theirs).await?, other);
+
+        assert_eq!(super::publish(&up, prepared).await?, other);
+        first_version_is_keyed_n0(&up, other).await?;
         Ok(())
     }
 }

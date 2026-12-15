@@ -215,7 +215,7 @@ mod tests {
         ic3::{
             catalog::{
                 edit::{EditMemo, RepoEdit, apply},
-                store::{self, Published},
+                store::{self, Committed},
             },
             test_utils::{put_recent, recent_bytes},
         },
@@ -453,16 +453,17 @@ mod tests {
                 .ok_or("an entry in the repo info")?
                 .history_may_be_missing = true;
         }
-        let stored = store::encode_version(&next, 3)?;
-        let published = store::publish(
-            repo.storage().as_ref(),
-            &am.storage_context(),
-            base.n + 1,
-            stored,
-            am.ic3_decoded_cap(),
-        )
-        .await?;
-        assert!(matches!(published, Published::Won));
+        let committed = store::Update::new()
+            .commit(
+                repo.storage().as_ref(),
+                &am.storage_context(),
+                am.ic3_decoded_cap(),
+                3,
+                &base,
+                next,
+            )
+            .await?;
+        assert!(matches!(committed, Committed::Won(_)));
         Ok(())
     }
 

@@ -4,10 +4,11 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt as _, stream::BoxStream};
 use icechunk::storage::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageInfo,
-    StorageResult, StorageWriterFeatures, VersionInfo, VersionedUpdateResult, WriteHint,
-    list_objects_filtered_by_id_prefix, root_is_clean_by_listing,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageInfo, StorageResult, VersionInfo, VersionedUpdateResult,
+    WriteHint, confirm_by_get, list_objects_filtered_by_id_prefix,
+    root_is_clean_by_listing,
 };
 use js_sys::{Array, Function, Promise, Reflect};
 use send_wrapper::SendWrapper;
@@ -220,8 +221,21 @@ impl Storage for JsCallbackStorage {
         Ok(Settings::default())
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        Ok(StorageWriterFeatures::new())
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        Ok(SpecVersionBin::V1)
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        _who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        confirm_by_get(self, ctx, path).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {

@@ -350,7 +350,7 @@ mod tests {
 
     fn many_snapshots_repo_info(n: usize) -> Vec<u8> {
         use crate::repo_info::{
-            RepoAvailability, RepoHeader, RepoStatus, UpdateInfo, UpdateType,
+            RepoAvailability, RepoStatus, StoredRepoStatus, UpdateInfo, UpdateType,
         };
         let snapshots: Vec<_> = (0..n)
             .map(|i| crate::snapshot::SnapshotInfo {
@@ -383,14 +383,11 @@ mod tests {
             None,
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoHeader::new(
-                &[],
-                &RepoStatus {
-                    availability: RepoAvailability::Online,
-                    set_at: chrono::Utc::now(),
-                    limited_availability_reason: None,
-                },
-            ),
+            &StoredRepoStatus::new(&RepoStatus {
+                availability: RepoAvailability::Online,
+                set_at: chrono::Utc::now(),
+                limited_availability_reason: None,
+            }),
         )
         .expect("cannot build repo info")
         .bytes()
@@ -447,7 +444,6 @@ mod tests {
             10,
             None::<&()>,
             None,
-            &[],
         )
     }
 

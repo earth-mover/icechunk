@@ -46,7 +46,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber.workspace = true
 
 [features]
-# Test-only: write writer features this implementation doesn't define.
+# Test-only: store repo statuses this implementation never writes.
 fault-injection = []
 
 [lints]

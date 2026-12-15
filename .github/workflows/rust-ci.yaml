@@ -415,15 +415,15 @@ jobs:
         # run them on a single runner.
         run: just profile=ci test-integration true
 
-  # The filesystem storage tests too slow for every PR: the fs-stress process tests,
-  # the two-writer protocol model check and a short stress run.
+  # The filesystem storage tests too slow for every PR: the fs-stress process tests
+  # and short stress runs.
   ubuntu-fs-slow:
     name: Filesystem storage slow tests (ubuntu-latest)
     if: >-
       github.event_name == 'schedule'
       || github.event_name == 'workflow_dispatch'
       || contains(github.event.pull_request.labels.*.name, 'run-integration-tests')
-    timeout-minutes: 60
+    timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -447,32 +447,32 @@ jobs:
           shared-key: "rust-fs-slow"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # All release: fs-model-check always builds release, so the steps share one build
+      # All release, so the steps share one build, and ubuntu-fs-model-check its dependencies
       - name: Run fs-stress process tests
         run: just profile=release fs-stress-process-tests
 
       # !cancelled(): a failure in one step shouldn't hide the others.
-      # three_writers_everything runs in ubuntu-fs-model-check
-      - name: Run the two-writer protocol model check
-        if: ${{ !cancelled() }}
-        run: just fs-model-check two_writers_everything
-
       - name: Run a 4 minute storage stress test
         if: ${{ !cancelled() }}
         run: |
           mkdir -p "$RUNNER_TEMP/fs-stress-storage"
           just profile=release fs-stress storage "$RUNNER_TEMP/fs-stress-storage" --duration 4m
 
-      # Short: every commit backs up the whole repo object, which grows with each
-      # snapshot, so the disk use is quadratic (5 minutes write about 19 GB)
       - name: Run a 1 minute repository stress test
         if: ${{ !cancelled() }}
         run: |
           mkdir -p "$RUNNER_TEMP/fs-stress-repository"
           just profile=release fs-stress repository "$RUNNER_TEMP/fs-stress-repository" --duration 1m
 
-      # Only failed runs keep their run root. The repository oracle doesn't read the
-      # repo backups, which are most of its volume.
+      # The quicker model checks: 75 s on 32 cores, an estimated 10 min on this runner.
+      - name: Run the quicker protocol model checks
+        if: ${{ !cancelled() }}
+        run: >-
+          just fs-model-check --exact
+          tier_w4 tier_g10 tier_n4 tier_n10
+          tier_stale_caches tier_nfs_stale_positive tier_stale_negative_everywhere
+
+      # Only failed runs keep their run root.
       - name: Upload the failed stress tests' run roots
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7.0.2
@@ -481,17 +481,21 @@ jobs:
           path: |
             ${{ runner.temp }}/fs-stress-storage/
             ${{ runner.temp }}/fs-stress-repository/
-            !${{ runner.temp }}/fs-stress-repository/*/storage/overwritten/
           if-no-files-found: ignore
           retention-days: 14
 
-  # The three-writer protocol model check takes over an hour on a 4-core runner, too
-  # long for labeled PRs.
+  # The large checks of the filesystem storage protocol model, one per job: 5 and 6 min
+  # on 32 cores (well over half an hour on a 4-core runner) and 6 GB of RAM, too long
+  # for labeled PRs.
   ubuntu-fs-model-check:
-    name: Filesystem storage protocol model check (ubuntu-latest)
+    name: Filesystem storage protocol model check (ubuntu-latest, ${{ matrix.check }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    timeout-minutes: 120
+    timeout-minutes: 180
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [large, large_nfs]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -513,8 +517,10 @@ jobs:
           shared-key: "rust-fs-slow"
           save-if: false
 
-      - name: Run the three-writer protocol model check
-        run: just fs-model-check three_writers_everything
+      - name: Run the ${{ matrix.check }} protocol model check
+        env:
+          CHECK: ${{ matrix.check }}
+        run: just fs-model-check --exact "$CHECK"
 
   # Not a required check: these jobs re-run the tests instrumented for the codecov report.
   # The Rust tests, doctests and examples, split in two like ubuntu-test.

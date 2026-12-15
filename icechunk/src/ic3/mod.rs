@@ -150,8 +150,9 @@ pub(crate) mod test_utils {
     pub(crate) struct Recorder {
         repo_info: Mutex<Vec<&'static str>>,
         requests: Mutex<Vec<(Req, String)>>,
-        /// With whether a request matching `after` came since the last match.
-        faults: Mutex<Vec<(Fault, bool)>>,
+        /// With whether a request matching `after` came since the last match, and
+        /// whether it stays until [`Self::disarm`].
+        faults: Mutex<Vec<(Fault, bool, bool)>>,
         /// Paths whose next GET answers not found.
         hidden: Mutex<Vec<String>>,
         read_only: AtomicBool,
@@ -192,7 +193,17 @@ pub(crate) mod test_utils {
         }
 
         pub(crate) fn arm(&self, fault: Fault) {
-            self.faults.lock().expect("poison lock").push((fault, false));
+            self.faults.lock().expect("poison lock").push((fault, false, false));
+        }
+
+        /// Fails every request `fault` matches until [`Self::disarm`], as if the
+        /// process crashed before them.
+        pub(crate) fn crash(&self, fault: Fault) {
+            self.faults.lock().expect("poison lock").push((fault, false, true));
+        }
+
+        pub(crate) fn disarm(&self) {
+            self.faults.lock().expect("poison lock").clear();
         }
 
         /// The next GET of `path` answers not found.
@@ -220,7 +231,7 @@ pub(crate) mod test_utils {
             self.requests.lock().expect("poison lock").push((req, path.to_string()));
             let mut faults = self.faults.lock().expect("poison lock");
             let mut failed = None;
-            for (i, (fault, preceded)) in faults.iter_mut().enumerate() {
+            for (i, (fault, preceded, _)) in faults.iter_mut().enumerate() {
                 if fault.after.is_some_and(|(r, p)| r == req && path.starts_with(p)) {
                     *preceded = true;
                 }
@@ -235,7 +246,9 @@ pub(crate) mod test_utils {
             }
             match failed {
                 Some(i) => {
-                    faults.remove(i);
+                    if !faults[i].2 {
+                        faults.remove(i);
+                    }
                     Err(StorageError::capture(StorageErrorKind::Other(format!(
                         "injected failure of {req:?} {path}"
                     ))))

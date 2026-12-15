@@ -524,7 +524,7 @@ pub(crate) async fn build(args: BuildArgs) -> Result<(), BoxError> {
                 config_bytes.as_deref(),
                 repo_info.enabled_feature_flags().inject()?,
                 repo_info.disabled_feature_flags().inject()?,
-                &repo_info.header().inject()?,
+                &repo_info.raw_status().inject()?,
             )
             .inject()?;
             Ok(Arc::new(new_info))

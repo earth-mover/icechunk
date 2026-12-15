@@ -54,11 +54,13 @@ async fn test_repo_chunks_storage_in_minio(
 
 #[cfg(all(feature = "fs", unix))]
 #[tokio_test]
+#[ignore = "FIXME(ic3): chunk storage stats are not available in spec version 3, \
+            the only one FilesystemStorage holds"]
 async fn test_repo_chunks_storage_in_filesystem() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
     let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
-    do_test_repo_chunks_storage(storage, SpecVersionBin::V2).await
+    do_test_repo_chunks_storage(storage, SpecVersionBin::V3).await
 }
 
 #[tokio_test]

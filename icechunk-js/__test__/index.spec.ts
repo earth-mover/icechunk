@@ -1,7 +1,6 @@
 import test from 'ava'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { cp, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -452,14 +451,11 @@ test('zarrita read and write', async (t) => {
 // filesystem constructors are native-only: not in js-test-wasi (NAPI_RS_FORCE_WASI) or the browser build
 const nativeOnly = process.env.NAPI_RS_FORCE_WASI || wasmBindgen ? test.skip : test
 const nativeUnixOnly = process.platform === 'win32' ? test.skip : nativeOnly
-// FIXME(ic3): the filesystem storage tests are pinned to spec version 2: filesystem
-// storage is not supported in ic3
-const v2 = 2
 
 nativeUnixOnly('filesystem storage lifecycle', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
-    const repo = await Repository.create(await Storage.newFilesystem(dir), undefined, v2)
+    const repo = await Repository.create(await Storage.newFilesystem(dir), undefined, 3)
     const session = await repo.writableSession('main')
     const store = session.store
     const enc = new TextEncoder()
@@ -493,86 +489,15 @@ nativeUnixOnly('filesystem storage lifecycle', async (t) => {
   t.pass()
 })
 
-nativeUnixOnly('filesystem storage conversion changes nothing on its own repositories', async (t) => {
+nativeUnixOnly('filesystem storage refuses spec version 2', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
   try {
-    const storage = await Storage.newFilesystem(dir)
     await t.throwsAsync(
-      async () => { await storage.convertToFilesystemLayout() },
-      { message: /object not found/ },
-    )
-    await Repository.create(storage, undefined, v2)
-    assert.equal(await storage.convertToFilesystemLayout(), false)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-
-  t.pass()
-})
-
-nativeUnixOnly('filesystem storage converts between the object store and filesystem layouts', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
-  try {
-    const legacy = await Repository.create(await Storage.newLocalFilesystem(dir), undefined, v2)
-    const main = await legacy.lookupBranch('main')
-
-    const storage = await Storage.newFilesystem(dir)
-    await t.throwsAsync(
-      async () => { await Repository.open(storage) },
-      { message: /convert_to_filesystem_layout/ },
-    )
-    assert.equal(await storage.convertToFilesystemLayout(), true)
-    assert.equal(await storage.convertToFilesystemLayout(), false)
-    const repo = await Repository.open(storage)
-    assert.equal(await repo.lookupBranch('main'), main)
-
-    assert.equal(await storage.convertToObjectStoreLayout(), true)
-    assert.equal(await storage.convertToObjectStoreLayout(), false)
-    await t.throwsAsync(stat(join(dir, 'repo.d')))
-    const objectStoreRepo = await Repository.open(await Storage.newLocalFilesystem(dir))
-    await objectStoreRepo.createBranch('dev', main)
-    assert.deepEqual((await objectStoreRepo.listBranches()).sort(), ['dev', 'main'])
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-nativeUnixOnly('filesystem storage refuses writes during an interrupted conversion to the object store layout', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
-  try {
-    const root = join(dir, 'root')
-    const copy = join(dir, 'copy')
-    const storage = await Storage.newFilesystem(root)
-    await Repository.create(storage, undefined, v2)
-    await cp(root, copy, { recursive: true })
-    assert.equal(await (await Storage.newFilesystem(copy)).convertToObjectStoreLayout(), true)
-
-    // What a conversion to the object store layout interrupted after its change leaves.
-    const featureless = await readFile(join(copy, 'repo'))
-    const [marker] = (await readdir(join(root, 'repo.d'))).filter((name) => name.startsWith('latest.'))
-    const n = BigInt(marker.split('.')[2]) + 1n
-    const h = createHash('sha256').update(featureless).digest('hex')
-    await writeFile(join(root, 'repo.d', `${n}.${h}`), featureless)
-    const k = (999_999_999_999_999n - n).toString().padStart(15, '0')
-    await rename(join(root, 'repo.d', marker), join(root, 'repo.d', `latest.${k}.${n}.${h}`))
-
-    const repo = await Repository.open(await Storage.newFilesystem(root))
-    await t.throwsAsync(
-      async () => { await repo.createBranch('dev', await repo.lookupBranch('main')) },
-      { message: /conversion to the object store layout was interrupted, rerun convert_to_object_store_layout/ },
+      async () => { await Repository.create(await Storage.newFilesystem(dir), undefined, 2) },
+      { message: /spec version 3 or later/ },
     )
   } finally {
     await rm(dir, { recursive: true, force: true })
-  }
-})
-
-nativeOnly('repository operations of filesystem storage fail on other storage', async (t) => {
-  const storage = await Storage.newInMemory()
-  for (const method of ['convertToFilesystemLayout', 'convertToObjectStoreLayout'] as const) {
-    await t.throwsAsync(
-      async () => { await storage[method]() },
-      { message: `${method} is only available on storage created with Storage.newFilesystem` },
-    )
   }
 })
 

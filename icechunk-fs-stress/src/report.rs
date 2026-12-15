@@ -7,10 +7,9 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{Backend, Mode, RunConfig},
+    config::{Mode, RunConfig},
     env_info::{Build, HostDone, HostInfo},
     layout::RunRoot,
-    log::Direction,
     oracle::{Verdict, Violation, Warning, liveness::EXTERNAL_KILL_FLOOR},
 };
 
@@ -147,13 +146,9 @@ impl Report {
             Mode::Storage => "storage",
             Mode::Repository => "repository",
         };
-        let backend = match config.backend {
-            Backend::Filesystem => String::new(),
-            backend => format!(" backend: {} (unsafe),", backend.name()),
-        };
         writeln!(
             out,
-            "{}: {mode} mode,{backend} {} host(s), {}",
+            "{}: {mode} mode, {} host(s), {}",
             if self.passed { "PASS" } else { "FAIL" },
             self.participants.tags.len(),
             duration(config.duration),
@@ -183,18 +178,50 @@ impl Report {
         let stats = &self.verdict.stats;
         writeln!(
             out,
-            "stats: {} intents, {} acks, {} conflicts, {} errors, {} refused, \
-             {} unresolved, {} failed before intent; chain length {}; {} external kills",
+            "stats: {} intents, {} acks, {} conflicts, {} errors ({} outcome unknown, \
+             {} not applied), {} refused, {} unresolved, {} failed before intent; {} \
+             roots or commits; {} external kills",
             stats.intents,
             stats.acks,
             stats.conflicts,
             stats.errors,
+            stats.outcome_unknown,
+            stats.not_applied,
             stats.refused,
             stats.unresolved,
             stats.failures,
             stats.chain_len,
             stats.external_kills
         )?;
+        if stats.main_writers > 0 {
+            let expired = if stats.expirations > 0 {
+                format!(
+                    " ({} expirations may have dropped older commits)",
+                    stats.expirations
+                )
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "contention: {} rebased commits in main's ancestry{expired}; {} workers \
+                 committed to main",
+                stats.rebased, stats.main_writers
+            )?;
+        }
+        if stats.leftovers_swept > 0
+            || stats.aged_plants_checked > 0
+            || stats.young_plants_checked > 0
+        {
+            writeln!(
+                out,
+                "GC sweep: {} leftovers swept; planted staging files checked: {} aged \
+                 (must be gone), {} young (must be kept)",
+                stats.leftovers_swept,
+                stats.aged_plants_checked,
+                stats.young_plants_checked
+            )?;
+        }
         if stats.readonly_holds > 0 {
             writeln!(out, "status toggler: {} ReadOnly holds", stats.readonly_holds)?;
         }
@@ -202,11 +229,6 @@ impl Report {
             let faults: Vec<_> =
                 stats.faults.iter().map(|(kind, n)| format!("{kind} {n}")).collect();
             writeln!(out, "faults: {}", faults.join(", "))?;
-        }
-        if !stats.observed.is_empty() {
-            let observed: Vec<_> =
-                stats.observed.iter().map(|(what, n)| format!("{what} {n}")).collect();
-            writeln!(out, "observed: {}", observed.join(", "))?;
         }
         let violations: Vec<_> = self.verdict.violations.iter().map(violation).collect();
         list(out, "violations", &violations)?;
@@ -318,6 +340,13 @@ fn violation(v: &Violation) -> String {
              first landing"
         ),
         Violation::BrokenHistory { detail } => format!("BrokenHistory: {detail}"),
+        Violation::BrokenChain { detail } => format!("BrokenChain: {detail}"),
+        Violation::DoubleAck { n, ids } => format!(
+            "DoubleAck: {} attempts acknowledged for root {n}: {}",
+            ids.len(),
+            ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        ),
+        Violation::RecentNamesNoRoot { detail } => format!("RecentNamesNoRoot: {detail}"),
         Violation::Stall { from_ms, to_ms } => format!(
             "Stall: no ack for {} ms, {} to {} UTC",
             to_ms - from_ms,
@@ -346,9 +375,6 @@ fn violation(v: &Violation) -> String {
         Violation::DataMismatch { detail } => format!("DataMismatch: {detail}"),
         Violation::Harness { detail } => format!("Harness: {detail}"),
         Violation::DanglingReference { detail } => format!("DanglingReference: {detail}"),
-        Violation::FeatureMissing { what, detail } => {
-            format!("FeatureMissing: {what}: {detail}")
-        }
         Violation::ChangeDuringReadOnlyHold { version, detail } => format!(
             "ChangeDuringReadOnlyHold: during the ReadOnly hold of {}, {detail}",
             version.as_deref().unwrap_or("an unknown version")
@@ -356,43 +382,33 @@ fn violation(v: &Violation) -> String {
         Violation::DeletedUnrecognized { name } => format!(
             "DeletedUnrecognized: the sweep or GC deleted {name}, which it doesn't recognize"
         ),
-        Violation::InitialVersion { n, t_before_ms, t_after_ms } => format!(
-            "InitialVersion: the first version's N {n} isn't within its creation's \
-             [{t_before_ms}, {t_after_ms}] ms"
+        Violation::UnsweptStaging { names: kept } => format!(
+            "UnsweptStaging: a GC kept {} staging files planted before it, aged past its \
+             cutoff: {}",
+            kept.len(),
+            names(kept)
         ),
-        Violation::ConversionMismatch { direction, detail } => {
-            format!("ConversionMismatch: {}: {detail}", conversion(*direction))
-        }
-        Violation::ConversionEndState { direction, detail } => {
-            format!("ConversionEndState: {}: {detail}", conversion(*direction))
-        }
-        Violation::OverwroteObjectStore { detail } => {
-            format!("OverwroteObjectStore: {detail}")
-        }
-        Violation::DeletedHistory { detail } => format!("DeletedHistory: {detail}"),
-        Violation::WriterDuringConversion { id, detail } => format!(
-            "WriterDuringConversion: {id}, during an interrupted conversion to the object \
-             store layout: {detail}"
+        Violation::DeletedYoungStaging { names: deleted } => format!(
+            "DeletedYoungStaging: a GC deleted {} planted staging files younger than its \
+             cutoff, as it would delete writes in flight: {}",
+            deleted.len(),
+            names(deleted)
         ),
-        Violation::ConversionRetried { direction, detail } => {
-            conversion_retried(*direction, detail)
+        Violation::ListedStaging { names: listed } => format!(
+            "ListedStaging: a listing through the storage showed {} staging files: {}",
+            listed.len(),
+            names(listed)
+        ),
+        Violation::NotAppliedLanded { id } => {
+            format!("NotAppliedLanded: {id} reported \"not applied\" but landed")
+        }
+        Violation::CatalogCorrupted { detail } => format!("CatalogCorrupted: {detail}"),
+        Violation::ReaderWentBack { detail } => format!("ReaderWentBack: {detail}"),
+        Violation::StaleRead { detail } => format!("StaleRead: {detail}"),
+        Violation::MisreportedCreate { id, detail } => {
+            format!("MisreportedCreate: {id}: {detail}")
         }
     }
-}
-
-fn conversion(direction: Direction) -> &'static str {
-    match direction {
-        Direction::FromObjectStore => "convert_to_filesystem_layout()",
-        Direction::ToObjectStore => "convert_to_object_store_layout()",
-    }
-}
-
-fn conversion_retried(direction: Direction, detail: &str) -> String {
-    format!(
-        "ConversionRetried: a rerun of {} failed as under stale listings and was \
-         retried: {detail}",
-        conversion(direction)
-    )
 }
 
 fn warning(w: &Warning) -> String {
@@ -410,11 +426,12 @@ fn warning(w: &Warning) -> String {
             time(*to_ms)
         ),
         Warning::StartSkew { ms } => format!("StartSkew: hosts saw the go {ms} ms apart"),
+        Warning::NoRebases { main_writers } => format!(
+            "NoRebases: no rebased commit in main's ancestry though {main_writers} \
+             workers committed to main; the run may not have exercised contention"
+        ),
         Warning::Starved { tag, longest_gap_ms } => {
             format!("Starved: {tag} went {longest_gap_ms} ms without an ack")
-        }
-        Warning::SubdirStaging { count } => {
-            format!("SubdirStaging: {count} staging files below the storage root")
         }
         Warning::Stragglers { tag, count } => {
             format!(
@@ -422,24 +439,14 @@ fn warning(w: &Warning) -> String {
             )
         }
         Warning::AttemptFailures { count, samples } => format!(
-            "AttemptFailures: {count} attempts failed reading or backing up repo, \
-             before their intent; first: {}",
+            "AttemptFailures: {count} attempts or reads failed finding the current root, \
+             before any intent; first: {}",
             samples.join("; ")
         ),
-        Warning::UnknownEntries { names: unknown } => format!(
-            "UnknownEntries: {} the layout never creates: {}",
-            unknown.len(),
-            names(unknown)
-        ),
-        Warning::ConversionRetried { direction, detail } => {
-            conversion_retried(*direction, detail)
+        Warning::StaleRead { detail } => format!("StaleRead: {detail}"),
+        Warning::MisreportedCreate { id, detail } => {
+            format!("MisreportedCreate: {id}: {detail}")
         }
-        Warning::StaleRootListing { attempt, rerun_after_ms } => format!(
-            "StaleRootListing: run {attempt} of convert_to_object_store_layout() found \
-             no repo.d and left it, with its current version without the feature: its \
-             listing of the storage root missed repo.d (an accepted limit); running it \
-             again after {rerun_after_ms} ms"
-        ),
         Warning::GcCutoffAfterSessionStart {
             id,
             snapshot,
@@ -477,10 +484,9 @@ fn gc_cutoff_after_session_start(
         "GcCutoffAfterSessionStart: commit {id} started at {} UTC, {} ms before the cutoff \
          of GC {gc}, which began at {} UTC; the commit {ended}, {snapshot}. GC's \
          precondition was broken (the cutoff must be earlier than the start of every \
-         session that may still commit), so GC may have deleted the commit's objects; its \
-         missing snapshot file and transaction log, and the read-back of its chunk \
-         finding the manifest or chunk it wrote missing, are excused: {missing} (a \
-         missing manifest is still DanglingReference)",
+         session that may still commit), so GC may have deleted the commit's objects; the \
+         missing objects it wrote (its snapshot object, and the pages and chunks it \
+         reaches that its parent doesn't) are excused: {missing}",
         time(intent_ms),
         cutoff_ms - intent_ms,
         time(gc_intent_ms),
@@ -492,37 +498,39 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::{
-        config::{Backend, Mode},
-        env_info::host_info,
-        oracle::Stats,
-    };
+    use crate::{config::Mode, env_info::host_info, oracle::Stats};
 
     fn every_violation() -> Vec<Violation> {
         let id = Uuid::new_v4();
         let detail = || "details".to_owned();
         vec![
             Violation::LostUpdate { id, detail: detail() },
-            Violation::Phantom { what: "chain element e".to_owned() },
+            Violation::Phantom { what: "root 3".to_owned() },
             Violation::FalseConflict { id, landed_twice: false },
             Violation::BrokenHistory { detail: detail() },
+            Violation::BrokenChain { detail: detail() },
+            Violation::DoubleAck { n: 4, ids: vec![id, id] },
+            Violation::RecentNamesNoRoot { detail: detail() },
             Violation::Stall { from_ms: 1, to_ms: 40_000 },
             Violation::FaultFloor { kind: "pause".to_owned(), fired: 1, required: 3 },
             Violation::Recovery { detail: detail() },
-            Violation::Leftovers { names: vec!["repo.d/stage.x".to_owned()] },
+            Violation::Leftovers { names: vec!["recent.staging.x".to_owned()] },
             Violation::DataMismatch { detail: detail() },
             Violation::Harness { detail: detail() },
             Violation::DanglingReference { detail: detail() },
-            Violation::FeatureMissing {
-                what: "the current version".to_owned(),
-                detail: detail(),
-            },
-            Violation::InitialVersion { n: 1, t_before_ms: 2, t_after_ms: 3 },
             Violation::ChangeDuringReadOnlyHold {
                 version: Some("v".to_owned()),
                 detail: detail(),
             },
             Violation::DeletedUnrecognized { name: "chunks/x".to_owned() },
+            Violation::UnsweptStaging { names: vec!["a.staging.x".to_owned()] },
+            Violation::DeletedYoungStaging { names: vec!["y.staging.x".to_owned()] },
+            Violation::ListedStaging { names: vec!["l.staging.x".to_owned()] },
+            Violation::NotAppliedLanded { id },
+            Violation::CatalogCorrupted { detail: detail() },
+            Violation::ReaderWentBack { detail: detail() },
+            Violation::StaleRead { detail: detail() },
+            Violation::MisreportedCreate { id, detail: detail() },
         ]
     }
 
@@ -534,11 +542,8 @@ mod tests {
             Warning::Stall { from_ms: 1, to_ms: 2 },
             Warning::StartSkew { ms: 3000 },
             Warning::Starved { tag: "h".to_owned(), longest_gap_ms: 9 },
-            Warning::SubdirStaging { count: 4 },
             Warning::Stragglers { tag: "h".to_owned(), count: 1 },
             Warning::AttemptFailures { count: 2, samples: vec!["boom".to_owned()] },
-            Warning::UnknownEntries { names: vec!["repo.legacy.x".to_owned()] },
-            Warning::StaleRootListing { attempt: 1, rerun_after_ms: 500 },
             Warning::GcCutoffAfterSessionStart {
                 id,
                 snapshot: Some("S".to_owned()),
@@ -547,8 +552,11 @@ mod tests {
                 gc: id,
                 gc_intent_ms: 5,
                 cutoff_ms: 3,
-                missing: vec!["transactions/S".to_owned()],
+                missing: vec!["chunks/AB/CD/ABCD".to_owned()],
             },
+            Warning::NoRebases { main_writers: 3 },
+            Warning::StaleRead { detail: "late".to_owned() },
+            Warning::MisreportedCreate { id, detail: "exists".to_owned() },
         ]
     }
 
@@ -561,9 +569,14 @@ mod tests {
                 intents: 10,
                 acks: 7,
                 faults: [("pause".to_owned(), 2)].into(),
-                observed: [("rename_enoent.landed".to_owned(), 3)].into(),
                 refused: 4,
                 readonly_holds: 2,
+                rebased: 5,
+                main_writers: 3,
+                expirations: 2,
+                leftovers_swept: 6,
+                aged_plants_checked: 4,
+                young_plants_checked: 7,
                 ..Stats::default()
             },
         };
@@ -652,11 +665,16 @@ mod tests {
     fn summary_names_the_result_and_every_violation_and_warning_kind() {
         let failed = report(every_violation()).summary();
         assert!(failed.starts_with("FAIL"), "{failed}");
+        // the summary lists only the first SHOWN violations
+        let rest = report(every_violation().split_off(SHOWN)).summary();
         for kind in [
             "LostUpdate",
             "Phantom",
             "FalseConflict",
             "BrokenHistory",
+            "BrokenChain",
+            "DoubleAck",
+            "RecentNamesNoRoot",
             "Stall",
             "FaultFloor",
             "Recovery",
@@ -667,19 +685,26 @@ mod tests {
             "AmbiguousErrorLanded",
             "StartSkew",
             "Starved",
-            "SubdirStaging",
             "Stragglers",
             "AttemptFailures",
             "DanglingReference",
-            "FeatureMissing",
-            "InitialVersion",
             "ChangeDuringReadOnlyHold",
             "DeletedUnrecognized",
-            "UnknownEntries",
-            "StaleRootListing",
+            "UnsweptStaging",
+            "DeletedYoungStaging",
+            "ListedStaging",
             "GcCutoffAfterSessionStart",
+            "NoRebases",
+            "NotAppliedLanded",
+            "CatalogCorrupted",
+            "ReaderWentBack",
+            "StaleRead",
+            "MisreportedCreate",
         ] {
-            assert!(failed.contains(kind), "{kind} missing from {failed}");
+            assert!(
+                failed.contains(kind) || rest.contains(kind),
+                "{kind} missing from {failed}{rest}"
+            );
         }
         for expected in [
             "storage",
@@ -688,29 +713,22 @@ mod tests {
             "10 intents",
             "4 refused",
             "status toggler: 2 ReadOnly holds",
+            "contention: 5 rebased commits in main's ancestry (2 expirations may have \
+             dropped older commits); 3 workers committed to main",
+            "though 3 workers committed to main",
+            "GC sweep: 6 leftovers swept; planted staging files checked: 4 aged (must be \
+             gone), 7 young (must be kept)",
             "pause 2",
-            "rename_enoent.landed 3",
             "a note",
             "2 ms before the cutoff",
             "ended 4 ms after the GC began, acked as S",
-            "excused: transactions/S",
+            "excused: chunks/AB/CD/ABCD",
         ] {
             assert!(failed.contains(expected), "{expected} missing from {failed}");
         }
 
         let passed = report(vec![]).summary();
         assert!(passed.starts_with("PASS"), "{passed}");
-    }
-
-    #[test]
-    fn summary_labels_a_non_default_backend() {
-        let filesystem = report(vec![]);
-        assert!(!filesystem.summary().contains("backend"), "{}", filesystem.summary());
-        let mut legacy = report(vec![]);
-        legacy.config.backend = Backend::LegacyLocal;
-        let summary = legacy.summary();
-        let first = summary.lines().next().unwrap();
-        assert!(first.contains("backend: legacy-local"), "{summary}");
     }
 
     #[test]
@@ -733,7 +751,7 @@ mod tests {
         };
         let external = floor("external_kill");
         assert!(external.contains("lower --external-kill-every"), "{external}");
-        for kind in ["in_window_kill", "pause", "per_point.before_rename"] {
+        for kind in ["in_window_kill", "pause", "per_point.names_synced"] {
             let summary = floor(kind);
             assert!(summary.contains("the kill/pause probability"), "{summary}");
         }

@@ -2,8 +2,8 @@
 //!
 //! Every regular file under the root goes in, apart from the storage roots,
 //! directories named `storage`. Unless every report passed, each storage
-//! root's `repo` (if it has one), `repo.d/` and a listing of its files go in
-//! too.
+//! root's `recent`, its `catalog/` with only the newest roots that fit in
+//! [`BUNDLED_ROOT_BYTES`], and a listing of its files go in too.
 
 use std::{
     collections::BTreeSet,
@@ -21,6 +21,8 @@ use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use tar::{EntryType, Header};
 
+use icechunk::format::v3::ids::RECENT;
+
 use crate::{config::Mode, env_info::Build, layout::QualifyRoot};
 
 /// At the top of the bundle.
@@ -29,12 +31,16 @@ pub const BUNDLE_JSON: &str = "bundle.json";
 /// Next to each storage root in a failed run's bundle.
 pub const STORAGE_LISTING: &str = "storage-listing.txt";
 
+/// How many bytes of catalog roots, the newest, a bundle holds of each repository.
+pub const BUNDLED_ROOT_BYTES: u64 = 64 << 20;
+
 const STORAGE: &str = "storage";
+const CATALOG: &str = "catalog";
+const ROOTS: &str = "roots";
 const REPORT: &str = "report.json";
 
-/// One of these in the root makes it a run root, a qualify root or a
-/// conversion scenario root.
-const ROOT_MARKERS: [&str; 3] = ["run.json", "qualify.json", "scenario.json"];
+/// One of these in the root makes it a run root or a qualify root.
+const ROOT_MARKERS: [&str; 2] = ["run.json", "qualify.json"];
 
 /// `bundle.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,11 +52,22 @@ pub struct BundleInfo {
     pub command_line: Vec<String>,
     /// Whether every report under the root passed.
     pub passed: bool,
-    /// The storage roots, relative to the root, whose `repo`, `repo.d/` and
+    /// The storage roots, relative to the root, whose `catalog/`, `recent` and
     /// listing are in the bundle.
-    pub repo_info_from: Vec<String>,
+    pub catalog_from: Vec<String>,
+    /// The catalog roots left out: those older than the newest that fit in
+    /// [`BUNDLED_ROOT_BYTES`].
+    pub omitted_roots: Vec<OmittedRoot>,
     /// Files left out, or cut short because reading them failed.
     pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OmittedRoot {
+    /// Relative to the root.
+    pub path: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +97,8 @@ pub struct Bundled {
 }
 
 impl Bundle {
-    /// Walks `root`, which must be a run root, a qualify root or a
-    /// conversion scenario root, and reads its reports.
+    /// Walks `root`, which must be a run root or a qualify root, and reads its
+    /// reports.
     pub fn collect(root: &Path) -> anyhow::Result<Self> {
         let root_meta =
             fs::metadata(root).with_context(|| format!("reading {}", root.display()))?;
@@ -90,8 +107,7 @@ impl Bundle {
             ROOT_MARKERS.iter().any(|marker| {
                 fs::symlink_metadata(root.join(marker)).is_ok_and(|meta| meta.is_file())
             }),
-            "{} is not a run root, a qualify root or a conversion scenario root: \
-             it has no {}",
+            "{} is not a run root or a qualify root: it has no {}",
             root.display(),
             ROOT_MARKERS.join(", ")
         );
@@ -168,12 +184,13 @@ impl Bundle {
         };
         archive.dir(Path::new(""), &self.root_meta)?;
         archive.entries(&self.found.entries)?;
-        let repo_info_from =
-            if self.passed { vec![] } else { self.found.storage.clone() };
-        for storage in &repo_info_from {
+        let catalog_from = if self.passed { vec![] } else { self.found.storage.clone() };
+        let mut omitted_roots = Vec::new();
+        for storage in &catalog_from {
             let mut found = Found::default();
             found.add_storage_root(&self.root, storage);
             archive.skipped.extend(found.skipped);
+            omitted_roots.extend(found.omitted_roots);
             archive.entries(&found.entries)?;
             let listing = storage_listing(&self.root.join(storage));
             let name = storage.parent().unwrap_or(Path::new("")).join(STORAGE_LISTING);
@@ -184,7 +201,8 @@ impl Bundle {
             created_at: now,
             command_line: command_line.to_vec(),
             passed: self.passed,
-            repo_info_from: repo_info_from.iter().map(|p| lossy(p)).collect(),
+            catalog_from: catalog_from.iter().map(|p| lossy(p)).collect(),
+            omitted_roots,
             skipped: std::mem::take(&mut archive.skipped),
         };
         archive.synthetic(
@@ -242,6 +260,7 @@ struct Found {
     entries: Vec<Entry>,
     storage: Vec<PathBuf>,
     skipped: Vec<Skipped>,
+    omitted_roots: Vec<OmittedRoot>,
 }
 
 impl Found {
@@ -269,28 +288,110 @@ impl Found {
         }
     }
 
-    /// The storage root `storage`'s `repo`, if it has one, and `repo.d/`: a
-    /// repository in the filesystem layout has no `repo`.
+    /// The storage root `storage`'s `catalog/` and `recent`, each if it exists, with
+    /// only the newest catalog roots that fit in [`BUNDLED_ROOT_BYTES`].
     fn add_storage_root(&mut self, root: &Path, storage: &Path) {
         match fs::symlink_metadata(root.join(storage)) {
             Ok(meta) => self.entries.push(Entry::Dir(storage.to_owned(), meta)),
             Err(err) => self.skip(storage, err.to_string()),
         }
-        let repo = storage.join("repo");
-        if !fs::symlink_metadata(root.join(&repo))
+        let catalog = storage.join(CATALOG);
+        match fs::symlink_metadata(root.join(&catalog)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_dir() => {
+                self.entries.push(Entry::Dir(catalog.clone(), meta));
+                match read_dir_sorted(&root.join(&catalog)) {
+                    Ok(names) => {
+                        for name in names {
+                            let rel = catalog.join(&name);
+                            if name == ROOTS {
+                                self.add_newest_roots(root, rel);
+                            } else {
+                                self.add(root, rel);
+                            }
+                        }
+                    }
+                    Err(err) => self.skip(&catalog, err.to_string()),
+                }
+            }
+            _ => self.add(root, catalog),
+        }
+        let recent = storage.join(RECENT);
+        if !fs::symlink_metadata(root.join(&recent))
             .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            self.add(root, repo);
+            self.add(root, recent);
         }
-        self.add(root, storage.join("repo.d"));
+    }
+
+    /// The tree `roots` with only the newest catalog roots, as many as fit in
+    /// [`BUNDLED_ROOT_BYTES`] together, and the directories that lead to them; the
+    /// older roots go to `omitted_roots`. Files whose names aren't root numbers stay.
+    fn add_newest_roots(&mut self, root: &Path, roots: PathBuf) {
+        let mut all = Found::default();
+        all.add(root, roots);
+        self.skipped.append(&mut all.skipped);
+        let number = |entry: &Entry| match entry {
+            Entry::File(file) => file.file_name()?.to_str()?.parse::<u64>().ok(),
+            Entry::Dir(..) => None,
+        };
+        let mut sizes: Vec<(u64, u64)> = all
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let Entry::File(file) = entry else { return None };
+                // A root that can't be read is skipped when it's bundled.
+                let size =
+                    fs::symlink_metadata(root.join(file)).map_or(0, |meta| meta.len());
+                number(entry).map(|n| (n, size))
+            })
+            .collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        let mut total = 0_u64;
+        let newest_omitted = sizes
+            .iter()
+            .find(|(_, size)| {
+                total = total.saturating_add(*size);
+                total > BUNDLED_ROOT_BYTES
+            })
+            .map(|(n, _)| *n);
+        let omitted = |entry: &Entry| {
+            number(entry).zip(newest_omitted).is_some_and(|(n, newest)| n <= newest)
+        };
+        let kept_dirs: BTreeSet<&Path> = all
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::File(file) if !omitted(entry) => Some(file.ancestors().skip(1)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for entry in &all.entries {
+            match entry {
+                Entry::Dir(dir, _) if !kept_dirs.contains(dir.as_path()) => {}
+                Entry::File(file) if omitted(entry) => {
+                    match fs::symlink_metadata(root.join(file)) {
+                        Ok(meta) => self
+                            .omitted_roots
+                            .push(OmittedRoot { path: lossy(file), size: meta.len() }),
+                        Err(err) => self.skip(file, err.to_string()),
+                    }
+                }
+                Entry::Dir(dir, meta) => {
+                    self.entries.push(Entry::Dir(dir.clone(), meta.clone()));
+                }
+                Entry::File(file) => self.entries.push(Entry::File(file.clone())),
+            }
+        }
     }
 
     fn skip(&mut self, rel: &Path, reason: String) {
         self.skipped.push(Skipped { path: lossy(rel), reason });
     }
 
-    /// Every `report.json` found, and those every run root, qualify root
-    /// and scenario root should have.
+    /// Every `report.json` found, and those every run root and qualify root
+    /// should have.
     fn reports(&self) -> BTreeSet<PathBuf> {
         let files = self.entries.iter().filter_map(|entry| match entry {
             Entry::File(file) => Some(file),
@@ -301,7 +402,7 @@ impl Found {
                 let dir = file.parent().unwrap_or(Path::new(""));
                 match file.file_name().and_then(|name| name.to_str()) {
                     Some(REPORT) => vec![file.clone()],
-                    Some("run.json" | "scenario.json") => vec![dir.join(REPORT)],
+                    Some("run.json") => vec![dir.join(REPORT)],
                     Some("qualify.json") => {
                         let qualify = QualifyRoot::new(dir.to_owned());
                         [Mode::Storage, Mode::Repository]

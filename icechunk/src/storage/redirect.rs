@@ -27,9 +27,9 @@ use icechunk_storage::sealed;
 use icechunk_types::ICResultExt as _;
 
 use super::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
     VersionedUpdateResult, WriteHint,
 };
 
@@ -346,8 +346,21 @@ impl Storage for RedirectStorage {
         self.backend().await?.can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.backend().await?.writer_features().await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend().await?.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend().await?.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.backend().await?.confirm(ctx, path, who).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {

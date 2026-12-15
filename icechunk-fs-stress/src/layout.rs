@@ -12,8 +12,7 @@ use crate::config::Mode;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRoot {
     root: PathBuf,
-    /// The storage root when it isn't `<root>/storage`: a phase of the
-    /// conversion scenario shares the scenario's.
+    /// The storage root when it isn't `<root>/storage`.
     storage: Option<PathBuf>,
 }
 
@@ -170,44 +169,6 @@ pub fn qualify_run_dir(mode: Mode) -> &'static str {
     }
 }
 
-/// The conversion scenario's root: one `storage/` that every phase shares,
-/// `scenario.json`, `report.json`, `summary.txt`, and a run root `phase-<k>/`
-/// for each round `k`, from 1, holding that round's logs, its stress phase's
-/// `run.json`, `control`, `go`, `hosts/`, `done/`, `report.json` and
-/// `summary.txt`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScenarioRoot {
-    root: PathBuf,
-}
-
-impl ScenarioRoot {
-    /// Made absolute: its phases' `run.json` name its storage root.
-    pub fn new(root: PathBuf) -> Self {
-        Self { root: std::path::absolute(&root).unwrap_or(root) }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn storage(&self) -> PathBuf {
-        self.root.join("storage")
-    }
-
-    pub fn scenario_json(&self) -> PathBuf {
-        self.root.join("scenario.json")
-    }
-
-    /// The scenario's own run root, for its `report.json` and `summary.txt`.
-    pub fn top(&self) -> RunRoot {
-        RunRoot::with_storage(self.root.clone(), self.storage())
-    }
-
-    pub fn phase(&self, round: u32) -> RunRoot {
-        RunRoot::with_storage(self.root.join(format!("phase-{round}")), self.storage())
-    }
-}
-
 /// The slot name of a supervisor log; no worker slot may use it.
 pub const SUPERVISOR_SLOT: &str = "supervisor";
 
@@ -217,11 +178,6 @@ pub const VERIFY_TAG: &str = "verify";
 /// Reserved for `init`'s log, `logs/init.init.0.log`; no supervisor may use
 /// it.
 pub const INIT_TAG: &str = "init";
-
-/// Reserved for the conversion scenario's own logs in a phase: its
-/// converters and its writers in the object store layout and during an
-/// interrupted conversion.
-pub const SCENARIO_TAG: &str = "scenario";
 
 /// Host tags are `[A-Za-z0-9._-]+`.
 pub fn is_valid_tag(tag: &str) -> bool {

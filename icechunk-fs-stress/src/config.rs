@@ -9,22 +9,18 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-use icechunk_fs::fault_injection::{
-    ConversionStep, FromObjectStoreStep, Point, Sabotage as ProtocolSabotage,
-    ToObjectStoreStep,
-};
+use icechunk_fs::fault_injection::{Point, Sabotage as ProtocolSabotage};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::RunRoot;
 
-pub const RUN_CONFIG_VERSION: u32 = 7;
+pub const RUN_CONFIG_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunConfig {
     pub version: u32,
     pub mode: Mode,
-    pub backend: Backend,
     /// Expected supervisor registrations, at least 1.
     pub hosts: u32,
     #[serde(with = "millis")]
@@ -51,8 +47,7 @@ pub struct RunConfig {
     /// Repository mode on the filesystem backend: the status toggler.
     #[serde(deserialize_with = "Option::deserialize")]
     pub readonly: Option<ReadOnlyConfig>,
-    /// The storage root when it isn't the run root's `storage/`: a phase of
-    /// the conversion scenario names the scenario's shared one. Absolute.
+    /// The storage root when it isn't the run root's `storage/`. Absolute.
     #[serde(deserialize_with = "Option::deserialize")]
     pub storage: Option<PathBuf>,
 }
@@ -62,27 +57,6 @@ pub struct RunConfig {
 pub enum Mode {
     Storage,
     Repository,
-}
-
-/// The storage the run's workers write through.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Backend {
-    #[default]
-    Filesystem,
-    /// `object_store`'s local filesystem storage, which overwrites `repo`
-    /// unconditionally: a positive control that `selftest` expects to lose
-    /// updates. It takes no fault hooks.
-    LegacyLocal,
-}
-
-impl Backend {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Filesystem => "filesystem",
-            Self::LegacyLocal => "legacy-local",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,27 +77,9 @@ pub struct FaultConfig {
 #[serde(rename_all = "snake_case")]
 pub enum PointName {
     Staged,
-    Linked,
-    BeforeRename,
-    Renamed,
-    BeforeTidyUp,
-    /// The conversions' steps, where the conversion scenario kills its
-    /// converter; never in a run's fault points.
-    FromObjectStoreBackup,
-    FromObjectStoreBuild,
-    FromObjectStoreRenameDir,
-    FromObjectStoreRepoUnlinked,
-    ToObjectStoreBeforeChange,
-    ToObjectStoreChange,
-    ToObjectStoreRepoWritten,
-    ToObjectStoreRenameDir,
-    ToObjectStoreDeleteDir,
-}
-
-impl PointName {
-    pub fn is_conversion_step(self) -> bool {
-        Point::try_from(self).is_ok_and(|point| matches!(point, Point::Conversion(_)))
-    }
+    Placed,
+    NamesSynced,
+    Confirmed,
 }
 
 /// Minimum fired-fault counts for a run to count as exercised. Counts are per
@@ -174,23 +130,28 @@ pub struct WorkerId {
     pub incarnation: u32,
 }
 
-/// A [`ProtocolSabotage`], as named in the configuration.
+/// A [`ProtocolSabotage`] of the storage, or of storage mode's own writers and
+/// readers, as named in the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sabotage {
-    SkipLink,
-    RenameFromListedMarker,
-    TrustRenameEnoent,
-    AckUnproven,
-    TidyUpDeletesCurrent,
-    DeleteAboveMarker,
-    UnlinkBaseBeforeRename,
-    LinkAfterRename,
-    DeleteWinnerFile,
-    AckSupersededWithoutProof,
-    FromObjectStoreWithoutProvenance,
-    ToObjectStoreWithoutChange,
-    DeleteDirBeforeRepoWrite,
+    CreateOverwrites,
+    CreateIgnoresExisting,
+    CreateReportsExists,
+    SweepIgnoresCutoff,
+    ListingShowsStaging,
+    SkipSettle,
+    SkipSecondRead,
+    SkipListCheck,
+    /// Storage mode: the search for the newest root takes the newest one it read
+    /// without confirming it.
+    SkipTopConfirm,
+    /// Storage mode: a root's token is a function of its number alone, so roots of
+    /// different changes at one number share it.
+    FixedToken,
+    /// Storage mode: readers take `recent`'s root, without probing above it and
+    /// without starting from the root they read before.
+    ReaderNoProbe,
 }
 
 const DEFAULT_DURATION: Duration = Duration::from_secs(60);
@@ -216,7 +177,6 @@ impl RunConfig {
         Self {
             version: RUN_CONFIG_VERSION,
             mode,
-            backend: Backend::default(),
             hosts,
             duration: DEFAULT_DURATION,
             fsync: true,
@@ -233,16 +193,6 @@ impl RunConfig {
             readonly: None,
             storage: None,
         }
-    }
-
-    /// This configuration on the legacy-local backend, which takes no fault
-    /// hooks: no in-window faults and no fault floor.
-    pub fn with_legacy_local_backend(mut self) -> Self {
-        self.backend = Backend::LegacyLocal;
-        self.faults.kill_probability = 0.0;
-        self.faults.pause_probability = 0.0;
-        self.fault_floor = FaultFloor::ZERO;
-        self
     }
 
     /// `run.json` of the run root at `root`, and the run root with the
@@ -338,10 +288,16 @@ impl RunConfig {
             );
         }
         self.faults.validate()?;
+        if let Some(sabotage) = self.sabotage {
+            ensure!(
+                self.mode == Mode::Storage || !sabotage.storage_mode_only(),
+                "the sabotage {sabotage:?} needs storage mode"
+            );
+        }
         if let Some(readonly) = &self.readonly {
             ensure!(
-                self.mode == Mode::Repository && self.backend == Backend::Filesystem,
-                "the status toggler needs repository mode on the filesystem backend"
+                self.mode == Mode::Repository,
+                "the status toggler needs repository mode"
             );
             check_period("readonly.every", readonly.every)?;
             check_period("readonly.hold", readonly.hold)?;
@@ -358,15 +314,6 @@ impl RunConfig {
         }
         if let Some(storage) = &self.storage {
             ensure!(storage.is_absolute(), "storage must be an absolute path");
-        }
-        if self.backend == Backend::LegacyLocal {
-            ensure!(
-                self.faults.kill_probability == 0.0
-                    && self.faults.pause_probability == 0.0
-                    && self.sabotage.is_none(),
-                "the legacy-local backend takes no fault hooks: kill and pause \
-                 probabilities must be 0 and no sabotage set"
-            );
         }
         for (name, bytes) in
             [("payload_bytes", self.payload_bytes), ("chunk_bytes", self.chunk_bytes)]
@@ -439,11 +386,7 @@ pub(crate) fn write_new_linked(
 impl Default for FaultConfig {
     fn default() -> Self {
         Self {
-            points: vec![
-                PointName::Linked,
-                PointName::BeforeRename,
-                PointName::BeforeTidyUp,
-            ],
+            points: vec![PointName::Staged, PointName::Placed, PointName::Confirmed],
             kill_probability: 0.005,
             pause_probability: 0.005,
             pause: DEFAULT_PAUSE,
@@ -467,9 +410,6 @@ impl FaultConfig {
         if let Some(dup) = self.points.iter().find(|&&point| !seen.insert(point)) {
             bail!("faults.points lists {dup:?} twice");
         }
-        if let Some(step) = self.points.iter().find(|point| point.is_conversion_step()) {
-            bail!("faults.points lists the conversion step {step:?}: no run converts");
-        }
         Ok(())
     }
 }
@@ -486,7 +426,7 @@ impl Default for FaultFloor {
 }
 
 impl GcConfig {
-    /// For the selftest and the conversion scenario: short runs on one host.
+    /// For the selftest: short runs on one host.
     pub fn defaults(pause: Duration) -> Self {
         Self { every: DEFAULT_GC_EVERY, margin: 3 * pause + GC_MARGIN_SLACK }
     }
@@ -507,146 +447,82 @@ impl Default for RetryConfig {
     }
 }
 
-/// The creation's points aren't fault points: the error.
-impl TryFrom<Point> for PointName {
-    type Error = Point;
-
-    fn try_from(point: Point) -> Result<Self, Point> {
-        use ConversionStep::{FromObjectStore, ToObjectStore};
+impl From<Point> for PointName {
+    fn from(point: Point) -> Self {
         match point {
-            Point::Staged => Ok(Self::Staged),
-            Point::Linked => Ok(Self::Linked),
-            Point::BeforeRename => Ok(Self::BeforeRename),
-            Point::Renamed => Ok(Self::Renamed),
-            Point::BeforeTidyUp => Ok(Self::BeforeTidyUp),
-            Point::Conversion(step) => Ok(match step {
-                FromObjectStore(FromObjectStoreStep::Backup) => {
-                    Self::FromObjectStoreBackup
-                }
-                FromObjectStore(FromObjectStoreStep::Build) => Self::FromObjectStoreBuild,
-                FromObjectStore(FromObjectStoreStep::RenameDir) => {
-                    Self::FromObjectStoreRenameDir
-                }
-                FromObjectStore(FromObjectStoreStep::RepoUnlinked) => {
-                    Self::FromObjectStoreRepoUnlinked
-                }
-                ToObjectStore(ToObjectStoreStep::BeforeChange) => {
-                    Self::ToObjectStoreBeforeChange
-                }
-                ToObjectStore(ToObjectStoreStep::Change) => Self::ToObjectStoreChange,
-                ToObjectStore(ToObjectStoreStep::RepoWritten) => {
-                    Self::ToObjectStoreRepoWritten
-                }
-                ToObjectStore(ToObjectStoreStep::RenameDir) => {
-                    Self::ToObjectStoreRenameDir
-                }
-                ToObjectStore(ToObjectStoreStep::DeleteDir) => {
-                    Self::ToObjectStoreDeleteDir
-                }
-            }),
-            Point::Creation(_) => Err(point),
+            Point::Staged => Self::Staged,
+            Point::Placed => Self::Placed,
+            Point::NamesSynced => Self::NamesSynced,
+            Point::Confirmed => Self::Confirmed,
         }
-    }
-}
-
-/// The protocol point a [`PointName`] names; the error for those that aren't
-/// a conversion's step, which [`FaultHooks`](crate::faults::FaultHooks)
-/// matches by name.
-impl TryFrom<PointName> for Point {
-    type Error = PointName;
-
-    fn try_from(name: PointName) -> Result<Self, PointName> {
-        use ConversionStep::{FromObjectStore, ToObjectStore};
-        let step = match name {
-            PointName::FromObjectStoreBackup => {
-                FromObjectStore(FromObjectStoreStep::Backup)
-            }
-            PointName::FromObjectStoreBuild => {
-                FromObjectStore(FromObjectStoreStep::Build)
-            }
-            PointName::FromObjectStoreRenameDir => {
-                FromObjectStore(FromObjectStoreStep::RenameDir)
-            }
-            PointName::FromObjectStoreRepoUnlinked => {
-                FromObjectStore(FromObjectStoreStep::RepoUnlinked)
-            }
-            PointName::ToObjectStoreBeforeChange => {
-                ToObjectStore(ToObjectStoreStep::BeforeChange)
-            }
-            PointName::ToObjectStoreChange => ToObjectStore(ToObjectStoreStep::Change),
-            PointName::ToObjectStoreRepoWritten => {
-                ToObjectStore(ToObjectStoreStep::RepoWritten)
-            }
-            PointName::ToObjectStoreRenameDir => {
-                ToObjectStore(ToObjectStoreStep::RenameDir)
-            }
-            PointName::ToObjectStoreDeleteDir => {
-                ToObjectStore(ToObjectStoreStep::DeleteDir)
-            }
-            _ => return Err(name),
-        };
-        Ok(Self::Conversion(step))
     }
 }
 
 impl From<ProtocolSabotage> for Sabotage {
     fn from(sabotage: ProtocolSabotage) -> Self {
         match sabotage {
-            ProtocolSabotage::SkipLink => Self::SkipLink,
-            ProtocolSabotage::RenameFromListedMarker => Self::RenameFromListedMarker,
-            ProtocolSabotage::TrustRenameEnoent => Self::TrustRenameEnoent,
-            ProtocolSabotage::AckUnproven => Self::AckUnproven,
-            ProtocolSabotage::TidyUpDeletesCurrent => Self::TidyUpDeletesCurrent,
-            ProtocolSabotage::DeleteAboveMarker => Self::DeleteAboveMarker,
-            ProtocolSabotage::UnlinkBaseBeforeRename => Self::UnlinkBaseBeforeRename,
-            ProtocolSabotage::LinkAfterRename => Self::LinkAfterRename,
-            ProtocolSabotage::DeleteWinnerFile => Self::DeleteWinnerFile,
-            ProtocolSabotage::AckSupersededWithoutProof => {
-                Self::AckSupersededWithoutProof
-            }
-            ProtocolSabotage::FromObjectStoreWithoutProvenance => {
-                Self::FromObjectStoreWithoutProvenance
-            }
-            ProtocolSabotage::ToObjectStoreWithoutChange => {
-                Self::ToObjectStoreWithoutChange
-            }
-            ProtocolSabotage::DeleteDirBeforeRepoWrite => Self::DeleteDirBeforeRepoWrite,
+            ProtocolSabotage::CreateOverwrites => Self::CreateOverwrites,
+            ProtocolSabotage::CreateIgnoresExisting => Self::CreateIgnoresExisting,
+            ProtocolSabotage::CreateReportsExists => Self::CreateReportsExists,
+            ProtocolSabotage::SweepIgnoresCutoff => Self::SweepIgnoresCutoff,
+            ProtocolSabotage::ListingShowsStaging => Self::ListingShowsStaging,
+            ProtocolSabotage::SkipSettle => Self::SkipSettle,
+            ProtocolSabotage::SkipSecondRead => Self::SkipSecondRead,
+            ProtocolSabotage::SkipListCheck => Self::SkipListCheck,
         }
     }
 }
 
 impl Sabotage {
-    /// The protocol point nearest to where the sabotage changes behaviour,
-    /// named in its fault records.
-    pub fn point(self) -> PointName {
+    /// The storage's sabotage; `None` for storage mode's own.
+    pub fn protocol(self) -> Option<ProtocolSabotage> {
         match self {
-            Self::SkipLink => PointName::Linked,
-            Self::RenameFromListedMarker | Self::UnlinkBaseBeforeRename => {
-                PointName::BeforeRename
-            }
-            Self::TrustRenameEnoent
-            | Self::AckUnproven
-            | Self::LinkAfterRename
-            | Self::DeleteWinnerFile => PointName::Renamed,
-            Self::TidyUpDeletesCurrent | Self::DeleteAboveMarker => {
-                PointName::BeforeTidyUp
-            }
-            Self::AckSupersededWithoutProof => PointName::Renamed,
-            Self::FromObjectStoreWithoutProvenance => PointName::FromObjectStoreRenameDir,
-            Self::ToObjectStoreWithoutChange => PointName::ToObjectStoreChange,
-            Self::DeleteDirBeforeRepoWrite => PointName::ToObjectStoreRenameDir,
+            Self::CreateOverwrites => Some(ProtocolSabotage::CreateOverwrites),
+            Self::CreateIgnoresExisting => Some(ProtocolSabotage::CreateIgnoresExisting),
+            Self::CreateReportsExists => Some(ProtocolSabotage::CreateReportsExists),
+            Self::SweepIgnoresCutoff => Some(ProtocolSabotage::SweepIgnoresCutoff),
+            Self::ListingShowsStaging => Some(ProtocolSabotage::ListingShowsStaging),
+            Self::SkipSettle => Some(ProtocolSabotage::SkipSettle),
+            Self::SkipSecondRead => Some(ProtocolSabotage::SkipSecondRead),
+            Self::SkipListCheck => Some(ProtocolSabotage::SkipListCheck),
+            Self::SkipTopConfirm | Self::FixedToken | Self::ReaderNoProbe => None,
         }
     }
 
-    /// Whether the sabotage breaks a conversion: the conversion scenario
-    /// detects it, not a run.
-    pub fn is_conversion(self) -> bool {
+    /// The step nearest to where the sabotage changes behaviour, named in its fault
+    /// records.
+    pub fn point(self) -> PointName {
+        match self {
+            Self::CreateOverwrites
+            | Self::CreateIgnoresExisting
+            | Self::CreateReportsExists => PointName::Placed,
+            Self::SweepIgnoresCutoff | Self::ListingShowsStaging | Self::FixedToken => {
+                PointName::Staged
+            }
+            Self::SkipSettle
+            | Self::SkipSecondRead
+            | Self::SkipListCheck
+            | Self::SkipTopConfirm
+            | Self::ReaderNoProbe => PointName::Confirmed,
+        }
+    }
+
+    /// Whether only an OS or storage-server crash can show the sabotage: a run
+    /// without one can't detect it.
+    pub fn crash_only(self) -> bool {
         matches!(
             self,
-            Self::FromObjectStoreWithoutProvenance
-                | Self::ToObjectStoreWithoutChange
-                | Self::DeleteDirBeforeRepoWrite
+            Self::SkipSettle
+                | Self::SkipSecondRead
+                | Self::SkipListCheck
+                | Self::SkipTopConfirm
+                | Self::FixedToken
         )
+    }
+
+    /// Whether only storage mode's writers and readers apply the sabotage.
+    pub fn storage_mode_only(self) -> bool {
+        self.protocol().is_none()
     }
 }
 
@@ -728,7 +604,7 @@ mod tests {
         let (_dir, root) = run_root();
         let mut repo = RunConfig::defaults(Mode::Repository, 3);
         repo.gc = Some(GcConfig::defaults(repo.faults.pause));
-        repo.sabotage = Some(Sabotage::DeleteAboveMarker);
+        repo.sabotage = Some(Sabotage::CreateOverwrites);
         repo.external_kill_every = None;
         repo.readonly = Some(ReadOnlyConfig {
             every: Duration::from_secs(10),
@@ -773,10 +649,10 @@ mod tests {
         let mut json =
             serde_json::to_value(RunConfig::defaults(Mode::Storage, 1)).unwrap();
         json["retired"] = serde_json::Value::Null;
-        json["version"] = 6.into();
+        json["version"] = 8.into();
         fs::write(root.run_json(), serde_json::to_vec(&json).unwrap()).unwrap();
         let err = format!("{:#}", RunConfig::load(&root).unwrap_err());
-        assert!(err.contains("unsupported version 6, expected 7"), "{err}");
+        assert!(err.contains("unsupported version 8, expected 9"), "{err}");
     }
 
     #[test]
@@ -809,14 +685,13 @@ mod tests {
     fn durations_are_milliseconds_and_every_field_is_required() {
         let config = RunConfig::defaults(Mode::Storage, 2);
         let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["version"], 7);
+        assert_eq!(json["version"], 9);
         assert_eq!(json["faults"]["pause"], 2000);
         assert_eq!(json["stall_threshold"], 30_000);
         assert_eq!(json["external_kill_every"], 3000);
         assert_eq!(json["gc"], serde_json::Value::Null);
         assert_eq!(json["readonly"], serde_json::Value::Null);
 
-        assert_eq!(json["backend"], "filesystem");
         assert_eq!(
             json["repo_update_retries"],
             serde_json::json!({
@@ -825,15 +700,9 @@ mod tests {
                 "max_backoff_ms": 100,
             })
         );
-        for field in [
-            "gc",
-            "sabotage",
-            "external_kill_every",
-            "fsync",
-            "backend",
-            "readonly",
-            "storage",
-        ] {
+        for field in
+            ["gc", "sabotage", "external_kill_every", "fsync", "readonly", "storage"]
+        {
             let mut json = json.clone();
             json.as_object_mut().unwrap().remove(field);
             assert!(serde_json::from_value::<RunConfig>(json).is_err(), "{field}");
@@ -872,7 +741,7 @@ mod tests {
             let mut config = RunConfig::defaults(mode, 1);
             config.validate().unwrap();
             config.gc = Some(GcConfig::defaults(config.faults.pause));
-            config.sabotage = Some(Sabotage::SkipLink);
+            config.sabotage = Some(Sabotage::CreateReportsExists);
             config.validate().unwrap();
         }
         let mut config = RunConfig::defaults(Mode::Repository, 1);
@@ -915,7 +784,7 @@ mod tests {
                 c.faults.pause_probability = 0.5;
             }),
             ("duplicate point", |c| {
-                c.faults.points = vec![PointName::Linked, PointName::Linked];
+                c.faults.points = vec![PointName::Placed, PointName::Placed];
             }),
             ("huge payload", |c| c.payload_bytes = MAX_BYTES + 1),
             ("huge chunk", |c| c.chunk_bytes = MAX_BYTES + 1),
@@ -956,9 +825,7 @@ mod tests {
                 });
             }),
             ("relative storage", |c| c.storage = Some(PathBuf::from("storage"))),
-            ("conversion step in the fault points", |c| {
-                c.faults.points = vec![PointName::Linked, PointName::ToObjectStoreChange];
-            }),
+            ("storage-mode sabotage", |c| c.sabotage = Some(Sabotage::ReaderNoProbe)),
         ];
         for (name, mutate) in cases {
             let mut config = RunConfig::defaults(Mode::Repository, 1);
@@ -979,44 +846,6 @@ mod tests {
         edge.validate().unwrap();
     }
 
-    fn legacy(mode: Mode) -> RunConfig {
-        RunConfig::defaults(mode, 1).with_legacy_local_backend()
-    }
-
-    #[test]
-    fn legacy_backend_round_trips_and_validates_without_faults() {
-        let (_dir, root) = run_root();
-        let config = legacy(Mode::Repository);
-        assert_eq!(serde_json::to_value(&config).unwrap()["backend"], "legacy-local");
-        config.write_new(&root).unwrap();
-        assert_eq!(RunConfig::load(&root).unwrap(), config);
-        legacy(Mode::Storage).validate().unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_legacy_backend_with_faults_or_sabotage() {
-        type Mutate = fn(&mut RunConfig);
-        let cases: &[(&str, Mutate)] = &[
-            ("kill", |c| c.faults.kill_probability = 0.1),
-            ("pause", |c| c.faults.pause_probability = 0.1),
-            ("sabotage", |c| c.sabotage = Some(Sabotage::AckUnproven)),
-        ];
-        let mut toggled = legacy(Mode::Repository);
-        toggled.readonly = Some(ReadOnlyConfig {
-            every: Duration::from_secs(5),
-            hold: DEFAULT_READONLY_HOLD,
-        });
-        assert!(toggled.validate().is_err());
-        for (name, mutate) in cases {
-            for mode in [Mode::Storage, Mode::Repository] {
-                let mut config = legacy(mode);
-                mutate(&mut config);
-                let err = format!("{:#}", config.validate().unwrap_err());
-                assert!(err.contains("legacy-local"), "{name}: {err}");
-            }
-        }
-    }
-
     #[test]
     fn load_reports_out_of_range_values() {
         let (_dir, root) = run_root();
@@ -1035,7 +864,7 @@ mod tests {
         assert_eq!(config.stall_threshold, Duration::from_secs(30));
         assert_eq!(
             config.faults.points,
-            [PointName::Linked, PointName::BeforeRename, PointName::BeforeTidyUp,]
+            [PointName::Staged, PointName::Placed, PointName::Confirmed]
         );
         assert_eq!(config.readonly, None);
     }
@@ -1068,156 +897,65 @@ mod tests {
     }
 
     #[test]
-    fn point_names_mirror_the_protocol_points() {
+    fn point_names_mirror_the_storage_points() {
         let points = [
             (Point::Staged, PointName::Staged, "staged"),
-            (Point::Linked, PointName::Linked, "linked"),
-            (Point::BeforeRename, PointName::BeforeRename, "before_rename"),
-            (Point::Renamed, PointName::Renamed, "renamed"),
-            (Point::BeforeTidyUp, PointName::BeforeTidyUp, "before_tidy_up"),
+            (Point::Placed, PointName::Placed, "placed"),
+            (Point::NamesSynced, PointName::NamesSynced, "names_synced"),
+            (Point::Confirmed, PointName::Confirmed, "confirmed"),
         ];
         for (point, name, json) in points {
-            assert_eq!(PointName::try_from(point), Ok(name));
-            assert_eq!(Point::try_from(name), Err(name));
-            assert!(!name.is_conversion_step(), "{name:?}");
+            assert_eq!(PointName::from(point), name);
             assert_eq!(serde_json::to_value(name).unwrap(), json);
         }
-        use ConversionStep::{FromObjectStore, ToObjectStore};
-        let steps = [
-            (
-                FromObjectStore(FromObjectStoreStep::Backup),
-                PointName::FromObjectStoreBackup,
-            ),
-            (
-                FromObjectStore(FromObjectStoreStep::Build),
-                PointName::FromObjectStoreBuild,
-            ),
-            (
-                FromObjectStore(FromObjectStoreStep::RenameDir),
-                PointName::FromObjectStoreRenameDir,
-            ),
-            (
-                FromObjectStore(FromObjectStoreStep::RepoUnlinked),
-                PointName::FromObjectStoreRepoUnlinked,
-            ),
-            (
-                ToObjectStore(ToObjectStoreStep::BeforeChange),
-                PointName::ToObjectStoreBeforeChange,
-            ),
-            (ToObjectStore(ToObjectStoreStep::Change), PointName::ToObjectStoreChange),
-            (
-                ToObjectStore(ToObjectStoreStep::RepoWritten),
-                PointName::ToObjectStoreRepoWritten,
-            ),
-            (
-                ToObjectStore(ToObjectStoreStep::RenameDir),
-                PointName::ToObjectStoreRenameDir,
-            ),
-            (
-                ToObjectStore(ToObjectStoreStep::DeleteDir),
-                PointName::ToObjectStoreDeleteDir,
-            ),
-        ];
-        for (step, name) in steps {
-            assert_eq!(PointName::try_from(Point::Conversion(step)), Ok(name));
-            assert_eq!(Point::try_from(name), Ok(Point::Conversion(step)));
-            assert!(name.is_conversion_step(), "{name:?}");
-        }
-        for (name, json) in [
-            (PointName::ToObjectStoreDeleteDir, "to_object_store_delete_dir"),
-            (PointName::FromObjectStoreRepoUnlinked, "from_object_store_repo_unlinked"),
-            (PointName::ToObjectStoreBeforeChange, "to_object_store_before_change"),
-            (PointName::ToObjectStoreRepoWritten, "to_object_store_repo_written"),
-        ] {
-            assert_eq!(serde_json::to_value(name).unwrap(), json);
-        }
-        let creation = Point::Creation(icechunk_fs::fault_injection::CreationStep::Built);
-        assert_eq!(PointName::try_from(creation), Err(creation));
     }
 
     #[test]
-    fn sabotages_mirror_the_protocol_sabotages() {
+    fn sabotages_mirror_the_storage_sabotages() {
         use ProtocolSabotage as P;
         use Sabotage as S;
-        let sabotages = [
-            (P::SkipLink, S::SkipLink, "skip_link", PointName::Linked),
+        let storage = [
+            (P::CreateOverwrites, S::CreateOverwrites, "create_overwrites", false),
             (
-                P::RenameFromListedMarker,
-                S::RenameFromListedMarker,
-                "rename_from_listed_marker",
-                PointName::BeforeRename,
+                P::CreateIgnoresExisting,
+                S::CreateIgnoresExisting,
+                "create_ignores_existing",
+                false,
             ),
             (
-                P::TrustRenameEnoent,
-                S::TrustRenameEnoent,
-                "trust_rename_enoent",
-                PointName::Renamed,
+                P::CreateReportsExists,
+                S::CreateReportsExists,
+                "create_reports_exists",
+                false,
             ),
-            (P::AckUnproven, S::AckUnproven, "ack_unproven", PointName::Renamed),
+            (P::SweepIgnoresCutoff, S::SweepIgnoresCutoff, "sweep_ignores_cutoff", false),
             (
-                P::TidyUpDeletesCurrent,
-                S::TidyUpDeletesCurrent,
-                "tidy_up_deletes_current",
-                PointName::BeforeTidyUp,
+                P::ListingShowsStaging,
+                S::ListingShowsStaging,
+                "listing_shows_staging",
+                false,
             ),
-            (
-                P::DeleteAboveMarker,
-                S::DeleteAboveMarker,
-                "delete_above_marker",
-                PointName::BeforeTidyUp,
-            ),
-            (
-                P::UnlinkBaseBeforeRename,
-                S::UnlinkBaseBeforeRename,
-                "unlink_base_before_rename",
-                PointName::BeforeRename,
-            ),
-            (
-                P::LinkAfterRename,
-                S::LinkAfterRename,
-                "link_after_rename",
-                PointName::Renamed,
-            ),
-            (
-                P::DeleteWinnerFile,
-                S::DeleteWinnerFile,
-                "delete_winner_file",
-                PointName::Renamed,
-            ),
-            (
-                P::AckSupersededWithoutProof,
-                S::AckSupersededWithoutProof,
-                "ack_superseded_without_proof",
-                PointName::Renamed,
-            ),
-            (
-                P::FromObjectStoreWithoutProvenance,
-                S::FromObjectStoreWithoutProvenance,
-                "from_object_store_without_provenance",
-                PointName::FromObjectStoreRenameDir,
-            ),
-            (
-                P::ToObjectStoreWithoutChange,
-                S::ToObjectStoreWithoutChange,
-                "to_object_store_without_change",
-                PointName::ToObjectStoreChange,
-            ),
-            (
-                P::DeleteDirBeforeRepoWrite,
-                S::DeleteDirBeforeRepoWrite,
-                "delete_dir_before_repo_write",
-                PointName::ToObjectStoreRenameDir,
-            ),
+            (P::SkipSettle, S::SkipSettle, "skip_settle", true),
+            (P::SkipSecondRead, S::SkipSecondRead, "skip_second_read", true),
+            (P::SkipListCheck, S::SkipListCheck, "skip_list_check", true),
         ];
-        for (protocol, sabotage, json, point) in sabotages {
+        for (protocol, sabotage, json, crash_only) in storage {
             assert_eq!(Sabotage::from(protocol), sabotage);
+            assert_eq!(sabotage.protocol(), Some(protocol));
+            assert!(!sabotage.storage_mode_only(), "{sabotage:?}");
             assert_eq!(serde_json::to_value(sabotage).unwrap(), json);
-            assert_eq!(sabotage.point(), point, "{sabotage:?}");
-            assert_eq!(
-                sabotage.is_conversion(),
-                point.is_conversion_step(),
-                "{sabotage:?}"
-            );
+            assert_eq!(sabotage.crash_only(), crash_only, "{sabotage:?}");
+        }
+        let storage_mode = [
+            (S::SkipTopConfirm, "skip_top_confirm", true),
+            (S::FixedToken, "fixed_token", true),
+            (S::ReaderNoProbe, "reader_no_probe", false),
+        ];
+        for (sabotage, json, crash_only) in storage_mode {
+            assert_eq!(sabotage.protocol(), None);
+            assert!(sabotage.storage_mode_only(), "{sabotage:?}");
+            assert_eq!(serde_json::to_value(sabotage).unwrap(), json);
+            assert_eq!(sabotage.crash_only(), crash_only, "{sabotage:?}");
         }
     }
 }

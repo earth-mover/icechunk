@@ -53,8 +53,7 @@ async fn test_concurrency_in_memory(
 async fn test_concurrency_in_filesystem() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
-    // FIXME(ic3): spec version 2: filesystem storage is not supported in ic3
-    do_test_concurrency(storage, SpecVersionBin::V2).await
+    do_test_concurrency(storage, SpecVersionBin::V3).await
 }
 
 #[tokio_test]

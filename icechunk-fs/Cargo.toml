@@ -14,15 +14,13 @@ publish = true
 rust-version.workspace = true
 
 [features]
-# Testing only, no stability guarantees: exposes protocol hooks for fault injection
-# (used by icechunk-fs-stress). Adds API, changes no behaviour.
+# Test seams for icechunk-fs-stress: protocol hooks and sabotages.
 fault-injection = []
 
 [dependencies]
 icechunk-storage.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-icechunk-format.workspace = true
 icechunk-types.workspace = true
 async-trait.workspace = true
 bytes.workspace = true

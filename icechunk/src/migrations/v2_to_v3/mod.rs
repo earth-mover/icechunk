@@ -25,7 +25,7 @@ use crate::{
     migrations::{
         MigrationError, MigrationErrorKind, MigrationResult, before_half_switched,
     },
-    repository::{RepositoryErrorKind, refuses_ic3},
+    repository::RepositoryErrorKind,
     storage::{self, Attribution, AttributionLabels, StorageContext},
 };
 
@@ -522,10 +522,6 @@ async fn validate(up: &Upgrade) -> MigrationResult<()> {
             })
             .capture();
         }
-    }
-    let storage = up.repo.storage();
-    if refuses_ic3(storage.as_ref()).await.inject()? {
-        return Err(MigrationErrorKind::UnsupportedStorage).capture();
     }
     if !up.options.dry_run {
         writable(up).await?;
@@ -1135,7 +1131,6 @@ mod tests {
     fn errors_say_the_state_and_the_action() {
         let snapshot = SnapshotId::random();
         let kinds = [
-            MigrationErrorKind::UnsupportedStorage,
             MigrationErrorKind::InvalidNodeMetadata {
                 snapshot: snapshot.clone(),
                 path: "/a".to_string(),
@@ -1192,24 +1187,24 @@ mod tests {
             let text = kind.to_string();
             assert!(states.iter().any(|s| text.contains(s)), "no state in: {text}");
         }
-        let gone = kinds[3].to_string();
-        let damaged = kinds[4].to_string();
+        let gone = kinds[2].to_string();
+        let damaged = kinds[3].to_string();
         assert!(gone.contains("Run the upgrade again"));
         assert!(damaged.contains("damaged before the upgrade"));
-        assert!(kinds[2].to_string().contains("discard_converted=True"));
-        assert!(kinds[2].to_string().contains("--discard-converted"));
-        assert!(kinds[6].to_string().contains("no_other_writers=True"));
+        assert!(kinds[1].to_string().contains("discard_converted=True"));
+        assert!(kinds[1].to_string().contains("--discard-converted"));
+        assert!(kinds[5].to_string().contains("no_other_writers=True"));
+        assert!(kinds[5].to_string().contains("--no-other-writers"));
         assert!(kinds[6].to_string().contains("--no-other-writers"));
-        assert!(kinds[7].to_string().contains("--no-other-writers"));
-        assert!(kinds[8].to_string().contains(&snapshot.to_string()));
-        assert!(kinds[10].to_string().contains("no commits are missing"));
-        assert!(kinds[11].to_string().contains("delete_icechunk_2_files again"));
-        assert!(kinds[11].to_string().contains("icechunk repo delete-icechunk-2-files"));
-        assert!(kinds[13].to_string().contains("already switched"));
-        assert!(kinds[13].to_string().contains("--discard-converted"));
-        assert!(kinds[14].to_string().contains("delete_icechunk_2_files"));
-        assert!(kinds[15].to_string().contains("writable storage"));
-        assert!(kinds[16].to_string().contains("--discard-converted"));
+        assert!(kinds[7].to_string().contains(&snapshot.to_string()));
+        assert!(kinds[9].to_string().contains("no commits are missing"));
+        assert!(kinds[10].to_string().contains("delete_icechunk_2_files again"));
+        assert!(kinds[10].to_string().contains("icechunk repo delete-icechunk-2-files"));
+        assert!(kinds[12].to_string().contains("already switched"));
+        assert!(kinds[12].to_string().contains("--discard-converted"));
+        assert!(kinds[13].to_string().contains("delete_icechunk_2_files"));
+        assert!(kinds[14].to_string().contains("writable storage"));
+        assert!(kinds[15].to_string().contains("--discard-converted"));
 
         let half_switched = [
             MigrationErrorKind::InvalidNodeMetadata {
@@ -1410,8 +1405,13 @@ mod tests {
         let (recorded, recorder) = recorded_storage().await;
         let storage = hooked(recorded, hook);
         let repo = repo_with_converging_refs(&storage).await?;
-        recorder.arm(Fault { req: Req::Create, prefix: "catalog/created", after: None });
+        recorder.crash(Fault {
+            req: Req::Create,
+            prefix: "catalog/created",
+            after: None,
+        });
         assert!(migrate_2_to_3(repo, options(false)).await.is_err());
+        recorder.disarm();
         Ok((storage, recorder))
     }
 
@@ -1671,9 +1671,14 @@ mod tests {
         let repo = repo_with_converging_refs(&storage).await?;
         let refs = refs_of(&repo).await?;
 
-        recorder.arm(Fault { req: Req::Create, prefix: "catalog/created", after: None });
+        recorder.crash(Fault {
+            req: Req::Create,
+            prefix: "catalog/created",
+            after: None,
+        });
         let (failed, summary) = summarized(Start::Repository(repo), options(false)).await;
         assert!(failed.is_err());
+        recorder.disarm();
         assert_eq!(
             summary.headline.split(" after ").next(),
             Some("Upgrade stopped in phase 4/4 (Switch)")
