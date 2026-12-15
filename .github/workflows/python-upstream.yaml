@@ -130,7 +130,6 @@ jobs:
         id: pytest-icechunk
         if: steps.setup.outcome == 'success'
         env:
-          HYPOTHESIS_EXPERIMENTAL_OBSERVABILITY: "1"
           HYPOTHESIS_PROFILE: ${{ github.event_name == 'pull_request' && 'ci' || 'nightly' }}
         run: |
           # later flag wins over the recipe's default --hypothesis-profile=nightly
