@@ -630,6 +630,20 @@ impl PyStore {
     ///                                              are NOT present in this dict.
     /// ```
     ///
+    /// With `include_checksums`, each batch is an 8-tuple with two more
+    /// columns, in the same row order:
+    ///
+    /// ```text
+    ///   etag_checksum            : list[str | None]    ETag of a virtual row;
+    ///                                                   None otherwise
+    ///   last_updated_at_checksum : np.ndarray[uint32]  last-modified time of a
+    ///                                                   virtual row, in seconds
+    ///                                                   since the epoch; 0 otherwise
+    /// ```
+    ///
+    /// A stored last-modified checksum of exactly 0 (1970-01-01) reads the
+    /// same as no checksum.
+    ///
     /// Native and virtual rows share the same `(path, offset, length)` shape;
     /// the only structural difference is that `paths[i]` holds a bare
     /// `chunk_id` for native rows vs a fully-resolved URL for virtual rows.
@@ -643,6 +657,7 @@ impl PyStore {
         &self,
         array_path: String,
         batch_size: u32,
+        include_checksums: bool,
     ) -> PyResult<PyAsyncCloseableIterator> {
         let store = Arc::clone(&self.0);
         let res = try_stream! {
@@ -665,6 +680,9 @@ impl PyStore {
                 let mut offsets: Vec<u64> = Vec::with_capacity(n);
                 let mut lengths: Vec<u64> = Vec::with_capacity(n);
                 let mut inlined: Vec<(usize, Bytes)> = Vec::new();
+                let checksum_rows = if include_checksums { n } else { 0 };
+                let mut etags: Vec<Option<String>> = Vec::with_capacity(checksum_rows);
+                let mut last_updated: Vec<u32> = Vec::with_capacity(checksum_rows);
                 let mut ndim: usize = 0;
 
                 for (i, ci_res) in infos.into_iter().enumerate() {
@@ -674,8 +692,13 @@ impl PyStore {
                     kinds.push(ChunkType::from(&ci.payload) as u8);
                     match ci.payload {
                         ChunkPayload::Virtual(VirtualChunkRef {
-                            location, offset, length, ..
+                            location, offset, length, checksum,
                         }) => {
+                            if include_checksums {
+                                let (etag, secs) = checksum_columns(checksum);
+                                etags.push(etag);
+                                last_updated.push(secs);
+                            }
                             let url = session
                                 .resolve_virtual_location(&location)
                                 .map_err(|e| {
@@ -690,11 +713,19 @@ impl PyStore {
                             lengths.push(length);
                         }
                         ChunkPayload::Ref(ChunkRef { id, offset, length }) => {
+                            if include_checksums {
+                                etags.push(None);
+                                last_updated.push(0);
+                            }
                             paths.push(format!("{id}"));
                             offsets.push(offset);
                             lengths.push(length);
                         }
                         ChunkPayload::Inline(bytes) => {
+                            if include_checksums {
+                                etags.push(None);
+                                last_updated.push(0);
+                            }
                             paths.push(String::new());
                             offsets.push(0);
                             lengths.push(bytes.len() as u64);
@@ -724,17 +755,19 @@ impl PyStore {
                         let slice: &[u8] = b.as_ref();
                         inlined_dict.set_item(i, PyBytesType::new(py, slice))?;
                     }
-                    let tup = PyTuple::new(
-                        py,
-                        [
-                            coords_arr,
-                            kinds_arr,
-                            paths_list,
-                            offsets_arr,
-                            lengths_arr,
-                            inlined_dict.into_any().unbind(),
-                        ],
-                    )?;
+                    let mut columns = vec![
+                        coords_arr,
+                        kinds_arr,
+                        paths_list,
+                        offsets_arr,
+                        lengths_arr,
+                        inlined_dict.into_any().unbind(),
+                    ];
+                    if include_checksums {
+                        columns.push(PyList::new(py, etags)?.into_any().unbind());
+                        columns.push(last_updated.into_pyarray(py).into_any().unbind());
+                    }
+                    let tup = PyTuple::new(py, columns)?;
                     Ok(tup.into_any().unbind())
                 })?;
 
@@ -910,5 +943,15 @@ impl PyStore {
                 .map_err(PyIcechunkStoreError::from)?;
             Ok(size)
         })
+    }
+}
+
+/// A virtual ref's checksum as the two `array_chunk_iterator` checksum
+/// columns: (`ETag` or None, last-modified seconds or 0).
+fn checksum_columns(checksum: Option<Checksum>) -> (Option<String>, u32) {
+    match checksum {
+        Some(Checksum::ETag(ETag(etag))) => (Some(etag), 0),
+        Some(Checksum::LastModified(SecondsSinceEpoch(secs))) => (None, secs),
+        None => (None, 0),
     }
 }

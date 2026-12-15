@@ -2824,6 +2824,7 @@ class PyStore:
         self,
         array_path: str,
         batch_size: int,
+        include_checksums: bool,
     ) -> AsyncCloseableIterator[
         tuple[
             np.ndarray[tuple[int, int], np.dtype[np.uint32]],  # coords (n, ndim)
@@ -2832,6 +2833,16 @@ class PyStore:
             np.ndarray[tuple[int], np.dtype[np.uint64]],  # offsets (n,)
             np.ndarray[tuple[int], np.dtype[np.uint64]],  # lengths (n,)
             dict[int, bytes],  # inlined
+        ]
+        | tuple[
+            np.ndarray[tuple[int, int], np.dtype[np.uint32]],  # coords (n, ndim)
+            np.ndarray[tuple[int], np.dtype[np.uint8]],  # kinds (n,)
+            list[str],  # paths
+            np.ndarray[tuple[int], np.dtype[np.uint64]],  # offsets (n,)
+            np.ndarray[tuple[int], np.dtype[np.uint64]],  # lengths (n,)
+            dict[int, bytes],  # inlined
+            list[str | None],  # etag_checksum
+            np.ndarray[tuple[int], np.dtype[np.uint32]],  # last_updated_at_checksum
         ]
     ]: ...
     async def set_virtual_ref_async(

@@ -5,6 +5,7 @@
 ### Features
 
 - `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped.
+- `IcechunkStore.array_chunk_iterator` takes `include_checksums`. With it, each batch adds two columns: the ETag and the last-modified time of each virtual reference.
 
 ## Python Icechunk Library 2.4.2
 
