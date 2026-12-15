@@ -339,7 +339,6 @@ jobs:
 
       - name: "Run hypothesis tests (shard ${{ matrix.shard-id }})"
         env:
-          HYPOTHESIS_EXPERIMENTAL_OBSERVABILITY: "1"
           NOCOLOR: 1
           ICECHUNK_HYPOTHESIS_SHARDS: ${{ strategy.job-total }}
           # sysmon core: coverage's default C tracer slows hypothesis workloads badly
