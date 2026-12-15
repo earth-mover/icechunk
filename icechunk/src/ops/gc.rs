@@ -26,7 +26,7 @@ use crate::{
     ops::{
         deleter::{
             self, DELETE_BATCH_SIZE, DeleteBackoff, DeleteConfig, DeleteError,
-            MAX_REPORTED_DELETE_ERRORS,
+            MAX_REPORTED_DELETE_ERRORS, deadline_passed, until_deadline,
         },
         ensure_repo_writable, pointed_snapshots, reachable_snapshots_v2,
         reparent_and_prune, retry_on_repo_info_update,
@@ -45,6 +45,28 @@ pub use crate::ops::{
     deleter::DeleteReport,
     expiration::{ExpireResult, ExpiredRefAction, expire, expire_v2},
 };
+
+/// The steps of a GC run, in the order they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GCRunPhase {
+    FindRetained,
+    Snapshots,
+    TransactionLogs,
+    Manifests,
+    Chunks,
+}
+
+impl GCRunPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GCRunPhase::FindRetained => "find_retained",
+            GCRunPhase::Snapshots => "snapshots",
+            GCRunPhase::TransactionLogs => "transaction_logs",
+            GCRunPhase::Manifests => "manifests",
+            GCRunPhase::Chunks => "chunks",
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -80,6 +102,7 @@ pub struct GCConfig {
     max_consecutive_delete_failures: NonZeroU16,
     max_concurrent_listings: Option<NonZeroU16>,
     delete_backoff: DeleteBackoff,
+    timeout: Option<std::time::Duration>,
 
     dry_run: bool,
 }
@@ -117,8 +140,15 @@ impl GCConfig {
             max_consecutive_delete_failures,
             max_concurrent_listings,
             delete_backoff: DeleteBackoff::default(),
+            timeout: None,
             dry_run,
         }
+    }
+
+    /// Stop the run cleanly once `timeout` has passed; see
+    /// [`GCSummary::timed_out_phase`].
+    pub fn with_timeout(self, timeout: Option<std::time::Duration>) -> Self {
+        GCConfig { timeout, ..self }
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]
@@ -159,12 +189,16 @@ impl GCConfig {
         )
     }
 
-    pub(crate) fn delete_config(&self) -> DeleteConfig {
+    pub(crate) fn delete_config(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> DeleteConfig {
         DeleteConfig {
             max_in_flight: self.max_concurrent_deletes,
             max_consecutive_failures: self.max_consecutive_delete_failures,
             backoff: self.delete_backoff,
             dry_run: self.dry_run,
+            deadline,
         }
     }
 
@@ -271,6 +305,11 @@ pub struct GCSummary {
     /// transaction logs, manifests and chunks, each kind only after the kind
     /// that references it. Values: `transaction_logs`, `manifests`, `chunks`.
     pub skipped_phases: Vec<String>,
+    /// The phase that ran, or was next, when the timeout passed. `FindRetained` means that GC
+    /// changed nothing. A later phase means that GC removed the expired snapshots from the
+    /// repo info. This is true when all counts are zero too. The counts show what GC deleted.
+    /// A rerun starts from the objects that remain.
+    pub timed_out_phase: Option<GCRunPhase>,
 }
 
 impl GCSummary {
@@ -381,11 +420,15 @@ pub async fn garbage_collect(
     )
     .await?;
     warn_on_low_fd_limit(config.peak_concurrent_requests(), "Garbage collection");
+    // one deadline for all attempts: a retry after a repo info conflict must
+    // not restart the clock
+    let deadline = config.timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     retry_on_repo_info_update(repo_update_retries, "GC", async || {
         garbage_collect_one_attempt(
             Arc::clone(&asset_manager),
             config,
             num_updates_per_repo_info_file,
+            deadline,
         )
         .await
     })
@@ -397,12 +440,204 @@ async fn garbage_collect_one_attempt(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
     num_updates_per_repo_info_file: u16,
+    deadline: Option<tokio::time::Instant>,
 ) -> GCResult<GCSummary> {
     if !config.action_needed() {
         info!("No action requested");
         return Ok(GCSummary::default());
     }
 
+    // The search writes nothing, so dropping it at the deadline is safe.
+    // Box it: inline, it doubles the GC future and overflows the stack in unoptimized builds.
+    let found = Box::pin(find_garbage(Arc::clone(&asset_manager), config));
+    let Some(found) = until_deadline(deadline, found).await else {
+        info!("Timed out finding retained objects, nothing deleted");
+        return Ok(GCSummary {
+            timed_out_phase: Some(GCRunPhase::FindRetained),
+            ..Default::default()
+        });
+    };
+    let FoundGarbage {
+        keep_chunks,
+        keep_manifests,
+        mut keep_snapshots,
+        mut listed_snaps,
+        repo_info,
+        all_snaps,
+    } = found?;
+    // Stop before the first write if the deadline passed. Then `FindRetained` means no change.
+    if deadline_passed(deadline) {
+        info!("Timed out before the repo info write, nothing changed");
+        return Ok(GCSummary {
+            timed_out_phase: Some(GCRunPhase::FindRetained),
+            ..Default::default()
+        });
+    }
+
+    let mut summary = GCSummary::default();
+    // Stops before `phase` once the deadline has passed. Later phases are
+    // skipped too, so nothing is deleted before what references it.
+    let out_of_time = |summary: &mut GCSummary, phase: GCRunPhase| {
+        let passed = deadline_passed(deadline);
+        if passed {
+            info!(phase = phase.as_str(), "Timed out before starting the phase");
+            summary.timed_out_phase = Some(phase);
+        }
+        passed
+    };
+    let mut earlier_phase_failed = false;
+
+    info!("Starting deletes");
+
+    let drop_snapshots = all_snaps.difference(&keep_snapshots).cloned().collect();
+
+    let mut written_repo_info: Option<Arc<RepoInfo>> = None;
+    if config.deletes_snapshots() {
+        if !config.dry_run && repo_info.is_some() {
+            written_repo_info = delete_snapshots_from_repo_info(
+                asset_manager.as_ref(),
+                &mut keep_snapshots,
+                &drop_snapshots,
+                num_updates_per_repo_info_file,
+            )
+            .await?;
+        }
+        if out_of_time(&mut summary, GCRunPhase::Snapshots) {
+            return Ok(summary);
+        }
+        debug!("Garbage collecting snapshots");
+        let report = match listed_snaps.take() {
+            Some(listed) => {
+                let candidates = stream::iter(listed.into_iter().map(
+                    |(id, (created_at, size_bytes))| {
+                        Ok(ListInfo { id, created_at, size_bytes })
+                    },
+                ));
+                gc_snapshots(
+                    asset_manager.as_ref(),
+                    config,
+                    deadline,
+                    &keep_snapshots,
+                    candidates,
+                )
+                .await?
+            }
+            None => {
+                let candidates = asset_manager
+                    .list_snapshots_with_concurrency(config.list_concurrency())
+                    .await?;
+                gc_snapshots(
+                    asset_manager.as_ref(),
+                    config,
+                    deadline,
+                    &keep_snapshots,
+                    candidates,
+                )
+                .await?
+            }
+        };
+        let timed_out = report.timed_out;
+        earlier_phase_failed |= summary.absorb(report, |s| &mut s.snapshots_deleted);
+        if timed_out {
+            summary.timed_out_phase = Some(GCRunPhase::Snapshots);
+            return Ok(summary);
+        }
+    }
+    drop(drop_snapshots);
+    drop(all_snaps);
+
+    // FIXME: with `dangling_snapshots == Action::Keep` but manifests or tx logs set to
+    // delete, `keep_snapshots` covers only snapshots listed in repo info. A snapshot
+    // *object* that an earlier run failed to delete is already out of repo info, so its
+    // manifests and tx log get deleted here while the object survives
+    if config.deletes_transaction_logs() {
+        if earlier_phase_failed {
+            summary.skipped_phases.push("transaction_logs".to_string());
+        } else if out_of_time(&mut summary, GCRunPhase::TransactionLogs) {
+            return Ok(summary);
+        } else {
+            // We need to retain tx logs of snapshots if any surviving
+            // snapshot still references them in pruned_ancestor_tx_logs.
+            // So keep_tx_logs is keep_snapshots plus those ids.
+            let mut keep_tx_logs = keep_snapshots.clone();
+
+            // use the most up to date repo info available
+            let pruned_source = written_repo_info.as_ref().or(repo_info.as_ref());
+
+            if let Some(repo_info) = pruned_source {
+                let pruned = repo_info
+                    .all_snapshots()?
+                    .map_ok(|si| si.pruned_ancestor_tx_logs)
+                    .flatten_ok();
+                itertools::process_results(pruned, |ids| keep_tx_logs.extend(ids))?;
+            }
+            let report = gc_transaction_logs(
+                asset_manager.as_ref(),
+                config,
+                deadline,
+                &keep_tx_logs,
+            )
+            .await?;
+            let timed_out = report.timed_out;
+            earlier_phase_failed |=
+                summary.absorb(report, |s| &mut s.transaction_logs_deleted);
+            if timed_out {
+                summary.timed_out_phase = Some(GCRunPhase::TransactionLogs);
+                return Ok(summary);
+            }
+        }
+    }
+    if config.deletes_manifests() {
+        if earlier_phase_failed {
+            summary.skipped_phases.push("manifests".to_string());
+        } else if out_of_time(&mut summary, GCRunPhase::Manifests) {
+            return Ok(summary);
+        } else {
+            let report =
+                gc_manifests(asset_manager.as_ref(), config, deadline, &keep_manifests)
+                    .await?;
+            let timed_out = report.timed_out;
+            earlier_phase_failed |= summary.absorb(report, |s| &mut s.manifests_deleted);
+            if timed_out {
+                summary.timed_out_phase = Some(GCRunPhase::Manifests);
+                return Ok(summary);
+            }
+        }
+    }
+    if config.deletes_chunks() {
+        if earlier_phase_failed {
+            summary.skipped_phases.push("chunks".to_string());
+        } else if out_of_time(&mut summary, GCRunPhase::Chunks) {
+            return Ok(summary);
+        } else {
+            asset_manager.clear_chunk_cache();
+            let report =
+                gc_chunks(asset_manager.as_ref(), config, deadline, &keep_chunks).await?;
+            if report.timed_out {
+                summary.timed_out_phase = Some(GCRunPhase::Chunks);
+            }
+            summary.absorb(report, |s| &mut s.chunks_deleted);
+        }
+    }
+
+    Ok(summary)
+}
+
+/// What GC keeps, and the listings it read to decide.
+struct FoundGarbage {
+    keep_chunks: ChunkIdSet,
+    keep_manifests: HashSet<ManifestId>,
+    keep_snapshots: HashSet<SnapshotId>,
+    listed_snaps: Option<HashMap<SnapshotId, (DateTime<Utc>, u64)>>,
+    repo_info: Option<Arc<RepoInfo>>,
+    all_snaps: HashSet<SnapshotId>,
+}
+
+/// Roots, reachability and retention: what GC keeps.
+async fn find_garbage(
+    asset_manager: Arc<AssetManager>,
+    config: &GCConfig,
+) -> GCResult<FoundGarbage> {
     info!("Finding GC roots");
     let snap_deadline =
         if let Action::DeleteIfCreatedBefore(date_time) = config.dangling_snapshots {
@@ -478,7 +713,7 @@ async fn garbage_collect_one_attempt(
         })
         .buffer_unordered(config.max_snapshots_in_memory.get() as usize);
 
-    let (keep_chunks, keep_manifests, mut keep_snapshots) = find_retained(
+    let (keep_chunks, keep_manifests, keep_snapshots) = find_retained(
         Arc::clone(&asset_manager),
         config,
         pointed_snaps.chain(non_pointed_snaps),
@@ -492,98 +727,14 @@ async fn garbage_collect_one_attempt(
         "Retained objects collected"
     );
 
-    let mut summary = GCSummary::default();
-    let mut earlier_phase_failed = false;
-
-    info!("Starting deletes");
-
-    let drop_snapshots = all_snaps.difference(&keep_snapshots).cloned().collect();
-
-    let mut written_repo_info: Option<Arc<RepoInfo>> = None;
-    if config.deletes_snapshots() {
-        if !config.dry_run && repo_info.is_some() {
-            written_repo_info = delete_snapshots_from_repo_info(
-                asset_manager.as_ref(),
-                &mut keep_snapshots,
-                &drop_snapshots,
-                num_updates_per_repo_info_file,
-            )
-            .await?;
-        }
-        debug!("Garbage collecting snapshots");
-        let report = match listed_snaps.take() {
-            Some(listed) => {
-                let candidates = stream::iter(listed.into_iter().map(
-                    |(id, (created_at, size_bytes))| {
-                        Ok(ListInfo { id, created_at, size_bytes })
-                    },
-                ));
-                gc_snapshots(asset_manager.as_ref(), config, &keep_snapshots, candidates)
-                    .await?
-            }
-            None => {
-                let candidates = asset_manager
-                    .list_snapshots_with_concurrency(config.list_concurrency())
-                    .await?;
-                gc_snapshots(asset_manager.as_ref(), config, &keep_snapshots, candidates)
-                    .await?
-            }
-        };
-        earlier_phase_failed |= summary.absorb(report, |s| &mut s.snapshots_deleted);
-    }
-    drop(drop_snapshots);
-    drop(all_snaps);
-
-    // FIXME: with `dangling_snapshots == Action::Keep` but manifests or tx logs set to
-    // delete, `keep_snapshots` covers only snapshots listed in repo info. A snapshot
-    // *object* that an earlier run failed to delete is already out of repo info, so its
-    // manifests and tx log get deleted here while the object survives
-    if config.deletes_transaction_logs() {
-        if earlier_phase_failed {
-            summary.skipped_phases.push("transaction_logs".to_string());
-        } else {
-            // We need to retain tx logs of snapshots if any surviving
-            // snapshot still references them in pruned_ancestor_tx_logs.
-            // So keep_tx_logs is keep_snapshots plus those ids.
-            let mut keep_tx_logs = keep_snapshots.clone();
-
-            // use the most up to date repo info available
-            let pruned_source = written_repo_info.as_ref().or(repo_info.as_ref());
-
-            if let Some(repo_info) = pruned_source {
-                let pruned = repo_info
-                    .all_snapshots()?
-                    .map_ok(|si| si.pruned_ancestor_tx_logs)
-                    .flatten_ok();
-                itertools::process_results(pruned, |ids| keep_tx_logs.extend(ids))?;
-            }
-            let report =
-                gc_transaction_logs(asset_manager.as_ref(), config, &keep_tx_logs)
-                    .await?;
-            earlier_phase_failed |=
-                summary.absorb(report, |s| &mut s.transaction_logs_deleted);
-        }
-    }
-    if config.deletes_manifests() {
-        if earlier_phase_failed {
-            summary.skipped_phases.push("manifests".to_string());
-        } else {
-            let report =
-                gc_manifests(asset_manager.as_ref(), config, &keep_manifests).await?;
-            earlier_phase_failed |= summary.absorb(report, |s| &mut s.manifests_deleted);
-        }
-    }
-    if config.deletes_chunks() {
-        if earlier_phase_failed {
-            summary.skipped_phases.push("chunks".to_string());
-        } else {
-            asset_manager.clear_chunk_cache();
-            let report = gc_chunks(asset_manager.as_ref(), config, &keep_chunks).await?;
-            summary.absorb(report, |s| &mut s.chunks_deleted);
-        }
-    }
-
-    Ok(summary)
+    Ok(FoundGarbage {
+        keep_chunks,
+        keep_manifests,
+        keep_snapshots,
+        listed_snaps,
+        repo_info,
+        all_snaps,
+    })
 }
 
 /// Updates the repo object eliminating snapshots.
@@ -752,10 +903,11 @@ async fn delete_snapshots_from_repo_info(
     Ok(written_repo_info)
 }
 
-#[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]
+#[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
 pub async fn gc_chunks(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &ChunkIdSet,
 ) -> GCResult<DeleteReport> {
     info!("Deleting chunks");
@@ -763,7 +915,7 @@ pub async fn gc_chunks(
         asset_manager.list_chunks_with_concurrency(config.list_concurrency()).await?;
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         CHUNKS_FILE_PATH,
         DELETE_BATCH_SIZE,
         candidates,
@@ -772,10 +924,11 @@ pub async fn gc_chunks(
     .await?)
 }
 
-#[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]
+#[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
 pub async fn gc_manifests(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &HashSet<ManifestId>,
 ) -> GCResult<DeleteReport> {
     info!("Deleting manifests");
@@ -783,7 +936,7 @@ pub async fn gc_manifests(
         asset_manager.list_manifests_with_concurrency(config.list_concurrency()).await?;
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         MANIFESTS_FILE_PATH,
         DELETE_BATCH_SIZE,
         candidates,
@@ -804,13 +957,14 @@ pub async fn gc_manifests(
 pub async fn gc_snapshots(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &HashSet<SnapshotId>,
     snapshots: impl Stream<Item = RepositoryResult<ListInfo<SnapshotId>>> + Send,
 ) -> GCResult<DeleteReport> {
     info!("Deleting snapshots");
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         SNAPSHOTS_FILE_PATH,
         DELETE_BATCH_SIZE,
         snapshots,
@@ -826,10 +980,11 @@ pub async fn gc_snapshots(
     .await?)
 }
 
-#[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]
+#[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
 pub async fn gc_transaction_logs(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &HashSet<SnapshotId>,
 ) -> GCResult<DeleteReport> {
     info!("Deleting transaction logs");
@@ -838,7 +993,7 @@ pub async fn gc_transaction_logs(
         .await?;
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         TRANSACTION_LOGS_FILE_PATH,
         DELETE_BATCH_SIZE,
         candidates,
@@ -1311,5 +1466,72 @@ mod tests {
     async fn listing_errors_abort_the_run_single_listing()
     -> Result<(), Box<dyn std::error::Error>> {
         listing_error_aborts_the_run(false).await
+    }
+
+    #[tokio_test]
+    async fn timeout_while_finding_retained_deletes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_garbage(&backend).await?;
+        let snapshots_before = repo.asset_manager().list_snapshots().await?.count().await;
+        // the gate stays closed, so the snapshot listing never returns
+        let (am, _flaky) =
+            wrapped_asset_manager(&repo, &backend, None, FailMode::GatedListings);
+        let config =
+            gc_config(50).with_timeout(Some(std::time::Duration::from_millis(100)));
+
+        let summary = garbage_collect(am, &config, None, 10).await?;
+
+        assert_eq!(
+            summary,
+            GCSummary {
+                timed_out_phase: Some(GCRunPhase::FindRetained),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            repo.asset_manager().list_snapshots().await?.count().await,
+            snapshots_before
+        );
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
+        Ok(())
+    }
+
+    /// The snapshot batch is held in flight past the deadline. It still
+    /// counts, the later phases do not start, and a rerun finishes them.
+    #[tokio_test]
+    async fn timeout_between_phases_keeps_progress_and_a_rerun_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_garbage(&backend).await?;
+        let (am, flaky) = wrapped_asset_manager(&repo, &backend, None, FailMode::Gated);
+        let timeout = std::time::Duration::from_millis(300);
+        let config = gc_config(50).with_timeout(Some(timeout));
+
+        let started = std::time::Instant::now();
+        let am2 = Arc::clone(&am);
+        let run =
+            tokio::spawn(async move { garbage_collect(am2, &config, None, 10).await });
+        while flaky.running_deletes() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(timeout.saturating_sub(started.elapsed())).await;
+        flaky.gate.add_permits(100);
+        let summary = run.await??;
+
+        assert_eq!(summary.timed_out_phase, Some(GCRunPhase::TransactionLogs));
+        assert_eq!(summary.snapshots_deleted, 3);
+        assert_eq!(summary.transaction_logs_deleted, 0);
+        assert_eq!(summary.manifests_deleted, 0);
+        assert_eq!(summary.chunks_deleted, 0);
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
+
+        let second = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        assert_eq!(second.timed_out_phase, None);
+        assert_eq!(second.transaction_logs_deleted, 3);
+        assert_eq!(second.manifests_deleted, 1);
+        assert_eq!(second.chunks_deleted, 4);
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 0);
+        Ok(())
     }
 }
