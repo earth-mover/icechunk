@@ -546,8 +546,9 @@ impl Storage for JsCallbackStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         _who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
-        confirm_by_get(self, ctx, path).await
+        confirm_by_get(self, ctx, path, held).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {

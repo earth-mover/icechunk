@@ -56,8 +56,9 @@ pub(crate) trait Intercept: fmt::Debug + Send + Sync {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
-        backend.confirm(ctx, path, who).await
+        backend.confirm(ctx, path, who, held).await
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -217,8 +218,9 @@ impl Storage for InterceptingStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
-        self.intercept.confirm(self.backend.as_ref(), ctx, path, who).await
+        self.intercept.confirm(self.backend.as_ref(), ctx, path, who, held).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {

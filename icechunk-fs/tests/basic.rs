@@ -355,13 +355,13 @@ async fn confirm_reads_present_and_absent_objects() {
     for fsync in [true, false] {
         let st = storage(dir.path()).with_fsync(fsync);
         for who in [Confirmer::Reader, Confirmer::Writer] {
-            let confirmed = st.confirm(&ctx, "a/b/obj", who).await.unwrap();
+            let confirmed = st.confirm(&ctx, "a/b/obj", who, false).await.unwrap();
             assert_eq!(confirmed, Confirmed::Present(CONTENT.to_vec().into()));
             for missing in ["a/b/missing", "c/obj", "a/b/obj/below"] {
-                let confirmed = st.confirm(&ctx, missing, who).await.unwrap();
+                let confirmed = st.confirm(&ctx, missing, who, false).await.unwrap();
                 assert_eq!(confirmed, Confirmed::Absent, "{missing}");
             }
-            assert!(st.confirm(&ctx, "../escape", who).await.is_err());
+            assert!(st.confirm(&ctx, "../escape", who, false).await.is_err());
         }
     }
 }
@@ -386,8 +386,8 @@ async fn confirm_in_a_read_only_directory() {
     let st = storage(dir.path());
     let settings = Settings::default();
     let ctx = StorageContext::unattributed(&settings);
-    let read = st.confirm(&ctx, "a/b/obj", Confirmer::Reader).await;
-    let written = st.confirm(&ctx, "a/b/obj", Confirmer::Writer).await;
+    let read = st.confirm(&ctx, "a/b/obj", Confirmer::Reader, false).await;
+    let written = st.confirm(&ctx, "a/b/obj", Confirmer::Writer, false).await;
     mode(0o755);
 
     assert_eq!(read.unwrap(), Confirmed::Present(CONTENT.to_vec().into()));
@@ -404,7 +404,7 @@ async fn confirm_and_writes_leave_no_temporary_files() {
     put(&st, "a/b/new", CONTENT, WriteHint::NewObject).await;
     put(&st, "a/b/atomic", CONTENT, WriteHint::Atomic).await;
     for who in [Confirmer::Reader, Confirmer::Writer] {
-        st.confirm(&ctx, "a/b/new", who).await.unwrap();
+        st.confirm(&ctx, "a/b/new", who, false).await.unwrap();
     }
     let mut names: Vec<_> = std::fs::read_dir(dir.path().join("a/b"))
         .unwrap()

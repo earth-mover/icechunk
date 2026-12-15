@@ -98,9 +98,10 @@ impl Storage for JsYieldStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
         yield_to_js().await;
-        self.backend().confirm(ctx, path, who).await
+        self.backend().confirm(ctx, path, who, held).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {

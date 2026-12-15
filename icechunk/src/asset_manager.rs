@@ -83,7 +83,7 @@ use crate::{
             RepoInfoV3,
             edit::{self, EditMemo, RepoEdit},
             flush::{self, FlushMemo},
-            store::{self, Begun, Committed, Start},
+            store::{self, Begun, Committed, Start, StoredVersion},
         },
         invalid,
         pages::{Decoded, PageCache, PageDir, StoredPage},
@@ -152,7 +152,7 @@ pub struct AssetManager {
     repo_cache: RwLock<Option<(Arc<RepoInfo>, VersionInfo)>>,
     /// The Icechunk 3 repo info this manager read or wrote last.
     #[serde(skip)]
-    repo_info_v3_cache: RwLock<Option<Arc<RepoInfoV3>>>,
+    repo_info_v3_cache: RwLock<Option<StoredVersion>>,
 
     #[serde(default)]
     attribution: Attribution,
@@ -309,7 +309,7 @@ impl AssetManager {
     }
 
     /// Seeds the Icechunk 3 repo info cache with the version an open just read.
-    pub(crate) fn with_repo_info_v3(mut self, latest: Arc<RepoInfoV3>) -> Self {
+    pub(crate) fn with_repo_info_v3(mut self, latest: StoredVersion) -> Self {
         self.repo_info_v3_cache = RwLock::new(Some(latest));
         self
     }
@@ -1236,7 +1236,7 @@ impl AssetManager {
         Ok(())
     }
 
-    fn cached_repo_info_v3(&self) -> RepositoryResult<Option<Arc<RepoInfoV3>>> {
+    fn cached_repo_info_v3(&self) -> RepositoryResult<Option<StoredVersion>> {
         if !self.use_repo_info_cache {
             return Ok(None);
         }
@@ -1252,8 +1252,8 @@ impl AssetManager {
     /// change can leave there. Returns the cached version.
     fn cache_repo_info_v3(
         &self,
-        version: Arc<RepoInfoV3>,
-    ) -> RepositoryResult<Arc<RepoInfoV3>> {
+        version: StoredVersion,
+    ) -> RepositoryResult<StoredVersion> {
         if !self.use_repo_info_cache {
             return Ok(version);
         }
@@ -1263,9 +1263,9 @@ impl AssetManager {
             .map_err(|_| RepositoryErrorKind::PoisonLock)
             .capture()?;
         match cache.as_ref() {
-            Some(cached) if cached.n >= version.n => Ok(Arc::clone(cached)),
+            Some(cached) if cached.n >= version.n => Ok(cached.clone()),
             _ => {
-                *cache = Some(Arc::clone(&version));
+                *cache = Some(version.clone());
                 Ok(version)
             }
         }
@@ -1275,14 +1275,14 @@ impl AssetManager {
     pub(crate) fn last_seen_repo_info_v3(
         &self,
     ) -> RepositoryResult<Option<Arc<RepoInfoV3>>> {
-        self.cached_repo_info_v3()
+        Ok(self.cached_repo_info_v3()?.map(StoredVersion::into_version))
     }
 
     /// Caches `version` even if the cache holds a newer one: that one is no longer in
     /// the repository's history.
     fn replace_cached_repo_info_v3(
         &self,
-        version: Arc<RepoInfoV3>,
+        version: StoredVersion,
     ) -> RepositoryResult<()> {
         if self.use_repo_info_cache {
             *self
@@ -1295,9 +1295,9 @@ impl AssetManager {
     }
 
     /// Caches what a search found.
-    fn cache_found_v3(&self, found: store::Found) -> RepositoryResult<Arc<RepoInfoV3>> {
+    fn cache_found_v3(&self, found: store::Found) -> RepositoryResult<StoredVersion> {
         if found.dropped {
-            self.replace_cached_repo_info_v3(Arc::clone(&found.version))?;
+            self.replace_cached_repo_info_v3(found.version.clone())?;
             Ok(found.version)
         } else {
             self.cache_repo_info_v3(found.version)
@@ -1307,6 +1307,13 @@ impl AssetManager {
     /// The current version per this manager's [`Freshness`], never older than the
     /// cached one unless that one is no longer in the repository's history.
     pub async fn fetch_repo_info_v3(&self) -> RepositoryResult<Arc<RepoInfoV3>> {
+        Ok(self.fetch_stored_repo_info_v3().await?.into_version())
+    }
+
+    /// [`Self::fetch_repo_info_v3`], as stored.
+    pub(crate) async fn fetch_stored_repo_info_v3(
+        &self,
+    ) -> RepositoryResult<StoredVersion> {
         self.fetch_repo_info_v3_with(self.freshness, Confirmer::Reader).await
     }
 
@@ -1315,14 +1322,17 @@ impl AssetManager {
     /// upgrade's cleanup decide what to delete from it, and a stale version doesn't
     /// reach the newest commits' objects.
     pub async fn fetch_current_repo_info_v3(&self) -> RepositoryResult<Arc<RepoInfoV3>> {
-        self.fetch_repo_info_v3_with(Freshness::Current, Confirmer::Writer).await
+        Ok(self
+            .fetch_repo_info_v3_with(Freshness::Current, Confirmer::Writer)
+            .await?
+            .into_version())
     }
 
     async fn fetch_repo_info_v3_with(
         &self,
         freshness: Freshness,
         who: Confirmer,
-    ) -> RepositoryResult<Arc<RepoInfoV3>> {
+    ) -> RepositoryResult<StoredVersion> {
         let cached = self.cached_repo_info_v3()?;
         let found = store::fetch_latest(
             self.storage.as_ref(),
@@ -1427,7 +1437,9 @@ impl AssetManager {
         let storage = self.storage.as_ref();
         let start = self.cached_repo_info_v3()?.map(Start::Cached);
         let base = match update.begin(storage, &ctx, decoded_cap, start).await? {
-            Begun::Landed(version) => return self.cache_repo_info_v3(version).map(Some),
+            Begun::Landed(version) => {
+                return Ok(Some(self.cache_repo_info_v3(version)?.into_version()));
+            }
             Begun::Base(found) => self.cache_found_v3(found)?,
         };
         check_modifiable(&base.data, edit.modification(), None)?;
@@ -1436,7 +1448,9 @@ impl AssetManager {
         flush::flush(self, &mut next, memo).await?;
         let zstd_level = self.ic3_config.zstd_level();
         match update.commit(storage, &ctx, decoded_cap, zstd_level, &base, next).await? {
-            Committed::Won(version) => self.cache_repo_info_v3(version).map(Some),
+            Committed::Won(version) => {
+                Ok(Some(self.cache_repo_info_v3(version)?.into_version()))
+            }
             Committed::Lost(winner) => {
                 self.cache_repo_info_v3(winner)?;
                 Ok(None)
@@ -2212,8 +2226,19 @@ impl AssetManager {
     async fn confirm_snapshot_v3(&self, id: &SnapshotId) -> RepositoryResult<()> {
         let path = snapshot_path(id);
         let ctx = self.storage_context();
-        match self.storage.confirm(&ctx, &path, Confirmer::Writer).await.inject()? {
+        // snapshots can be deleted, so a snapshot read before isn't confirmed as held
+        match self
+            .storage
+            .confirm(&ctx, &path, Confirmer::Writer, false)
+            .await
+            .inject()?
+        {
             Confirmed::Present(_) => Ok(()),
+            Confirmed::AsHeld => {
+                Err(RepositoryError::capture(RepositoryErrorKind::Other(format!(
+                    "storage confirmed snapshot {id} as held, which wasn't asked"
+                ))))
+            }
             Confirmed::Absent | Confirmed::Changed => Err(RepositoryErrorKind::Other(
                 format!("snapshot {id} vanished while it was read"),
             ))
@@ -4671,7 +4696,7 @@ pub(crate) mod catalog_tests {
             16,
             4,
         )
-        .with_repo_info_v3(repo.latest());
+        .with_repo_info_v3(repo.am.cached_repo_info_v3()?.ok_or("a cached version")?);
         assert_eq!(seeded.last_seen_repo_info_v3()?, Some(repo.latest()));
         repo.hooks.take();
         assert_eq!(seeded.fetch_repo_info_v3().await?, repo.latest());
@@ -4930,14 +4955,14 @@ pub(crate) mod catalog_tests {
     async fn the_cache_never_goes_back() -> TestResult {
         let repo = repo(&Ic3Config::default()).await?;
         let manager = Arc::new(reader(&repo, Freshness::Recent));
-        let older = manager.fetch_repo_info_v3().await?;
+        let older = manager.fetch_stored_repo_info_v3().await?;
         let newer = manager
             .update_repo_info_v3(&RepoUpdateRetryConfig::default(), &set_metadata("i", 0))
             .await?;
         assert_eq!(newer.n, older.n + 1);
 
         // a read that found `older` finishes after the change cached `newer`
-        assert_eq!(manager.cache_repo_info_v3(Arc::clone(&older))?, newer);
+        assert_eq!(manager.cache_repo_info_v3(older.clone())?.version(), &newer);
         assert_eq!(manager.last_seen_repo_info_v3()?, Some(Arc::clone(&newer)));
 
         // so a `recent` that went back doesn't take the reader back
@@ -5073,11 +5098,12 @@ pub(crate) mod catalog_tests {
             ctx: &StorageContext<'_>,
             path: &str,
             who: Confirmer,
+            held: bool,
         ) -> StorageResult<Confirmed> {
             if who == Confirmer::Writer && path.starts_with("snapshots/") {
                 self.0.lock().unwrap().push(path.to_string());
             }
-            backend.confirm(ctx, path, who).await
+            backend.confirm(ctx, path, who, held).await
         }
     }
 

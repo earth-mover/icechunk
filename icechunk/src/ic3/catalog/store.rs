@@ -34,7 +34,7 @@ use crate::{
     },
     storage::{
         Confirmed, Confirmer, GetModifiedResult, PutCondition, StorageContext,
-        StorageErrorKind, VersionInfo, WriteHint,
+        StorageErrorKind, VersionInfo, VersionedUpdateResult, WriteHint,
     },
 };
 
@@ -120,16 +120,45 @@ fn decode_version(
     Ok(RepoInfoV3 { n, data })
 }
 
+/// A version as storage holds it: decoded from its root or from `recent` (a copy of a
+/// confirmed root), or created at its root by this process. Only this module makes
+/// them, so a version built in memory is never confirmed as held
+/// ([`Storage::confirm`]'s `held`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredVersion(Arc<RepoInfoV3>);
+
+impl StoredVersion {
+    fn new(version: RepoInfoV3) -> Self {
+        StoredVersion(Arc::new(version))
+    }
+
+    pub fn version(&self) -> &Arc<RepoInfoV3> {
+        &self.0
+    }
+
+    pub fn into_version(self) -> Arc<RepoInfoV3> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for StoredVersion {
+    type Target = RepoInfoV3;
+
+    fn deref(&self) -> &RepoInfoV3 {
+        &self.0
+    }
+}
+
 /// A root as stored.
 #[derive(Debug, Clone)]
 pub(crate) struct Root {
-    pub(crate) version: Arc<RepoInfoV3>,
+    pub(crate) version: StoredVersion,
     pub(crate) bytes: Bytes,
 }
 
 impl Root {
     fn decode(n: u64, bytes: Bytes, decoded_cap: usize) -> RepositoryResult<Self> {
-        let version = Arc::new(decode_version(n, &bytes, decoded_cap)?);
+        let version = StoredVersion::new(decode_version(n, &bytes, decoded_cap)?);
         Ok(Root { version, bytes })
     }
 }
@@ -194,18 +223,23 @@ enum Confirmation<T> {
     Changed,
 }
 
-/// [`Storage::confirm`] of root `n`. Only after something was read, which proves read
-/// permission: S3/GCS answer a missing key with 403 without list permission.
-async fn confirm_root(
+/// [`Storage::confirm`] of root `n`, answered with `decode` of the bytes read, or with
+/// `held`, the caller's copy of the root as stored, where the storage confirms that
+/// without a read. Only after something was read, which proves read permission: S3/GCS
+/// answer a missing key with 403 without list permission.
+async fn confirm_root_as<T: Clone>(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
-    decoded_cap: usize,
     n: u64,
     who: Confirmer,
-) -> RepositoryResult<Confirmation<Root>> {
-    match storage.confirm(ctx, &catalog_root_path(n), who).await {
-        Ok(Confirmed::Present(bytes)) => {
-            Ok(Confirmation::Present(Root::decode(n, bytes, decoded_cap)?))
+    held: Option<&T>,
+    decode: impl FnOnce(Bytes) -> RepositoryResult<T>,
+) -> RepositoryResult<Confirmation<T>> {
+    let path = catalog_root_path(n);
+    match storage.confirm(ctx, &path, who, held.is_some()).await {
+        Ok(Confirmed::Present(bytes)) => Ok(Confirmation::Present(decode(bytes)?)),
+        Ok(Confirmed::AsHeld) => {
+            held.cloned().map(Confirmation::Present).ok_or_else(|| unasked_held(&path))
         }
         Ok(Confirmed::Absent)
         | Err(StorageError { kind: StorageErrorKind::AccessDenied(_), .. }) => {
@@ -216,17 +250,38 @@ async fn confirm_root(
     }
 }
 
+/// [`confirm_root_as`], answered with the root's version.
+async fn confirm_root(
+    storage: &dyn Storage,
+    ctx: &StorageContext<'_>,
+    decoded_cap: usize,
+    n: u64,
+    who: Confirmer,
+    held: Option<&StoredVersion>,
+) -> RepositoryResult<Confirmation<StoredVersion>> {
+    confirm_root_as(storage, ctx, n, who, held, |bytes| {
+        Ok(Root::decode(n, bytes, decoded_cap)?.version)
+    })
+    .await
+}
+
+fn unasked_held(path: &str) -> RepositoryError {
+    RepositoryError::capture(RepositoryErrorKind::Other(format!(
+        "storage confirmed {path} as held, which wasn't asked"
+    )))
+}
+
 /// Whether a confirm of `version`'s root finds `version`.
 async fn confirms(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     decoded_cap: usize,
-    version: &RepoInfoV3,
+    version: &StoredVersion,
     who: Confirmer,
 ) -> RepositoryResult<bool> {
     Ok(matches!(
-        confirm_root(storage, ctx, decoded_cap, version.n, who).await?,
-        Confirmation::Present(root) if root.version.data == version.data
+        confirm_root(storage, ctx, decoded_cap, version.n, who, Some(version)).await?,
+        Confirmation::Present(found) if found.data == version.data
     ))
 }
 
@@ -241,16 +296,17 @@ async fn confirms_known(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     decoded_cap: usize,
-    version: &RepoInfoV3,
+    version: &StoredVersion,
     who: Confirmer,
 ) -> RepositoryResult<bool> {
     let mut delays = known_root_delays();
     loop {
-        match storage.confirm(ctx, &catalog_root_path(version.n), who).await {
+        match storage.confirm(ctx, &catalog_root_path(version.n), who, true).await {
             Ok(Confirmed::Present(bytes)) => {
                 let root = Root::decode(version.n, bytes, decoded_cap)?;
                 return Ok(root.version.data == version.data);
             }
+            Ok(Confirmed::AsHeld) => return Ok(true),
             Ok(Confirmed::Changed)
             | Err(StorageError { kind: StorageErrorKind::AccessDenied(_), .. }) => {
                 return Ok(false);
@@ -287,7 +343,7 @@ fn known_root_delays() -> impl Iterator<Item = Duration> {
 /// read of the same call succeeded, and return its error otherwise.
 #[derive(Debug)]
 pub(crate) enum Recent {
-    Found(Arc<RepoInfoV3>),
+    Found(StoredVersion),
     /// Missing, or doesn't hold a version.
     Missing,
     /// Access denied: S3/GCS answer a missing key with 403 without list permission.
@@ -336,7 +392,7 @@ pub(crate) async fn fetch_recent(
             warn!("Ignoring {RECENT}: it holds no ops");
             return Ok(Recent::Missing);
         };
-        return Ok(Recent::Found(Arc::new(RepoInfoV3 { n, data })));
+        return Ok(Recent::Found(StoredVersion::new(RepoInfoV3 { n, data })));
     }
 }
 
@@ -465,10 +521,15 @@ async fn confirm_created(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
 ) -> RepositoryResult<Confirmation<Created>> {
-    match storage.confirm(ctx, CATALOG_CREATED, Confirmer::Writer).await.inject()? {
+    match storage
+        .confirm(ctx, CATALOG_CREATED, Confirmer::Writer, false)
+        .await
+        .inject()?
+    {
         Confirmed::Present(stored) => {
             Ok(Confirmation::Present(Created::decode(&stored)?))
         }
+        Confirmed::AsHeld => Err(unasked_held(CATALOG_CREATED)),
         Confirmed::Absent => Ok(Confirmation::Absent),
         Confirmed::Changed => Ok(Confirmation::Changed),
     }
@@ -478,15 +539,15 @@ async fn confirm_created(
 #[derive(Debug, Clone)]
 pub(crate) enum Start {
     /// A version this process read or wrote before.
-    Cached(Arc<RepoInfoV3>),
+    Cached(StoredVersion),
     /// The version in `recent`.
-    Recent(Arc<RepoInfoV3>),
+    Recent(StoredVersion),
     /// No version: the first root is built on `catalog/created`.
     Created(Created),
 }
 
 impl Start {
-    fn version(&self) -> Option<&Arc<RepoInfoV3>> {
+    fn version(&self) -> Option<&StoredVersion> {
         match self {
             Start::Cached(version) | Start::Recent(version) => Some(version),
             Start::Created(_) => None,
@@ -534,7 +595,7 @@ async fn read_start(
 /// What a search for the current version found.
 #[derive(Debug, Clone)]
 pub(crate) struct Found {
-    pub(crate) version: Arc<RepoInfoV3>,
+    pub(crate) version: StoredVersion,
     /// `version` carries the change id searched for.
     pub(crate) own: bool,
     /// The cached version the search started from is no longer in the history, so
@@ -543,14 +604,14 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    fn current(version: Arc<RepoInfoV3>) -> Self {
+    fn current(version: StoredVersion) -> Self {
         Found { version, own: false, dropped: false }
     }
 }
 
 enum Searched {
     Found {
-        version: Arc<RepoInfoV3>,
+        version: StoredVersion,
         own: bool,
     },
     /// A root changed while it was read: search again from `recent`.
@@ -630,9 +691,9 @@ async fn recent_instead(
     decoded_cap: usize,
     start: &Start,
     err: RepositoryError,
-) -> RepositoryResult<Arc<RepoInfoV3>> {
+) -> RepositoryResult<StoredVersion> {
     let recent = match start {
-        Start::Recent(recent) => Some(Arc::clone(recent)),
+        Start::Recent(recent) => Some(recent.clone()),
         Start::Cached(_) | Start::Created(_) => {
             match fetch_recent(storage, ctx, decoded_cap).await? {
                 Recent::Found(recent) => Some(recent),
@@ -661,7 +722,7 @@ async fn search(
     // the newest root found above `start`, and the one below it unless that is the
     // start's
     let mut top: Option<Root> = None;
-    let mut prev: Option<Arc<RepoInfoV3>> = None;
+    let mut prev: Option<StoredVersion> = None;
     let mut own_root: Option<Root> = None;
     let mut batch = FIRST_PROBES;
     'probe: while let Some(first) = next {
@@ -691,13 +752,13 @@ async fn search(
     let Some(top) = top else {
         return match start {
             Start::Recent(recent) => {
-                Ok(Searched::Found { version: Arc::clone(recent), own: false })
+                Ok(Searched::Found { version: recent.clone(), own: false })
             }
             // a writer builds only on a version a writer confirmed: a cached one may
             // come from a reader's confirm
             Start::Cached(cached) if who == Confirmer::Writer => {
                 if confirms(storage, ctx, decoded_cap, cached, Confirmer::Writer).await? {
-                    Ok(Searched::Found { version: Arc::clone(cached), own: false })
+                    Ok(Searched::Found { version: cached.clone(), own: false })
                 } else {
                     warn!(
                         n = cached.n,
@@ -707,15 +768,16 @@ async fn search(
                 }
             }
             Start::Cached(cached) => {
-                Ok(Searched::Found { version: Arc::clone(cached), own: false })
+                Ok(Searched::Found { version: cached.clone(), own: false })
             }
             Start::Created(_) => Ok(Searched::NoFirstRoot),
         };
     };
     let below = prev.or_else(|| start.version().cloned());
+    let held = Some(&top.version);
     let (current, confirmed) =
-        match confirm_root(storage, ctx, decoded_cap, top.version.n, who).await {
-            Ok(Confirmation::Present(root)) if root.version.data == top.version.data => {
+        match confirm_root(storage, ctx, decoded_cap, top.version.n, who, held).await {
+            Ok(Confirmation::Present(found)) if found.data == top.version.data => {
                 (top.version, true)
             }
             // gone or replaced: its writer confirmed the root below before building on it
@@ -751,7 +813,7 @@ enum Fork {
         dropped: bool,
     },
     /// A reader that can't confirm uses this version, `recent`'s.
-    Use(Arc<RepoInfoV3>),
+    Use(StoredVersion),
 }
 
 /// Root `n` doesn't carry the token of the root below it: `below`, or else the start's.
@@ -879,7 +941,7 @@ pub(crate) async fn fetch_latest(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     decoded_cap: usize,
-    cached: Option<&Arc<RepoInfoV3>>,
+    cached: Option<&StoredVersion>,
     freshness: Freshness,
     who: Confirmer,
 ) -> RepositoryResult<Found> {
@@ -931,7 +993,7 @@ pub(crate) enum Linked {
 #[derive(Debug)]
 pub(crate) enum Begun {
     /// A root of this update landed already: the update is done.
-    Landed(Arc<RepoInfoV3>),
+    Landed(StoredVersion),
     /// The version to build on.
     Base(Found),
 }
@@ -939,9 +1001,9 @@ pub(crate) enum Begun {
 /// What [`Update::commit`] did.
 #[derive(Debug)]
 pub(crate) enum Committed {
-    Won(Arc<RepoInfoV3>),
+    Won(StoredVersion),
     /// Another change took the number first, with this version.
-    Lost(Arc<RepoInfoV3>),
+    Lost(StoredVersion),
 }
 
 /// One catalog update across its attempts. Its errors: `UpdateOutcomeUnknown` when a
@@ -990,12 +1052,14 @@ impl Update {
         }
         // a write that failed can land late, below a newer `recent`
         for n in self.linked.clone() {
-            match confirm_root(storage, ctx, decoded_cap, n, Confirmer::Writer).await? {
-                Confirmation::Present(root)
-                    if root.version.data.change_id == self.change =>
+            match confirm_root(storage, ctx, decoded_cap, n, Confirmer::Writer, None)
+                .await?
+            {
+                Confirmation::Present(version)
+                    if version.data.change_id == self.change =>
                 {
                     self.linked.clear();
-                    return Ok(Begun::Landed(root.version));
+                    return Ok(Begun::Landed(version));
                 }
                 Confirmation::Present(_) => {
                     self.linked.remove(&n);
@@ -1055,23 +1119,32 @@ impl Update {
             data.token = RootToken::random();
             let stored = encode_version(&data, zstd_level)?;
             let metadata = repo_info_metadata(SpecVersionBin::V3);
-            if let Err(err) = storage
+            let created = match storage
                 .put_object_conditional(
                     ctx,
                     &path,
-                    stored,
+                    stored.clone(),
                     None,
                     metadata,
                     PutCondition::Create,
                 )
                 .await
             {
-                // it may still land
-                self.indefinite = true;
-                failure = Some(RepositoryErrorKind::StorageError(err.kind));
-            }
+                Ok(VersionedUpdateResult::Updated { .. }) => true,
+                Ok(VersionedUpdateResult::NotOnLatestVersion) => false,
+                Err(err) => {
+                    // it may still land
+                    self.indefinite = true;
+                    failure = Some(RepositoryErrorKind::StorageError(err.kind));
+                    false
+                }
+            };
+            let ours = created.then(|| {
+                let version = StoredVersion::new(RepoInfoV3 { n, data: data.clone() });
+                Root { version, bytes: stored }
+            });
             self.linked.insert(n);
-            match confirm_landed(storage, ctx, decoded_cap, n).await {
+            match confirm_landed(storage, ctx, decoded_cap, n, ours.as_ref()).await {
                 Ok(Confirmation::Present(root)) => {
                     self.linked.remove(&n);
                     return Ok(if root.version.data.change_id == self.change {
@@ -1100,16 +1173,21 @@ impl Update {
     }
 }
 
-/// A writer's confirm of root `n`, again while its reads disagree.
+/// A writer's confirm of root `n`, again while its reads disagree. `ours`: the root
+/// this writer's acknowledged create-only write put there.
 async fn confirm_landed(
     storage: &dyn Storage,
     ctx: &StorageContext<'_>,
     decoded_cap: usize,
     n: u64,
+    ours: Option<&Root>,
 ) -> RepositoryResult<Confirmation<Root>> {
     let mut confirmed = Confirmation::Changed;
     for _ in 0..CONFIRM_TRIES {
-        confirmed = confirm_root(storage, ctx, decoded_cap, n, Confirmer::Writer).await?;
+        confirmed = confirm_root_as(storage, ctx, n, Confirmer::Writer, ours, |bytes| {
+            Root::decode(n, bytes, decoded_cap)
+        })
+        .await?;
         if !matches!(confirmed, Confirmation::Changed) {
             break;
         }
@@ -1230,7 +1308,7 @@ pub(crate) async fn create_first(
     zstd_level: i32,
     decoded_cap: usize,
     build: impl FnOnce(u64) -> RepositoryResult<RepoInfoData>,
-) -> RepositoryResult<Arc<RepoInfoV3>> {
+) -> RepositoryResult<StoredVersion> {
     if repository_exists(storage, ctx, decoded_cap).await? {
         return Err(conflict());
     }
@@ -1380,6 +1458,9 @@ mod tests {
         interleaved: Mutex<Option<(String, Action)>>,
         /// How the next GETs of a path go wrong, in order.
         bad_reads: Mutex<Vec<(String, BadRead)>>,
+        /// Pass confirms' `held` on, so the in-memory backend answers `AsHeld` as object
+        /// stores do. Off, every confirm reads, as on a filesystem.
+        honor_held: AtomicBool,
     }
 
     /// A GET that goes wrong.
@@ -1512,6 +1593,7 @@ mod tests {
             ctx: &StorageContext<'_>,
             path: &str,
             who: Confirmer,
+            held: bool,
         ) -> StorageResult<Confirmed> {
             let op = format!("CONFIRM {path}");
             self.record(format!("{op} {who:?}"));
@@ -1525,7 +1607,10 @@ mod tests {
                 Some(Answer::Denied) => Err(StorageError::capture(
                     StorageErrorKind::AccessDenied("injected".to_string()),
                 )),
-                None => backend.confirm(ctx, path, who).await,
+                None => {
+                    let held = held && self.honor_held.load(Ordering::SeqCst);
+                    backend.confirm(ctx, path, who, held).await
+                }
             };
             self.after(&op).await;
             confirmed
@@ -1724,8 +1809,8 @@ mod tests {
         storage: &dyn Storage,
         ctx: &StorageContext<'_>,
         n: u64,
-    ) -> Result<Arc<RepoInfoV3>, Box<dyn std::error::Error>> {
-        Ok(fetch_version(storage, ctx, n, CAP).await?.ok_or("no root")?.0)
+    ) -> Result<StoredVersion, Box<dyn std::error::Error>> {
+        Ok(StoredVersion(fetch_version(storage, ctx, n, CAP).await?.ok_or("no root")?.0))
     }
 
     async fn roots(
@@ -1752,7 +1837,7 @@ mod tests {
     async fn latest(
         storage: &dyn Storage,
         ctx: &StorageContext<'_>,
-    ) -> RepositoryResult<Arc<RepoInfoV3>> {
+    ) -> RepositoryResult<StoredVersion> {
         Ok(current(storage, ctx, None, Confirmer::Reader).await?.version)
     }
 
@@ -1780,7 +1865,7 @@ mod tests {
         attempt(&mut Update::new(), storage, ctx, tag).await
     }
 
-    fn won(committed: Committed) -> Arc<RepoInfoV3> {
+    fn won(committed: Committed) -> StoredVersion {
         match committed {
             Committed::Won(version) => version,
             Committed::Lost(winner) => panic!("lost to {winner:?}"),
@@ -1951,19 +2036,19 @@ mod tests {
         let found = current(
             storage.as_ref(),
             &ctx,
-            Some(Start::Cached(Arc::clone(&cached))),
+            Some(Start::Cached(cached.clone())),
             Confirmer::Writer,
         )
         .await?;
-        assert!(Arc::ptr_eq(&found.version, &cached));
+        assert!(Arc::ptr_eq(found.version.version(), cached.version()));
         assert_eq!(hooks.take(), [get(2), get(3), confirm_op(1, Confirmer::Writer)]);
         // readers, and writers from `recent`, take the start as it is
         for (start, who) in [
-            (Start::Cached(Arc::clone(&cached)), Confirmer::Reader),
-            (Start::Recent(Arc::clone(&cached)), Confirmer::Writer),
+            (Start::Cached(cached.clone()), Confirmer::Reader),
+            (Start::Recent(cached.clone()), Confirmer::Writer),
         ] {
             let found = current(storage.as_ref(), &ctx, Some(start), who).await?;
-            assert!(Arc::ptr_eq(&found.version, &cached));
+            assert!(Arc::ptr_eq(found.version.version(), cached.version()));
             assert_eq!(hooks.take(), [get(2), get(3)], "{who:?}");
         }
 
@@ -2075,7 +2160,7 @@ mod tests {
         let cached = root(storage.as_ref(), &ctx, 5).await?;
         hooks.take();
         let again = recent_mode(Some(&cached)).await?;
-        assert!(Arc::ptr_eq(&again.version, &cached));
+        assert!(Arc::ptr_eq(again.version.version(), cached.version()));
         assert_eq!(hooks.take(), ["GET recent"]);
 
         // without conditional updates `recent` can lag: as `Current`
@@ -2230,7 +2315,8 @@ mod tests {
     #[tokio_test]
     async fn a_writer_searches_again_when_the_root_below_a_fork_was_replaced()
     -> TestResult {
-        let storage = new_in_memory_storage().await?;
+        // confirms read, as on a filesystem, where a crash can replace a root
+        let (storage, _hooks) = hooked().await;
         let settings = Settings::default();
         let ctx = StorageContext::unattributed(&settings);
         // a crash replaced root 5 after this process read it; root 6 is built on the
@@ -2256,13 +2342,9 @@ mod tests {
         .await?;
 
         for who in [Confirmer::Reader, Confirmer::Writer] {
-            let found = current(
-                storage.as_ref(),
-                &ctx,
-                Some(Start::Cached(Arc::clone(&cached))),
-                who,
-            )
-            .await?;
+            let found =
+                current(storage.as_ref(), &ctx, Some(Start::Cached(cached.clone())), who)
+                    .await?;
             assert_eq!(*found.version, RepoInfoV3 { n: 6, data: six.clone() }, "{who:?}");
             assert!(found.dropped, "{who:?}");
         }
@@ -2271,7 +2353,8 @@ mod tests {
 
     #[tokio_test]
     async fn a_writer_doesnt_build_on_a_cached_root_a_crash_replaced() -> TestResult {
-        let storage = new_in_memory_storage().await?;
+        // confirms read, as on a filesystem, where a crash can replace a root
+        let (storage, _hooks) = hooked().await;
         let settings = Settings::default();
         let ctx = StorageContext::unattributed(&settings);
         reserve(storage.as_ref(), &ctx, 3).await?;
@@ -2309,11 +2392,11 @@ mod tests {
         let found = current(
             storage.as_ref(),
             &ctx,
-            Some(Start::Recent(Arc::clone(&three))),
+            Some(Start::Recent(three.clone())),
             Confirmer::Reader,
         )
         .await?;
-        assert!(Arc::ptr_eq(&found.version, &three));
+        assert!(Arc::ptr_eq(found.version.version(), three.version()));
         // the next search finds the replacement
         let found = latest(storage.as_ref(), &ctx).await?;
         assert_eq!(tag(&found), "replacement");
@@ -2397,7 +2480,7 @@ mod tests {
         // root 6 isn't built on the cached root 5
         forked_at_6(storage.as_ref(), &ctx).await?;
         let cached = root(storage.as_ref(), &ctx, 5).await?;
-        let reader = |cached: Arc<RepoInfoV3>| {
+        let reader = |cached: StoredVersion| {
             current(
                 storage.as_ref(),
                 &ctx,
@@ -2406,7 +2489,7 @@ mod tests {
             )
         };
         hooks.answer(&catalog_root_path(5), [Answer::FsyncUnsupported]);
-        let err = reader(Arc::clone(&cached)).await.expect_err("no recent");
+        let err = reader(cached.clone()).await.expect_err("no recent");
         assert!(fsync_unsupported(&err), "{err}");
 
         write_recent(storage.as_ref(), &ctx, version(4)).await;
@@ -2434,7 +2517,7 @@ mod tests {
         let found = current(
             storage.as_ref(),
             &ctx,
-            Some(Start::Cached(Arc::clone(&from))),
+            Some(Start::Cached(from.clone())),
             Confirmer::Reader,
         )
         .await?;
@@ -2714,11 +2797,11 @@ mod tests {
         ctx: &StorageContext<'_>,
         proposed: u64,
         tag: &str,
-    ) -> RepositoryResult<Arc<RepoInfoV3>> {
+    ) -> RepositoryResult<StoredVersion> {
         create_first(storage, ctx, proposed, 3, CAP, |n| Ok(data(n, tag))).await
     }
 
-    type Outcome = Arc<Mutex<Option<RepositoryResult<Arc<RepoInfoV3>>>>>;
+    type Outcome = Arc<Mutex<Option<RepositoryResult<StoredVersion>>>>;
 
     /// A creation of `tag` at `proposed` that runs right after the request `op`.
     fn rival_after(
@@ -2745,7 +2828,7 @@ mod tests {
         outcome
     }
 
-    fn outcome(outcome: &Outcome) -> RepositoryResult<Arc<RepoInfoV3>> {
+    fn outcome(outcome: &Outcome) -> RepositoryResult<StoredVersion> {
         outcome.lock().expect("poison lock").take().expect("the rival ran")
     }
 

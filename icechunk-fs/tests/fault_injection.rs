@@ -275,12 +275,12 @@ async fn every_write_and_writer_confirm_reach_their_points_in_order() {
     assert_eq!(hooks.take_seen(), at(&[Placed, NamesSynced], "c/new"));
     let settings = Settings::default();
     let ctx = StorageContext::unattributed(&settings);
-    st.confirm(&ctx, "a/b/created", Confirmer::Writer).await.unwrap();
+    st.confirm(&ctx, "a/b/created", Confirmer::Writer, false).await.unwrap();
     assert_eq!(hooks.take_seen(), at(&[Confirmed], "a/b/created"));
     // only a writer's confirm that finds the object reaches it
-    st.confirm(&ctx, "a/b/missing", Confirmer::Writer).await.unwrap();
+    st.confirm(&ctx, "a/b/missing", Confirmer::Writer, false).await.unwrap();
     assert_eq!(hooks.take_seen(), []);
-    st.confirm(&ctx, "a/b/created", Confirmer::Reader).await.unwrap();
+    st.confirm(&ctx, "a/b/created", Confirmer::Reader, false).await.unwrap();
     assert_eq!(hooks.take_seen(), []);
 }
 
@@ -340,7 +340,7 @@ async fn sabotages_count_as_applied_only_when_they_change_the_outcome() {
         let (_dir, hooks, st) = fresh(Sabotage::SkipSettle, fsync);
         put(&st, "a/k", b"bytes", WriteHint::Atomic).await;
         assert_eq!(hooks.take_applied(), u64::from(fsync), "fsync {fsync}");
-        st.confirm(&ctx, "a/k", Confirmer::Reader).await.unwrap();
+        st.confirm(&ctx, "a/k", Confirmer::Reader, false).await.unwrap();
         assert_eq!(hooks.take_applied(), u64::from(fsync), "fsync {fsync}");
     }
     for sabotage in [Sabotage::SkipSecondRead, Sabotage::SkipListCheck] {
@@ -348,9 +348,9 @@ async fn sabotages_count_as_applied_only_when_they_change_the_outcome() {
             let (_dir, hooks, st) = fresh(sabotage, fsync);
             put(&st, "a/k", b"bytes", WriteHint::Atomic).await;
             assert_eq!(hooks.take_applied(), 0, "{sabotage:?} writes");
-            st.confirm(&ctx, "a/k", Confirmer::Reader).await.unwrap();
+            st.confirm(&ctx, "a/k", Confirmer::Reader, false).await.unwrap();
             assert_eq!(hooks.take_applied(), u64::from(fsync), "{sabotage:?} {fsync}");
-            st.confirm(&ctx, "a/missing", Confirmer::Reader).await.unwrap();
+            st.confirm(&ctx, "a/missing", Confirmer::Reader, false).await.unwrap();
             assert_eq!(hooks.take_applied(), 0, "{sabotage:?}: nothing read");
         }
     }
