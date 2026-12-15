@@ -19,38 +19,24 @@ export function fetchStorageBackend(baseUrl) {
     throw new Error(`HTTP ${resp.status}: ${url}`)
   }
 
-  let warnedIgnoredRange = false
-
   /**
    * The bytes `[rangeStart, rangeEnd)` of a response to a ranged GET
-   * (`rangeEnd` null: to the end of the object).
+   * (`rangeEnd` null: to the end of the object), with the checks the
+   * virtual-chunk fetcher (`http-virtual-chunks.mjs`) makes.
    *
-   * A 206 must be the requested range: its `Content-Range` when the server
-   * exposes it (cross-origin servers often don't), and its length when the
-   * range is bounded. A 200 is the whole object, from a server or proxy that
-   * ignored `Range`, so the range is cut out of it here. Every range icechunk
-   * asks for is exact (sizes come from its own metadata), so a short or long
-   * response means the bytes are not the ones asked for.
+   * It must be a 206: a 200 is the whole object, from a server or proxy that
+   * ignored `Range`. The 206 must be the requested range: its `Content-Range`
+   * when the server exposes it (cross-origin servers often don't), and its
+   * length when the range is bounded. Every range icechunk asks for is exact
+   * (sizes come from its own metadata), so a short or long response means the
+   * bytes are not the ones asked for.
    */
   async function rangeFromResponse(resp, url, rangeStart, rangeEnd) {
     const wanted = rangeEnd == null ? `${rangeStart}-` : `${rangeStart}-${rangeEnd - 1}`
-    if (resp.status === 200) {
-      const whole = new Uint8Array(await resp.arrayBuffer())
-      if (rangeStart > whole.byteLength || (rangeEnd != null && rangeEnd > whole.byteLength)) {
-        throw new Error(`Range bytes ${wanted} is past the end of ${url} (${whole.byteLength} bytes)`)
-      }
-      if (!warnedIgnoredRange && (rangeStart > 0 || (rangeEnd ?? whole.byteLength) < whole.byteLength)) {
-        warnedIgnoredRange = true
-        console.warn(
-          `icechunk fetch storage: ${url} ignored the Range header and sent the whole object; ` +
-            'reads still work, but every partial read downloads the whole object',
-        )
-      }
-      return whole.subarray(rangeStart, rangeEnd ?? whole.byteLength)
-    }
     if (resp.status !== 206) {
       await resp.body?.cancel()
-      throw new Error(`Range request for bytes ${wanted} of ${url} returned HTTP ${resp.status}`)
+      const why = resp.status === 200 ? ': the server ignored the Range header and sent the whole object' : ''
+      throw new Error(`Range request for bytes ${wanted} of ${url} requires HTTP 206, received ${resp.status}${why}`)
     }
     let end = rangeEnd == null ? null : rangeEnd - 1
     const contentRange = resp.headers.get('Content-Range')

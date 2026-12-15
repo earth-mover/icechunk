@@ -181,9 +181,9 @@ const arr = await zarr.open(root.resolve('/temperature'), { kind: 'array' })
 const data = await zarr.get(arr)
 ```
 
-A bucket read from another origin must allow `GET` and the `Range` header in its CORS
-configuration and expose the `ETag` header. A server that ignores `Range` still works, but every
-partial read then downloads the whole object. Fetch storage lists objects only
+The server must honor `Range` headers: a ranged read answered with anything but `206 Partial
+Content` is an error. A bucket read from another origin must allow `GET` and the `Range` header in
+its CORS configuration and expose the `ETag` header. Fetch storage lists objects only
 for repositories written by Icechunk 1; opening and reading newer ones takes only `GET` requests.
 
 #### Private buckets

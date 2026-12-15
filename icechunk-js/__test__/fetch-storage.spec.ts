@@ -84,15 +84,17 @@ test('getObjectRange accepts a correct 206, with or without a visible Content-Ra
   }
 })
 
-test('getObjectRange cuts the range out of a 200 from a server that ignores Range', async (t) => {
+test('getObjectRange rejects a 200 from a server that ignores Range', async (t) => {
   const server = await serve({ files: { obj: OBJECT } })
   t.teardown(server.close)
   server.setMode('ignore')
-  t.deepEqual(await getRange(server.url, 10, 14), [10, 11, 12, 13])
-  t.deepEqual(await getRange(server.url, 96), [96, 97, 98, 99])
-  t.deepEqual(await getRange(server.url, 0, 100), [...OBJECT])
+  const ignored = { message: /requires HTTP 206, received 200: the server ignored the Range header/ }
+  await t.throwsAsync(getRange(server.url, 10, 14), ignored)
+  await t.throwsAsync(getRange(server.url, 96), ignored)
+  // even when the whole object is exactly the range asked for
+  await t.throwsAsync(getRange(server.url, 0, 100), ignored)
+  // a read with no range sends no Range header, so a 200 is the answer
   t.deepEqual(await getRange(server.url), [...OBJECT])
-  await t.throwsAsync(getRange(server.url, 90, 110), { message: /past the end/ })
 })
 
 test('getObjectRange rejects a 206 for other bytes', async (t) => {
@@ -137,7 +139,7 @@ function shard(): Uint8Array {
 // Writing the repository needs filesystem storage, which only the napi build has.
 const napiOnly = wasmBindgen ? test.skip : test
 
-napiOnly('reads a sharded array whether or not the server honors Range', async (t) => {
+napiOnly('reads a sharded array, and fails clearly when the server ignores Range', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'icechunk-fetch-storage-'))
   t.teardown(() => rm(root, { recursive: true, force: true }))
 
@@ -175,15 +177,18 @@ napiOnly('reads a sharded array whether or not the server honors Range', async (
 
   const server = await serve({ root })
   t.teardown(server.close)
-  for (const mode of ['honor', 'ignore', 'hide-content-range'] as const) {
+  const read = async (mode: RangeMode) => {
     server.setMode(mode)
     const repo = await Repository.open(Storage.newCustom(fetchStorageBackend(server.url)))
     const reader = await repo.readonlySession({ branch: 'main' })
     const arr = await zarr.open(zarr.root(reader.store).resolve('/a'), { kind: 'array' })
     // The inner chunk at (1, 0): its own ranged read, after the index's
     const { data } = await zarr.get(arr, [zarr.slice(INNER, INNER + 2), zarr.slice(0, 3)])
+    return [...(data as Uint8Array)]
+  }
+  for (const mode of ['honor', 'hide-content-range'] as const) {
     t.deepEqual(
-      [...(data as Uint8Array)],
+      await read(mode),
       [
         value(INNER, 0),
         value(INNER, 1),
@@ -195,4 +200,7 @@ napiOnly('reads a sharded array whether or not the server honors Range', async (
       mode,
     )
   }
+  // Before, the whole shard was read as its index, and the read failed with
+  // "byte range Bounded(...) is out of bounds for chunk of length 4160"
+  await t.throwsAsync(read('ignore'), { message: /requires HTTP 206, received 200/ })
 })
