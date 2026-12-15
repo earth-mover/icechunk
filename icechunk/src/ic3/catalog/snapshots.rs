@@ -407,7 +407,10 @@ pub(crate) mod tests {
     use chrono::{DateTime, TimeZone as _, Utc};
     use futures::{Stream, TryStreamExt as _};
     use icechunk_macros::tokio_test;
-    use rand::{RngExt as _, SeedableRng as _, rngs::SmallRng};
+    use rand::{
+        RngExt as _, SeedableRng as _,
+        rngs::{SmallRng, StdRng},
+    };
 
     use super::*;
     use crate::{
@@ -507,6 +510,18 @@ pub(crate) mod tests {
         (0..n).map(|i| (i.checked_sub(1), None)).collect()
     }
 
+    /// The id [`new_snapshot_id`] would give at `at(i)`, with a random half that is
+    /// the same on every run and platform: leaves close at a compressed size, so random
+    /// ids would move page boundaries between runs.
+    fn fixed_snapshot_id(i: usize) -> SnapshotId {
+        let millis = at(i as i64).timestamp_millis().to_be_bytes();
+        let random: [u8; 6] = StdRng::seed_from_u64(i as u64).random();
+        let mut buf = [0u8; 12];
+        buf[0..6].copy_from_slice(&millis[2..8]);
+        buf[6..12].copy_from_slice(&random);
+        SnapshotId::new(buf)
+    }
+
     /// Snapshots `0..shape.len()` with ids at increasing times and generations by
     /// depth; the newest `in_info` entries are in the repo info, the rest in the tree.
     async fn history(
@@ -535,7 +550,7 @@ pub(crate) mod tests {
                 message: format!("snapshot {i}"),
                 metadata: SnapshotProperties::new(),
             };
-            snaps.push((new_snapshot_id(at(i as i64))?, entry));
+            snaps.push((fixed_snapshot_id(i), entry));
         }
         let split = snaps.len().saturating_sub(in_info);
         let records = snaps[..split]
