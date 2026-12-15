@@ -61,7 +61,9 @@ const session = await repo.readonlySession({ branch: 'main' })
 const keys = await session.store.list()
 ```
 
-The repository must be on S3-compatible storage with public read access and XML listing enabled. `createFetchStorage` uses the browser `fetch` API under the hood, so it works in any environment where `fetch` is available.
+The repository must allow public reads. Fetch storage lists objects (with the S3 XML API) only for repositories written by Icechunk 1; opening and reading newer ones takes only `GET` requests. `createFetchStorage` uses the `fetch` API under the hood, so it works in any environment where `fetch` is available.
+
+To read a **private bucket** (presigned URLs, a token, cookies), implement the storage with `Storage.newCustom()` and authenticate each `GET` there: see [Private buckets](https://icechunk.io/en/latest/reference/icechunk-js/#private-buckets) for a complete example.
 
 #### Custom Storage Backends
 
@@ -88,6 +90,8 @@ const storage = Storage.newCustom({
 ```
 
 > **Note:** Callbacks use the Node.js error-first convention — the first argument is always `null` (reserved for errors) and the actual arguments follow. Use `_err` to skip it.
+
+`getObjectRange` must return exactly the bytes from `rangeStart` up to (not including) `rangeEnd`. An HTTP server that ignores the `Range` header answers `200` with the whole object, so check for `206` and the length, as the [private bucket example](https://icechunk.io/en/latest/reference/icechunk-js/#private-buckets) does. Throw an error whose message contains `ObjectNotFound` for a missing object.
 
 This is the primary way to use cloud storage in the browser, where native Rust networking is unavailable. Each callback method maps to an operation on the underlying `Storage` trait. See the exported `Storage*` TypeScript interfaces for the full type signatures.
 
