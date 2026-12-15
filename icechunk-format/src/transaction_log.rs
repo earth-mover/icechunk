@@ -36,36 +36,30 @@ impl TransactionLog {
             Item = (NodeId, impl Iterator<Item = ChunkIndices>),
         > + DoubleEndedIterator,
         sorted_moves: impl Iterator<Item = Move>,
-    ) -> Self {
+    ) -> IcechunkResult<Self> {
         // TODO: what's a good capacity?
         let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(1_024 * 1_024);
 
         //let new_groups = Some(builder.create_vector(sorted_new_groups.as_slice()));
-        let new_groups = Some(builder.create_vector_from_iter(
-            sorted_new_groups.map(|id| generated::ObjectId8::new(&id.0)),
-        ));
-        let new_arrays = Some(builder.create_vector_from_iter(
-            sorted_new_arrays.map(|id| generated::ObjectId8::new(&id.0)),
-        ));
-        let deleted_groups = Some(builder.create_vector_from_iter(
-            sorted_deleted_groups.map(|id| generated::ObjectId8::new(&id.0)),
-        ));
-        let deleted_arrays = Some(builder.create_vector_from_iter(
-            sorted_deleted_arrays.map(|id| generated::ObjectId8::new(&id.0)),
-        ));
-        let updated_groups = Some(builder.create_vector_from_iter(
-            sorted_updated_groups.map(|id| generated::ObjectId8::new(&id.0)),
-        ));
-        let updated_arrays = Some(builder.create_vector_from_iter(
-            sorted_updated_arrays.map(|id| generated::ObjectId8::new(&id.0)),
-        ));
+        let new_groups = stored_ids(sorted_new_groups)?;
+        let new_groups = Some(builder.create_vector(new_groups.as_slice()));
+        let new_arrays = stored_ids(sorted_new_arrays)?;
+        let new_arrays = Some(builder.create_vector(new_arrays.as_slice()));
+        let deleted_groups = stored_ids(sorted_deleted_groups)?;
+        let deleted_groups = Some(builder.create_vector(deleted_groups.as_slice()));
+        let deleted_arrays = stored_ids(sorted_deleted_arrays)?;
+        let deleted_arrays = Some(builder.create_vector(deleted_arrays.as_slice()));
+        let updated_groups = stored_ids(sorted_updated_groups)?;
+        let updated_groups = Some(builder.create_vector(updated_groups.as_slice()));
+        let updated_arrays = stored_ids(sorted_updated_arrays)?;
+        let updated_arrays = Some(builder.create_vector(updated_arrays.as_slice()));
 
         let id = generated::ObjectId12::new(&id.0);
         let id = Some(&id);
         // TODO: very inefficient
         let updated_chunks = sorted_updated_chunks
             .map(|(node_id, chunks)| {
-                let node_id = generated::ObjectId8::new(&node_id.0);
+                let node_id = stored_id(&node_id)?;
                 let node_id = Some(&node_id);
                 let chunks = chunks
                     .map(|indices| {
@@ -77,20 +71,20 @@ impl TransactionLog {
                     })
                     .collect::<Vec<_>>();
                 let chunks = Some(builder.create_vector(chunks.as_slice()));
-                generated::ArrayUpdatedChunks::create(
+                Ok(generated::ArrayUpdatedChunks::create(
                     &mut builder,
                     &generated::ArrayUpdatedChunksArgs { node_id, chunks },
-                )
+                ))
             })
-            .collect::<Vec<_>>();
+            .collect::<IcechunkResult<Vec<_>>>()?;
         let updated_chunks = builder.create_vector(updated_chunks.as_slice());
         let updated_chunks = Some(updated_chunks);
 
-        let moved_nodes: Vec<_> = sorted_moves
+        let moved_nodes = sorted_moves
             .map(|Move { from, to, node_id, node_type }| {
                 let from = builder.create_string(from.to_string().as_str());
                 let to = builder.create_string(to.to_string().as_str());
-                let node_id = generated::ObjectId8::new(&node_id.0);
+                let node_id = stored_id(&node_id)?;
                 let node_id = Some(&node_id);
                 let node_type: generated::NodeType = node_type.into();
                 let args = MoveOperationArgs {
@@ -99,9 +93,9 @@ impl TransactionLog {
                     node_id,
                     node_type,
                 };
-                MoveOperation::create(&mut builder, &args)
+                Ok(MoveOperation::create(&mut builder, &args))
             })
-            .collect();
+            .collect::<IcechunkResult<Vec<_>>>()?;
 
         let moved_nodes = Some(builder.create_vector(moved_nodes.as_slice()));
 
@@ -125,7 +119,7 @@ impl TransactionLog {
         let (mut buffer, offset) = builder.collapse();
         buffer.drain(0..offset);
         buffer.shrink_to_fit();
-        Self { buffer }
+        Ok(Self { buffer })
     }
 
     /// Check that `buffer` passes every check [`TransactionLog::from_buffer`] applies.
@@ -230,10 +224,9 @@ impl TransactionLog {
         &self,
         node: &NodeId,
     ) -> impl Iterator<Item = ChunkIndices> + '_ + use<'_> {
-        let arr = self
-            .root()
-            .updated_chunks()
-            .lookup_by_key(node.0, |a, b| a.node_id().0.cmp(b));
+        let arr = node.v2_bytes().and_then(|key| {
+            self.root().updated_chunks().lookup_by_key(key, |a, b| a.node_id().0.cmp(b))
+        });
 
         match arr {
             Some(arr) => Either::Left(arr.chunks().iter().map(From::from)),
@@ -252,34 +245,36 @@ impl TransactionLog {
     }
 
     pub fn group_created(&self, id: &NodeId) -> bool {
-        self.root().new_groups().lookup_by_key(id.0, |a, b| a.0.cmp(b)).is_some()
+        contains_id(self.root().new_groups(), id)
     }
 
     pub fn array_created(&self, id: &NodeId) -> bool {
-        self.root().new_arrays().lookup_by_key(id.0, |a, b| a.0.cmp(b)).is_some()
+        contains_id(self.root().new_arrays(), id)
     }
 
     pub fn group_deleted(&self, id: &NodeId) -> bool {
-        self.root().deleted_groups().lookup_by_key(id.0, |a, b| a.0.cmp(b)).is_some()
+        contains_id(self.root().deleted_groups(), id)
     }
 
     pub fn array_deleted(&self, id: &NodeId) -> bool {
-        self.root().deleted_arrays().lookup_by_key(id.0, |a, b| a.0.cmp(b)).is_some()
+        contains_id(self.root().deleted_arrays(), id)
     }
 
     pub fn group_updated(&self, id: &NodeId) -> bool {
-        self.root().updated_groups().lookup_by_key(id.0, |a, b| a.0.cmp(b)).is_some()
+        contains_id(self.root().updated_groups(), id)
     }
 
     pub fn array_updated(&self, id: &NodeId) -> bool {
-        self.root().updated_arrays().lookup_by_key(id.0, |a, b| a.0.cmp(b)).is_some()
+        contains_id(self.root().updated_arrays(), id)
     }
 
     pub fn chunks_updated(&self, id: &NodeId) -> bool {
-        self.root()
-            .updated_chunks()
-            .lookup_by_key(id.0, |a, b| a.node_id().0.cmp(b))
-            .is_some()
+        id.v2_bytes().is_some_and(|key| {
+            self.root()
+                .updated_chunks()
+                .lookup_by_key(key, |a, b| a.node_id().0.cmp(b))
+                .is_some()
+        })
     }
 
     #[expect(unsafe_code)]
@@ -329,49 +324,37 @@ impl TransactionLog {
         let new_groups = {
             let new_groups =
                 BTreeSet::from_iter(txs.iter().flat_map(|tx| tx.new_groups()));
-            let new_groups = Vec::from_iter(
-                new_groups.into_iter().map(|id| generated::ObjectId8::new(&id.0)),
-            );
+            let new_groups = stored_ids(new_groups.into_iter())?;
             Some(builder.create_vector(new_groups.as_slice()))
         };
         let new_arrays = {
             let new_arrays =
                 BTreeSet::from_iter(txs.iter().flat_map(|tx| tx.new_arrays()));
-            let new_arrays = Vec::from_iter(
-                new_arrays.into_iter().map(|id| generated::ObjectId8::new(&id.0)),
-            );
+            let new_arrays = stored_ids(new_arrays.into_iter())?;
             Some(builder.create_vector(new_arrays.as_slice()))
         };
         let deleted_groups = {
             let deleted_groups =
                 BTreeSet::from_iter(txs.iter().flat_map(|tx| tx.deleted_groups()));
-            let deleted_groups = Vec::from_iter(
-                deleted_groups.into_iter().map(|id| generated::ObjectId8::new(&id.0)),
-            );
+            let deleted_groups = stored_ids(deleted_groups.into_iter())?;
             Some(builder.create_vector(deleted_groups.as_slice()))
         };
         let deleted_arrays = {
             let deleted_arrays =
                 BTreeSet::from_iter(txs.iter().flat_map(|tx| tx.deleted_arrays()));
-            let deleted_arrays = Vec::from_iter(
-                deleted_arrays.into_iter().map(|id| generated::ObjectId8::new(&id.0)),
-            );
+            let deleted_arrays = stored_ids(deleted_arrays.into_iter())?;
             Some(builder.create_vector(deleted_arrays.as_slice()))
         };
         let updated_groups = {
             let updated_groups =
                 BTreeSet::from_iter(txs.iter().flat_map(|tx| tx.updated_groups()));
-            let updated_groups = Vec::from_iter(
-                updated_groups.into_iter().map(|id| generated::ObjectId8::new(&id.0)),
-            );
+            let updated_groups = stored_ids(updated_groups.into_iter())?;
             Some(builder.create_vector(updated_groups.as_slice()))
         };
         let updated_arrays = {
             let updated_arrays =
                 BTreeSet::from_iter(txs.iter().flat_map(|tx| tx.updated_arrays()));
-            let updated_arrays = Vec::from_iter(
-                updated_arrays.into_iter().map(|id| generated::ObjectId8::new(&id.0)),
-            );
+            let updated_arrays = stored_ids(updated_arrays.into_iter())?;
             Some(builder.create_vector(updated_arrays.as_slice()))
         };
         let updated_chunks = {
@@ -386,7 +369,7 @@ impl TransactionLog {
             let updated_chunks = updated_chunks
                 .into_iter()
                 .map(|(node_id, chunks)| {
-                    let node_id = generated::ObjectId8::new(&node_id.0);
+                    let node_id = stored_id(&node_id)?;
                     let node_id = Some(&node_id);
                     let chunks = chunks
                         .into_iter()
@@ -400,12 +383,12 @@ impl TransactionLog {
                         })
                         .collect::<Vec<_>>();
                     let chunks = Some(builder.create_vector(chunks.as_slice()));
-                    generated::ArrayUpdatedChunks::create(
+                    Ok(generated::ArrayUpdatedChunks::create(
                         &mut builder,
                         &generated::ArrayUpdatedChunksArgs { node_id, chunks },
-                    )
+                    ))
                 })
-                .collect::<Vec<_>>();
+                .collect::<IcechunkResult<Vec<_>>>()?;
 
             let updated_chunks = builder.create_vector(updated_chunks.as_slice());
             Some(updated_chunks)
@@ -467,7 +450,7 @@ impl TransactionLog {
                 (from.len() == to.len()) && (to.len() == node_id_len)
             });
 
-            let moved_nodes: Vec<_> = moved_map
+            let moved_nodes = moved_map
                 .into_values()
                 // sort by final path ("to"), to maintain consistency with how each
                 // individual tx_log was before
@@ -475,7 +458,7 @@ impl TransactionLog {
                 .map(|Move { to, from, node_id, node_type }| {
                     let from = builder.create_string(from.to_string().as_str());
                     let to = builder.create_string(to.to_string().as_str());
-                    let node_id = generated::ObjectId8::new(&node_id.0);
+                    let node_id = stored_id(&node_id)?;
                     let node_id = Some(&node_id);
                     let node_type: generated::NodeType = node_type.into();
                     let args = MoveOperationArgs {
@@ -484,9 +467,9 @@ impl TransactionLog {
                         node_id,
                         node_type,
                     };
-                    MoveOperation::create(&mut builder, &args)
+                    Ok(MoveOperation::create(&mut builder, &args))
                 })
-                .collect();
+                .collect::<IcechunkResult<Vec<_>>>()?;
             Some(builder.create_vector(moved_nodes.as_slice()))
         };
 
@@ -512,6 +495,20 @@ impl TransactionLog {
         buffer.shrink_to_fit();
         Ok(Self { buffer })
     }
+}
+
+fn stored_id(id: &NodeId) -> IcechunkResult<generated::ObjectId8> {
+    Ok(generated::ObjectId8::new(&id.try_v2_bytes().capture()?))
+}
+
+fn stored_ids(
+    ids: impl Iterator<Item = NodeId>,
+) -> IcechunkResult<Vec<generated::ObjectId8>> {
+    ids.map(|id| stored_id(&id)).collect()
+}
+
+fn contains_id(ids: flatbuffers::Vector<'_, generated::ObjectId8>, id: &NodeId) -> bool {
+    id.v2_bytes().is_some_and(|key| ids.lookup_by_key(key, |a, b| a.0.cmp(b)).is_some())
 }
 
 static ROOT_OPTIONS: VerifierOptions = VerifierOptions {
@@ -553,12 +550,12 @@ mod tests {
     #[icechunk_macros::test]
     fn test_merge() -> Result<(), Box<dyn std::error::Error>> {
         let mut cs1 = ChangeSet::for_edits();
-        let added_group = NodeId::random();
-        let added_array = NodeId::random();
-        let deleted_group = NodeId::random();
-        let deleted_array = NodeId::random();
-        let updated_group = NodeId::random();
-        let chunk_added = NodeId::random();
+        let added_group = NodeId::random_v2();
+        let added_array = NodeId::random_v2();
+        let deleted_group = NodeId::random_v2();
+        let deleted_array = NodeId::random_v2();
+        let updated_group = NodeId::random_v2();
+        let chunk_added = NodeId::random_v2();
         cs1.add_group("/g1".try_into().unwrap(), added_group.clone(), Bytes::new())?;
         cs1.delete_group("/g2".try_into().unwrap(), &deleted_group)?;
         cs1.add_array(
@@ -595,11 +592,11 @@ mod tests {
             vec![(chunk_added.clone(), 1)]
         );
 
-        let added_group2 = NodeId::random();
-        let deleted_group2 = NodeId::random();
-        let deleted_array2 = NodeId::random();
-        let updated_group2 = NodeId::random();
-        let chunk_added2 = NodeId::random();
+        let added_group2 = NodeId::random_v2();
+        let deleted_group2 = NodeId::random_v2();
+        let deleted_array2 = NodeId::random_v2();
+        let updated_group2 = NodeId::random_v2();
+        let chunk_added2 = NodeId::random_v2();
         let mut cs2 = ChangeSet::for_edits();
         cs2.add_group("/g1".try_into().unwrap(), added_group2.clone(), Bytes::new())?;
         cs2.delete_group("/g2".try_into().unwrap(), &deleted_group2)?;

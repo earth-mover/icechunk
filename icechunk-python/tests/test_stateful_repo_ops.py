@@ -80,6 +80,15 @@ class NewSyncStoreWrapper(SyncStoreWrapper):
 
 MAX_TEXT_SIZE = 120
 
+
+def has_lone_surrogates(doc: bytes) -> bool:
+    try:
+        json.dumps(json.loads(doc), ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
 keys = st.lists(zrst.node_names, min_size=1, max_size=4).map("/".join)
 metadata_paths = keys.map(lambda x: x + "/zarr.json")
 v3_array_metadata = zrst.array_metadata(
@@ -89,6 +98,11 @@ v3_array_metadata = zrst.array_metadata(
     ),  # set min_side to one
     attributes=simple_attrs,
 ).map(lambda x: x.to_buffer_dict(prototype=default_buffer_prototype())["zarr.json"])
+# ic3 intentionally rejects zarr.json with lone surrogates, which Python's json writes
+# as `\ud800`-style escapes
+v3_array_metadata = v3_array_metadata.filter(
+    lambda buf: not has_lone_surrogates(buf.to_bytes())
+)
 
 
 # The ic.UpdateType cass has `updated_at` and `backup_path`, which we do not care about
@@ -121,6 +135,13 @@ class ConfigChangedUpdateModel(UpdateModel):
 @dataclass(eq=False)
 class MetadataChangedUpdateModel(UpdateModel):
     ictype = ic.UpdateType.MetadataChanged
+
+
+@dataclass(eq=False)
+class FeatureFlagChangedUpdateModel(UpdateModel):
+    ictype = ic.UpdateType.FeatureFlagChanged
+    id: int
+    new_value: bool | None
 
 
 @dataclass(eq=False)
@@ -250,6 +271,12 @@ class Model:
 
         self.ops_log: list[UpdateModel] = []
         self.migrated: bool = False
+        # An upgrade to spec version 3 converted the snapshots and didn't switch: GC
+        # and expiration are disabled, and the metadata holds their earlier values.
+        self.upgrade_converted: bool = False
+        # The repository was upgraded to spec version 3 and still has its Icechunk 2
+        # files: `delete_icechunk_2_files` hasn't run.
+        self.icechunk_2_files: bool = False
 
         # a tag once created, can never be recreated even after expiration
         self.created_tags: set[str] = set()
@@ -308,6 +335,32 @@ class Model:
             # V1 does not pair every snapshot with a tx log, so the file
             # invariants exempt everything that predates the migration.
             self.v1_era_snapshots = set(self.commits)
+
+    def convert_for_icechunk_3(self, gc_flag: int, expiration_flag: int) -> None:
+        """An upgrade to spec version 3 that converted the snapshots. The first one
+        saves the two flags in the metadata, then disables them."""
+        if not self.upgrade_converted:
+            self.ops_log += [
+                MetadataChangedUpdateModel(),
+                FeatureFlagChangedUpdateModel(gc_flag, False),
+                FeatureFlagChangedUpdateModel(expiration_flag, False),
+            ]
+        self.upgrade_converted = True
+
+    def switch_to_icechunk_3(self, parents: dict[str, str | None]) -> None:
+        """The switch. Every snapshot of the repo info has a spec version 3 object
+        with the same id and parent; flags and metadata are as before the upgrade."""
+        self.upgrade_converted = False
+        self.ops_log.append(RepoMigratedUpdateModel(2, 3))
+        self.spec_version = 3
+        for snap_id, parent_id in parents.items():
+            self.commits[snap_id].parent_id = parent_id
+        # Icechunk 2 snapshot files no repo info entry lists get no spec version 3
+        # object, and spec version 3 GC never deletes Icechunk 2 snapshot files.
+        self.ondisk_snaps = dict(self.commits)
+        # spec version 3 has no transaction logs
+        self.pruned_ancestor_tx_logs = {}
+        self.icechunk_2_files = True
 
     @property
     def has_commits(self) -> bool:
@@ -420,6 +473,13 @@ class Model:
         delete_expired_branches: bool,
         delete_expired_tags: bool,
     ) -> ExpireInfo:
+        if self.spec_version >= 3:
+            return self.expire_snapshots_v3(
+                expired_snaps,
+                older_than=older_than,
+                delete_expired_branches=delete_expired_branches,
+                delete_expired_tags=delete_expired_tags,
+            )
         # modeling expiration like icechunk does is complicated because of re-parenting logic.
         # Instead we assume that icechunk expired the right commits, and then we check that
         # the repo invariants hold.
@@ -548,6 +608,145 @@ class Model:
             deleted_tags=tags_to_delete,
         )
 
+    def ancestor_chain(self, snap_id: str) -> list[str]:
+        """`snap_id` and its ancestors in `commits`, nearest first."""
+        chain = []
+        current: str | None = snap_id
+        while current is not None:
+            chain.append(current)
+            current = self.commits[current].parent_id
+        return chain
+
+    def expire_snapshots_v3(
+        self,
+        released: set[str],
+        *,
+        older_than: datetime.datetime,
+        delete_expired_branches: bool,
+        delete_expired_tags: bool,
+    ) -> ExpireInfo:
+        """Spec version 3: computes what expiration keeps, by brute force, checks
+        that the repository released exactly the rest, and applies it."""
+        expired = {
+            snap_id
+            for snap_id, snap in self.commits.items()
+            if snap.written_at < older_than and snap.parent_id is not None
+        }
+        seeds = set(self.commits) - expired
+        seeds.add(self.branch_heads[DEFAULT_BRANCH])
+        if not delete_expired_branches:
+            seeds.update(self.branch_heads.values())
+        if not delete_expired_tags:
+            seeds.update(tag.commit_id for tag in self.tags.values())
+
+        chains = {snap_id: self.ancestor_chain(snap_id) for snap_id in self.commits}
+        ancestors = {snap_id: set(chain) for snap_id, chain in chains.items()}
+
+        def merge_base(a: str, b: str) -> str:
+            # every chain ends at the first snapshot, so there is always one
+            return next(x for x in chains[a] if x in ancestors[b])
+
+        kept = set(seeds)
+        while True:
+            bases = {merge_base(a, b) for a, b in itertools.combinations(kept, 2)}
+            if bases <= kept:
+                break
+            kept |= bases
+
+        expected = set(self.commits) - kept
+        assert released == expected, (
+            f"released mismatch: only repo={released - expected}, "
+            f"only model={expected - released}"
+        )
+
+        # computed on the old parents, applied after
+        new_parents = {
+            snap_id: next((x for x in chains[snap_id][1:] if x in kept), None)
+            for snap_id in kept
+        }
+        for snap_id, parent_id in new_parents.items():
+            self.commits[snap_id].parent_id = parent_id
+        # released snapshots stay in `ondisk_snaps` until GC deletes them
+        for snap_id in released:
+            del self.commits[snap_id]
+
+        tags_to_delete = (
+            {k for k, v in self.tags.items() if v.commit_id in expired}
+            if delete_expired_tags
+            else set()
+        )
+        branches_to_delete = (
+            {
+                k
+                for k, v in self.branch_heads.items()
+                if k != DEFAULT_BRANCH and v in expired
+            }
+            if delete_expired_branches
+            else set()
+        )
+        note(f"deleting tags {tags_to_delete=!r}")
+        note(f"deleting branches {branches_to_delete=!r}")
+        for tag in tags_to_delete:
+            self._delete_tag(tag)
+        for branch in branches_to_delete:
+            self._delete_branch(branch)
+
+        self.ops_log.append(ExpirationRanUpdateModel())
+        return ExpireInfo(
+            expired_snapshots=released,
+            deleted_branches=branches_to_delete,
+            deleted_tags=tags_to_delete,
+        )
+
+    def garbage_collect_v3(
+        self,
+        older_than: datetime.datetime,
+        created_at_by_id: dict[str, datetime.datetime],
+    ) -> set[str]:
+        """Spec version 3: the snapshot objects GC deletes. GC removes the entries
+        nothing live reaches and never re-parents."""
+
+        def old(snap_id: str) -> bool:
+            # an object the listing lacks can't be deleted by this run
+            created_at = created_at_by_id.get(snap_id)
+            if created_at is None:
+                return False
+            if created_at.microsecond == 0:
+                return created_at + datetime.timedelta(seconds=1) <= older_than
+            return created_at < older_than
+
+        def reached(roots: set[str]) -> set[str]:
+            out: set[str] = set()
+            for root in roots:
+                current: str | None = root
+                while current is not None and current not in out:
+                    out.add(current)
+                    current = self.commits[current].parent_id
+            return out
+
+        by_refs = reached(set(self.refs_iter()))
+        too_new = {
+            snap_id
+            for snap_id in self.commits
+            if snap_id not in by_refs and not old(snap_id)
+        }
+        live = by_refs | reached(too_new)
+
+        deleted = {
+            snap_id
+            for snap_id in self.ondisk_snaps
+            if snap_id not in live and old(snap_id)
+        }
+        # every entry that is not live is old, so its object goes with it
+        assert set(self.commits) - live <= deleted
+        for snap_id in deleted:
+            self.commits.pop(snap_id, None)
+            del self.ondisk_snaps[snap_id]
+
+        note(f"Deleted snapshots in model: {deleted!r}")
+        self.ops_log.append(GCRanUpdateModel())
+        return deleted
+
     def reachable_snapshots(self) -> set[str]:
         assert self.initial_snapshot_id is not None
         # V1 walks parent pointers in the snapshot files, so a snapshot dropped
@@ -575,6 +774,8 @@ class Model:
         The created_at_by_id dict must be captured *before* calling Rust
         GC, since GC deletes the files from storage.
         """
+        if self.spec_version >= 3:
+            return self.garbage_collect_v3(older_than, created_at_by_id)
         reachable_snaps = self.reachable_snapshots()
 
         def created_entirely_before(created_at: datetime.datetime) -> bool:
@@ -722,7 +923,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
     @initialize(
         data=st.data(),
         target=branches,
-        spec_version=st.sampled_from([1, 2]),
+        # spec version 3 in half of the examples
+        spec_version=st.sampled_from([1, 2, 3, 3]),
         # Both latencies are zero (~75%) or both non-zero (~25%)
         # to exercise the flushed_at vs created_at timing gap in GC.
         latency=st.one_of(
@@ -735,7 +937,7 @@ class VersionControlStateMachine(RuleBasedStateMachine):
     def initialize(
         self,
         data: st.DataObject,
-        spec_version: Literal[1, 2],
+        spec_version: Literal[1, 2, 3],
         latency: tuple[int, int] = (0, 0),
     ) -> str:
         write_latency_ms, read_latency_ms = latency
@@ -824,6 +1026,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.model.delete_doc(path)
 
     @precondition(lambda self: self.model.spec_version >= 2)
+    # replacing the metadata would drop the flag values a converting upgrade keeps there
+    @precondition(lambda self: not self.model.upgrade_converted)
     @rule(meta=simple_attrs)
     def set_metadata(self, meta: dict[str, Any]) -> None:
         note(f"setting metadata {meta!r}")
@@ -850,6 +1054,85 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         self.model.upgrade(dry_run)
         if not dry_run:
             assert self.repo.spec_version == 2
+
+    @rule(
+        dry_run=st.booleans(),
+        switch=st.booleans(),
+        check=st.sampled_from(["tips", "all", "none"]),
+    )
+    @precondition(lambda self: self.model.spec_version == 2)
+    def upgrade_to_spec_version_3(
+        self, dry_run: bool, switch: bool, check: Literal["tips", "all", "none"]
+    ) -> None:
+        note(f"upgrading to spec version 3 {dry_run=!r} {switch=!r} {check=!r}")
+        flag_ids = {flag.name: flag.id for flag in self.repo.feature_flags()}
+        parents = {
+            snap_id: self.repo.lookup_snapshot(snap_id).parent_id
+            for snap_id in self.model.commits
+        }
+        ops_before = [(op.kind, op.updated_at) for op in self.repo.ops_log()]
+        was_converted = self.model.upgrade_converted
+
+        self.repo = icechunk.upgrade_icechunk_repository(
+            self.repo, dry_run=dry_run, switch=switch, check=check
+        )
+        # uncommitted changes went with the old repository object
+        branch = (
+            self.model.branch
+            if self.model.branch in self.model.branch_heads
+            else DEFAULT_BRANCH
+        )
+        self.session = self.repo.writable_session(branch)
+        self.model.checkout_branch(branch)
+
+        if dry_run:
+            assert self.repo.spec_version == 2
+            assert [(op.kind, op.updated_at) for op in self.repo.ops_log()] == ops_before
+            return
+        self.model.convert_for_icechunk_3(
+            flag_ids["garbage_collection"], flag_ids["expiration"]
+        )
+        if not switch:
+            assert self.repo.spec_version == 2
+            disabled = {flag.name for flag in self.repo.disabled_feature_flags()}
+            assert {"garbage_collection", "expiration"} <= disabled
+            return
+
+        assert self.repo.spec_version == 3
+        assert {
+            snap_id: self.repo.lookup_snapshot(snap_id).parent_id for snap_id in parents
+        } == parents
+        # the whole Icechunk 2 ops log, under what the upgrade added
+        ops_after = [(op.kind, op.updated_at) for op in self.repo.ops_log()]
+        added = 1 if was_converted else 4
+        assert len(ops_after) == len(ops_before) + added
+        assert ops_after[added:] == ops_before
+        self.model.switch_to_icechunk_3(parents)
+
+    @rule(dry_run=st.booleans())
+    @precondition(lambda self: self.model.icechunk_2_files)
+    def delete_icechunk_2_files(self, dry_run: bool) -> None:
+        assert self.storage is not None
+        before = {obj.key for obj in self.storage.list_objects_metadata()}
+        icechunk_2 = {
+            key
+            for key in before
+            if key.startswith(("manifests/", "transactions/", "overwritten/", "refs/"))
+            or key == "config.yaml"
+            or (key.startswith("snapshots/") and key.count("/") == 1)
+        }
+        note(f"deleting {len(icechunk_2)} Icechunk 2 files {dry_run=!r}")
+
+        report = icechunk.delete_icechunk_2_files(self.repo, dry_run=dry_run)
+
+        after = {obj.key for obj in self.storage.list_objects_metadata()}
+        assert report.failed == 0
+        assert report.objects == len(icechunk_2)
+        if dry_run:
+            assert after == before
+        else:
+            assert after == before - icechunk_2
+            self.model.icechunk_2_files = False
 
     @rule(data=st.data())
     def reopen_repository(self, data: st.DataObject) -> None:
@@ -1101,6 +1384,8 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.model.delete_tag(tag)
 
     @precondition(lambda self: bool(self.model.commits))
+    # disabled between an upgrade's conversion and its switch
+    @precondition(lambda self: not self.model.upgrade_converted)
     @rule(
         data=st.data(),
         delete_expired_branches=st.sampled_from([True, True, True, False]),
@@ -1157,6 +1442,10 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             delete_expired_branches=delete_expired_branches,
             delete_expired_tags=delete_expired_tags,
         )
+        if self.model.spec_version >= 3:
+            # every kept snapshot is re-parented to its nearest kept ancestor
+            for snap_id, commit in self.model.commits.items():
+                assert self.repo.lookup_snapshot(snap_id).parent_id == commit.parent_id
         # note(f"from model: {expected}")
         # note(f"actual: {actual}")
         # note(f"{actual_deleted_branches=!r}, {actual_deleted_tags=!r}")
@@ -1165,17 +1454,24 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         event(f"tags expired: {len(actual_deleted_tags)}")
         event(f"branches expired: {len(actual_deleted_branches)}")
 
-        # Check that expired snapshots are actually removed from ancestry
-        remaining_snapshot_ids = set()
-        for branch in branches_after:
-            remaining_snapshot_ids.add(
-                snapshot.id for snapshot in self.repo.ancestry(branch=branch)
-            )
+        # Check that expired snapshots are actually removed from ancestry.
+        # Not for V1: its released snapshots can include the rewritten tip.
+        if self.model.spec_version >= 2:
+            remaining_snapshot_ids: set[str] = set()
+            for branch in branches_after:
+                remaining_snapshot_ids.update(
+                    snapshot.id for snapshot in self.repo.ancestry(branch=branch)
+                )
 
-        expired_but_remaining = actual & remaining_snapshot_ids
-        assert not expired_but_remaining, (
-            f"Snapshots marked as expired but still in ancestry: {expired_but_remaining}"
-        )
+            expired_but_remaining = actual & remaining_snapshot_ids
+            assert not expired_but_remaining, (
+                f"Snapshots marked as expired but still in ancestry: {expired_but_remaining}"
+            )
+        if self.model.spec_version >= 3:
+            # released snapshots are gone from the repo info
+            for snap_id in actual:
+                with pytest.raises(IcechunkError, match=f"not found.*{snap_id}"):
+                    self.repo.lookup_snapshot(snap_id)
 
         assert actual_deleted_branches == expected.deleted_branches, (
             f"deleted branches mismatch: actual={actual_deleted_branches}, expected={expected.deleted_branches}"
@@ -1188,15 +1484,24 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             self.maybe_checkout_branch(branch)
 
     @precondition(lambda self: bool(self.model.commit_times))
+    # disabled between an upgrade's conversion and its switch
+    @precondition(lambda self: not self.model.upgrade_converted)
     @rule(data=st.data())
     def garbage_collect(self, data: st.DataObject) -> None:
         assert self.storage is not None
         older_than = draw_older_than(data, self.storage, self.repo)
         note(f"running garbage_collect for {older_than=!r}")
+
+        def counted(key: str) -> bool:
+            # spec version 3 objects fan out as `xx/yy/<id>` under the prefix; the
+            # flat keys are Icechunk 2 files an upgrade keeps, with the same ids
+            return self.model.spec_version < 3 or key.count("/") == 2
+
         # Capture snapshot created_at before Rust GC deletes files
         created_at_by_id = {
-            obj.key.removeprefix("snapshots/"): obj.created_at
+            obj.key.rsplit("/", 1)[-1]: obj.created_at
             for obj in self.storage.list_objects_metadata(prefix="snapshots")
+            if counted(obj.key)
         }
         summary = self.repo.garbage_collect(older_than)
         note(f"actual GC result {summary=!r}")
@@ -1205,6 +1510,22 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             summary.snapshots_deleted,
             expected,
         )
+        if self.model.spec_version >= 3:
+            stored = {
+                obj.key.rsplit("/", 1)[-1]
+                for obj in self.storage.list_objects_metadata(prefix="snapshots")
+                if counted(obj.key)
+            }
+            assert stored == set(self.model.ondisk_snaps), (
+                f"only stored={stored - set(self.model.ondisk_snaps)}, "
+                f"only model={set(self.model.ondisk_snaps) - stored}"
+            )
+            # GC never re-parents
+            for snap_id, commit in self.model.commits.items():
+                assert self.repo.lookup_snapshot(snap_id).parent_id == commit.parent_id
+            for snap_id in expected:
+                with pytest.raises(IcechunkError, match=f"not found.*{snap_id}"):
+                    self.repo.lookup_snapshot(snap_id)
 
         event(f"snapshots garbage collected: {len(expected)}")
 
@@ -1300,6 +1621,10 @@ class VersionControlStateMachine(RuleBasedStateMachine):
         ver = self.model.spec_version
         if ver == 1:
             return
+        elif ver == 3:
+            assert self.repo.get_metadata() == self.model.metadata
+            # FIXME(ic3): inspect_repo_info (deleted tags) is not supported in ic3
+            return
         elif ver == 2:
             expected = "2.0"
         else:
@@ -1309,7 +1634,12 @@ class VersionControlStateMachine(RuleBasedStateMachine):
 
         assert info["spec_version"] == expected
         assert set(info["deleted_tags"]) == self.model.deleted_tags
-        assert info["metadata"] == self.model.metadata
+        metadata = dict(info["metadata"])
+        if self.model.upgrade_converted:
+            # the earlier values of the two flags, kept until the switch
+            assert "icechunk_upgrade" in metadata
+            del metadata["icechunk_upgrade"]
+        assert metadata == self.model.metadata
 
         # the remaining fields (snapshots, branches, tags, ops_log) are checked by the other invariants
 
@@ -1330,7 +1660,26 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             if p.startswith("transactions/")
         }
 
-        if self.model.spec_version >= 2:
+        if self.model.spec_version >= 3:
+            # Spec version 3 snapshot keys fan out (`snapshots/xx/yy/<id>`) and
+            # there are no transaction logs.
+            # The flat keys are Icechunk 2 files an upgrade keeps; they don't count.
+            snapshot_ids = {p.rsplit("/", 1)[-1] for p in snapshots if p.count("/") == 2}
+            refs = [("branch", b) for b in self.repo.list_branches()] + [
+                ("tag", t) for t in self.repo.list_tags()
+            ]
+            for kind, name in refs:
+                ancestry = (
+                    self.repo.ancestry(branch=name)
+                    if kind == "branch"
+                    else self.repo.ancestry(tag=name)
+                )
+                for snap in ancestry:
+                    assert snap.id in snapshot_ids, (
+                        f"ancestry snapshot {snap.id} ({kind} {name!r}) has no "
+                        f"snapshot file"
+                    )
+        elif self.model.spec_version >= 2:
             # Reads depend on this invariant. Every snapshot in every
             # ref's ancestry must have its snapshot file and its own tx
             # log. Each pruned ancestor must have its tx log. Files
@@ -1387,7 +1736,10 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             else:
                 assert snapshots - {INITIAL_SNAPSHOT} == transactions
 
-        if self.model.spec_version >= 2:
+        if self.model.spec_version >= 3:
+            if not self.model.icechunk_2_files:
+                assert not any(p.startswith("overwritten/") for p in paths)
+        elif self.model.spec_version >= 2:
             ops = list(self.repo.ops_log())
             backups = set(
                 f"overwritten/{update.backup_path}"

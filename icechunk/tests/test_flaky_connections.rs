@@ -387,6 +387,9 @@ async fn conditional_put_repro(
     toxic_removal_delay_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 300 bytes: snapshot/transaction PUT responses fit, repo_info doesn't.
+    // FIXME(ic3): pinned to spec version 2: the toxic budget is sized for the
+    // spec 2 objects; ic3 creation (catalog/created, the first root, then
+    // `recent`) isn't covered
     with_lost_response_harness(
         backend,
         proxy_label,
@@ -400,7 +403,7 @@ async fn conditional_put_repro(
                     storage: Some(settings),
                     ..Default::default()
                 })
-                .spec_version(SpecVersionBin::default())
+                .spec_version(SpecVersionBin::V2)
                 .check_clean_root(false)
                 .execute()
                 .await;
@@ -482,10 +485,7 @@ async fn put_to_hung_server(
     port: u16,
     attempt_timeout_ms: u32,
     wait: Duration,
-) -> Result<
-    Option<icechunk::storage::StorageResult<icechunk::storage::VersionedUpdateResult>>,
-    Box<dyn std::error::Error>,
-> {
+) -> Result<Option<icechunk::storage::StorageResult<()>>, Box<dyn std::error::Error>> {
     let proxy_name = setup_toxiproxy(proxy_label, port).await?;
     let storage = build_proxied_storage(backend, proxy_label, port).await?;
     let settings = icechunk::storage::Settings {
@@ -522,7 +522,7 @@ async fn put_to_hung_server(
             Bytes::from_static(b"data"),
             None,
             Default::default(),
-            None,
+            icechunk::storage::WriteHint::Atomic,
         ),
     )
     .await;
@@ -597,13 +597,13 @@ async fn zero_byte_conditional_put_lost_response()
         |storage, settings, toxic_remover| async move {
             let ctx = StorageContext::unattributed(&settings);
             let result = storage
-                .put_object(
+                .put_object_conditional(
                     &ctx,
                     "zero-byte-test",
                     Bytes::new(),
                     None,
                     Default::default(),
-                    Some(&icechunk::storage::VersionInfo::for_creation()),
+                    icechunk::storage::PutCondition::Create,
                 )
                 .await;
             toxic_remover.await??;

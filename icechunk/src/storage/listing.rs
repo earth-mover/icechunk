@@ -8,6 +8,7 @@
 //! listing.
 
 use std::{
+    fmt,
     num::NonZeroU16,
     sync::{
         Arc, LazyLock,
@@ -27,7 +28,16 @@ use tracing::debug;
 
 use crate::{
     Storage,
-    format::{OBJECT_ID_ONE_CHAR_PREFIXES, OBJECT_ID_TWO_CHAR_PREFIXES},
+    format::{
+        ChunkId, FileTypeTag, OBJECT_ID_ONE_CHAR_PREFIXES, OBJECT_ID_TWO_CHAR_PREFIXES,
+        ObjectId, SnapshotId,
+        v3::{
+            ids::{
+                WriterId, chunk_name, fanout_name, parse_chunk_name, snapshot_fanout_name,
+            },
+            page::PageId,
+        },
+    },
     repository::RepositoryResult,
     storage::{self, AttributionLabels, ListInfo, StorageContext},
 };
@@ -64,7 +74,7 @@ pub(crate) async fn list_object_ids<'a, Id>(
     concurrency: NonZeroU16,
 ) -> RepositoryResult<BoxStream<'a, RepositoryResult<ListInfo<Id>>>>
 where
-    Id: for<'b> TryFrom<&'b str> + Send + std::fmt::Debug + 'static,
+    Id: ListedId + Send + fmt::Debug + 'static,
 {
     if !storage.lists_id_prefixes_natively() {
         // one pass over the prefix; fanning out would repeat the full listing
@@ -144,29 +154,135 @@ where
     Ok(stream.boxed())
 }
 
-pub(crate) fn convert_list_item<Id>(item: &ListInfo<String>) -> Option<ListInfo<Id>>
-where
-    Id: for<'b> TryFrom<&'b str>,
-{
-    let id = Id::try_from(item.id.as_str()).ok()?;
-    let created_at = item.created_at;
-    Some(ListInfo { created_at, id, size_bytes: item.size_bytes })
+/// An id read from a listed object name.
+pub(crate) trait ListedId: Sized {
+    /// `None` unless `name` is exactly the id's canonical encoding: every
+    /// listed id is a GC deletion candidate, and GC deletes by the canonical
+    /// name, so a lenient parse could delete another object than the one
+    /// listed.
+    fn from_listed_name(name: &str) -> Option<Self>;
+}
+
+impl<const SIZE: usize, T: FileTypeTag> ListedId for ObjectId<SIZE, T> {
+    fn from_listed_name(name: &str) -> Option<Self> {
+        Self::from_canonical_str(name)
+    }
+}
+
+/// A snapshot object of spec version 3, listed under `snapshots/`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ListedSnapshot(pub(crate) SnapshotId);
+
+/// A page of spec version 3, listed under its tree's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ListedPage(pub(crate) PageId);
+
+/// A native chunk of spec version 3, listed under `chunks/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ListedChunk {
+    pub(crate) writer: WriterId,
+    pub(crate) seq: u64,
+}
+
+// Each prints its key under the listed directory, `xx/yy/<name>`: the deleter
+// deletes what a listed id prints.
+impl fmt::Display for ListedSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&snapshot_fanout_name(&self.0))
+    }
+}
+
+impl fmt::Display for ListedPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&fanout_name(&self.0.to_string()))
+    }
+}
+
+impl fmt::Display for ListedChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&fanout_name(&chunk_name(&self.writer, self.seq)))
+    }
+}
+
+fn last_segment(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// `listed` if `name` is exactly the key it prints.
+fn at_its_key<T: fmt::Display>(listed: T, name: &str) -> Option<T> {
+    (listed.to_string() == name).then_some(listed)
+}
+
+impl ListedId for ListedSnapshot {
+    fn from_listed_name(name: &str) -> Option<Self> {
+        let id = SnapshotId::from_canonical_str(last_segment(name))?;
+        at_its_key(ListedSnapshot(id), name)
+    }
+}
+
+impl ListedId for ListedPage {
+    fn from_listed_name(name: &str) -> Option<Self> {
+        let id = PageId::from_canonical_str(last_segment(name))?;
+        at_its_key(ListedPage(id), name)
+    }
+}
+
+impl ListedId for ListedChunk {
+    fn from_listed_name(name: &str) -> Option<Self> {
+        let (writer, seq) = parse_chunk_name(last_segment(name))?;
+        at_its_key(ListedChunk { writer, seq }, name)
+    }
+}
+
+/// A chunk object listed under `chunks/`: a native chunk of spec version 3, or a
+/// chunk Icechunk 2 wrote, which an upgraded repository still references.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ListedAnyChunk {
+    Native(ListedChunk),
+    V2(ChunkId),
+}
+
+impl fmt::Display for ListedAnyChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ListedAnyChunk::Native(chunk) => chunk.fmt(f),
+            ListedAnyChunk::V2(id) => id.fmt(f),
+        }
+    }
+}
+
+impl ListedId for ListedAnyChunk {
+    fn from_listed_name(name: &str) -> Option<Self> {
+        // a native chunk is below two directories, an Icechunk 2 chunk is not
+        if name.contains('/') {
+            ListedChunk::from_listed_name(name).map(ListedAnyChunk::Native)
+        } else {
+            ChunkId::from_canonical_str(name).map(ListedAnyChunk::V2)
+        }
+    }
+}
+
+pub(crate) fn convert_list_item<Id: ListedId>(
+    item: &ListInfo<String>,
+) -> Option<ListInfo<Id>> {
+    let converted = Id::from_listed_name(item.id.as_str()).map(|id| ListInfo {
+        id,
+        created_at: item.created_at,
+        size_bytes: item.size_bytes,
+    });
+    if converted.is_none() {
+        debug!(list_info = ?item, "Ignoring a listed name that isn't a canonical object id");
+    }
+    converted
 }
 
 pub(crate) fn translate_list_infos<'a, Id>(
     s: impl Stream<Item = RepositoryResult<ListInfo<String>>> + Send + 'a,
 ) -> BoxStream<'a, RepositoryResult<ListInfo<Id>>>
 where
-    Id: for<'b> TryFrom<&'b str> + Send + std::fmt::Debug + 'a,
+    Id: ListedId + Send + fmt::Debug + 'a,
 {
-    s.try_filter_map(|info| async move {
-        let converted = convert_list_item(&info);
-        if converted.is_none() {
-            tracing::error!(list_info = ?info, "Error processing list item metadata");
-        }
-        Ok(converted)
-    })
-    .boxed()
+    s.try_filter_map(|info| async move { Ok(convert_list_item(&info)) }).boxed()
 }
 
 /// One step of the listing fan-out loop. `select!` arms cannot `yield`, so
@@ -189,7 +305,7 @@ async fn list_prefixes_worker<Id>(
     tx: mpsc::Sender<Vec<ListInfo<Id>>>,
 ) -> RepositoryResult<()>
 where
-    Id: for<'b> TryFrom<&'b str> + Send + std::fmt::Debug + 'static,
+    Id: ListedId + Send + fmt::Debug + 'static,
 {
     let ctx = StorageContext::without_node(&settings, &labels);
     loop {
@@ -205,12 +321,7 @@ where
             let mut page = Vec::with_capacity(items.len());
             for item in items {
                 let item = item.inject()?;
-                match convert_list_item(&item) {
-                    Some(info) => page.push(info),
-                    None => {
-                        tracing::error!(list_info = ?item, "Error processing list item metadata");
-                    }
-                }
+                page.extend(convert_list_item(&item));
             }
             if tx.send(page).await.is_err() {
                 return Ok(());
@@ -230,10 +341,24 @@ mod tests {
     use crate::{
         Repository,
         asset_manager::AssetManager,
-        format::{ChunkId, format_constants::SpecVersionBin},
+        format::{
+            ChunkId, SnapshotId,
+            format_constants::SpecVersionBin,
+            v3::{
+                ids::{WriterId, chunk_name},
+                page::PageId,
+            },
+        },
         storage::{
             latency::LatencyStorage, logging::LoggingStorage, new_in_memory_storage,
         },
+    };
+    #[cfg(not(feature = "shuttle"))]
+    use crate::{
+        config::Ic3Config,
+        format::{ChunkIndices, Path, manifest::ChunkPayload, snapshot::ArrayShape},
+        ic3::{pages::PageDir, test_utils::create_v3},
+        storage::{Settings, StorageContext, WriteHint},
     };
 
     /// A repo with `n` zero-byte chunks whose ids all start with `"0"`, or with
@@ -443,6 +568,217 @@ mod tests {
             OBJECT_ID_TWO_CHAR_PREFIXES.len(),
             OBJECT_ID_ONE_CHAR_PREFIXES.len().pow(2)
         );
+    }
+
+    #[test]
+    fn ic3_names_are_listed_only_at_their_canonical_key() {
+        let id = SnapshotId::new([0xAB; 12]);
+        let text = id.to_string();
+        let key = format!("{}/{}/{text}", &text[10..12], &text[12..14]);
+        assert_eq!(
+            ListedSnapshot::from_listed_name(&key),
+            Some(ListedSnapshot(id.clone()))
+        );
+        assert_eq!(ListedSnapshot(id).to_string(), key);
+        let bad = [
+            text.clone(),            // the Icechunk 2 layout
+            format!("00/00/{text}"), // another directory
+            key.to_lowercase(),
+            format!("{key}/x"),
+            format!("x/{key}"),
+        ];
+        for name in &bad {
+            assert_eq!(ListedSnapshot::from_listed_name(name), None, "{name}");
+        }
+
+        let page = PageId::new([0xCD; 12]);
+        let text = page.to_string();
+        let key = format!("{}/{}/{text}", &text[0..2], &text[2..4]);
+        assert_eq!(ListedPage::from_listed_name(&key), Some(ListedPage(page.clone())));
+        assert_eq!(ListedPage(page).to_string(), key);
+        for name in [text.clone(), format!("00/00/{text}"), key.to_lowercase()] {
+            assert_eq!(ListedPage::from_listed_name(&name), None, "{name}");
+        }
+
+        let chunk = ListedChunk { writer: WriterId([0xAB; 16]), seq: 7 };
+        let name = chunk_name(&chunk.writer, chunk.seq);
+        let key = format!("{}/{}/{name}", &name[0..2], &name[2..4]);
+        assert_eq!(ListedChunk::from_listed_name(&key), Some(chunk));
+        assert_eq!(chunk.to_string(), key);
+        // a name with another hash prefix, in the directories that prefix gives
+        let first = if name.starts_with('0') { '1' } else { '0' };
+        let forged = format!("{first}{}", &name[1..]);
+        let forged_key = format!("{}/{}/{forged}", &forged[0..2], &forged[2..4]);
+        for bad in [name.clone(), format!("00/00/{name}"), forged_key] {
+            assert_eq!(ListedChunk::from_listed_name(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn chunks_of_both_kinds_are_listed_at_their_canonical_key() {
+        let native = ListedChunk { writer: WriterId([0xAB; 16]), seq: 7 };
+        let name = chunk_name(&native.writer, native.seq);
+        let key = format!("{}/{}/{name}", &name[0..2], &name[2..4]);
+        assert_eq!(
+            ListedAnyChunk::from_listed_name(&key),
+            Some(ListedAnyChunk::Native(native))
+        );
+        assert_eq!(ListedAnyChunk::Native(native).to_string(), key);
+
+        let id = ChunkId::new([0xCD; 12]);
+        let text = id.to_string();
+        assert_eq!(
+            ListedAnyChunk::from_listed_name(&text),
+            Some(ListedAnyChunk::V2(id.clone()))
+        );
+        assert_eq!(ListedAnyChunk::V2(id).to_string(), text);
+
+        let bad = [
+            name.clone(),            // a native name outside its directories
+            format!("00/00/{name}"), // a native name in other directories
+            format!("{}/{}/{text}", &text[0..2], &text[2..4]), // an id in directories
+            text.to_lowercase(),
+            format!("{text}0"),
+            "ZZ/ZZ/NOTACHUNK".to_string(),
+            String::new(),
+        ];
+        for name in &bad {
+            assert_eq!(ListedAnyChunk::from_listed_name(name), None, "{name}");
+        }
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio_test]
+    async fn ic3_objects_are_listed_through_their_fan_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let ic3 = Ic3Config {
+            in_record_refs_max_bytes: Some(256),
+            chunk_refs_leaf_target_bytes: Some(1 << 10),
+            internal_target_bytes: Some(1 << 10),
+            root_budget_bytes: Some(1 << 10),
+            ..Ic3Config::default()
+        };
+        let repo = create_v3(&backend, &ic3).await?;
+        let mut session = repo.writable_session("main").await?;
+        session
+            .add_group(
+                Path::root(),
+                Bytes::from_static(
+                    br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
+                ),
+            )
+            .await?;
+        let path = Path::new("/a")?;
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [2000], "data_type": "int32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0, "codecs": [{"name": "bytes"}], "attributes": {},
+        }))?;
+        let shape = ArrayShape::new([(2000, 2000)]).expect("shape");
+        session.add_array(path.clone(), shape, None, meta.into()).await?;
+        // one stored chunk, over the inline threshold, and enough refs for
+        // chunk-refs pages
+        let coords = ChunkIndices(vec![0]);
+        let stored =
+            session.get_chunk_writer(&path, &coords)?(Bytes::from(vec![7u8; 1024]))
+                .await?;
+        let ChunkPayload::Native(native) = &stored else { panic!("a native chunk") };
+        let native = ListedChunk { writer: native.writer, seq: native.seq };
+        session.set_chunk_ref(path.clone(), coords, Some(stored.clone())).await?;
+        for i in 1..2000u32 {
+            let payload = ChunkPayload::Inline(Bytes::from(i.to_be_bytes().to_vec()));
+            session
+                .set_chunk_ref(path.clone(), ChunkIndices(vec![i]), Some(payload))
+                .await?;
+        }
+        let commit = session.commit("refs").execute().await?;
+        let snap = repo.asset_manager().fetch_snapshot_v3(&commit).await?;
+        assert!(snap.data.chunk_refs.object_count >= 2);
+        // a chunk as Icechunk 2 wrote it, at `chunks/<id>`
+        let v2_chunk = ChunkId::random();
+        repo.asset_manager()
+            .write_chunk("/a", &[1], v2_chunk.clone(), Bytes::from_static(b"icechunk 2"))
+            .await?;
+
+        // keys that are not canonical names of their directory
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        for stray in [
+            format!("snapshots/{commit}"),
+            "chunks/ZZ/ZZ/NOTACHUNK".to_string(),
+            "chunk-refs/ZZ/ZZ/NOTAPAGE".to_string(),
+        ] {
+            backend
+                .put_object(
+                    &ctx,
+                    &stray,
+                    Bytes::new(),
+                    None,
+                    Vec::new(),
+                    WriteHint::NewObject,
+                )
+                .await?;
+        }
+
+        let concurrency = NonZeroU16::new(8).unwrap();
+        let v3 = SpecVersionBin::V3;
+        let plain =
+            crate::test_utils::logging_asset_manager(&backend, settings.clone(), v3).1;
+        let fanned = crate::test_utils::fanning_out_logging_asset_manager(
+            &backend,
+            settings.clone(),
+            v3,
+        )
+        .1;
+        for am in [plain, fanned] {
+            let mut snapshots: Vec<SnapshotId> = am
+                .list_ic3_snapshots(concurrency)
+                .await?
+                .map_ok(|info| info.id.0)
+                .try_collect()
+                .await?;
+            snapshots.sort();
+            let mut expected = vec![
+                repo.lookup_snapshot(&commit).await?.parent_id.unwrap(),
+                commit.clone(),
+            ];
+            expected.sort();
+            assert_eq!(snapshots, expected);
+            // the public lister reads the same objects
+            let mut public: Vec<SnapshotId> =
+                am.list_snapshots().await?.map_ok(|info| info.id).try_collect().await?;
+            public.sort();
+            assert_eq!(public, expected);
+
+            let pages: Vec<ListInfo<ListedPage>> = am
+                .list_ic3_pages(PageDir::ChunkRefs, concurrency)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(pages.len() as u64, snap.data.chunk_refs.object_count);
+            assert!(pages.iter().all(|page| page.size_bytes > 0));
+            let nodes: Vec<ListInfo<ListedPage>> = am
+                .list_ic3_pages(PageDir::Nodes, concurrency)
+                .await?
+                .try_collect()
+                .await?;
+            assert_eq!(nodes.len() as u64, snap.data.nodes.object_count);
+
+            let mut all: Vec<ListedAnyChunk> = am
+                .list_all_chunks(concurrency)
+                .await?
+                .map_ok(|info| info.id)
+                .try_collect()
+                .await?;
+            all.sort_by_key(|chunk| matches!(chunk, ListedAnyChunk::V2(_)));
+            assert_eq!(
+                all,
+                [ListedAnyChunk::Native(native), ListedAnyChunk::V2(v2_chunk.clone())]
+            );
+        }
+        Ok(())
     }
 
     #[test]

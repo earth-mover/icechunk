@@ -76,3 +76,6 @@ coverage.xml
 .mypy_cache/
 
 .benchmarks/
+
+# marimo session cache
+__marimo__/

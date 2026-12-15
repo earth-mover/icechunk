@@ -4,7 +4,7 @@
 #[cfg(feature = "object-store-azure")]
 use crate::config::{AzureCredentials, AzureStaticCredentials};
 use crate::config::{
-    CachingConfig, CompressionAlgorithm, CompressionConfig, ManifestConfig,
+    CachingConfig, CompressionAlgorithm, CompressionConfig, Ic3Config, ManifestConfig,
     ManifestPreloadCondition, ManifestPreloadConfig, ManifestSplitCondition,
     ManifestSplitDim, ManifestSplitDimCondition, ManifestSplittingConfig,
     RepoUpdateRetryConfig, S3Options, S3StaticCredentials,
@@ -236,6 +236,8 @@ prop_compose! {
      num_transaction_changes in option::of(0..10_000u64),
      num_bytes_attributes in option::of(0..10_000u64),
      num_bytes_chunks in option::of(0..10_000_000_000u64),
+     num_bytes_metadata_pages in option::of(0..10_000_000_000u64),
+     num_bytes_decoded_metadata_pages in option::of(0..10_000_000_000u64),
 ) -> CachingConfig {
         CachingConfig{
             num_snapshot_nodes,
@@ -243,6 +245,8 @@ prop_compose! {
             num_transaction_changes,
             num_bytes_attributes,
             num_bytes_chunks,
+            num_bytes_metadata_pages,
+            num_bytes_decoded_metadata_pages,
         }
     }
 }
@@ -478,6 +482,9 @@ prop_compose! {
         storage in option::of(storage_settings()),
         previous_file in option::of(any::<PathBuf>().prop_map(|path| path.to_string_lossy().to_string())),
         repo_update_retries in option::of(repo_update_retry_config()),
+        (max_concurrent_decodes, num_updates_per_repo_info_file) in
+            (option::of(any::<u16>()), option::of(any::<u16>())),
+        ic3 in option::of(ic3_config()),
         )
     -> RepositoryConfig {
         RepositoryConfig{
@@ -485,14 +492,57 @@ prop_compose! {
             get_partial_values_concurrency,
             compression,
             max_concurrent_requests,
-            max_concurrent_decodes: None,
+            max_concurrent_decodes,
             caching,
             manifest,
             virtual_chunk_containers,
             storage,
             previous_file,
             repo_update_retries,
-            num_updates_per_repo_info_file: None,
+            num_updates_per_repo_info_file,
+            ic3,
+        }
+    }
+}
+
+prop_compose! {
+    pub fn ic3_config()
+        ((node_leaf_target_bytes, chunk_refs_leaf_target_bytes, index_leaf_target_bytes, internal_target_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+        (decoded_cap_bytes, root_budget_bytes, delta_root_budget_bytes, index_root_budget_bytes, in_record_refs_max_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+        (delta_fanout, delta_tiers, zstd_level) in (option::of(any::<u8>()), option::of(any::<u8>()), option::of(any::<i32>())),
+        scan_read_ahead in option::of(any::<u16>()),
+        (merge_refs_batch, merge_lookup_batch) in (option::of(any::<u64>()), option::of(any::<u64>())),
+        (catalog_snapshots_low_bytes, catalog_snapshots_high_bytes, catalog_ops_low_bytes, catalog_ops_high_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+        (catalog_snapshot_leaf_target_bytes, catalog_ops_leaf_target_bytes, catalog_internal_target_bytes, catalog_root_budget_bytes)
+            in (option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>()), option::of(any::<u64>())),
+    ) -> Ic3Config {
+        Ic3Config {
+            node_leaf_target_bytes,
+            chunk_refs_leaf_target_bytes,
+            index_leaf_target_bytes,
+            internal_target_bytes,
+            decoded_cap_bytes,
+            root_budget_bytes,
+            delta_root_budget_bytes,
+            index_root_budget_bytes,
+            in_record_refs_max_bytes,
+            delta_fanout,
+            delta_tiers,
+            zstd_level,
+            scan_read_ahead,
+            merge_refs_batch,
+            merge_lookup_batch,
+            catalog_snapshots_low_bytes,
+            catalog_snapshots_high_bytes,
+            catalog_ops_low_bytes,
+            catalog_ops_high_bytes,
+            catalog_snapshot_leaf_target_bytes,
+            catalog_ops_leaf_target_bytes,
+            catalog_internal_target_bytes,
+            catalog_root_budget_bytes,
         }
     }
 }
@@ -609,7 +659,7 @@ pub    fn array_data()(shape in array_shape(),
 }
 
 pub fn node_id() -> impl Strategy<Value = NodeId> {
-    uniform8(any::<u8>()).prop_map(NodeId::new)
+    uniform8(any::<u8>()).prop_map(NodeId::from_v2_bytes)
 }
 
 fn chunk_id() -> impl Strategy<Value = ChunkId> {

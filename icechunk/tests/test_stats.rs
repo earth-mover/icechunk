@@ -17,6 +17,7 @@ use icechunk::{
     },
     new_in_memory_storage,
     ops::stats::repo_chunks_storage,
+    repository::RepositoryErrorKind,
 };
 use icechunk_macros::tokio_test;
 use rstest::rstest;
@@ -29,6 +30,7 @@ use crate::common::Permission;
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 #[tokio_test]
@@ -49,6 +51,15 @@ async fn test_repo_chunks_storage_in_minio(
         format!("test_stats_{:?}_{}", spec_version, Utc::now().timestamp_millis());
     let storage = common::make_minio_integration_storage(prefix, &Permission::Modify)?;
     do_test_repo_chunks_storage(storage, spec_version).await
+}
+
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn test_repo_chunks_storage_in_filesystem() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
+    do_test_repo_chunks_storage(storage, SpecVersionBin::V3).await
 }
 
 #[tokio_test]
@@ -87,6 +98,20 @@ async fn test_repo_chunks_storage_in_r2(
     do_test_repo_chunks_storage(storage, spec_version).await
 }
 
+/// Chunk storage stats are not available in spec version 3 (FIXME(ic3)).
+async fn assert_stats_unsupported(asset_manager: Arc<AssetManager>) {
+    let err = repo_chunks_storage(
+        asset_manager,
+        NonZeroU16::new(5).unwrap(),
+        NonZeroUsize::MAX,
+        NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap(),
+        NonZeroU16::try_from(10).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+}
+
 async fn do_test_repo_chunks_storage(
     storage: Arc<dyn Storage + Send + Sync>,
     spec_version: SpecVersionBin,
@@ -109,15 +134,19 @@ async fn do_test_repo_chunks_storage(
         .execute()
         .await?;
 
+    if spec_version >= SpecVersionBin::V3 {
+        assert_stats_unsupported(asset_manager).await;
+        return Ok(());
+    }
+
     let mut session = repo.writable_session("main").await?;
 
-    let user_data = Bytes::new();
-    session.add_group(Path::root(), user_data.clone()).await?;
+    session.add_group(Path::root(), common::group_zarr_json()).await?;
 
     let shape = ArrayShape::new(vec![(100, 100)]).unwrap();
 
     let array_path: Path = "/array".try_into().unwrap();
-    session.add_array(array_path.clone(), shape, None, user_data.clone()).await?;
+    session.add_array(array_path.clone(), shape, None, common::array_zarr_json()).await?;
 
     // we write 50 native chunks, 6 bytes each
     for idx in 0..50 {
@@ -286,12 +315,16 @@ async fn test_virtual_chunk_deduplication(
         .execute()
         .await?;
 
+    if spec_version >= SpecVersionBin::V3 {
+        assert_stats_unsupported(asset_manager).await;
+        return Ok(());
+    }
+
     let mut session = repo.writable_session("main").await?;
-    let user_data = Bytes::new();
-    session.add_group(Path::root(), user_data.clone()).await?;
+    session.add_group(Path::root(), common::group_zarr_json()).await?;
     let shape = ArrayShape::new(vec![(100, 100)]).unwrap();
     let array_path: Path = "/array".try_into().unwrap();
-    session.add_array(array_path.clone(), shape, None, user_data.clone()).await?;
+    session.add_array(array_path.clone(), shape, None, common::array_zarr_json()).await?;
 
     // Write virtual chunks with the same location but different offsets
     for idx in 0u32..10 {

@@ -17,9 +17,10 @@ use futures::{Stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings,
-    Storage, StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
-    VersionedUpdateResult,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
+    VersionedUpdateResult, WriteHint,
 };
 use icechunk_storage::sealed;
 
@@ -91,6 +92,33 @@ impl Storage for LatencyStorage {
         self.backend.can_write().await
     }
 
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.sleep_for_read().await;
+        self.backend.confirm(ctx, path, who).await
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        self.backend.create_location_if_needed().await
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        self.sleep_for_read().await;
+        self.backend.root_is_clean(ctx).await
+    }
+
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
         self.backend.can_create_repository().await
     }
@@ -102,11 +130,24 @@ impl Storage for LatencyStorage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
+        hint: WriteHint,
+    ) -> StorageResult<()> {
+        self.sleep_for_write().await;
+        self.backend.put_object(ctx, path, bytes, content_type, metadata, hint).await
+    }
+
+    async fn put_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
         self.sleep_for_write().await;
         self.backend
-            .put_object(ctx, path, bytes, content_type, metadata, previous_version)
+            .put_object_conditional(ctx, path, bytes, content_type, metadata, condition)
             .await
     }
 
@@ -157,6 +198,16 @@ impl Storage for LatencyStorage {
         self.backend.delete_batch(ctx, prefix, batch).await
     }
 
+    async fn sweep_leftovers(
+        &self,
+        ctx: &StorageContext<'_>,
+        older_than: DateTime<Utc>,
+        dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        self.sleep_for_write().await;
+        self.backend.sweep_leftovers(ctx, older_than, dry_run).await
+    }
+
     async fn get_object_last_modified(
         &self,
         ctx: &StorageContext<'_>,
@@ -164,6 +215,15 @@ impl Storage for LatencyStorage {
     ) -> StorageResult<DateTime<Utc>> {
         self.sleep_for_read().await;
         self.backend.get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.sleep_for_read().await;
+        self.backend.server_time(ctx, path).await
     }
 
     async fn get_object_conditional(
@@ -181,12 +241,21 @@ impl Storage for LatencyStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(
-        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
-        VersionInfo,
-    )> {
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+    {
         self.sleep_for_read().await;
         self.backend.get_object_range(ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.sleep_for_read().await;
+        self.backend.get_object_range_if_match(ctx, path, range, etag).await
     }
 }
 
@@ -208,7 +277,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         storage
-            .put_object(&ctx, "test/key", "hello".into(), None, vec![], None)
+            .put_object(&ctx, "test/key", "hello".into(), None, vec![], WriteHint::Atomic)
             .await
             .unwrap();
         let write_with_latency = start.elapsed();
@@ -225,6 +294,16 @@ mod tests {
         assert!(
             read_with_latency.as_millis() >= 300,
             "expected ~300ms read latency, got {read_with_latency:?}"
+        );
+
+        let start = std::time::Instant::now();
+        let confirmed =
+            storage.confirm(&ctx, "test/key", Confirmer::Writer).await.unwrap();
+        assert_eq!(confirmed, Confirmed::Present("hello".into()));
+        let confirm_with_latency = start.elapsed();
+        assert!(
+            confirm_with_latency.as_millis() >= 300,
+            "expected ~300ms confirm latency, got {confirm_with_latency:?}"
         );
     }
 }

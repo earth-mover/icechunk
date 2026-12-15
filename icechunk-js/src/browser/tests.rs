@@ -20,9 +20,10 @@ use icechunk::{
     repository::VersionInfo as RepoVersion,
     rt,
     storage::{
-        DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings,
-        StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
-        VersionedUpdateResult,
+        Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult,
+        GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, Settings,
+        SpecVersionBin, StorageContext, StorageError, StorageInfo, StorageResult,
+        VersionInfo, VersionedUpdateResult, WriteHint,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -82,9 +83,34 @@ impl Storage for JsYieldStorage {
         self.backend().can_write().await
     }
 
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        yield_to_js().await;
+        self.backend().minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        yield_to_js().await;
+        self.backend().supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        yield_to_js().await;
+        self.backend().confirm(ctx, path, who).await
+    }
+
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
         yield_to_js().await;
         self.backend().can_create_repository().await
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        yield_to_js().await;
+        self.backend().create_location_if_needed().await
     }
 
     async fn get_object_range(
@@ -92,12 +118,21 @@ impl Storage for JsYieldStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(
-        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
-        VersionInfo,
-    )> {
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+    {
         yield_to_js().await;
         self.backend().get_object_range(ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        yield_to_js().await;
+        self.backend().get_object_range_if_match(ctx, path, range, etag).await
     }
 
     async fn put_object(
@@ -107,11 +142,24 @@ impl Storage for JsYieldStorage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
+        hint: WriteHint,
+    ) -> StorageResult<()> {
+        yield_to_js().await;
+        self.backend().put_object(ctx, path, bytes, content_type, metadata, hint).await
+    }
+
+    async fn put_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
         yield_to_js().await;
         self.backend()
-            .put_object(ctx, path, bytes, content_type, metadata, previous_version)
+            .put_object_conditional(ctx, path, bytes, content_type, metadata, condition)
             .await
     }
 
@@ -136,6 +184,20 @@ impl Storage for JsYieldStorage {
         self.backend().list_objects(ctx, prefix).await
     }
 
+    async fn list_objects_with_id_prefixes<'a>(
+        &'a self,
+        ctx: &StorageContext<'_>,
+        prefix: &str,
+        id_prefixes: &[String],
+    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+        yield_to_js().await;
+        self.backend().list_objects_with_id_prefixes(ctx, prefix, id_prefixes).await
+    }
+
+    fn lists_id_prefixes_natively(&self) -> bool {
+        self.backend().lists_id_prefixes_natively()
+    }
+
     async fn delete_batch(
         &self,
         ctx: &StorageContext<'_>,
@@ -146,6 +208,21 @@ impl Storage for JsYieldStorage {
         self.backend().delete_batch(ctx, prefix, batch).await
     }
 
+    async fn sweep_leftovers(
+        &self,
+        ctx: &StorageContext<'_>,
+        older_than: DateTime<Utc>,
+        dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        yield_to_js().await;
+        self.backend().sweep_leftovers(ctx, older_than, dry_run).await
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        yield_to_js().await;
+        self.backend().root_is_clean(ctx).await
+    }
+
     async fn get_object_last_modified(
         &self,
         ctx: &StorageContext<'_>,
@@ -153,6 +230,15 @@ impl Storage for JsYieldStorage {
     ) -> StorageResult<DateTime<Utc>> {
         yield_to_js().await;
         self.backend().get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        yield_to_js().await;
+        self.backend().server_time(ctx, path).await
     }
 
     async fn get_object_conditional(
@@ -245,8 +331,9 @@ async fn rt_spawn_blocking_runs_inline() {
 
 // ---- icechunk end to end, through a !Send storage ----
 
-const GROUP: &[u8] = br#"{"zarr_format":3,"node_type":"group"}"#;
-const ARRAY: &[u8] = br#"{"zarr_format":3,"node_type":"array","shape":[4],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes","configuration":{}}]}"#;
+// members in the order a commit stores them, so they read back byte for byte
+const GROUP: &[u8] = br#"{"node_type":"group","zarr_format":3}"#;
+const ARRAY: &[u8] = br#"{"chunk_grid":{"configuration":{"chunk_shape":[2]},"name":"regular"},"chunk_key_encoding":{"configuration":{"separator":"/"},"name":"default"},"codecs":[{"configuration":{},"name":"bytes"}],"data_type":"uint8","fill_value":0,"node_type":"array","shape":[4],"zarr_format":3}"#;
 
 async fn browser_storage() -> Arc<dyn Storage + Send + Sync> {
     Arc::new(JsYieldStorage::new(new_in_memory_storage().await.unwrap()))

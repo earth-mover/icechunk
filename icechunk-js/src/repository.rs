@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use icechunk::Freshness;
 use icechunk::config::{Credentials, RepositoryConfig};
 use icechunk::diff::Diff;
 use icechunk::feature_flags::FeatureFlag;
@@ -16,6 +17,8 @@ use tokio::sync::RwLock;
 use crate::config::JsRepositoryConfig;
 #[cfg(not(browser))]
 use crate::config::JsStorageSettings;
+#[cfg(not(browser))]
+use crate::diff::{DiffData, JsDiff};
 #[cfg(not(browser))]
 use crate::errors::IntoNapiResult;
 use crate::errors::chain_message;
@@ -47,6 +50,16 @@ pub(crate) fn convert_spec_version(
     spec_version
         .map(|v| SpecVersionBin::try_from(v as u8).map_err(|e| chain_message(&e)))
         .transpose()
+}
+
+pub(crate) fn parse_freshness(freshness: Option<&str>) -> Result<Freshness, String> {
+    match freshness {
+        None | Some("current") => Ok(Freshness::Current),
+        Some("recent") => Ok(Freshness::Recent),
+        Some(other) => {
+            Err(format!("freshness must be \"current\" or \"recent\", not {other:?}"))
+        }
+    }
 }
 
 pub(crate) fn parse_snapshot_id(id: &str) -> Result<SnapshotId, String> {
@@ -189,7 +202,7 @@ impl From<SnapshotInfo> for JsSnapshotInfo {
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "camelCase")
 )]
-pub struct JsDiff {
+pub struct JsDiffResult {
     pub new_groups: Vec<String>,
     pub new_arrays: Vec<String>,
     pub deleted_groups: Vec<String>,
@@ -206,12 +219,13 @@ pub struct JsDiff {
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "camelCase")
 )]
+#[derive(Clone)]
 pub struct JsMovedNode {
     pub from: String,
     pub to: String,
 }
 
-impl From<Diff> for JsDiff {
+impl From<Diff> for JsDiffResult {
     fn from(diff: Diff) -> Self {
         let updated_chunks: BTreeMap<String, Vec<Vec<u32>>> = diff
             .updated_chunks
@@ -297,6 +311,42 @@ pub struct JsDiffOptions {
     pub to_snapshot_id: Option<String>,
 }
 
+/// Options of `Repository.compactIndexes`.
+#[cfg_attr(not(browser), napi(object, js_name = "CompactIndexesOptions"))]
+#[cfg_attr(
+    browser,
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
+pub struct JsCompactIndexesOptions {
+    /// Which deltas to fold: `"all"` (the default) leaves no deltas, so queries
+    /// read only the index trees; `"top_tier"` folds only the top tier, which
+    /// commits never merge, and keeps the smaller, lower-tier deltas.
+    #[cfg_attr(not(browser), napi(ts_type = "'all' | 'top_tier'"))]
+    pub scope: Option<String>,
+    /// The names of the indexes to compact, all of them by default. A name the
+    /// branch doesn't have is an error.
+    pub indexes: Option<Vec<String>>,
+}
+
+impl JsCompactIndexesOptions {
+    pub(crate) async fn compact(
+        options: Option<Self>,
+        repo: &Repository,
+        branch: &str,
+    ) -> Result<Option<String>, String> {
+        let options = options.unwrap_or(Self { scope: None, indexes: None });
+        let scope = crate::indexes::parse_compaction_scope(options.scope.as_deref())?;
+        let names: Option<Vec<&str>> =
+            options.indexes.as_ref().map(|v| v.iter().map(String::as_str).collect());
+        let id = repo
+            .compact_indexes(branch, scope, names.as_deref())
+            .await
+            .map_err(|e| crate::errors::chain_message(&e))?;
+        Ok(id.map(|id| id.to_string()))
+    }
+}
+
 #[cfg_attr(not(browser), napi(js_name = "Repository"))]
 #[cfg_attr(browser, wasm_bindgen::prelude::wasm_bindgen(js_name = Repository))]
 pub struct JsRepository(pub(crate) Arc<tokio::sync::RwLock<Repository>>);
@@ -345,7 +395,7 @@ impl JsRepository {
         self.0
             .write()
             .await
-            .set_virtual_chunk_storage(&url_prefix, Arc::clone(&storage.0))
+            .set_virtual_chunk_storage(&url_prefix, Arc::clone(&storage.storage))
             .map_napi_err()
     }
 
@@ -362,7 +412,7 @@ impl JsRepository {
             convert_spec_version(spec_version).map_err(napi::Error::from_reason)?;
         let creds = convert_credentials(authorize_virtual_chunk_access)
             .map_err(napi::Error::from_reason)?;
-        let builder = Repository::create(Arc::clone(&storage.0))
+        let builder = Repository::create(Arc::clone(&storage.storage))
             .authorize_virtual_chunk_access(creds)
             .check_clean_root(check_clean_root.unwrap_or(true));
         let builder = match config {
@@ -382,12 +432,17 @@ impl JsRepository {
         storage: &JsStorage,
         config: Option<JsRepositoryConfig>,
         authorize_virtual_chunk_access: Option<HashMap<String, Option<JsCredentials>>>,
+        #[napi(ts_arg_type = "'current' | 'recent' | undefined | null")]
+        freshness: Option<String>,
     ) -> napi::Result<JsRepository> {
         let config = convert_config(config).map_err(napi::Error::from_reason)?;
         let creds = convert_credentials(authorize_virtual_chunk_access)
             .map_err(napi::Error::from_reason)?;
-        let builder = Repository::open(Arc::clone(&storage.0))
-            .authorize_virtual_chunk_access(creds);
+        let freshness =
+            parse_freshness(freshness.as_deref()).map_err(napi::Error::from_reason)?;
+        let builder = Repository::open(Arc::clone(&storage.storage))
+            .authorize_virtual_chunk_access(creds)
+            .freshness(freshness);
         let builder = match config {
             Some(c) => builder.config(c),
             None => builder,
@@ -403,15 +458,20 @@ impl JsRepository {
         spec_version: Option<u32>,
         authorize_virtual_chunk_access: Option<HashMap<String, Option<JsCredentials>>>,
         check_clean_root: Option<bool>,
+        #[napi(ts_arg_type = "'current' | 'recent' | undefined | null")]
+        freshness: Option<String>,
     ) -> napi::Result<JsRepository> {
         let config = convert_config(config).map_err(napi::Error::from_reason)?;
         let version =
             convert_spec_version(spec_version).map_err(napi::Error::from_reason)?;
         let creds = convert_credentials(authorize_virtual_chunk_access)
             .map_err(napi::Error::from_reason)?;
-        let builder = Repository::open_or_create(Arc::clone(&storage.0))
+        let freshness =
+            parse_freshness(freshness.as_deref()).map_err(napi::Error::from_reason)?;
+        let builder = Repository::open_or_create(Arc::clone(&storage.storage))
             .authorize_virtual_chunk_access(creds)
-            .check_clean_root(check_clean_root.unwrap_or(true));
+            .check_clean_root(check_clean_root.unwrap_or(true))
+            .freshness(freshness);
         let builder = match config {
             Some(c) => builder.config(c),
             None => builder,
@@ -430,7 +490,7 @@ impl JsRepository {
         storage_settings: Option<JsStorageSettings>,
     ) -> napi::Result<bool> {
         let settings = storage_settings.map(|s| s.into());
-        Repository::exists(Arc::clone(&storage.0), settings).await.map_napi_err()
+        Repository::exists(Arc::clone(&storage.storage), settings).await.map_napi_err()
     }
 
     #[napi]
@@ -565,9 +625,10 @@ impl JsRepository {
         storage_settings: Option<JsStorageSettings>,
     ) -> napi::Result<Option<u32>> {
         let settings = storage_settings.map(|s| s.into());
-        let detected = Repository::fetch_spec_version(Arc::clone(&storage.0), settings)
-            .await
-            .map_napi_err()?;
+        let detected =
+            Repository::fetch_spec_version(Arc::clone(&storage.storage), settings)
+                .await
+                .map_napi_err()?;
         Ok(detected.map(|d| d.spec_version() as u32))
     }
 
@@ -577,8 +638,9 @@ impl JsRepository {
     pub async fn fetch_config(
         storage: &JsStorage,
     ) -> napi::Result<Option<JsRepositoryConfig>> {
-        let res =
-            Repository::fetch_config(Arc::clone(&storage.0)).await.map_napi_err()?;
+        let res = Repository::fetch_config(Arc::clone(&storage.storage))
+            .await
+            .map_napi_err()?;
         match res {
             Some((config, _version_info)) => Ok(Some(config.into())),
             None => Ok(None),
@@ -602,14 +664,36 @@ impl JsRepository {
         self.0.blocking_read().spec_version() as u32
     }
 
+    // --- Indexes ---
+
+    /// Fold the index deltas of a branch's tip into the index trees (spec version 3
+    /// repositories only). The result is a maintenance snapshot on the branch with
+    /// the same nodes and chunks as the tip: its id, or `null` when the options
+    /// select no delta.
+    #[napi]
+    pub async fn compact_indexes(
+        &self,
+        branch: String,
+        options: Option<JsCompactIndexesOptions>,
+    ) -> napi::Result<Option<String>> {
+        let repo = self.0.read().await;
+        JsCompactIndexesOptions::compact(options, &repo, &branch)
+            .await
+            .map_err(napi::Error::from_reason)
+    }
+
     // --- Diff ---
 
+    /// The changes from version `from` to version `to`. On spec version 3
+    /// repositories `from` and `to` can be any two versions, and chunk coordinates
+    /// are read only when asked for, with `Diff.updatedChunksOf`; on earlier ones
+    /// `from` must be an ancestor of `to`.
     #[napi]
     pub async fn diff(&self, options: JsDiffOptions) -> napi::Result<JsDiff> {
         let (from, to) = diff_versions(options).map_err(napi::Error::from_reason)?;
         let repo = self.0.read().await;
-        let diff = repo.diff(&from, &to).await.map_napi_err()?;
-        Ok(diff.into())
+        let diff = DiffData::new(&repo, &from, &to).await.map_napi_err()?;
+        Ok(JsDiff(Arc::new(diff)))
     }
 
     // --- Feature flags ---
@@ -635,6 +719,10 @@ impl JsRepository {
         Ok(flags.map(JsFeatureFlag::from).collect())
     }
 
+    /// Icechunk before 2.4.0 ignores every flag except `move_node`, `create_tag`
+    /// and `delete_tag`, so disabling another flag doesn't stop writers using an
+    /// older Icechunk. To stop every writer, set the status to read-only (with
+    /// Python or Rust) instead.
     #[napi]
     pub async fn set_feature_flag(
         &self,

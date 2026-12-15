@@ -8,7 +8,9 @@
 //! in [`browser`].
 
 mod config;
+mod diff;
 mod errors;
+mod indexes;
 mod repository;
 mod session;
 mod storage;

@@ -4,6 +4,8 @@ specifically the `flatbuffers` and `zstandard` Python packages.
 Prerequisites:
     - `flatc` must be installed (e.g. `brew install flatbuffers` or `apt-get install flatbuffers-compiler`)
     - `flatbuffers` and `zstandard` pip packages
+
+IC2 only: these check the spec 2 flatbuffer files.
 """
 
 from __future__ import annotations
@@ -177,8 +179,7 @@ def repo_path() -> Generator[str]:
         )
 
         repo = ic.Repository.create(
-            storage=ic.local_filesystem_storage(tmpdir),
-            config=config,
+            storage=ic.local_filesystem_storage(tmpdir), config=config, spec_version=2
         )
 
         session = repo.writable_session("main")
@@ -1010,7 +1011,9 @@ def test_extra_fields_forward_compatibility(
 
 
 def test_snapshot_nodes_sorted_by_bytes(tmp_path: Path, flatbuf_mod: ModuleType) -> None:
-    repo = ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)))
+    repo = ic.Repository.create(
+        ic.local_filesystem_storage(str(tmp_path)), spec_version=2
+    )
     with repo.transaction("main", message="create nodes") as store:
         root = zarr.group(store)
         root.create_group("a").create_group("b")
@@ -1029,7 +1032,9 @@ def test_snapshot_nodes_sorted_by_bytes(tmp_path: Path, flatbuf_mod: ModuleType)
 
 
 def test_moved_nodes_sorted_segment_wise(tmp_path: Path, flatbuf_mod: ModuleType) -> None:
-    repo = ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)))
+    repo = ic.Repository.create(
+        ic.local_filesystem_storage(str(tmp_path)), spec_version=2
+    )
     with repo.transaction("main", message="create sources") as store:
         root = zarr.group(store)
         for name in ("src0", "src1", "src2", "src3", "src4", "src5"):

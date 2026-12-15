@@ -6,6 +6,7 @@ mod config;
 mod conflicts;
 mod display;
 mod errors;
+mod merge;
 mod pickle;
 mod python_logs;
 mod repository;
@@ -13,21 +14,22 @@ mod session;
 mod stats;
 mod store;
 mod streams;
+mod upgrade;
 mod virtualrefs;
 
-use std::env;
+use std::{env, path::PathBuf};
 
 use config::{
     PyAttribution, PyAzureCredentials, PyAzureRefreshableCredential,
     PyAzureStaticCredentials, PyCachingConfig, PyChecksumAlgorithm,
-    PyCompressionAlgorithm, PyCompressionConfig, PyCredentials, PyGcsBearerCredential,
-    PyGcsCredentials, PyGcsStaticCredentials, PyLatencyStorage, PyManifestConfig,
-    PyManifestPreloadCondition, PyManifestPreloadConfig,
-    PyManifestVirtualChunkLocationCompressionConfig, PyObjectStoreConfig,
-    PyRepoUpdateRetryConfig, PyRepositoryConfig, PyS3Credentials, PyS3Options,
-    PyS3StaticCredentials, PyStorage, PyStorageConcurrencySettings, PyStorageObjectInfo,
-    PyStorageRetriesSettings, PyStorageSettings, PyStorageTimeoutSettings,
-    PyVirtualChunkContainer,
+    PyCompressionAlgorithm, PyCompressionConfig, PyCredentials, PyFilesystemStorage,
+    PyGcsBearerCredential, PyGcsCredentials, PyGcsStaticCredentials, PyLatencyStorage,
+    PyManifestConfig, PyManifestPreloadCondition, PyManifestPreloadConfig,
+    PyManifestVirtualChunkLocationCompressionConfig, PyMeteredStorage,
+    PyObjectStoreConfig, PyRepoUpdateRetryConfig, PyRepositoryConfig, PyS3Credentials,
+    PyS3Options, PyS3StaticCredentials, PyStorage, PyStorageConcurrencySettings,
+    PyStorageObjectInfo, PyStorageRetriesSettings, PyStorageSettings,
+    PyStorageTimeoutSettings, PyVirtualChunkContainer,
 };
 use config::{
     PyManifestSplitCondition, PyManifestSplitDimCondition, PyManifestSplittingConfig,
@@ -37,8 +39,16 @@ use conflicts::{
     PyConflictType, PyVersionSelection,
 };
 use display::PyAncestryGraph;
-use errors::{_all_error_kinds, IcechunkError, PyConflictError, PyRebaseFailedError};
+use errors::{
+    _all_error_kinds, IcechunkError, PyConflictError, PyMergeFailedError,
+    PyRebaseFailedError,
+};
 use icechunk::format::format_constants::SpecVersionBin;
+use merge::{
+    PyBatchConflictPolicy, PyCause, PyChunkResolution, PyChunksResolution,
+    PyMetadataResolution, PyNodeResolution, PySide,
+};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use pyo3::wrap_pyfunction;
@@ -48,7 +58,10 @@ use repository::{
 };
 use session::{ChunkType, PySession, PySessionMode};
 use stats::PyChunkStorageStats;
-use store::{PyStore, VirtualChunkSpec};
+use store::{NativeChunkSpec, PyStore, VirtualChunkSpec};
+use upgrade::{
+    PyCleanupDirectory, PyCleanupProgress, PyCleanupReport, PyUpgradeProgress,
+};
 
 #[cfg(feature = "cli")]
 use clap::Parser as _;
@@ -59,6 +72,13 @@ use icechunk::cli::interface::{IcechunkCLI, run_cli};
 #[pyfunction]
 #[expect(clippy::exit)] // CLI entrypoint must exit the process on error
 fn cli_entrypoint(py: Python<'_>) -> PyResult<()> {
+    // As in the Rust binary, Ctrl-C ends the process. Python's handler only sets a
+    // flag, and nothing checks it while a command runs.
+    let signal = py.import("signal")?;
+    signal.call_method1(
+        "signal",
+        (signal.getattr("SIGINT")?, signal.getattr("SIG_DFL")?),
+    )?;
     let sys = py.import("sys")?;
     let args: Vec<String> = sys.getattr("argv")?.extract()?;
     match IcechunkCLI::try_parse_from(args.clone()) {
@@ -180,15 +200,76 @@ fn user_agent() -> &'static str {
 }
 
 #[pyfunction]
-#[pyo3(signature = (repo, *, dry_run = true, delete_unused_v1_files = true, prefetch_concurrency = None))]
+#[pyo3(signature = (
+    repo, *, dry_run = true, switch = true, check = "tips", discard_converted = false,
+    no_other_writers = false, progress = None, log_file = None, config = None,
+    delete_unused_v1_files = true, prefetch_concurrency = None, read_ahead_bytes = None,
+    concurrency = None
+))]
+#[expect(clippy::too_many_arguments)]
 fn _upgrade_icechunk_repository(
+    py: Python<'_>,
+    repo: &Bound<'_, PyAny>,
+    dry_run: bool,
+    switch: bool,
+    check: &str,
+    discard_converted: bool,
+    no_other_writers: bool,
+    progress: Option<Py<PyAny>>,
+    log_file: Option<PathBuf>,
+    config: Option<&PyRepositoryConfig>,
+    delete_unused_v1_files: bool,
+    prefetch_concurrency: Option<usize>,
+    read_ahead_bytes: Option<u64>,
+    concurrency: Option<u16>,
+) -> PyResult<PyRepository> {
+    let options = upgrade::upgrade_options(
+        dry_run,
+        switch,
+        check,
+        discard_converted,
+        no_other_writers,
+        progress,
+        log_file,
+        read_ahead_bytes,
+        concurrency,
+    )?;
+    if let Ok(storage) = repo.extract::<PyStorage>() {
+        let config =
+            config.map(|c| c.try_into().map_err(PyValueError::new_err)).transpose()?;
+        return PyRepository::finish_upgrade(py, storage.0, config, options);
+    }
+    let Ok(repo) = repo.cast::<PyRepository>() else {
+        return Err(PyTypeError::new_err(
+            "upgrade_icechunk_repository takes a Repository or a Storage",
+        ));
+    };
+    if config.is_some() {
+        return Err(PyValueError::new_err(
+            "upgrade_icechunk_repository takes a config only with a Storage: a Repository has its own",
+        ));
+    }
+    let repo = repo.borrow();
+    if repo.is_spec_version_1(py) {
+        repo.migrate_1_to_2(py, dry_run, delete_unused_v1_files, prefetch_concurrency)
+    } else {
+        repo.migrate_2_to_3(py, options)
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (repo, *, dry_run = true, progress = None, log_file = None))]
+fn _delete_icechunk_2_files(
     py: Python<'_>,
     repo: &PyRepository,
     dry_run: bool,
-    delete_unused_v1_files: bool,
-    prefetch_concurrency: Option<usize>,
-) -> PyResult<PyRepository> {
-    repo.migrate_1_to_2(py, dry_run, delete_unused_v1_files, prefetch_concurrency)
+    progress: Option<Py<PyAny>>,
+    log_file: Option<PathBuf>,
+) -> PyResult<PyCleanupReport> {
+    repo.delete_icechunk_2_files(
+        py,
+        upgrade::cleanup_options(dry_run, progress, log_file),
+    )
 }
 
 fn pep440_version() -> String {
@@ -215,6 +296,13 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBasicConflictSolver>()?;
     m.add_class::<PyConflictDetector>()?;
     m.add_class::<PyVersionSelection>()?;
+    m.add_class::<PySide>()?;
+    m.add_class::<PyCause>()?;
+    m.add_class::<PyBatchConflictPolicy>()?;
+    m.add_class::<PyNodeResolution>()?;
+    m.add_class::<PyChunksResolution>()?;
+    m.add_class::<PyChunkResolution>()?;
+    m.add_class::<PyMetadataResolution>()?;
     m.add_class::<PyS3StaticCredentials>()?;
     m.add_class::<PyS3Credentials>()?;
     m.add_class::<PyGcsCredentials>()?;
@@ -230,6 +318,8 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStorageObjectInfo>()?;
     m.add_class::<PyStorage>()?;
     m.add_class::<PyLatencyStorage>()?;
+    m.add_class::<PyMeteredStorage>()?;
+    m.add_class::<PyFilesystemStorage>()?;
     m.add_class::<PyVirtualChunkContainer>()?;
     m.add_class::<PyCompressionAlgorithm>()?;
     m.add_class::<PyCompressionConfig>()?;
@@ -248,6 +338,10 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyManifestSplittingConfig>()?;
     m.add_class::<PyStorageSettings>()?;
     m.add_class::<PyGCSummary>()?;
+    m.add_class::<PyUpgradeProgress>()?;
+    m.add_class::<PyCleanupProgress>()?;
+    m.add_class::<PyCleanupDirectory>()?;
+    m.add_class::<PyCleanupReport>()?;
     m.add_class::<PyDiff>()?;
     m.add_class::<PyRepoAvailability>()?;
     m.add_class::<PyRepoStatus>()?;
@@ -256,6 +350,7 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyUpdate>()?;
     m.add_class::<PyFeatureFlag>()?;
     m.add_class::<VirtualChunkSpec>()?;
+    m.add_class::<NativeChunkSpec>()?;
     m.add_function(wrap_pyfunction!(initialize_logs, m)?)?;
     m.add_function(wrap_pyfunction!(set_logs_filter, m)?)?;
     m.add_function(wrap_pyfunction!(python_logs::set_logs_destination, m)?)?;
@@ -265,12 +360,14 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(user_agent, m)?)?;
     m.add_function(wrap_pyfunction!(cli_entrypoint, m)?)?;
     m.add_function(wrap_pyfunction!(_upgrade_icechunk_repository, m)?)?;
+    m.add_function(wrap_pyfunction!(_delete_icechunk_2_files, m)?)?;
     m.add("__version__", pep440_version())?;
 
     // Exceptions
     m.add("IcechunkError", py.get_type::<IcechunkError>())?;
     m.add("ConflictError", py.get_type::<PyConflictError>())?;
     m.add("RebaseFailedError", py.get_type::<PyRebaseFailedError>())?;
+    m.add("MergeFailedError", py.get_type::<PyMergeFailedError>())?;
     m.add_function(wrap_pyfunction!(_all_error_kinds, m)?)?;
     m.add_class::<PyConflictType>()?;
     m.add_class::<PyConflict>()?;

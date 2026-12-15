@@ -59,7 +59,7 @@ def test_invalid_header_rejected_at_construction() -> None:
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
-def test_write_headers_survive_pickle_and_reach_storage() -> None:
+def test_write_headers_survive_pickle_and_reach_storage(spec_version: int | None) -> None:
     prefix = f"request-headers-{uuid.uuid4()}"
     storage = headers_storage(
         prefix, write_headers={WRITE_HEADER_NAME: WRITE_HEADER_VALUE}
@@ -68,7 +68,7 @@ def test_write_headers_survive_pickle_and_reach_storage() -> None:
     config = ic.RepositoryConfig.default()
     # Force chunks to be written as separate objects (not inlined).
     config.inline_chunk_threshold_bytes = 0
-    repo = ic.Repository.create(storage=storage, config=config)
+    repo = ic.Repository.create(storage=storage, config=config, spec_version=spec_version)
 
     # Simulate the Dask / multiprocessing path: a Storage isn't picklable on its
     # own, but it travels inside a pickled Repository. Headers must survive that

@@ -137,17 +137,21 @@ def test_attribution_validation() -> None:
         ic.Attribution(client="a b")
 
 
-def test_attribution_survives_pickle() -> None:
+def test_attribution_survives_pickle(spec_version: int | None) -> None:
     storage = ic.in_memory_storage()
     a = ic.Attribution(workload="w", principal="p")
-    repo = ic.Repository.create(storage, attribution=a)
+    repo = ic.Repository.create(storage, attribution=a, spec_version=spec_version)
     assert repo.attribution == a
     repo = pickle.loads(pickle.dumps(repo))
     assert repo.attribution == a
     assert ic.Repository.open(storage).attribution == ic.Attribution()
 
 
-def test_requests_carry_attribution(fake_store: HTTPServer) -> None:
+def commit_with_attribution(
+    fake_store: HTTPServer, spec_version: int
+) -> list[tuple[str, str, str | None]]:
+    """Commits one chunk of array `temp` with an attribution, checks every request
+    carries it; returns the PUTs."""
     port = fake_store.server_address[1]
     storage = ic.s3_storage(
         bucket="bucket",
@@ -166,6 +170,7 @@ def test_requests_carry_attribution(fake_store: HTTPServer) -> None:
         config=config,
         check_clean_root=False,
         attribution=ic.Attribution(client="wrapper/1.0", workload="wl", principal="me"),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     group = zarr.open_group(store=session.store, mode="w")
@@ -173,19 +178,35 @@ def test_requests_carry_attribution(fake_store: HTTPServer) -> None:
     array[:2] = 7
     session.commit("c")
 
-    puts = [s for s in FakeStoreHandler.seen if s[0] == "PUT" and "/chunks/" in s[1]]
-    assert len(puts) == 1, FakeStoreHandler.seen
-    ua = puts[0][2]
+    puts = [s for s in FakeStoreHandler.seen if s[0] == "PUT"]
+    chunks = [s for s in puts if "/chunks/" in s[1]]
+    assert len(chunks) == 1, FakeStoreHandler.seen
+    ua = chunks[0][2]
     assert ua is not None and "wrapper/1.0 icechunk/" in ua, ua
     assert ua.endswith("(workload=wl; principal=me; array=temp; chunk=0)"), ua
-    manifests = [
-        s for s in FakeStoreHandler.seen if s[0] == "PUT" and "/manifests/" in s[1]
-    ]
-    assert manifests and all(
-        s[2] is not None and s[2].endswith("array=temp)") for s in manifests
-    ), manifests
     for _, path, seen_ua in FakeStoreHandler.seen:
         assert seen_ua is not None and "(workload=wl; principal=me" in seen_ua, (
             path,
             seen_ua,
         )
+    return puts
+
+
+def test_requests_carry_attribution(fake_store: HTTPServer) -> None:
+    # IC2 only: this checks the attribution of manifest writes, and ic3 writes
+    # no manifests
+    puts = commit_with_attribution(fake_store, spec_version=2)
+    manifests = [s for s in puts if "/manifests/" in s[1]]
+    assert manifests and all(
+        s[2] is not None and s[2].endswith("array=temp)") for s in manifests
+    ), manifests
+
+
+def test_ic3_requests_carry_attribution(fake_store: HTTPServer) -> None:
+    puts = commit_with_attribution(fake_store, spec_version=3)
+    for kind in ("/snapshots/", "/catalog/roots/", "/recent"):
+        written = [s for s in puts if kind in s[1]]
+        assert written and all(
+            s[2] is not None and s[2].endswith("(workload=wl; principal=me)")
+            for s in written
+        ), (kind, written)

@@ -7,6 +7,7 @@ use futures::{
     future::ready,
     stream::{self, BoxStream, FuturesOrdered},
 };
+use icechunk_format::format_constants::SpecVersionBin;
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +37,8 @@ use crate::sealed;
 pub enum StorageErrorKind {
     #[error("object not found")]
     ObjectNotFound,
+    #[error("access denied: {0}")]
+    AccessDenied(String),
     #[error("bad object store prefix {0:?}")]
     BadPrefix(OsString),
     #[error("object store error {0}")]
@@ -55,6 +58,12 @@ pub enum StorageErrorKind {
     /// The store asked us to slow down (S3 `SlowDown` / HTTP 503 / 429). Retry with backoff.
     #[error("storage throttled the request: {code}: {message}")]
     Throttled { code: String, message: String },
+    /// A [`Storage::confirm`] needs a directory fsync and the filesystem refuses it
+    /// (`EINVAL`, `ENOSYS`, `ENOTSUP`).
+    #[error(
+        "this filesystem doesn't support directory fsync, so commits can't be made durable on it"
+    )]
+    DirectoryFsyncUnsupported,
     #[error("storage error: {0}")]
     Other(String),
 }
@@ -480,6 +489,29 @@ impl<'a> StorageContext<'a> {
     }
 }
 
+/// The condition for [`Storage::put_object_conditional`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutCondition<'a> {
+    /// Write only if the object doesn't exist.
+    Create,
+    /// Write only if the object's current version is this one.
+    IfVersion(&'a VersionInfo),
+}
+
+/// What the caller guarantees about an unconditional write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteHint {
+    /// No guarantee: the name may exist and be read concurrently, so the
+    /// write must be all-or-nothing.
+    #[default]
+    Atomic,
+    /// The caller's promise: the name is new and written by nobody else, and
+    /// nothing reads the object before `put_object` returns. Backends may then
+    /// write in place, without staging. Backends whose PUTs are all-or-nothing
+    /// ignore it.
+    NewObject,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionedUpdateResult {
     Updated { new_version: VersionInfo },
@@ -526,6 +558,23 @@ impl fmt::Debug for GetModifiedResult {
     }
 }
 
+/// Result of [`Storage::get_object_range_if_match`].
+pub enum GetIfMatchResult {
+    /// The object's etag is the expected one.
+    Matched(Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>),
+    /// The object has a different etag.
+    Modified,
+}
+
+impl fmt::Debug for GetIfMatchResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Matched(_) => write!(f, "Matched"),
+            Self::Modified => write!(f, "Modified"),
+        }
+    }
+}
+
 impl Display for GetModifiedResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -547,6 +596,50 @@ pub struct StorageInfo {
     pub backend_type: &'static str,
     /// Key-value pairs of relevant configuration (bucket, prefix, path, etc.).
     pub fields: Vec<(&'static str, String)>,
+}
+
+/// Who a [`Storage::confirm`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Confirmer {
+    /// Uses what it reads, never builds on it.
+    Reader,
+    /// May build on what it reads, or acknowledge it.
+    Writer,
+}
+
+/// What a [`Storage::confirm`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirmed {
+    /// The object, as it survives an OS crash or power loss.
+    Present(Bytes),
+    Absent,
+    /// The object's two reads, or its listing, disagreed.
+    Changed,
+}
+
+/// [`Storage::confirm`] for storages where an acknowledged write is durable: one GET.
+pub async fn confirm_by_get(
+    storage: &(impl Storage + ?Sized),
+    ctx: &StorageContext<'_>,
+    path: &str,
+) -> StorageResult<Confirmed> {
+    use tokio::io::AsyncReadExt as _;
+    match storage.get_object_conditional(ctx, path, None).await {
+        Ok(GetModifiedResult::Modified { mut data, .. }) => {
+            let mut bytes = Vec::new();
+            data.read_to_end(&mut bytes)
+                .await
+                .map_err(|err| StorageError::capture(StorageErrorKind::IOError(err)))?;
+            Ok(Confirmed::Present(bytes.into()))
+        }
+        Ok(GetModifiedResult::OnLatestVersion) => Err(other_error(format!(
+            "storage answered an unconditional read of {path} with no data"
+        ))),
+        Err(StorageError { kind: StorageErrorKind::ObjectNotFound, .. }) => {
+            Ok(Confirmed::Absent)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether a repository may be created at a storage location.
@@ -573,41 +666,85 @@ pub fn filter_ids_by_id_prefix<'a>(
         .boxed()
 }
 
+/// Keeps the listed objects whose id starts with one of `id_prefixes`, from a
+/// full listing of `prefix`: [`Storage::list_objects_with_id_prefixes`] for
+/// backends that can't list each prefix on the server.
+pub async fn list_objects_filtered_by_id_prefix<'a>(
+    storage: &'a (impl Storage + ?Sized),
+    ctx: &StorageContext<'_>,
+    prefix: &str,
+    id_prefixes: &[String],
+) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+    Ok(filter_ids_by_id_prefix(storage.list_objects(ctx, prefix).await?, id_prefixes))
+}
+
+/// Whether listing the storage root finds nothing: [`Storage::root_is_clean`]
+/// for backends with no cheaper check.
+pub async fn root_is_clean_by_listing(
+    storage: &(impl Storage + ?Sized),
+    ctx: &StorageContext<'_>,
+) -> StorageResult<bool> {
+    match storage.list_objects(ctx, "").await {
+        Ok(mut stream) => match stream.next().await {
+            None => Ok(true),
+            Some(Ok(_)) => Ok(false),
+            Some(Err(err)) => Err(err),
+        },
+        Err(StorageError { kind: StorageErrorKind::ObjectNotFound, .. }) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
 /// Implementations are free to assume files are never overwritten.
+///
+/// Methods that describe the backend itself (its settings, capabilities and
+/// hooks) have no default, so a wrapper can't silently answer for itself
+/// instead of forwarding to its backend.
 #[crate::maybe_send_async_trait]
 #[typetag::serde(tag = "type")]
 pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
     /// Return structured metadata about this storage backend for display/repr.
     fn storage_info(&self) -> StorageInfo;
 
-    async fn default_settings(&self) -> StorageResult<Settings> {
-        Ok(Default::default())
-    }
+    async fn default_settings(&self) -> StorageResult<Settings>;
 
     async fn can_write(&self) -> StorageResult<bool>;
 
+    /// The lowest spec version this storage can hold.
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin>;
+
+    /// Whether this storage can replace an object only if it still holds a given
+    /// version (`PutCondition::IfVersion`).
+    async fn supports_conditional_updates(&self) -> StorageResult<bool>;
+
+    /// Reads `path` and makes what was read durable before returning it:
+    /// [`Confirmed::Present`] only if the object survives an OS crash or power loss as
+    /// read. One GET where an acknowledged write is already durable
+    /// ([`confirm_by_get`]).
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed>;
+
     /// Whether a repository may be created at this storage location.
-    async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
-        Ok(RepositoryCreation::Allowed)
-    }
+    async fn can_create_repository(&self) -> StorageResult<RepositoryCreation>;
 
     /// Ensure the storage location is ready to receive writes.
     ///
-    /// Called by [`Repository::create`] before any other I/O. The default
-    /// implementation is a no-op; backends that need to materialize the
-    /// location (e.g. the local filesystem creating the directory) override
-    /// this. Read paths like `open` never call it, so a missing location
-    /// stays missing.
-    async fn create_location_if_needed(&self) -> StorageResult<()> {
-        Ok(())
-    }
+    /// Called by [`Repository::create`] before any other I/O. Backends that
+    /// need to materialize the location (e.g. the local filesystem creating
+    /// the directory) do it here; others do nothing. Read paths like `open`
+    /// never call it, so a missing location stays missing.
+    async fn create_location_if_needed(&self) -> StorageResult<()>;
 
     async fn get_object(
         &self,
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+    ) -> StorageResult<Pin<Box<dyn AsyncBufRead + Send>>> {
         if let Some(range) = range {
             self.get_object_concurrently(ctx, path, range).await
         } else {
@@ -620,10 +757,10 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
-        let (stream, version) = self.get_object_range(ctx, path, range).await?;
+    ) -> StorageResult<Pin<Box<dyn AsyncBufRead + Send>>> {
+        let stream = self.get_object_range(ctx, path, range).await?;
         let reader = StreamReader::new(stream.map_err(std::io::Error::other));
-        Ok((Box::pin(reader), version))
+        Ok(Box::pin(reader))
     }
 
     async fn get_object_range(
@@ -631,11 +768,25 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(
-        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
-        VersionInfo,
-    )>;
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>;
 
+    /// Read `path`, or a range of it, only if its etag is `etag`.
+    ///
+    /// Returns [`GetIfMatchResult::Modified`] when the object has a different
+    /// etag. Fails when the backend can't verify etags or the read returns no
+    /// etag. Quotes around etags are ignored.
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult>;
+
+    /// Write `path` unconditionally, replacing any existing object.
+    ///
+    /// Never reports a version conflict and returns no version. `hint` is
+    /// advisory; see [`WriteHint`].
     async fn put_object(
         &self,
         ctx: &StorageContext<'_>,
@@ -643,9 +794,41 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
+        hint: WriteHint,
+    ) -> StorageResult<()>;
+
+    /// Write `path` only if `condition` holds.
+    ///
+    /// Returns [`VersionedUpdateResult::Updated`] with the new version on
+    /// success, or [`VersionedUpdateResult::NotOnLatestVersion`] without
+    /// writing when the condition fails: for [`PutCondition::Create`] the
+    /// object exists, for [`PutCondition::IfVersion`] its current version is a
+    /// different one or the object doesn't exist (on every backend; a missing
+    /// object is never an error). For `Create`, a backend may return
+    /// `Updated` when the object already holds exactly these bytes: a retried
+    /// create whose first reply was lost is indistinguishable from that.
+    /// The version in [`PutCondition::IfVersion`]
+    /// must come from [`Storage::get_object_conditional`] or an earlier
+    /// `put_object_conditional`. Backends honouring
+    /// [`Settings::unsafe_use_conditional_create()`] and
+    /// [`Settings::unsafe_use_conditional_update()`] skip the condition, and
+    /// write unconditionally, when the corresponding setting disables it.
+    async fn put_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult>;
 
+    /// Copy `from` to `to` only if `from`'s current version is `version`,
+    /// which must come from [`Storage::get_object_conditional`] or
+    /// [`Storage::put_object_conditional`]. On success it returns `version`
+    /// unchanged, not a version of `to`. Backends honouring
+    /// [`Settings::unsafe_use_conditional_update()`] skip the check, and copy
+    /// unconditionally, when that setting disables it.
     async fn copy_object(
         &self,
         ctx: &StorageContext<'_>,
@@ -659,6 +842,7 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
     ///
     /// Returns a stream of [`ListInfo`] entries, each containing the object's key and size in bytes.
     /// Pass an empty prefix to list all objects in the repository's storage root.
+    /// The order is unspecified; no backend guarantees one.
     async fn list_objects<'a>(
         &'a self,
         ctx: &StorageContext<'_>,
@@ -666,21 +850,18 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
     ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>>;
 
     /// Like [`Storage::list_objects`], limited to ids that start with one of `id_prefixes`.
-    /// Unordered. Override to list each prefix concurrently; the default filters.
+    /// Unordered. Backends that can't list each prefix concurrently use
+    /// [`list_objects_filtered_by_id_prefix`].
     async fn list_objects_with_id_prefixes<'a>(
         &'a self,
         ctx: &StorageContext<'_>,
         prefix: &str,
         id_prefixes: &[String],
-    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
-        Ok(filter_ids_by_id_prefix(self.list_objects(ctx, prefix).await?, id_prefixes))
-    }
+    ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>>;
 
     /// Whether `list_objects_with_id_prefixes` lists each prefix on the server
     /// rather than filtering a full listing. Callers fan out only when true.
-    fn lists_id_prefixes_natively(&self) -> bool {
-        false
-    }
+    fn lists_id_prefixes_natively(&self) -> bool;
 
     async fn delete_batch(
         &self,
@@ -689,12 +870,46 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         batch: Vec<(String, u64)>,
     ) -> StorageResult<DeleteObjectsResult>;
 
+    /// Deletes files the backend's own write protocols leave behind after a
+    /// crash or an abandoned write. Only files last modified
+    /// before `older_than` are candidates; a backend may use an earlier cutoff
+    /// to protect writes still in progress. With `dry_run`, deletes nothing and
+    /// reports what it would delete.
+    async fn sweep_leftovers(
+        &self,
+        ctx: &StorageContext<'_>,
+        older_than: DateTime<Utc>,
+        dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult>;
+
     async fn get_object_last_modified(
         &self,
         ctx: &StorageContext<'_>,
         path: &str,
     ) -> StorageResult<DateTime<Utc>>;
 
+    /// The storage's clock, from the `Date` header of a HEAD of `path`, which
+    /// should exist (a 404 carries the time too, but shows as an error in the
+    /// storage's logs), or on a filesystem from a new file in `path`'s directory.
+    /// `None` if the storage doesn't report a time.
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>>;
+
+    /// Read the object at `path`, skipping the download if the caller already
+    /// has its current version.
+    ///
+    /// Returns [`GetModifiedResult::OnLatestVersion`], without data, if the
+    /// object is still at `previous_version`. Otherwise returns
+    /// [`GetModifiedResult::Modified`] with the data and the new version.
+    /// With `previous_version = None` it always returns `Modified`.
+    ///
+    /// Object stores compare the object's `ETag` with `previous_version.etag`.
+    /// Other backends may define versions differently; a backend whose
+    /// listings can lag may also return `OnLatestVersion` when the version it
+    /// sees is older than `previous_version`.
     async fn get_object_conditional(
         &self,
         ctx: &StorageContext<'_>,
@@ -739,49 +954,30 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         Ok(res.clone())
     }
 
-    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
-        match self.list_objects(ctx, "").await {
-            Ok(mut stream) => match stream.next().await {
-                None => Ok(true),
-                Some(Ok(_)) => Ok(false),
-                Some(Err(err)) => Err(err),
-            },
-            Err(StorageError { kind: StorageErrorKind::ObjectNotFound, .. }) => Ok(true),
-            Err(err) => Err(err),
-        }
-    }
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool>;
 
     async fn get_object_concurrently_multiple(
         &self,
         ctx: &StorageContext<'_>,
         key: &str,
         parts: Vec<Range<u64>>,
-    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+    ) -> StorageResult<Pin<Box<dyn AsyncBufRead + Send>>> {
         let ctx = *ctx;
-        let results = parts
+        let all_bytes = parts
             .into_iter()
             .map(move |range| async move {
-                let (stream, version) =
-                    self.get_object_range(&ctx, key, Some(&range)).await?;
+                let stream = self.get_object_range(&ctx, key, Some(&range)).await?;
                 let all_bytes: Vec<_> = stream.try_collect().await?;
-                Ok::<_, StorageError>((all_bytes, version))
+                Ok::<_, StorageError>(all_bytes)
             })
-            .collect::<FuturesOrdered<_>>();
-
-        let results = results.peekable();
-        tokio::pin!(results);
-        let version = match results.as_mut().peek().await {
-            Some(Ok((_, version))) => version.clone(),
-            _ => VersionInfo::for_creation(),
-        };
-        let all_bytes = results
-            .map_ok(|(all_bytes, _)| stream::iter(all_bytes).map(Ok::<_, StorageError>))
+            .collect::<FuturesOrdered<_>>()
+            .map_ok(|all_bytes| stream::iter(all_bytes).map(Ok::<_, StorageError>))
             .try_flatten()
             .try_collect::<Vec<_>>()
             .await?;
 
         let res = StreamReader::new(stream::iter(all_bytes).map(Ok::<_, std::io::Error>));
-        Ok((Box::pin(res), version))
+        Ok(Box::pin(res))
     }
 
     async fn get_object_concurrently(
@@ -789,7 +985,7 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         ctx: &StorageContext<'_>,
         key: &str,
         range: &Range<u64>,
-    ) -> StorageResult<(Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo)> {
+    ) -> StorageResult<Pin<Box<dyn AsyncBufRead + Send>>> {
         let parts = split_in_multiple_requests(
             range,
             ctx.settings.concurrency().ideal_concurrent_request_size().get(),
@@ -797,8 +993,8 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         )
         .collect::<Vec<_>>();
 
-        let res: (Pin<Box<dyn AsyncBufRead + Send>>, VersionInfo) = match parts.len() {
-            0 => (Box::pin(tokio::io::empty()), VersionInfo::for_creation()),
+        let res: Pin<Box<dyn AsyncBufRead + Send>> = match parts.len() {
+            0 => Box::pin(tokio::io::empty()),
             1 => self.get_object_range_read(ctx, key, Some(range)).await?,
             _ => self.get_object_concurrently_multiple(ctx, key, parts).await?,
         };
@@ -874,16 +1070,38 @@ pub fn split_in_multiple_equal_requests(
     .map(|(_, range)| range)
 }
 
+/// The time in an HTTP `Date` header, or `None` if it isn't one.
+pub fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value).ok().map(|date| date.with_timezone(&Utc))
+}
+
 pub fn strip_quotes(s: &str) -> &str {
     s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s)
 }
 
+/// Whether `actual`, the etag a read returned, is `expected`, ignoring quotes.
+/// A read without an etag is an error: there is nothing to verify.
+pub fn etag_matches(expected: &ETag, actual: Option<&str>) -> StorageResult<bool> {
+    let actual =
+        actual.ok_or_else(|| other_error("the storage returned no ETag to verify"))?;
+    Ok(strip_quotes(actual) == strip_quotes(&expected.0))
+}
+
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use chrono::{TimeZone as _, Utc};
     use futures::executor::block_on;
 
     use super::*;
+
+    #[test]
+    fn parse_http_date_reads_imf_fixdate() {
+        assert_eq!(
+            parse_http_date("Thu, 10 Dec 2026 13:04:05 GMT"),
+            Some(Utc.with_ymd_and_hms(2026, 12, 10, 13, 4, 5).unwrap())
+        );
+        assert_eq!(parse_http_date("yesterday"), None);
+    }
 
     fn listing(ids: &[&str]) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
         let infos: Vec<_> = ids

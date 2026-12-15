@@ -366,6 +366,14 @@ To resolve this conflict, we can use the [`rebase`](../reference/session.md#icec
 
 ### Rebasing
 
+!!! note "Icechunk 3"
+    In Icechunk 3 repositories, rebase only inside the commit: `rebase_with` takes a
+    `MergeConflictResolver` (`icechunk.MergeConflictResolver()` fails on any conflict;
+    `icechunk.BasicMergeConflictResolver(on_chunk_conflict=icechunk.Side.Source)`
+    keeps the session's chunks). `Session.rebase` is not available. A failed rebase
+    leaves the session as it was, and `RebaseFailedError.conflicts` lists
+    `UnresolvedMergeConflict`s.
+
 To update the second session so it is based off the tip of the `main` branch, we can use the [`rebase`](../reference/session.md#icechunk.session.Session.rebase) method.
 
 First, we can try to rebase, without merging any conflicting changes:

@@ -10,11 +10,17 @@ use futures::stream::StreamExt as _;
 use serde_yaml_ng;
 use std::collections::HashMap;
 use std::fs::{File, create_dir_all};
-use std::io::stdout;
+use std::io::{Write, stdout};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+
+use crate::migrations::v2_to_v3::{
+    CheckScope, CleanupOptions, CleanupReport, UpgradeOptions, UpgradeOutcome,
+    UpgradeReport, cleanup::delete_icechunk_2_files, finish_upgrade, migrate_2_to_3,
+};
+use crate::repository::RepositoryErrorKind;
 
 use crate::storage::{
     new_azure_blob_storage, new_gcs_storage, new_local_filesystem_storage,
@@ -33,6 +39,17 @@ use super::config::{AzureRepoLocation, RepoLocation};
 pub struct IcechunkCLI {
     #[command(subcommand)]
     cmd: Command,
+}
+
+impl IcechunkCLI {
+    /// Whether the command logs through Icechunk's tracing: the upgrade and the
+    /// cleanup, which send their logs to a file while they show a progress display.
+    pub fn logs_through_icechunk(&self) -> bool {
+        matches!(
+            self.cmd,
+            Command::Repo(RepoCommand::Upgrade(_) | RepoCommand::DeleteIcechunk2Files(_))
+        )
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -72,6 +89,26 @@ enum Command {
 enum RepoCommand {
     #[command(name = "create", about = "Create a repository")]
     Create(CreateCommand),
+    #[command(
+        name = "upgrade",
+        about = "Upgrade an Icechunk 2 repository to Icechunk 3",
+        long_about = concat!(
+            "Upgrade an Icechunk 2 repository to Icechunk 3.\n\n",
+            "The snapshots are converted while the repository stays in use. Then the\n",
+            "repository is switched to Icechunk 3, and Icechunk 2.x clients can't open it\n",
+            "any more. The command can be interrupted and run again: it converts only what\n",
+            "is new. It also finishes an upgrade that stopped during the switch.\n\n",
+            "The Icechunk 2 files are kept. Delete them with\n",
+            "`icechunk repo delete-icechunk-2-files` when no Icechunk 2 client uses the\n",
+            "repository."
+        )
+    )]
+    Upgrade(UpgradeArgs),
+    #[command(
+        name = "delete-icechunk-2-files",
+        about = "Delete the Icechunk 2 files of a repository upgraded to Icechunk 3"
+    )]
+    DeleteIcechunk2Files(DeleteIcechunk2FilesArgs),
 }
 
 #[derive(Debug, Args)]
@@ -201,6 +238,76 @@ enum ConfigCommand {
 struct CreateCommand {
     #[arg(name = "alias", help = "Alias of the repository in the config")]
     repo: RepositoryAlias,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CheckArg {
+    /// Every branch and tag tip
+    Tips,
+    /// Every snapshot
+    All,
+    /// No check
+    None,
+}
+
+impl From<CheckArg> for CheckScope {
+    fn from(check: CheckArg) -> Self {
+        match check {
+            CheckArg::Tips => CheckScope::Tips,
+            CheckArg::All => CheckScope::All,
+            CheckArg::None => CheckScope::None,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct UpgradeArgs {
+    #[arg(name = "alias", help = "Alias of the repository in the config")]
+    repo: RepositoryAlias,
+    #[arg(long, help = "Report what would be converted and write nothing")]
+    dry_run: bool,
+    #[arg(
+        long,
+        help = "Convert the snapshots and stop: the repository stays Icechunk 2"
+    )]
+    no_switch: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CheckArg::Tips,
+        help = "Converted snapshots to compare with their Icechunk 2 form before the switch"
+    )]
+    check: CheckArg,
+    #[arg(
+        long,
+        help = "Delete the snapshots an earlier run converted and convert them again. Never while another upgrade of the repository runs"
+    )]
+    discard_converted: bool,
+    #[arg(
+        long,
+        help = "No other process writes to the repository; needed to switch on storage without conditional writes"
+    )]
+    no_other_writers: bool,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "File for the logs of the upgrade, always used when given [default while the progress display is shown: icechunk-upgrade-<time>.log]"
+    )]
+    log_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct DeleteIcechunk2FilesArgs {
+    #[arg(name = "alias", help = "Alias of the repository in the config")]
+    repo: RepositoryAlias,
+    #[arg(long, help = "Report the objects and bytes per directory and delete nothing")]
+    dry_run: bool,
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "File for the logs of the cleanup, always used when given [default while the progress display is shown: icechunk-cleanup-<time>.log]"
+    )]
+    log_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -377,10 +484,153 @@ async fn repo_create(init_cmd: &CreateCommand, config: &CliConfig) -> Result<()>
     Ok(())
 }
 
+fn upgrade_options(args: &UpgradeArgs) -> UpgradeOptions {
+    let mut options = UpgradeOptions::new(args.dry_run);
+    options.switch = !args.no_switch;
+    options.check = args.check.into();
+    options.discard_converted = args.discard_converted;
+    options.no_other_writers = args.no_other_writers;
+    options.log_file = args.log_file.clone();
+    options
+}
+
+/// Upgrades the repository of `alias`. A repository whose switch stopped half way
+/// can't be opened: the upgrade is finished from its storage.
+async fn repo_upgrade(
+    alias: &RepositoryAlias,
+    config: &CliConfig,
+    options: UpgradeOptions,
+    mut writer: impl Write,
+) -> Result<UpgradeReport> {
+    let definition = config
+        .repos
+        .get(alias)
+        .context(format!("Repository {alias:?} not found in config"))?;
+    let storage = get_storage(definition).await?;
+    let repo_config = definition.get_config().clone();
+
+    let opened = Repository::open(Arc::clone(&storage))
+        .config(repo_config.clone())
+        .execute()
+        .await;
+    let upgraded = match opened {
+        Ok(repository) => migrate_2_to_3(repository, options).await,
+        Err(err) if matches!(err.kind, RepositoryErrorKind::UpgradeUnfinished) => {
+            finish_upgrade(storage, Some(repo_config), options).await
+        }
+        Err(err) => {
+            return Err(err).context(format!("Failed to open repository {alias:?}"));
+        }
+    };
+    // no context: the upgrade's message already says what happened, what state the
+    // repository is in and what to do
+    let report = upgraded.map_err(anyhow::Error::new)?;
+
+    let RepositoryAlias(name) = alias;
+    match report.outcome {
+        UpgradeOutcome::DryRun => writeln!(
+            writer,
+            "Dry run of {name}: {} snapshots to convert, {} already converted, {} stale; {} chunk refs and {} bytes of manifests to read. Nothing was written.",
+            report.snapshots_pending,
+            report.snapshots_already_converted,
+            report.snapshots_stale,
+            report.refs_to_read,
+            report.manifest_bytes_to_read,
+        )?,
+        UpgradeOutcome::Converted => writeln!(
+            writer,
+            "✅ Converted {} snapshots of {name}. It is still an Icechunk 2 repository: run `icechunk repo upgrade {name}` to switch it to Icechunk 3.",
+            report.snapshots_converted,
+        )?,
+        UpgradeOutcome::Switched => writeln!(
+            writer,
+            "✅ Upgraded {name} to Icechunk 3. The Icechunk 2 files were kept: delete them with `icechunk repo delete-icechunk-2-files {name}` when no Icechunk 2 client uses the repository.",
+        )?,
+    }
+    Ok(report)
+}
+
+async fn repo_delete_icechunk_2_files(
+    args: &DeleteIcechunk2FilesArgs,
+    config: &CliConfig,
+    writer: impl Write,
+) -> Result<CleanupReport> {
+    let repository = open_repository(&args.repo, config).await?;
+    let mut options = CleanupOptions::new(args.dry_run);
+    options.log_file = args.log_file.clone();
+    let report = delete_icechunk_2_files(&repository, options)
+        .await
+        .map_err(anyhow::Error::new)?;
+    let RepositoryAlias(name) = &args.repo;
+    write_cleanup_report(&report, name, writer)?;
+    Ok(report)
+}
+
+/// Fails when deletes failed: the exit status of an incomplete cleanup is not 0.
+fn write_cleanup_report(
+    report: &CleanupReport,
+    name: &str,
+    mut writer: impl Write,
+) -> Result<()> {
+    let verb = if report.dry_run { "Would delete" } else { "Deleted" };
+    for directory in &report.directories {
+        let failed = if directory.failed > 0 {
+            format!(", {} failed", directory.failed)
+        } else {
+            String::new()
+        };
+        writeln!(
+            writer,
+            "{verb} {} objects ({} bytes) in {}{failed}",
+            directory.objects, directory.bytes, directory.directory
+        )?;
+    }
+    let failed: u64 = report.directories.iter().map(|d| d.failed).sum();
+    if report.dry_run {
+        writeln!(writer, "Nothing was deleted.")?;
+    } else if failed > 0 {
+        anyhow::bail!(
+            "{failed} deletes failed. The Icechunk 3 repository is not affected. Run `icechunk repo delete-icechunk-2-files {name}` again to delete the rest."
+        );
+    } else {
+        writeln!(writer, "✅ Deleted the Icechunk 2 files of {name}.")?;
+    }
+    Ok(())
+}
+
+/// The warning for a log file this binary can't write.
+fn log_file_warning(log_file: Option<&std::path::Path>) -> Option<String> {
+    let path = log_file.filter(|_| cfg!(not(feature = "logs")))?;
+    Some(format!(
+        "⚠️ No log file is written to {}: this icechunk binary was built without the `logs` feature",
+        path.display()
+    ))
+}
+
+/// What `run_cli` shows for an error: the whole chain, so that the cause of a
+/// failed open, which says what to do, reaches the user.
+fn displayed_error(e: &anyhow::Error) -> anyhow::Error {
+    let mut text = String::new();
+    let mut previous = String::new();
+    for link in e.chain() {
+        let message = link.to_string();
+        // the source of an Icechunk error is its kind, whose text it already shows
+        if !previous.is_empty() && previous.contains(&message) {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&message);
+        previous = message;
+    }
+    anyhow::anyhow!("❌ {text}")
+}
+
 async fn list_branches(
     args: &BranchListArgs,
     config: &CliConfig,
-    mut writer: impl std::io::Write,
+    mut writer: impl Write,
 ) -> Result<()> {
     let repository = open_repository(&args.repo, config).await?;
     let branches = repository.list_branches().await.context("Failed to list branches")?;
@@ -423,7 +673,7 @@ async fn delete_branch(args: &BranchDeleteArgs, config: &CliConfig) -> Result<()
 async fn list_tags(
     args: &TagListArgs,
     config: &CliConfig,
-    mut writer: impl std::io::Write,
+    mut writer: impl Write,
 ) -> Result<()> {
     let repository = open_repository(&args.repo, config).await?;
     let tags = repository.list_tags().await.context("Failed to list tags")?;
@@ -465,7 +715,7 @@ async fn delete_tag(args: &TagDeleteArgs, config: &CliConfig) -> Result<()> {
 }
 
 fn show_snapshot(
-    mut writer: impl std::io::Write,
+    mut writer: impl Write,
     snapshot: SnapshotInfo,
     with_meta: bool,
 ) -> Result<()> {
@@ -490,7 +740,7 @@ fn show_snapshot(
 async fn ancestry(
     args: &AncestryArgs,
     config: &CliConfig,
-    mut writer: impl std::io::Write,
+    mut writer: impl Write,
 ) -> Result<()> {
     let repository = open_repository(&args.repo, config).await?;
     let snapshot = parse_reference(&repository, &args.reference).await?;
@@ -507,7 +757,7 @@ async fn ancestry(
 async fn inspect(
     args: &InspectArgs,
     config: &CliConfig,
-    mut writer: impl std::io::Write,
+    mut writer: impl Write,
 ) -> Result<()> {
     let repository = open_repository(&args.repo, config).await?;
     let snapshot = parse_reference(&repository, &args.reference).await?;
@@ -518,11 +768,7 @@ async fn inspect(
     Ok(())
 }
 
-async fn diff(
-    args: &DiffArgs,
-    config: &CliConfig,
-    mut writer: impl std::io::Write,
-) -> Result<()> {
+async fn diff(args: &DiffArgs, config: &CliConfig, mut writer: impl Write) -> Result<()> {
     let repository = open_repository(&args.repo, config).await?;
     let from = parse_reference(&repository, &args.from).await?;
     let to = parse_reference(&repository, &args.to).await?;
@@ -698,7 +944,7 @@ fn add_repo_to_config(
     Ok(new_config)
 }
 
-async fn config_list(config: &CliConfig, mut writer: impl std::io::Write) -> Result<()> {
+async fn config_list(config: &CliConfig, mut writer: impl Write) -> Result<()> {
     let serialized = serde_yaml_ng::to_string(&config)?;
     writeln!(writer, "{serialized}")?;
 
@@ -706,10 +952,38 @@ async fn config_list(config: &CliConfig, mut writer: impl std::io::Write) -> Res
 }
 
 pub async fn run_cli(args: IcechunkCLI) -> Result<()> {
-    let config = load_config().unwrap_or_default();
-    match args.cmd {
+    run(args.cmd, load_config().unwrap_or_default()).await
+}
+
+async fn run(cmd: Command, config: CliConfig) -> Result<()> {
+    run_command(cmd, config).await.map_err(|e| displayed_error(&e))
+}
+
+/// The `?` of an arm returns from here, so [`run`] shows every error.
+async fn run_command(cmd: Command, config: CliConfig) -> Result<()> {
+    match cmd {
         Command::Repo(RepoCommand::Create(init_cmd)) => {
             repo_create(&init_cmd, &config).await
+        }
+        Command::Repo(RepoCommand::Upgrade(upgrade_args)) => {
+            if let Some(warning) = log_file_warning(upgrade_args.log_file.as_deref()) {
+                eprintln!("{warning}");
+            }
+            repo_upgrade(
+                &upgrade_args.repo,
+                &config,
+                upgrade_options(&upgrade_args),
+                stdout(),
+            )
+            .await?;
+            Ok(())
+        }
+        Command::Repo(RepoCommand::DeleteIcechunk2Files(cleanup_args)) => {
+            if let Some(warning) = log_file_warning(cleanup_args.log_file.as_deref()) {
+                eprintln!("{warning}");
+            }
+            repo_delete_icechunk_2_files(&cleanup_args, &config, stdout()).await?;
+            Ok(())
         }
         Command::Ancestry(ancestry_args) => {
             ancestry(&ancestry_args, &config, stdout()).await?;
@@ -759,20 +1033,27 @@ pub async fn run_cli(args: IcechunkCLI) -> Result<()> {
         }
         Command::Config(ConfigCommand::List) => config_list(&config, stdout()).await,
     }
-    .map_err(|e| anyhow::anyhow!("❌ {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs::read_dir;
+    use std::time::Duration;
 
     use bytes::Bytes;
     use icechunk_macros::tokio_test;
 
     use super::*;
-    use crate::format::{ChunkIndices, Path, snapshot::ArrayShape};
+    use crate::format::{
+        ChunkIndices, Path, format_constants::SpecVersionBin, snapshot::ArrayShape,
+    };
+    use crate::migrations::v2_to_v3::DirectoryReport;
 
     use regex::Regex;
+    use rstest::rstest;
+    use rstest_reuse::apply;
+
+    use crate::test_utils::v2_and_v3;
 
     #[tokio_test]
     async fn test_repo_create() {
@@ -794,10 +1075,10 @@ mod tests {
 
         repo_create(&init_cmd, &config).await.unwrap();
 
-        let repo = path.join("repo");
+        let recent = path.join("recent");
         let snapshots = path.join("snapshots");
 
-        assert!(repo.is_file());
+        assert!(recent.is_file());
         assert!(snapshots.is_dir());
 
         let mut snapshots_contents = read_dir(snapshots).unwrap();
@@ -830,26 +1111,10 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_ancestry() {
+    #[apply(v2_and_v3)]
+    async fn test_ancestry(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        let repo_alias = RepositoryAlias("test-repo".to_string());
-        let repo = RepositoryDefinition::LocalFileSystem {
-            path: path.clone(),
-            config: RepositoryConfig::default(),
-        };
-
-        let mut repos = HashMap::new();
-        repos.insert(repo_alias.clone(), repo);
-
-        let config = CliConfig { repos };
-
-        let init_cmd = CreateCommand { repo: repo_alias.clone() };
-        repo_create(&init_cmd, &config).await.unwrap();
-
-        let repository = open_repository(&repo_alias, &config).await.unwrap();
-        let main_tip = repository.lookup_branch("main").await.unwrap();
+        let (repo_alias, config, main_tip) = setup_test_repo(&temp, spec_version).await;
 
         let args = AncestryArgs {
             repo: repo_alias.clone(),
@@ -874,6 +1139,7 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
 
     async fn setup_test_repo(
         temp: &assert_fs::TempDir,
+        spec_version: SpecVersionBin,
     ) -> (RepositoryAlias, CliConfig, SnapshotId) {
         let path = temp.path().to_path_buf();
 
@@ -887,8 +1153,14 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
         repos.insert(repo_alias.clone(), repo);
         let config = CliConfig { repos };
 
-        let init_cmd = CreateCommand { repo: repo_alias.clone() };
-        repo_create(&init_cmd, &config).await.unwrap();
+        // `repo_create` only creates repositories of the default spec version
+        let storage = get_storage(&config.repos[&repo_alias]).await.unwrap();
+        Repository::create(storage)
+            .config(config.repos[&repo_alias].get_config().clone())
+            .spec_version(spec_version)
+            .execute()
+            .await
+            .unwrap();
 
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let root = repository.lookup_branch("main").await.unwrap();
@@ -897,9 +1169,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_branch_lifecycle() {
+    #[apply(v2_and_v3)]
+    async fn test_branch_lifecycle(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
 
         create_branch(
             &BranchCreateArgs {
@@ -937,9 +1210,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_tag_lifecycle() {
+    #[apply(v2_and_v3)]
+    async fn test_tag_lifecycle(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
 
         create_tag(
             &TagCreateArgs {
@@ -975,9 +1249,10 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_parse_reference() {
+    #[apply(v2_and_v3)]
+    async fn test_parse_reference(#[case] spec_version: SpecVersionBin) {
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
 
         create_tag(
@@ -1007,9 +1282,9 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
 
     #[tokio_test]
     async fn test_inspect() {
-        // Arrange
+        // Arrange: `inspect` is not supported in spec version 3
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, SpecVersionBin::V2).await;
         let args = InspectArgs { repo: repo_alias, reference: "main".to_string() };
         let mut writer = Vec::new();
 
@@ -1024,14 +1299,27 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_diff() {
+    #[apply(v2_and_v3)]
+    async fn test_diff(#[case] spec_version: SpecVersionBin) {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, root) = setup_test_repo(&temp).await;
+        let (repo_alias, config, root) = setup_test_repo(&temp, spec_version).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::new()).await.unwrap();
-        session.add_group("/a".try_into().unwrap(), Bytes::new()).await.unwrap();
+        session
+            .add_group(
+                Path::root(),
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await
+            .unwrap();
+        session
+            .add_group(
+                "/a".try_into().unwrap(),
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await
+            .unwrap();
         session.commit("add groups").execute().await.unwrap();
         let args =
             DiffArgs { repo: repo_alias, from: root.to_string(), to: "main".to_string() };
@@ -1045,20 +1333,42 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
     }
 
     #[tokio_test]
-    async fn test_diff_updated_array() {
+    #[apply(v2_and_v3)]
+    async fn test_diff_updated_array(#[case] spec_version: SpecVersionBin) {
         // Arrange
         let temp = assert_fs::TempDir::new().unwrap();
-        let (repo_alias, config, _) = setup_test_repo(&temp).await;
+        let (repo_alias, config, _) = setup_test_repo(&temp, spec_version).await;
         let repository = open_repository(&repo_alias, &config).await.unwrap();
         let path: Path = "/array".try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
-        session.add_group(Path::root(), Bytes::new()).await.unwrap();
-        session.add_array(path.clone(), shape.clone(), None, Bytes::new()).await.unwrap();
+        session
+            .add_group(
+                Path::root(),
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"group"}"#),
+            )
+            .await
+            .unwrap();
+        session
+            .add_array(
+                path.clone(),
+                shape.clone(),
+                None,
+                Bytes::from_static(br#"{"zarr_format":3,"node_type":"array"}"#),
+            )
+            .await
+            .unwrap();
         let from = session.commit("add array").execute().await.unwrap();
         let mut session = repository.writable_session("main").await.unwrap();
         session
-            .update_array(&path, shape, None, Bytes::from_static(b"new"))
+            .update_array(
+                &path,
+                shape,
+                None,
+                Bytes::from_static(
+                    br#"{"zarr_format":3,"node_type":"array","attributes":{"new":true}}"#,
+                ),
+            )
             .await
             .unwrap();
         let coords = ChunkIndices(vec![0]);
@@ -1080,5 +1390,340 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
             String::from_utf8(writer).unwrap(),
             "M  /array\nU  /array  (1 chunk)\n"
         );
+    }
+
+    const GROUP: &[u8] = br#"{"zarr_format":3,"node_type":"group"}"#;
+    const ARRAY: &[u8] = br#"{"zarr_format":3,"node_type":"array"}"#;
+
+    /// An Icechunk 2 repository on local filesystem storage, with an array whose
+    /// chunk is an object under `chunks/`. Returns the tip of main.
+    async fn setup_v2_repo(
+        temp: &assert_fs::TempDir,
+    ) -> (RepositoryAlias, CliConfig, SnapshotId) {
+        let repo_alias = RepositoryAlias("test-repo".to_string());
+        let definition = RepositoryDefinition::LocalFileSystem {
+            path: temp.path().to_path_buf(),
+            config: RepositoryConfig::default(),
+        };
+        let storage = get_storage(&definition).await.unwrap();
+        let repository = Repository::create(storage)
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await
+            .unwrap();
+        let mut session = repository.writable_session("main").await.unwrap();
+        session.add_group(Path::root(), Bytes::from_static(GROUP)).await.unwrap();
+        let path: Path = "/array".try_into().unwrap();
+        session
+            .add_array(
+                path.clone(),
+                ArrayShape::new(vec![(4, 4)]).unwrap(),
+                None,
+                Bytes::from_static(ARRAY),
+            )
+            .await
+            .unwrap();
+        let coords = ChunkIndices(vec![0]);
+        let payload =
+            session.get_chunk_writer(&path, &coords).unwrap()(Bytes::from(vec![
+                7u8;
+                1024
+            ]))
+            .await
+            .unwrap();
+        session.set_chunk_ref(path, coords, Some(payload)).await.unwrap();
+        let tip = session.commit("add an array").execute().await.unwrap();
+
+        let mut repos = HashMap::new();
+        repos.insert(repo_alias.clone(), definition);
+        (repo_alias, CliConfig { repos }, tip)
+    }
+
+    fn upgrade_args(repo: &RepositoryAlias) -> UpgradeArgs {
+        UpgradeArgs {
+            repo: repo.clone(),
+            dry_run: false,
+            no_switch: false,
+            check: CheckArg::Tips,
+            discard_converted: false,
+            no_other_writers: true,
+            log_file: None,
+        }
+    }
+
+    /// Local filesystem storage has no conditional writes: every switch waits.
+    fn quick(args: &UpgradeArgs) -> UpgradeOptions {
+        let mut options = upgrade_options(args);
+        options.settle_wait = Duration::from_millis(10);
+        options
+    }
+
+    fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+        let Ok(entries) = read_dir(dir) else { return Vec::new() };
+        entries
+            .map(|entry| entry.unwrap().path())
+            .flat_map(|path| if path.is_dir() { files_under(&path) } else { vec![path] })
+            .collect()
+    }
+
+    #[test]
+    fn test_upgrade_arguments() {
+        let cli = IcechunkCLI::try_parse_from([
+            "icechunk",
+            "repo",
+            "upgrade",
+            "my-repo",
+            "--no-switch",
+            "--check",
+            "all",
+            "--no-other-writers",
+            "--log-file",
+            "upgrade.log",
+        ])
+        .unwrap();
+        assert!(cli.logs_through_icechunk());
+        let Command::Repo(RepoCommand::Upgrade(args)) = cli.cmd else {
+            panic!("not an upgrade: {cli:?}")
+        };
+        let options = upgrade_options(&args);
+        assert_eq!(args.repo, RepositoryAlias("my-repo".to_string()));
+        assert!(!options.dry_run);
+        assert!(!options.switch);
+        assert_eq!(options.check, CheckScope::All);
+        assert!(!options.discard_converted);
+        assert!(options.no_other_writers);
+        assert_eq!(options.log_file, Some(PathBuf::from("upgrade.log")));
+
+        let cli = IcechunkCLI::try_parse_from([
+            "icechunk",
+            "repo",
+            "delete-icechunk-2-files",
+            "my-repo",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(cli.logs_through_icechunk());
+        let Command::Repo(RepoCommand::DeleteIcechunk2Files(args)) = cli.cmd else {
+            panic!("not a cleanup: {cli:?}")
+        };
+        assert!(args.dry_run);
+        assert_eq!(args.log_file, None);
+
+        // other commands log as before the upgrade existed
+        let cli = IcechunkCLI::try_parse_from(["icechunk", "config", "list"]).unwrap();
+        assert!(!cli.logs_through_icechunk());
+    }
+
+    #[tokio_test]
+    async fn test_repo_upgrade() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let (repo_alias, config, tip) = setup_v2_repo(&temp).await;
+
+        let mut writer = Vec::new();
+        let args = upgrade_args(&repo_alias);
+        let report =
+            repo_upgrade(&repo_alias, &config, quick(&args), &mut writer).await.unwrap();
+
+        assert_eq!(report.outcome, UpgradeOutcome::Switched);
+        let output = String::from_utf8(writer).unwrap();
+        assert!(output.contains("Upgraded test-repo to Icechunk 3"), "{output}");
+        assert!(output.contains("icechunk repo delete-icechunk-2-files test-repo"));
+        let upgraded = open_repository(&repo_alias, &config).await.unwrap();
+        assert_eq!(upgraded.spec_version(), SpecVersionBin::V3);
+        assert_eq!(upgraded.lookup_branch("main").await.unwrap(), tip);
+    }
+
+    #[tokio_test]
+    async fn test_repo_upgrade_dry_run_and_no_switch() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let (repo_alias, config, _) = setup_v2_repo(&temp).await;
+
+        let mut writer = Vec::new();
+        let args = UpgradeArgs { dry_run: true, ..upgrade_args(&repo_alias) };
+        let report =
+            repo_upgrade(&repo_alias, &config, quick(&args), &mut writer).await.unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::DryRun);
+        assert!(String::from_utf8(writer).unwrap().contains("Nothing was written"));
+
+        let mut writer = Vec::new();
+        let args = UpgradeArgs { no_switch: true, ..upgrade_args(&repo_alias) };
+        let report =
+            repo_upgrade(&repo_alias, &config, quick(&args), &mut writer).await.unwrap();
+        assert_eq!(report.outcome, UpgradeOutcome::Converted);
+        assert!(String::from_utf8(writer).unwrap().contains("still an Icechunk 2"));
+
+        let repository = open_repository(&repo_alias, &config).await.unwrap();
+        assert_eq!(repository.spec_version(), SpecVersionBin::V2);
+    }
+
+    #[tokio_test]
+    async fn test_repo_upgrade_needs_no_other_writers() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let (repo_alias, config, _) = setup_v2_repo(&temp).await;
+
+        let args = UpgradeArgs { no_other_writers: false, ..upgrade_args(&repo_alias) };
+        let err = repo_upgrade(&repo_alias, &config, quick(&args), Vec::new())
+            .await
+            .err()
+            .unwrap();
+
+        assert!(err.to_string().contains("without conditional writes"), "{err:#}");
+        let repository = open_repository(&repo_alias, &config).await.unwrap();
+        assert_eq!(repository.spec_version(), SpecVersionBin::V2);
+    }
+
+    fn remove_icechunk_3_roots(temp: &assert_fs::TempDir) {
+        std::fs::remove_dir_all(temp.path().join("catalog/roots")).unwrap();
+        std::fs::remove_file(temp.path().join("recent")).unwrap();
+    }
+
+    #[tokio_test]
+    async fn test_repo_upgrade_finishes_a_half_done_switch() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let (repo_alias, config, tip) = setup_v2_repo(&temp).await;
+        let args = upgrade_args(&repo_alias);
+        repo_upgrade(&repo_alias, &config, quick(&args), Vec::new()).await.unwrap();
+
+        // the state of a crash after `repo` was replaced and before the first root
+        remove_icechunk_3_roots(&temp);
+        let err = open_repository(&repo_alias, &config).await.err().unwrap();
+        assert!(format!("{err:#}").contains("stopped half way"), "{err:#}");
+
+        let mut writer = Vec::new();
+        let report =
+            repo_upgrade(&repo_alias, &config, quick(&args), &mut writer).await.unwrap();
+
+        assert_eq!(report.outcome, UpgradeOutcome::Switched);
+        let upgraded = open_repository(&repo_alias, &config).await.unwrap();
+        assert_eq!(upgraded.spec_version(), SpecVersionBin::V3);
+        assert_eq!(upgraded.lookup_branch("main").await.unwrap(), tip);
+    }
+
+    #[tokio_test]
+    async fn test_repo_delete_icechunk_2_files() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let (repo_alias, config, tip) = setup_v2_repo(&temp).await;
+        let args = upgrade_args(&repo_alias);
+        repo_upgrade(&repo_alias, &config, quick(&args), Vec::new()).await.unwrap();
+        let transactions = temp.path().join("transactions");
+        let manifests = temp.path().join("manifests");
+        assert!(!files_under(&transactions).is_empty());
+
+        let mut writer = Vec::new();
+        let dry = DeleteIcechunk2FilesArgs {
+            repo: repo_alias.clone(),
+            dry_run: true,
+            log_file: None,
+        };
+        let report =
+            repo_delete_icechunk_2_files(&dry, &config, &mut writer).await.unwrap();
+        assert!(report.dry_run);
+        let output = String::from_utf8(writer).unwrap();
+        assert!(output.contains("Would delete"), "{output}");
+        assert!(output.contains("Nothing was deleted"), "{output}");
+        assert!(!files_under(&transactions).is_empty());
+
+        let mut writer = Vec::new();
+        let real = DeleteIcechunk2FilesArgs { dry_run: false, ..dry };
+        let report =
+            repo_delete_icechunk_2_files(&real, &config, &mut writer).await.unwrap();
+        assert!(!report.dry_run);
+        assert!(
+            String::from_utf8(writer).unwrap().contains("Deleted the Icechunk 2 files")
+        );
+        assert!(files_under(&transactions).is_empty());
+        assert!(files_under(&manifests).is_empty());
+        // the chunk stays
+        assert!(!files_under(&temp.path().join("chunks")).is_empty());
+        let upgraded = open_repository(&repo_alias, &config).await.unwrap();
+        assert_eq!(upgraded.lookup_branch("main").await.unwrap(), tip);
+    }
+
+    #[test]
+    fn test_cleanup_with_failed_deletes_fails() {
+        let directory = |directory: &str, objects, failed| DirectoryReport {
+            directory: directory.to_string(),
+            objects,
+            bytes: objects * 100,
+            failed,
+        };
+        let report = CleanupReport {
+            dry_run: false,
+            directories: vec![
+                directory("snapshots/", 3, 0),
+                directory("manifests/", 2, 7),
+            ],
+            elapsed: Duration::from_secs(1),
+            log_file: None,
+        };
+
+        let mut writer = Vec::new();
+        let err = write_cleanup_report(&report, "test-repo", &mut writer).unwrap_err();
+
+        let output = String::from_utf8(writer).unwrap();
+        assert!(
+            output.contains("Deleted 3 objects (300 bytes) in snapshots/\n"),
+            "{output}"
+        );
+        assert!(output.contains("in manifests/, 7 failed"), "{output}");
+        assert!(!output.contains("✅"), "{output}");
+        let text = displayed_error(&err).to_string();
+        assert!(text.contains("7 deletes failed"), "{text}");
+        assert!(
+            text.contains("Run `icechunk repo delete-icechunk-2-files test-repo` again"),
+            "{text}"
+        );
+    }
+
+    #[tokio_test]
+    async fn test_repo_delete_icechunk_2_files_shows_why_the_open_failed() {
+        let temp = assert_fs::TempDir::new().unwrap();
+        let (repo_alias, config, _) = setup_v2_repo(&temp).await;
+        let args = upgrade_args(&repo_alias);
+        repo_upgrade(&repo_alias, &config, quick(&args), Vec::new()).await.unwrap();
+        // the state of a crash after `repo` was replaced and before the first root
+        remove_icechunk_3_roots(&temp);
+
+        let cli = IcechunkCLI::try_parse_from([
+            "icechunk",
+            "repo",
+            "delete-icechunk-2-files",
+            "test-repo",
+        ])
+        .unwrap();
+        let err = run(cli.cmd, config).await.unwrap_err();
+
+        let text = err.to_string();
+        assert!(text.starts_with("❌ Failed to open repository"), "{text}");
+        assert_eq!(text.matches("stopped half way").count(), 1, "{text}");
+        assert!(text.contains("`icechunk repo upgrade`"), "{text}");
+    }
+
+    #[test]
+    fn test_log_file_warning() {
+        let path = std::path::Path::new("upgrade.log");
+        assert_eq!(log_file_warning(Some(path)).is_some(), cfg!(not(feature = "logs")));
+        assert_eq!(log_file_warning(None), None);
+    }
+
+    #[test]
+    fn test_log_file_help_names_each_default() {
+        use clap::CommandFactory as _;
+        let cli = IcechunkCLI::command();
+        let repo = cli.find_subcommand("repo").unwrap();
+        for (command, default) in [
+            ("upgrade", "icechunk-upgrade-<time>.log"),
+            ("delete-icechunk-2-files", "icechunk-cleanup-<time>.log"),
+        ] {
+            let log_file = repo
+                .find_subcommand(command)
+                .unwrap()
+                .get_arguments()
+                .find(|arg| arg.get_id() == "log_file")
+                .unwrap();
+            let help = log_file.get_help().unwrap().to_string();
+            assert!(help.contains(default), "{command}: {help}");
+            assert!(help.contains("always used when given"), "{command}: {help}");
+        }
     }
 }

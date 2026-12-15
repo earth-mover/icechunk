@@ -11,9 +11,11 @@ use wasm_bindgen::prelude::*;
 
 use super::{IntoJsResult as _, JsResult, js_error, spawn, spawn_void, to_js};
 use crate::config::JsRepositoryConfig;
-use crate::repository::JsDiff;
+use crate::indexes;
+use crate::repository::JsDiffResult;
 use crate::session::{JsSession, mode_name};
 use crate::store::JsStore;
+use icechunk::ic3::query::{QueryExpr, QueryOutput};
 
 fn path(path: &str) -> JsResult<Path> {
     Path::try_from(path).js()
@@ -153,7 +155,7 @@ impl JsSession {
         let session = Arc::clone(&self.0);
         spawn(async move {
             let diff = session.read().await.status().await.js()?;
-            to_js(&JsDiff::from(diff))
+            to_js(&JsDiffResult::from(diff))
         })
     }
 
@@ -214,6 +216,107 @@ impl JsSession {
         spawn_void(async move {
             let solver = icechunk::conflicts::detector::ConflictDetector;
             session.write().await.rebase(&solver).await.js()
+        })
+    }
+}
+
+/// `value` as `JSON.stringify` writes it: a `Date` becomes its ISO 8601 string.
+fn stringify(value: &JsValue) -> JsResult<String> {
+    js_sys::JSON::stringify(value)?
+        .as_string()
+        .ok_or_else(|| js_error("expected a JSON value, got undefined"))
+}
+
+fn parse_query(q: &JsValue) -> JsResult<QueryExpr> {
+    indexes::parse_query(&stringify(q)?).map_err(js_error)
+}
+
+/// Indexes and queries, spec version 3 repositories only.
+#[wasm_bindgen(js_class = Session)]
+impl JsSession {
+    #[wasm_bindgen(js_name = createIndex)]
+    pub fn create_index(&self, definition: JsValue) -> Promise {
+        let def = stringify(&definition)
+            .and_then(|json| indexes::parse_definition(&json).map_err(js_error));
+        let session = Arc::clone(&self.0);
+        spawn_void(async move { session.write().await.create_index(def?).await.js() })
+    }
+
+    #[wasm_bindgen(js_name = dropIndex)]
+    pub fn drop_index(&self, name: String) -> Promise {
+        let session = Arc::clone(&self.0);
+        spawn_void(async move { session.write().await.drop_index(&name).await.js() })
+    }
+
+    #[wasm_bindgen(js_name = renameIndex)]
+    pub fn rename_index(&self, from: String, to: String) -> Promise {
+        let session = Arc::clone(&self.0);
+        spawn_void(
+            async move { session.write().await.rename_index(&from, &to).await.js() },
+        )
+    }
+
+    #[wasm_bindgen(js_name = listIndexes)]
+    pub fn list_indexes(&self) -> Promise {
+        let session = Arc::clone(&self.0);
+        spawn(async move {
+            let listed = session.read().await.list_indexes().await.js()?;
+            let listed = listed
+                .into_iter()
+                .map(|(id, listing)| indexes::listing_to_js(&id.0, listing))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(js_error)?;
+            to_js(&listed)
+        })
+    }
+
+    pub fn query(&self, query: JsValue, limit: Option<u32>) -> Promise {
+        let q = parse_query(&query);
+        let session = Arc::clone(&self.0);
+        spawn(async move {
+            let res = session
+                .read()
+                .await
+                .query(&q?, QueryOutput::Paths, limit.map(u64::from))
+                .await
+                .js()?;
+            to_js(&indexes::query_paths(res).map_err(js_error)?)
+        })
+    }
+
+    #[wasm_bindgen(js_name = queryCount)]
+    pub fn query_count(&self, query: JsValue) -> Promise {
+        let q = parse_query(&query);
+        let session = Arc::clone(&self.0);
+        spawn(async move {
+            let res =
+                session.read().await.query(&q?, QueryOutput::Count, None).await.js()?;
+            // a JS number, like napi's
+            Ok(JsValue::from(indexes::query_count(res).map_err(js_error)? as f64))
+        })
+    }
+
+    #[wasm_bindgen(js_name = queryRecords)]
+    pub fn query_records(&self, query: JsValue, limit: Option<u32>) -> Promise {
+        let q = parse_query(&query);
+        let session = Arc::clone(&self.0);
+        spawn(async move {
+            let res = session
+                .read()
+                .await
+                .query(&q?, QueryOutput::Records, limit.map(u64::from))
+                .await
+                .js()?;
+            to_js(&indexes::query_records(res).map_err(js_error)?)
+        })
+    }
+
+    #[wasm_bindgen(js_name = indexStats)]
+    pub fn index_stats(&self) -> Promise {
+        let session = Arc::clone(&self.0);
+        spawn(async move {
+            let snap = session.read().await.snapshot_v3().await.js()?;
+            to_js(&indexes::stats_to_js(&snap).map_err(js_error)?)
         })
     }
 }

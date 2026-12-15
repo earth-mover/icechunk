@@ -8,6 +8,7 @@
 //! `Session` getters report the last state they saw while an operation holds
 //! the session; see `session.rs`.
 
+mod diff;
 mod repository;
 mod session;
 mod storage;

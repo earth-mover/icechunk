@@ -16,6 +16,7 @@ use crate::{
     asset_manager::AssetManager,
     format::{
         ChunkLength, ChunkOffset,
+        format_constants::SpecVersionBin,
         manifest::{ChunkPayload, Manifest, VirtualChunkLocation},
     },
     ops::{
@@ -25,7 +26,9 @@ use crate::{
         walker::{ManifestConsumer, WalkLimits, walk_manifests},
         warn_on_low_fd_limit,
     },
-    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    repository::{
+        RepositoryError, RepositoryErrorKind, RepositoryResult, unsupported_in_ic3,
+    },
 };
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -141,6 +144,9 @@ pub async fn repo_chunks_storage(
     max_decoded_manifest_mem_bytes: NonZeroUsize,
     max_concurrent_manifest_fetches: NonZeroU16,
 ) -> RepositoryResult<ChunkStorageStats> {
+    if asset_manager.spec_version() >= SpecVersionBin::V3 {
+        return unsupported_in_ic3("chunk storage stats");
+    }
     warn_on_low_fd_limit(
         walk_peak_requests(max_concurrent_manifest_fetches, max_snapshots_in_memory),
         "Chunk storage stats",

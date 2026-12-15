@@ -13,10 +13,11 @@ import zarr
 _has_rectilinear = "array.rectilinear_chunks" in zarr.config
 
 
-def test_shift_left() -> None:
+def test_shift_left(spec_version: int | None) -> None:
     """Test shifting left - vacated positions retain stale data."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -36,10 +37,11 @@ def test_shift_left() -> None:
     np.testing.assert_equal(array[42:], 42)
 
 
-def test_shift_right() -> None:
+def test_shift_right(spec_version: int | None) -> None:
     """Test shifting right - vacated positions retain stale data."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -59,10 +61,11 @@ def test_shift_right() -> None:
     np.testing.assert_equal(array[8:50], np.arange(0, 42))
 
 
-def test_resize_then_shift_right() -> None:
+def test_resize_then_shift_right(spec_version: int | None) -> None:
     """Test manual resize + shift right - stale data remains in vacated positions."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -98,10 +101,11 @@ def test_resize_then_shift_right() -> None:
     np.testing.assert_equal(array[8:58], np.arange(50))
 
 
-def test_shift_2d() -> None:
+def test_shift_2d(spec_version: int | None) -> None:
     """Test shift on a 2D array - vacated positions retain stale data."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -125,10 +129,11 @@ def test_shift_2d() -> None:
     np.testing.assert_equal(array[2:4, :], np.arange(8).reshape(2, 4))
 
 
-def test_shift_3d_mixed_offset() -> None:
+def test_shift_3d_mixed_offset(spec_version: int | None) -> None:
     """Test 3D shift with mixed offsets (-1, 0, -1)."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -156,10 +161,11 @@ def test_shift_3d_mixed_offset() -> None:
     np.testing.assert_equal(array[0:4, :, 0:4], original[2:6, :, 4:8])
 
 
-def test_shift_zero_offset() -> None:
+def test_shift_zero_offset(spec_version: int | None) -> None:
     """Test that zero offset works correctly (no change)."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -176,10 +182,11 @@ def test_shift_zero_offset() -> None:
     np.testing.assert_equal(array[:], np.arange(10))
 
 
-def test_shift_persists_after_commit() -> None:
+def test_shift_persists_after_commit(spec_version: int | None) -> None:
     """Test that shift changes persist after commit."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -203,8 +210,8 @@ def test_shift_persists_after_commit() -> None:
     np.testing.assert_equal(array[6:], -1)
 
 
-def test_shift_with_missing_chunks() -> None:
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+def test_shift_with_missing_chunks(spec_version: int | None) -> None:
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     arr = zarr.open_array(
         session.store,
@@ -226,9 +233,9 @@ def test_shift_with_missing_chunks() -> None:
     np.testing.assert_equal(arr[:], [-1, -1, 2])
 
 
-def test_resize_then_shift_same_session() -> None:
+def test_resize_then_shift_same_session(spec_version: int | None) -> None:
     """Resize records out-of-bounds deletes in the change set; shift must skip them."""
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     arr = zarr.open_array(
         session.store,
@@ -253,9 +260,9 @@ def test_resize_then_shift_same_session() -> None:
 @pytest.mark.skipif(
     not _has_rectilinear, reason="zarr lacks rectilinear chunk grid support"
 )
-def test_shift_and_reindex_rejected_on_rectilinear_grid() -> None:
+def test_shift_and_reindex_rejected_on_rectilinear_grid(spec_version: int | None) -> None:
     """Shifting a rectilinear array would corrupt it, so it must fail (issue #2151)."""
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
     arr = root.create_array(

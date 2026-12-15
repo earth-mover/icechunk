@@ -26,6 +26,7 @@ from icechunk.testing import strategies as icst
 from icechunk.testing.invariants import (
     assert_list_dir_equal,
     assert_moves_sorted_by_final_path,
+    assert_moves_sorted_by_source_path,
 )
 from icechunk.testing.models import GroupNode, ModelStore
 from icechunk.testing.trees import absolute, valid_moves
@@ -39,6 +40,17 @@ from zarr.testing.strategies import arrays as zarr_arrays
 from zarr.testing.strategies import node_names, orthogonal_indices
 
 PROTOTYPE = default_buffer_prototype()
+
+# zarr's `attrs` strategy without lone surrogates: Python's json writes them as
+# `\udXXX` escapes, and spec version 3 rejects such zarr.json as invalid Unicode.
+attribute_text = st.characters(exclude_categories=["Cs"])
+attribute_keys = st.text(attribute_text, min_size=1)
+attribute_values = st.recursive(
+    st.none() | st.booleans() | st.text(attribute_text, max_size=5),
+    lambda children: st.lists(children) | st.dictionaries(attribute_keys, children),
+    max_leaves=3,
+)
+attributes = st.none() | st.dictionaries(attribute_keys, attribute_values)
 
 # zarr >= 3.3 draws the array on the model store and *recreates* it in the store
 # under test, dropping the sharding codec the strategy may have drawn (see
@@ -139,7 +151,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
         self.model.spec_version = 1
         zarr.group(store=self.model)
 
-    @initialize(spec_version=st.sampled_from([1, 2]))
+    @initialize(spec_version=st.sampled_from([1, 2, 3]))
     def init_store(self, spec_version: int) -> None:
         """Override parent's init_store to sample spec_version and create repository."""
         # necessary to control the order of calling. if multiple intiliazes they will be
@@ -201,6 +213,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
                     array_names=st.just(name),
                     zarr_formats=st.just(3),
                     compressors=st.just(BytesCodec()),
+                    attrs=attributes,
                     open_mode="a",
                 ),
                 label="generated array",
@@ -284,6 +297,8 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             self.repo.save_config()
         self.store = self.repo.writable_session("main").store
 
+    # IC2 only: ic3 has no manifests to rewrite
+    @precondition(lambda self: self.model.spec_version < 3)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)
     @rule(data=st.data())
     def rewrite_manifests(self, data: st.DataObject) -> None:
@@ -373,6 +388,24 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             if "array.rectilinear_chunks" in zarr.config:
                 zarr.config.set({"array.rectilinear_chunks": True})
 
+    @rule(dry_run=st.booleans(), convert_first=st.booleans())
+    @precondition(lambda self: self.model.spec_version == 2)
+    @precondition(lambda self: not self.store.session.has_uncommitted_changes)
+    def upgrade_to_spec_version_3(self, dry_run: bool, convert_first: bool) -> None:
+        """Upgrade repository from spec version 2 to version 3."""
+        note(f"upgrading to spec version 3 {dry_run=!r} {convert_first=!r}")
+        if convert_first and not dry_run:
+            # the call stops before the switch; the next one converts nothing new
+            self.repo = self.ic.upgrade_icechunk_repository(
+                self.repo, dry_run=False, switch=False
+            )
+            assert self.repo.spec_version == 2
+        self.repo = self.ic.upgrade_icechunk_repository(self.repo, dry_run=dry_run)
+        self.store = self.repo.writable_session("main").store
+        if not dry_run:
+            assert self.repo.spec_version == 3
+            self.model.spec_version = 3
+
     @rule(data=st.data(), num_moves=st.integers(min_value=1, max_value=5))
     @precondition(lambda self: self.model.spec_version >= 2)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)
@@ -413,10 +446,14 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             self.commit_with_check(data)
             snap_after = self.repo.lookup_branch("main")
 
-            # Moves in the tx log must be sorted by final path
+            # Moves in the tx log are sorted by final path; spec version 3 diffs by
+            # source path
             diff = self.repo.diff(from_snapshot_id=snap_before, to_snapshot_id=snap_after)
             if diff.moved_nodes:
-                assert_moves_sorted_by_final_path(diff.moved_nodes)
+                if self.model.spec_version < 3:
+                    assert_moves_sorted_by_final_path(diff.moved_nodes)
+                else:
+                    assert_moves_sorted_by_source_path(diff.moved_nodes)
         else:
             note("discarding moves")
             self.store = self.repo.writable_session("main").store

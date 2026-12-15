@@ -137,6 +137,7 @@ fn version_anchor(spec_version: SpecVersionBin) -> &'static str {
     match spec_version {
         SpecVersionBin::V2 => "repo",
         SpecVersionBin::V1 => "refs/branch.main/ref.json",
+        SpecVersionBin::V3 => unreachable!("FIXME(ic3): no V3 key layout yet"),
     }
 }
 

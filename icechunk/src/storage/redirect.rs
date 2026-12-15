@@ -27,9 +27,10 @@ use icechunk_storage::sealed;
 use icechunk_types::ICResultExt as _;
 
 use super::{
-    DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings,
-    Storage, StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
-    VersionedUpdateResult,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
+    VersionedUpdateResult, WriteHint,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -345,6 +346,31 @@ impl Storage for RedirectStorage {
         self.backend().await?.can_write().await
     }
 
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend().await?.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend().await?.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+    ) -> StorageResult<Confirmed> {
+        self.backend().await?.confirm(ctx, path, who).await
+    }
+
+    async fn create_location_if_needed(&self) -> StorageResult<()> {
+        self.backend().await?.create_location_if_needed().await
+    }
+
+    async fn root_is_clean(&self, ctx: &StorageContext<'_>) -> StorageResult<bool> {
+        self.backend().await?.root_is_clean(ctx).await
+    }
+
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
         self.backend().await?.can_create_repository().await
     }
@@ -358,11 +384,19 @@ impl Storage for RedirectStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         range: Option<&Range<u64>>,
-    ) -> StorageResult<(
-        Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
-        VersionInfo,
-    )> {
+    ) -> StorageResult<Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>>
+    {
         self.backend().await?.get_object_range(ctx, path, range).await
+    }
+
+    async fn get_object_range_if_match(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        range: Option<&Range<u64>>,
+        etag: &ETag,
+    ) -> StorageResult<GetIfMatchResult> {
+        self.backend().await?.get_object_range_if_match(ctx, path, range, etag).await
     }
 
     async fn put_object(
@@ -372,11 +406,26 @@ impl Storage for RedirectStorage {
         bytes: Bytes,
         content_type: Option<&str>,
         metadata: Vec<(String, String)>,
-        previous_version: Option<&VersionInfo>,
+        hint: WriteHint,
+    ) -> StorageResult<()> {
+        self.backend()
+            .await?
+            .put_object(ctx, path, bytes, content_type, metadata, hint)
+            .await
+    }
+
+    async fn put_object_conditional(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        bytes: Bytes,
+        content_type: Option<&str>,
+        metadata: Vec<(String, String)>,
+        condition: PutCondition<'_>,
     ) -> StorageResult<VersionedUpdateResult> {
         self.backend()
             .await?
-            .put_object(ctx, path, bytes, content_type, metadata, previous_version)
+            .put_object_conditional(ctx, path, bytes, content_type, metadata, condition)
             .await
     }
 
@@ -426,12 +475,29 @@ impl Storage for RedirectStorage {
         self.backend().await?.delete_batch(ctx, prefix, batch).await
     }
 
+    async fn sweep_leftovers(
+        &self,
+        ctx: &StorageContext<'_>,
+        older_than: DateTime<Utc>,
+        dry_run: bool,
+    ) -> StorageResult<DeleteObjectsResult> {
+        self.backend().await?.sweep_leftovers(ctx, older_than, dry_run).await
+    }
+
     async fn get_object_last_modified(
         &self,
         ctx: &StorageContext<'_>,
         path: &str,
     ) -> StorageResult<DateTime<Utc>> {
         self.backend().await?.get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.backend().await?.server_time(ctx, path).await
     }
 
     async fn get_object_conditional(
@@ -444,10 +510,21 @@ impl Storage for RedirectStorage {
     }
 }
 
-#[cfg(all(test, feature = "object-store-http"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn url() -> Url {
+        Url::parse("http://redirect.example.com/").unwrap()
+    }
+
+    #[test]
+    fn lists_id_prefixes_by_filtering_before_resolving() {
+        let storage = RedirectStorage::new(url());
+        assert!(!storage.lists_id_prefixes_natively());
+    }
+
+    #[cfg(feature = "object-store-http")]
     #[tokio::test]
     async fn test_mk_storage_strips_icechunk_scheme_tag() {
         let redirect =

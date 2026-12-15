@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- New experimental `icechunk.filesystem_storage` for Icechunk 3 repositories: safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename), including shared and network filesystems, and crash consistent with `fsync`. `local_filesystem_storage` is unchanged, and now warns about concurrent commits only for Icechunk 1 and 2 repositories. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) for the requirements and limits per filesystem.
+
+### Fixes
+
+- Icechunk opens repositories whose configuration holds settings it doesn't know or can't decode, such as keys added by later versions or virtual chunk containers for storage it doesn't support, ignores them, and keeps them unchanged when it changes the configuration.
+- Garbage collection deletes only files whose names are exactly the encoding of an object id of the right size; other files in `snapshots/`, `manifests/`, `transactions/` and `chunks/` are kept.
+- Reading a malformed repo info file, such as one whose snapshot parents are out of range or form a cycle, raises an error instead of crashing or hanging.
+
 ## Python Icechunk Library 2.4.2
 
 ### Fixes

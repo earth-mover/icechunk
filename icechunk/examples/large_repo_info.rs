@@ -7,7 +7,10 @@ use icechunk::{
     format::{
         IcechunkFormatError, REPO_INFO_FILE_PATH, SnapshotId,
         format_constants::SpecVersionBin,
-        repo_info::{RepoAvailability, RepoInfo, RepoStatus, UpdateInfo, UpdateType},
+        repo_info::{
+            RepoAvailability, RepoInfo, RepoStatus, StoredRepoStatus, UpdateInfo,
+            UpdateType,
+        },
         snapshot::SnapshotInfo,
     },
     new_in_memory_storage,
@@ -78,7 +81,7 @@ async fn measure_size(
         None,
         None::<std::iter::Empty<u16>>,
         None::<std::iter::Empty<u16>>,
-        status,
+        &StoredRepoStatus::new(status),
     )?;
     let raw_size = repo_info.bytes().len();
 
@@ -94,7 +97,7 @@ async fn measure_size(
     );
     am.create_repo_info(Arc::new(repo_info)).await?;
 
-    let (mut reader, _) = stor.get_object(&ctx, REPO_INFO_FILE_PATH, None).await?;
+    let mut reader = stor.get_object(&ctx, REPO_INFO_FILE_PATH, None).await?;
     let mut buf = Vec::new();
     reader.read_to_end(&mut buf).await?;
     let compressed_size = buf.len();
@@ -185,6 +188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             message: random_message(&mut rng),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         });
     }
     // Sorted IDs matching the sorted snapshots order — used for refs and ops

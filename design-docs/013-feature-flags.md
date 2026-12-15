@@ -86,6 +86,7 @@ All flags default to enabled. IDs are fixed; the code holds them in
 | 19 | set_default_commit_metadata | implemented, checked at commit and flush           |
 | 20 | update_repository_metadata  | implemented                                        |
 | 21 | rewrite_manifests           | implemented                                        |
+| 22 | merge                       | implemented, spec version 3 only                   |
 
 ## Flag interactions
 
@@ -93,7 +94,12 @@ Each flag guards one operation. A flag does not guard a result that a different
 operation can also produce.
 
 - The content flags (7 to 11) apply to the change set of a commit or a flush.
-  They do not apply to ref operations or to moves.
+  They do not apply to ref operations, moves or merges.
+- `merge` brings the source's changes into the target: new and deleted nodes,
+  chunk and metadata changes. It checks only `commit` and `merge` (and
+  `set_default_commit_metadata` when default commit metadata is set), not the
+  content flags: the source's commits passed them when they were made. To
+  freeze the content of a branch, also disable `merge`.
 - `reset_branch` can move a branch to any snapshot. This can remove nodes,
   chunks and metadata changes. To freeze the content of a branch, also disable
   `reset_branch`.

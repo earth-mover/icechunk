@@ -4,7 +4,9 @@ from datetime import datetime
 from icechunk._icechunk_python import (
     ChecksumAlgorithm,
     ChunkType,
+    FilesystemStorage,
     GcsBearerCredential,
+    MeteredStorage,
     ObjectStoreConfig,
     S3Options,
     S3StaticCredentials,
@@ -24,6 +26,8 @@ __all__ = [
     "AnyObjectStoreConfig",
     "ChecksumAlgorithm",
     "ChunkType",
+    "FilesystemStorage",
+    "MeteredStorage",
     "ObjectStoreConfig",
     "S3Options",
     "Storage",
@@ -33,6 +37,7 @@ __all__ = [
     "StorageTimeoutSettings",
     "azure_storage",
     "azure_store",
+    "filesystem_storage",
     "gcs_storage",
     "gcs_store",
     "hf_storage",
@@ -70,9 +75,47 @@ def in_memory_storage() -> Storage:
 def local_filesystem_storage(path: str) -> Storage:
     """Create a Storage instance that saves data in the local file system.
 
-    This Storage instance is not recommended for production data
+    This Storage instance is not recommended for production data.
+
+    It holds repositories of every spec version, on every platform.
+
+    - Icechunk 3 repositories: concurrent commits are safe on a local disk.
+      Writes are not fsynced.
+    - Icechunk 1 and 2 repositories: concurrent commits can be lost, and
+      Icechunk warns when it opens or creates one. Upgrade them to Icechunk 3
+      with `no_other_writers=True`.
+
+    Use `filesystem_storage` for shared and network filesystems.
     """
     return Storage.new_local_filesystem(path)
+
+
+def filesystem_storage(path: str, *, fsync: bool = True) -> FilesystemStorage:
+    """Create a Storage instance that saves data in a filesystem, safe for concurrent writers.
+
+    This storage is experimental and holds Icechunk 3 repositories only. It is
+    meant for shared and network filesystems and HPC clusters. Concurrent
+    commits are safe on filesystems that meet the requirements in the storage
+    guide: hard links, with `link` failing when the target exists, and atomic
+    rename over an existing file. Objects are ordinary files under `path`.
+
+    It refuses Icechunk 1 and 2 repositories. Upgrade them to Icechunk 3 first:
+    open them with `local_filesystem_storage` and upgrade with
+    `no_other_writers=True`.
+
+    It is only available on Unix platforms; elsewhere it raises an error.
+
+    Parameters
+    ----------
+    path: str
+        The path to the root of the repository.
+    fsync: bool
+        Whether every write returns only once it is on disk. Turning it off
+        risks losing recent writes, or leaving references to missing objects,
+        after an OS crash or power loss; it never affects safety between
+        concurrent writers.
+    """
+    return Storage.new_filesystem(path, fsync=fsync)
 
 
 def http_storage(
