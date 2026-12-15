@@ -17,6 +17,7 @@ use icechunk::{
     },
     new_in_memory_storage,
     ops::stats::repo_chunks_storage,
+    repository::RepositoryErrorKind,
 };
 use icechunk_macros::tokio_test;
 use rstest::rstest;
@@ -25,15 +26,15 @@ use rstest_reuse::{self, *};
 use crate::common;
 use crate::common::Permission;
 
-/// Chunk storage stats are not available in spec version 3.
 #[template]
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
-fn ic2_spec_version_cases(#[case] spec_version: SpecVersionBin) {}
+#[case::v3(SpecVersionBin::V3)]
+fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
 
 #[tokio_test]
-#[apply(ic2_spec_version_cases)]
+#[apply(spec_version_cases)]
 async fn test_repo_chunks_storage_in_memory(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -42,7 +43,7 @@ async fn test_repo_chunks_storage_in_memory(
 }
 
 #[tokio_test]
-#[apply(ic2_spec_version_cases)]
+#[apply(spec_version_cases)]
 async fn test_repo_chunks_storage_in_minio(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -54,8 +55,6 @@ async fn test_repo_chunks_storage_in_minio(
 
 #[cfg(all(feature = "fs", unix))]
 #[tokio_test]
-#[ignore = "FIXME(ic3): chunk storage stats are not available in spec version 3, \
-            the only one FilesystemStorage holds"]
 async fn test_repo_chunks_storage_in_filesystem() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
@@ -64,7 +63,7 @@ async fn test_repo_chunks_storage_in_filesystem() -> Result<(), Box<dyn std::err
 }
 
 #[tokio_test]
-#[apply(ic2_spec_version_cases)]
+#[apply(spec_version_cases)]
 #[ignore = "needs credentials from env"]
 async fn test_repo_chunks_storage_in_aws(
     #[case] spec_version: SpecVersionBin,
@@ -76,7 +75,7 @@ async fn test_repo_chunks_storage_in_aws(
 }
 
 #[tokio_test]
-#[apply(ic2_spec_version_cases)]
+#[apply(spec_version_cases)]
 #[ignore = "needs credentials from env"]
 async fn test_repo_chunks_storage_in_tigris(
     #[case] spec_version: SpecVersionBin,
@@ -88,7 +87,7 @@ async fn test_repo_chunks_storage_in_tigris(
 }
 
 #[tokio_test]
-#[apply(ic2_spec_version_cases)]
+#[apply(spec_version_cases)]
 #[ignore = "needs credentials from env"]
 async fn test_repo_chunks_storage_in_r2(
     #[case] spec_version: SpecVersionBin,
@@ -97,6 +96,20 @@ async fn test_repo_chunks_storage_in_r2(
         format!("test_stats_{:?}_{}", spec_version, Utc::now().timestamp_millis());
     let storage = common::make_r2_integration_storage(prefix)?;
     do_test_repo_chunks_storage(storage, spec_version).await
+}
+
+/// Chunk storage stats are not available in spec version 3 (FIXME(ic3)).
+async fn assert_stats_unsupported(asset_manager: Arc<AssetManager>) {
+    let err = repo_chunks_storage(
+        asset_manager,
+        NonZeroU16::new(5).unwrap(),
+        NonZeroUsize::MAX,
+        NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap(),
+        NonZeroU16::try_from(10).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
 }
 
 async fn do_test_repo_chunks_storage(
@@ -120,6 +133,11 @@ async fn do_test_repo_chunks_storage(
         .spec_version(spec_version)
         .execute()
         .await?;
+
+    if spec_version >= SpecVersionBin::V3 {
+        assert_stats_unsupported(asset_manager).await;
+        return Ok(());
+    }
 
     let mut session = repo.writable_session("main").await?;
 
@@ -274,7 +292,7 @@ async fn do_test_repo_chunks_storage(
 }
 
 #[tokio_test]
-#[apply(ic2_spec_version_cases)]
+#[apply(spec_version_cases)]
 async fn test_virtual_chunk_deduplication(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -296,6 +314,11 @@ async fn test_virtual_chunk_deduplication(
         .spec_version(spec_version)
         .execute()
         .await?;
+
+    if spec_version >= SpecVersionBin::V3 {
+        assert_stats_unsupported(asset_manager).await;
+        return Ok(());
+    }
 
     let mut session = repo.writable_session("main").await?;
     session.add_group(Path::root(), common::group_zarr_json()).await?;
