@@ -122,7 +122,7 @@ mod tests {
         assert!(s.root_is_clean(&ctx).await.unwrap());
     }
 
-    #[cfg(feature = "object-store-gcs")]
+    #[cfg(all(feature = "object-store-gcs", feature = "storage-serde"))]
     #[icechunk_macros::tokio_test]
     /// Regression test: we can deserialize a GCS credential with token
     async fn test_gcs_session_serialization() {

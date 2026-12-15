@@ -91,9 +91,9 @@ pub enum StoreErrorKind {
     BadMetadata(#[from] serde_json::Error),
     #[error("error decoding Zarr chunk grid metadata: `{0}`")]
     BadChunkGridMetadata(String),
-    #[error("deserialization error")]
+    #[error("deserialization error: {0}")]
     DeserializationError(#[from] Box<rmp_serde::decode::Error>),
-    #[error("serialization error")]
+    #[error("serialization error: {0}")]
     SerializationError(#[from] Box<rmp_serde::encode::Error>),
     #[error("store method `{0}` is not implemented by Icechunk")]
     Unimplemented(&'static str),
@@ -1451,10 +1451,7 @@ impl From<Vec<u64>> for ChunkGridSerializer {
 #[cfg(test)]
 mod tests {
 
-    use crate::{
-        ObjectStorage, Repository, repository::VersionInfo,
-        storage::new_in_memory_storage,
-    };
+    use crate::{Repository, repository::VersionInfo, storage::new_in_memory_storage};
 
     use super::*;
     use icechunk_format::roundtrip_serialization_tests;
@@ -1462,7 +1459,6 @@ mod tests {
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
     use proptest::{collection::vec, option};
-    use tempfile::TempDir;
 
     prop_compose! {
         fn array_metadata()
@@ -2511,6 +2507,7 @@ mod tests {
 
     /// A list must hold one session read lock. A second read waits for a queued writer,
     /// and that writer waits for the first read.
+    #[cfg(feature = "storage-serde")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_list_with_concurrent_writer_does_not_deadlock()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2550,6 +2547,7 @@ mod tests {
     }
 
     /// An open chunk iterator holds a session read guard. Serialization must not wait for it.
+    #[cfg(feature = "storage-serde")]
     #[tokio::test]
     async fn test_as_bytes_with_held_read_guard() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -2977,9 +2975,12 @@ mod tests {
         assert!(correct_error);
     }
 
-    #[cfg(feature = "object-store-fs")]
+    #[cfg(all(feature = "object-store-fs", feature = "storage-serde"))]
     #[tokio::test]
     async fn test_serialize() {
+        use crate::ObjectStorage;
+        use tempfile::TempDir;
+
         let repo_dir = TempDir::new().expect("could not create temp dir");
         let storage = Arc::new(
             ObjectStorage::new_local_filesystem(repo_dir.path())

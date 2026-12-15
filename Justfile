@@ -253,6 +253,7 @@ icechunk_features := "s3,object-store-s3,object-store-gcs,object-store-azure,obj
 lint *args:
   cargo clippy --profile {{profile}} --all-features --all-targets --workspace --exclude icechunk "$@"
   cargo clippy --profile {{profile}} --all-targets -p icechunk --features {{icechunk_features}} "$@"
+  cargo clippy --profile {{profile}} --all-targets -p icechunk --no-default-features --features {{icechunk_features}} "$@"
 
 [group('lint')]
 [doc("Run check on all features")]

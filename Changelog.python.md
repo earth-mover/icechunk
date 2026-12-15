@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- Rust only: `icechunk` builds with `default-features = false` no longer enable `storage-serde`. External `Storage` implementations using `#[typetag::serde]` no longer compile without enabling `storage-serde`, and `Repository::as_bytes`, `Session::as_bytes` and `Store::as_bytes` return an error at runtime ([#2607](https://github.com/earth-mover/icechunk/issues/2607), [#2608](https://github.com/earth-mover/icechunk/pull/2608)).
+
+### Features
+
+- Rust only: new default feature `storage-serde` of `icechunk`. Without it, `Storage` implementations are not registered with `typetag` at startup, so wasm builds that never serialize a storage leave out the unused backends and `erased_serde`; serializing a `Repository`, `Session` or `Store` then returns an error ([#2607](https://github.com/earth-mover/icechunk/issues/2607), [#2608](https://github.com/earth-mover/icechunk/pull/2608)).
+
 ## Python Icechunk Library 2.4.2
 
 ### Fixes

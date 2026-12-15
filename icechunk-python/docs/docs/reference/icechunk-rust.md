@@ -20,6 +20,16 @@ There it runs on the JavaScript event loop, with no Tokio runtime or threads:
   await JS promises (for example `fetch`). Implement them with
   `#[icechunk_storage::maybe_send_async_trait]` instead of `#[async_trait]`; it
   keeps `Send` futures on every other target.
+- `default-features = false` disables `storage-serde`. Without it, `Storage`
+  implementations are not registered with `typetag` at startup (so wasm binaries
+  that never serialize a storage omit unused backends and `erased_serde`), and
+  `Repository::as_bytes`, `Session::as_bytes`, and `Store::as_bytes` return an
+  error at runtime. In an external crate implementing `Storage`,
+  `#[cfg_attr(feature = "storage-serde", typetag::serde)]` checks a feature of
+  *that* crate, so forward your crate's own feature to `icechunk/storage-serde`.
+  A plain `Storage` impl without `#[typetag::serde]` fails to compile (`E0046`,
+  `E0277`) if any crate in the build enables `icechunk`'s default features,
+  while an unconditional `#[typetag::serde]` requires `icechunk/storage-serde`.
 - `icechunk::rt` runs tasks and timers on the JS event loop and blocking work
   (decompression, decoding) inline. Use a Web Worker to keep a page responsive
   with large repositories.

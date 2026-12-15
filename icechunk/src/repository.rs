@@ -140,9 +140,9 @@ pub enum RepositoryErrorKind {
     EmptyPrefixCreation,
     #[error("the repository doesn't exist")]
     RepositoryDoesntExist,
-    #[error("error in repository serialization")]
+    #[error("error in repository serialization: {0}")]
     SerializationError(#[from] Box<rmp_serde::encode::Error>),
-    #[error("error in repository deserialization")]
+    #[error("error in repository deserialization: {0}")]
     DeserializationError(#[from] Box<rmp_serde::decode::Error>),
     #[error(
         "error finding conflicting path for node `{0}`, this probably indicades a bug in `rebase`"
@@ -4193,7 +4193,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "object-store-fs")]
+    #[cfg(all(feature = "object-store-fs", feature = "storage-serde"))]
     #[tokio_test]
     async fn test_concurrent_distributer_writers_with_base_state()
     -> Result<(), Box<dyn Error>> {
@@ -4852,5 +4852,29 @@ mod tests {
             alive.load(Ordering::SeqCst),
             "AncestryIteratorV2 freed its RepoInfo before dropping the iterator that borrows from it"
         );
+    }
+
+    /// Without `storage-serde`, serializing anything that holds a storage fails with a hint.
+    #[cfg(not(feature = "storage-serde"))]
+    #[tokio_test]
+    async fn test_serialization_needs_storage_serde() -> Result<(), Box<dyn Error>> {
+        use crate::Store;
+        use tokio::sync::RwLock;
+
+        let repo = Repository::create(new_in_memory_storage().await?).execute().await?;
+        let session =
+            repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?;
+        let session_err = session.as_bytes().unwrap_err().to_string();
+        let store = Store::from_session(Arc::new(RwLock::new(session))).await;
+
+        let errors = [
+            repo.as_bytes().unwrap_err().to_string(),
+            session_err,
+            store.as_bytes().await.unwrap_err().to_string(),
+        ];
+        for err in errors {
+            assert!(err.contains("needs the `storage-serde` feature"), "{err}");
+        }
+        Ok(())
     }
 }

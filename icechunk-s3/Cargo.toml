@@ -16,6 +16,7 @@ rust-version.workspace = true
 [features]
 # Exposes `test_util` for cross-crate integration tests
 test-util = []
+storage-serde = ["icechunk-storage/storage-serde"]
 
 [dependencies]
 icechunk-storage.workspace = true

@@ -47,6 +47,7 @@ gcs = ["object_store/gcp"]
 azure = ["object_store/azure"]
 http = ["object_store/http"]
 fs = ["object_store/fs"]
+storage-serde = ["icechunk-storage/storage-serde"]
 
 [lints]
 workspace = true

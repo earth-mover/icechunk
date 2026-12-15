@@ -77,7 +77,7 @@ impl fmt::Display for LatencyStorage {
 impl sealed::Sealed for LatencyStorage {}
 
 #[icechunk_storage::maybe_send_async_trait]
-#[typetag::serde]
+#[cfg_attr(feature = "storage-serde", typetag::serde)]
 impl Storage for LatencyStorage {
     fn storage_info(&self) -> StorageInfo {
         self.backend.storage_info()
