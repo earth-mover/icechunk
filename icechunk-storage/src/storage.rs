@@ -612,18 +612,27 @@ pub enum Confirmer {
 pub enum Confirmed {
     /// The object, as it survives an OS crash or power loss.
     Present(Bytes),
+    /// The object as the caller holds it, without a read: only when asked with `held`.
+    AsHeld,
     Absent,
     /// The object's two reads, or its listing, disagreed.
     Changed,
 }
 
-/// [`Storage::confirm`] for storages where an acknowledged write is durable: one GET.
+/// [`Storage::confirm`] for storages where reads and acknowledged writes are durable:
+/// [`Confirmed::AsHeld`] if `held`, else one GET. Without create-only writes
+/// ([`Settings::unsafe_use_conditional_create`]) a held object may have been replaced:
+/// one GET.
 pub async fn confirm_by_get(
     storage: &(impl Storage + ?Sized),
     ctx: &StorageContext<'_>,
     path: &str,
+    held: bool,
 ) -> StorageResult<Confirmed> {
     use tokio::io::AsyncReadExt as _;
+    if held && ctx.settings.unsafe_use_conditional_create() {
+        return Ok(Confirmed::AsHeld);
+    }
     match storage.get_object_conditional(ctx, path, None).await {
         Ok(GetModifiedResult::Modified { mut data, .. }) => {
             let mut bytes = Vec::new();
@@ -719,13 +728,17 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
 
     /// Reads `path` and makes what was read durable before returning it:
     /// [`Confirmed::Present`] only if the object survives an OS crash or power loss as
-    /// read. One GET where an acknowledged write is already durable
-    /// ([`confirm_by_get`]).
+    /// read. `held`: the caller holds the object as stored, read at `path` or created
+    /// there with an acknowledged create-only write, and nothing deletes or replaces
+    /// it. Where reads and acknowledged writes are already durable, that is
+    /// [`Confirmed::AsHeld`] without a read, and otherwise one GET
+    /// ([`confirm_by_get`]). Other storages ignore `held` and never answer `AsHeld`.
     async fn confirm(
         &self,
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed>;
 
     /// Whether a repository may be created at this storage location.

@@ -88,12 +88,13 @@ impl Storage for LoggingStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
         self.fetch_log
             .lock()
             .expect("poison lock")
             .push(("confirm".to_string(), path.to_string()));
-        self.backend.confirm(ctx, path, who).await
+        self.backend.confirm(ctx, path, who, held).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -285,7 +286,7 @@ mod tests {
         let storage = LoggingStorage::new(new_in_memory_storage().await.unwrap());
         let settings = storage.default_settings().await.unwrap();
         let ctx = StorageContext::unattributed(&settings);
-        storage.confirm(&ctx, "a/b", Confirmer::Writer).await.unwrap();
+        storage.confirm(&ctx, "a/b", Confirmer::Writer, false).await.unwrap();
         assert_eq!(
             storage.fetch_operations(),
             [("confirm".to_string(), "a/b".to_string())]

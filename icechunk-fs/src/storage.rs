@@ -233,12 +233,14 @@ impl Storage for FilesystemStorage {
     /// both reads and the listing agree on the bytes and the inode. A filesystem
     /// that can't fsync a directory is a `DirectoryFsyncUnsupported` error. A reader
     /// without write permission, space or quota in the directory confirms without
-    /// the settle. Without `fsync`, one read.
+    /// the settle. Without `fsync`, one read. `held` is ignored: what a process
+    /// read or created may not be durable.
     async fn confirm(
         &self,
         _ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        _held: bool,
     ) -> StorageResult<Confirmed> {
         let root = self.root.clone();
         let path = key_path(&root, path)?;
@@ -669,7 +671,7 @@ mod tests {
                 not_found(st.get_object_range(&ctx, key, Some(&(0..1))).await.map(drop));
                 not_found(st.get_object_conditional(&ctx, key, None).await.map(drop));
                 not_found(st.get_object_last_modified(&ctx, key).await.map(drop));
-                let confirmed = st.confirm(&ctx, key, Confirmer::Writer).await;
+                let confirmed = st.confirm(&ctx, key, Confirmer::Writer, false).await;
                 assert!(matches!(confirmed, Ok(Confirmed::Absent)), "{confirmed:?}");
             }
         }

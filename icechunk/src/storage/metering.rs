@@ -371,11 +371,25 @@ impl Storage for MeteringStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
+        // an `AsHeld` answer made no request
+        let answered = if held {
+            let answered = self.backend.confirm(ctx, path, who, held).await;
+            if matches!(answered, Ok(Confirmed::AsHeld)) {
+                return answered;
+            }
+            Some(answered)
+        } else {
+            None
+        };
         self.meter.request("confirm");
         let kind = ObjectKind::of_key(path);
         self.meter.count(kind, OpClass::Get);
-        let confirmed = self.backend.confirm(ctx, path, who).await?;
+        let confirmed = match answered {
+            Some(answered) => answered,
+            None => self.backend.confirm(ctx, path, who, held).await,
+        }?;
         if let Confirmed::Present(bytes) = &confirmed {
             self.meter.got("confirm", kind, bytes.len() as u64);
         }
@@ -730,8 +744,11 @@ mod tests {
             )
             .await
             .unwrap();
-        storage.confirm(&ctx, "a/b", Confirmer::Reader).await.unwrap();
-        storage.confirm(&ctx, "a/missing", Confirmer::Writer).await.unwrap();
+        storage.confirm(&ctx, "a/b", Confirmer::Reader, false).await.unwrap();
+        storage.confirm(&ctx, "a/missing", Confirmer::Writer, false).await.unwrap();
+        // the in-memory storage answers a held object without a request
+        let held = storage.confirm(&ctx, "a/b", Confirmer::Writer, true).await.unwrap();
+        assert_eq!(held, Confirmed::AsHeld);
         let confirm = storage.snapshot().per_op["confirm"];
         assert_eq!(confirm.requests, 2);
         assert_eq!(confirm.bytes_read, 5);

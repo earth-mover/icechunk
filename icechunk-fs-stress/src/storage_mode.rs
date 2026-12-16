@@ -206,13 +206,14 @@ async fn confirm_present(
     key: &str,
 ) -> anyhow::Result<()> {
     match storage
-        .confirm(ctx, key, Confirmer::Writer)
+        .confirm(ctx, key, Confirmer::Writer, false)
         .await
         .with_context(|| format!("confirming {key}"))?
     {
         Confirmed::Present(_) => Ok(()),
         Confirmed::Absent => bail!("{key} is missing"),
         Confirmed::Changed => bail!("{key} changed while it was confirmed"),
+        Confirmed::AsHeld => bail!("{key}: confirmed as held, which wasn't asked"),
     }
 }
 
@@ -473,7 +474,7 @@ async fn fork(
                     confirms(storage, ctx, root, who).await?
                 }
                 (None, Start::Created(created)) => matches!(
-                    storage.confirm(ctx, CATALOG_CREATED, who).await?,
+                    storage.confirm(ctx, CATALOG_CREATED, who, false).await?,
                     Confirmed::Present(bytes) if Created::parse(&bytes).ok() == Some(*created)
                 ),
             };
@@ -494,7 +495,7 @@ async fn confirms(
     who: Confirmer,
 ) -> StorageResult<bool> {
     Ok(matches!(
-        storage.confirm(ctx, &catalog_root_path(root.n), who).await?,
+        storage.confirm(ctx, &catalog_root_path(root.n), who, false).await?,
         Confirmed::Present(bytes) if bytes == root.bytes
     ))
 }
@@ -775,6 +776,13 @@ impl Writer {
                         message: format!("root {n} kept changing while it was confirmed"),
                     });
                 }
+                Ok(Confirmed::AsHeld) => {
+                    return Ok(OpResult::OutcomeUnknown {
+                        message: format!(
+                            "root {n}: confirmed as held, which wasn't asked"
+                        ),
+                    });
+                }
                 Err(err) => {
                     return Ok(OpResult::OutcomeUnknown {
                         message: format!("confirming root {n}: {err}"),
@@ -835,7 +843,7 @@ async fn confirm_landed(
 ) -> StorageResult<Confirmed> {
     let mut confirmed = Confirmed::Changed;
     for _ in 0..CONFIRM_TRIES {
-        confirmed = storage.confirm(ctx, path, Confirmer::Writer).await?;
+        confirmed = storage.confirm(ctx, path, Confirmer::Writer, false).await?;
         if !matches!(confirmed, Confirmed::Changed) {
             break;
         }
