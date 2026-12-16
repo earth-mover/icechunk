@@ -21,9 +21,17 @@ use icechunk::{
         format_constants::SpecVersionBin,
         repo_info::{RepoAvailability, RepoStatus, UpdateType},
         snapshot::{ManifestFileInfo, SnapshotInfo, SnapshotProperties},
+        v3::page::PageId,
     },
     ic3::{compact::CompactionScope, diff::LazyDiff},
-    inspect::{manifest_json, repo_info_json, snapshot_json, transaction_log_json},
+    inspect::{
+        manifest_json, repo_info_json, snapshot_json, transaction_log_json,
+        v3::{
+            catalog_created_json, catalog_ops_page_json, catalog_snapshots_page_json,
+            chunk_refs_page_json, index_delta_page_json, index_page_json, node_page_json,
+            recent_json,
+        },
+    },
     migrations::{
         self,
         v2_to_v3::{CleanupOptions, UpgradeOptions},
@@ -3651,26 +3659,33 @@ impl PyRepository {
         )
     }
 
-    #[pyo3(signature = (snapshot_id, *, pretty = true))]
-    fn inspect_snapshot(&self, snapshot_id: String, pretty: bool) -> PyResult<String> {
+    #[pyo3(signature = (snapshot_id, *, full = false, pretty = true))]
+    fn inspect_snapshot(
+        &self,
+        snapshot_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
         let result = pyo3_async_runtimes::tokio::get_runtime()
             .block_on(async move {
                 let lock = self.0.read().await;
                 let snap = SnapshotId::try_from(snapshot_id.as_str()).map_err(|e| {
                     RepositoryError::capture(RepositoryErrorKind::Other(e.to_string()))
                 })?;
-                let res = snapshot_json(lock.asset_manager(), &snap, pretty).await?;
+                let res =
+                    snapshot_json(lock.asset_manager(), &snap, full, pretty).await?;
                 Ok(res)
             })
             .map_err(PyIcechunkStoreError::RepositoryError)?;
         Ok(result)
     }
 
-    #[pyo3(signature = (snapshot_id, *, pretty = true))]
+    #[pyo3(signature = (snapshot_id, *, full = false, pretty = true))]
     fn inspect_snapshot_async<'py>(
         &self,
         py: Python<'py>,
         snapshot_id: String,
+        full: bool,
         pretty: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
@@ -3681,7 +3696,71 @@ impl PyRepository {
                     RepositoryError::capture(RepositoryErrorKind::Other(e.to_string()))
                 })
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
-            let res = snapshot_json(lock.asset_manager(), &snap, pretty)
+            let res = snapshot_json(lock.asset_manager(), &snap, full, pretty)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (*, version = None, full = false, pretty = true))]
+    fn inspect_repo_info(
+        &self,
+        version: Option<u64>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let res =
+                    repo_info_json(lock.asset_manager(), version, full, pretty).await?;
+                Ok(res)
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (*, version = None, full = false, pretty = true))]
+    fn inspect_repo_info_async<'py>(
+        &self,
+        py: Python<'py>,
+        version: Option<u64>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let res = repo_info_json(lock.asset_manager(), version, full, pretty)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (*, full = false, pretty = true))]
+    fn inspect_recent(&self, full: bool, pretty: bool) -> PyResult<String> {
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                recent_json(lock.asset_manager(), full, pretty).await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (*, full = false, pretty = true))]
+    fn inspect_recent_async<'py>(
+        &self,
+        py: Python<'py>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let res = recent_json(lock.asset_manager(), full, pretty)
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(res)
@@ -3689,19 +3768,18 @@ impl PyRepository {
     }
 
     #[pyo3(signature = (*, pretty = true))]
-    fn inspect_repo_info(&self, pretty: bool) -> PyResult<String> {
+    fn inspect_catalog_created(&self, pretty: bool) -> PyResult<String> {
         let result = pyo3_async_runtimes::tokio::get_runtime()
             .block_on(async move {
                 let lock = self.0.read().await;
-                let res = repo_info_json(lock.asset_manager(), pretty).await?;
-                Ok(res)
+                catalog_created_json(lock.asset_manager(), pretty).await
             })
             .map_err(PyIcechunkStoreError::RepositoryError)?;
         Ok(result)
     }
 
     #[pyo3(signature = (*, pretty = true))]
-    fn inspect_repo_info_async<'py>(
+    fn inspect_catalog_created_async<'py>(
         &self,
         py: Python<'py>,
         pretty: bool,
@@ -3709,7 +3787,244 @@ impl PyRepository {
         let repository = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let lock = repository.read().await;
-            let res = repo_info_json(lock.asset_manager(), pretty)
+            let res = catalog_created_json(lock.asset_manager(), pretty)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_node_page(
+        &self,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let id = parse_page_id(&page_id)?;
+                node_page_json(lock.asset_manager(), &id, full, pretty).await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_node_page_async<'py>(
+        &self,
+        py: Python<'py>,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let id =
+                parse_page_id(&page_id).map_err(PyIcechunkStoreError::RepositoryError)?;
+            let res = node_page_json(lock.asset_manager(), &id, full, pretty)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_chunk_refs_page(
+        &self,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let id = parse_page_id(&page_id)?;
+                chunk_refs_page_json(lock.asset_manager(), &id, full, pretty).await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_chunk_refs_page_async<'py>(
+        &self,
+        py: Python<'py>,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let id =
+                parse_page_id(&page_id).map_err(PyIcechunkStoreError::RepositoryError)?;
+            let res = chunk_refs_page_json(lock.asset_manager(), &id, full, pretty)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (page_id, *, snapshot_id = None, index_name = None, full = false, pretty = true))]
+    fn inspect_index_page(
+        &self,
+        page_id: String,
+        snapshot_id: Option<String>,
+        index_name: Option<String>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let context = index_context(snapshot_id, index_name)?;
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let id = parse_page_id(&page_id)?;
+                index_page_json(lock.asset_manager(), &id, context, full, pretty).await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (page_id, *, snapshot_id = None, index_name = None, full = false, pretty = true))]
+    fn inspect_index_page_async<'py>(
+        &self,
+        py: Python<'py>,
+        page_id: String,
+        snapshot_id: Option<String>,
+        index_name: Option<String>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let context = index_context(snapshot_id, index_name)?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let id =
+                parse_page_id(&page_id).map_err(PyIcechunkStoreError::RepositoryError)?;
+            let res = index_page_json(lock.asset_manager(), &id, context, full, pretty)
+                .await
+                .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (page_id, *, snapshot_id = None, index_name = None, full = false, pretty = true))]
+    fn inspect_index_delta_page(
+        &self,
+        page_id: String,
+        snapshot_id: Option<String>,
+        index_name: Option<String>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let context = index_context(snapshot_id, index_name)?;
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let id = parse_page_id(&page_id)?;
+                index_delta_page_json(lock.asset_manager(), &id, context, full, pretty)
+                    .await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (page_id, *, snapshot_id = None, index_name = None, full = false, pretty = true))]
+    fn inspect_index_delta_page_async<'py>(
+        &self,
+        py: Python<'py>,
+        page_id: String,
+        snapshot_id: Option<String>,
+        index_name: Option<String>,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let context = index_context(snapshot_id, index_name)?;
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let id =
+                parse_page_id(&page_id).map_err(PyIcechunkStoreError::RepositoryError)?;
+            let res =
+                index_delta_page_json(lock.asset_manager(), &id, context, full, pretty)
+                    .await
+                    .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_catalog_snapshots_page(
+        &self,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let id = parse_page_id(&page_id)?;
+                catalog_snapshots_page_json(lock.asset_manager(), &id, full, pretty).await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_catalog_snapshots_page_async<'py>(
+        &self,
+        py: Python<'py>,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let id =
+                parse_page_id(&page_id).map_err(PyIcechunkStoreError::RepositoryError)?;
+            let res =
+                catalog_snapshots_page_json(lock.asset_manager(), &id, full, pretty)
+                    .await
+                    .map_err(PyIcechunkStoreError::RepositoryError)?;
+            Ok(res)
+        })
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_catalog_ops_page(
+        &self,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<String> {
+        let result = pyo3_async_runtimes::tokio::get_runtime()
+            .block_on(async move {
+                let lock = self.0.read().await;
+                let id = parse_page_id(&page_id)?;
+                catalog_ops_page_json(lock.asset_manager(), &id, full, pretty).await
+            })
+            .map_err(PyIcechunkStoreError::RepositoryError)?;
+        Ok(result)
+    }
+
+    #[pyo3(signature = (page_id, *, full = false, pretty = true))]
+    fn inspect_catalog_ops_page_async<'py>(
+        &self,
+        py: Python<'py>,
+        page_id: String,
+        full: bool,
+        pretty: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let lock = repository.read().await;
+            let id =
+                parse_page_id(&page_id).map_err(PyIcechunkStoreError::RepositoryError)?;
+            let res = catalog_ops_page_json(lock.asset_manager(), &id, full, pretty)
                 .await
                 .map_err(PyIcechunkStoreError::RepositoryError)?;
             Ok(res)
@@ -3801,6 +4116,28 @@ impl PyRepository {
             let repo = self.0.read().await;
             repo.spec_version().into()
         })
+    }
+}
+
+fn parse_page_id(id: &str) -> Result<PageId, RepositoryError> {
+    PageId::try_from(id)
+        .map_err(|e| RepositoryError::capture(RepositoryErrorKind::Other(e.to_string())))
+}
+
+fn index_context(
+    snapshot_id: Option<String>,
+    index_name: Option<String>,
+) -> PyResult<Option<(SnapshotId, String)>> {
+    match (snapshot_id, index_name) {
+        (Some(snapshot_id), Some(index_name)) => {
+            let snapshot_id = SnapshotId::try_from(snapshot_id.as_str())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok(Some((snapshot_id, index_name)))
+        }
+        (None, None) => Ok(None),
+        _ => {
+            Err(PyValueError::new_err("pass both snapshot_id and index_name, or neither"))
+        }
     }
 }
 

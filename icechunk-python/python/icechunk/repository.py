@@ -2762,123 +2762,775 @@ class Repository:
         )
         return stats.native_bytes
 
-    def inspect_snapshot(self, snapshot_id: str) -> dict[str, Any]:
+    def inspect_snapshot(self, snapshot_id: str, *, full: bool = False) -> dict[str, Any]:
         """
-        Return the node tree stored in a snapshot.
+        Return the contents of a snapshot, as stored.
 
-        The result contains every node's path, node ID, type (array or group),
-        and manifest references. Useful for verifying node identity across
-        commits or inspecting what a snapshot contains.
+        Useful for verifying node identity across commits or inspecting what a
+        snapshot contains.
 
-        This is a testing/debugging utility. The return type and structure
-        may change in future versions.
+        For people to read: the structure may change in any release.
 
         Parameters
         ----------
         snapshot_id : str
             The snapshot to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+            Spec version 2 always lists everything.
 
         Returns
         -------
         dict[str, Any]
-            Keys: ``id``, ``header``, ``flushed_at``, ``commit_message``,
-            ``metadata``, ``manifests``, ``nodes``.
+            Spec version 2 keys: ``id``, ``header``, ``flushed_at``,
+            ``commit_message``, ``metadata``, ``manifests``, ``nodes``.
+
+            Spec version 3 keys: ``id``, ``header``, ``path``,
+            ``stored_bytes``, ``flushed_at``, ``commit_message``, ``kind``,
+            ``generation``, ``nodes_tree``, ``chunk_refs_tree`` and, when
+            present, ``parent_id``, ``metadata`` and ``indexes``. The trees
+            are tree roots: an embedded leaf with its entries, or an internal
+            root whose ``children`` give the page ids for
+            :meth:`inspect_node_page` and :meth:`inspect_chunk_refs_page`.
+            Each index lists its base ``tree`` and its ``deltas``, whose page
+            ids go to :meth:`inspect_index_page` and
+            :meth:`inspect_index_delta_page`.
 
             See :meth:`inspect_repo_info` for the contents of ``header``.
         """
         result: dict[str, Any] = json.loads(
-            self._repository.inspect_snapshot(snapshot_id, pretty=False)
+            self._repository.inspect_snapshot(snapshot_id, full=full, pretty=False)
         )
         return result
 
-    async def inspect_snapshot_async(self, snapshot_id: str) -> dict[str, Any]:
+    async def inspect_snapshot_async(
+        self, snapshot_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
         """
-        Return the node tree stored in a snapshot.
+        Return the contents of a snapshot, as stored.
 
-        The result contains every node's path, node ID, type (array or group),
-        and manifest references. Useful for verifying node identity across
-        commits or inspecting what a snapshot contains.
+        Useful for verifying node identity across commits or inspecting what a
+        snapshot contains.
 
-        This is a testing/debugging utility. The return type and structure
-        may change in future versions.
+        For people to read: the structure may change in any release.
 
         Parameters
         ----------
         snapshot_id : str
             The snapshot to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+            Spec version 2 always lists everything.
 
         Returns
         -------
         dict[str, Any]
-            Keys: ``id``, ``header``, ``flushed_at``, ``commit_message``,
-            ``metadata``, ``manifests``, ``nodes``.
+            Spec version 2 keys: ``id``, ``header``, ``flushed_at``,
+            ``commit_message``, ``metadata``, ``manifests``, ``nodes``.
+
+            Spec version 3 keys: ``id``, ``header``, ``path``,
+            ``stored_bytes``, ``flushed_at``, ``commit_message``, ``kind``,
+            ``generation``, ``nodes_tree``, ``chunk_refs_tree`` and, when
+            present, ``parent_id``, ``metadata`` and ``indexes``. The trees
+            are tree roots: an embedded leaf with its entries, or an internal
+            root whose ``children`` give the page ids for
+            :meth:`inspect_node_page` and :meth:`inspect_chunk_refs_page`.
+            Each index lists its base ``tree`` and its ``deltas``, whose page
+            ids go to :meth:`inspect_index_page` and
+            :meth:`inspect_index_delta_page`.
 
             See :meth:`inspect_repo_info` for the contents of ``header``.
         """
         result: dict[str, Any] = json.loads(
-            await self._repository.inspect_snapshot_async(snapshot_id, pretty=False)
+            await self._repository.inspect_snapshot_async(
+                snapshot_id, full=full, pretty=False
+            )
         )
         return result
 
-    def inspect_repo_info(self) -> dict[str, Any]:
+    def inspect_repo_info(
+        self, *, version: int | None = None, full: bool = False
+    ) -> dict[str, Any]:
         """
-        Return the top-level repository metadata.
+        Return the top-level repository metadata, as stored.
 
         Includes the branch-to-snapshot mapping, tags, snapshot ancestry,
         and the recent update log.
 
-        This is a testing/debugging utility. The return type and structure
-        may change in future versions.
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        version : int | None
+            Spec version 3 only: the repo info version to inspect. By default,
+            the latest. On spec version 2, passing a version fails with
+            :class:`FormatError` of kind
+            ``ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION``.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+            Spec version 2 always lists everything.
 
         Returns
         -------
         dict[str, Any]
-            Keys: ``header``, ``spec_version``, ``branches``, ``tags``,
-            ``deleted_tags``, ``snapshots``, ``metadata``, ``latest_updates``,
-            ``status`` and, when present, ``repo_before_updates``. ``status``
-            is the status as stored, including availability values this
-            library never writes.
+            Spec version 2 keys: ``header``, ``spec_version``, ``branches``,
+            ``tags``, ``deleted_tags``, ``snapshots``, ``metadata``,
+            ``latest_updates``, ``status`` and, when present,
+            ``repo_before_updates``. ``status`` is the status as stored,
+            including availability values this library never writes.
 
-            Every ``inspect_*`` method reports a ``header`` describing the
-            binary header of the file it read. Keys: ``written_by`` (the
-            library that wrote that file, e.g. ``ic-2.1.0``), ``app_name``,
-            ``app_version``, ``spec_version`` (the version of that file, which
-            can be older than the repository's after a migration),
-            ``file_type`` and ``compression``.
+            Spec version 3 keys: ``header``, ``path``, ``stored_bytes``,
+            ``version``, ``token``, ``change_id``, ``base_token``,
+            ``spec_version``, ``status``, ``config_present``, ``branches``,
+            ``snapshots``, ``latest_updates``, ``snapshot_tree``,
+            ``ops_tree`` and, when not empty, ``metadata``, ``tags``,
+            ``deleted_tags``, ``enabled_feature_flags`` and
+            ``disabled_feature_flags``. ``snapshots`` and ``latest_updates``
+            list only the entries held in this object, with ``num_entries``,
+            ``first_key``, ``last_key`` and ``entries_truncated``.
+            ``latest_updates`` is newest first, so its ``first_key`` is the
+            newest version, the opposite of the key order of ``ops_tree``.
+            ``snapshot_tree`` and ``ops_tree`` are tree roots whose
+            ``children`` give the page ids for
+            :meth:`inspect_catalog_snapshots_page` and
+            :meth:`inspect_catalog_ops_page`.
+
+            Every ``inspect_*`` method but :meth:`inspect_catalog_created`
+            reports a ``header`` describing the binary header of the file it
+            read. Keys: ``written_by`` (the library that wrote that file, e.g.
+            ``ic-2.1.0``), ``app_name``, ``app_version``, ``spec_version`` (the
+            version of that file, which can be older than the repository's
+            after a migration), ``file_type`` and ``compression``.
         """
         result: dict[str, Any] = json.loads(
-            self._repository.inspect_repo_info(pretty=False)
+            self._repository.inspect_repo_info(version=version, full=full, pretty=False)
         )
         return result
 
-    async def inspect_repo_info_async(self) -> dict[str, Any]:
+    async def inspect_repo_info_async(
+        self, *, version: int | None = None, full: bool = False
+    ) -> dict[str, Any]:
         """
-        Return the top-level repository metadata.
+        Return the top-level repository metadata, as stored.
 
         Includes the branch-to-snapshot mapping, tags, snapshot ancestry,
         and the recent update log.
 
-        This is a testing/debugging utility. The return type and structure
-        may change in future versions.
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        version : int | None
+            Spec version 3 only: the repo info version to inspect. By default,
+            the latest. On spec version 2, passing a version fails with
+            :class:`FormatError` of kind
+            ``ErrorKind.UNSUPPORTED_OPERATION_FOR_VERSION``.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+            Spec version 2 always lists everything.
 
         Returns
         -------
         dict[str, Any]
-            Keys: ``header``, ``spec_version``, ``branches``, ``tags``,
-            ``deleted_tags``, ``snapshots``, ``metadata``, ``latest_updates``,
-            ``status`` and, when present, ``repo_before_updates``. ``status``
-            is the status as stored, including availability values this
-            library never writes.
+            Spec version 2 keys: ``header``, ``spec_version``, ``branches``,
+            ``tags``, ``deleted_tags``, ``snapshots``, ``metadata``,
+            ``latest_updates``, ``status`` and, when present,
+            ``repo_before_updates``. ``status`` is the status as stored,
+            including availability values this library never writes.
 
-            Every ``inspect_*`` method reports a ``header`` describing the
-            binary header of the file it read. Keys: ``written_by`` (the
-            library that wrote that file, e.g. ``ic-2.1.0``), ``app_name``,
-            ``app_version``, ``spec_version`` (the version of that file, which
-            can be older than the repository's after a migration),
-            ``file_type`` and ``compression``.
+            Spec version 3 keys: ``header``, ``path``, ``stored_bytes``,
+            ``version``, ``token``, ``change_id``, ``base_token``,
+            ``spec_version``, ``status``, ``config_present``, ``branches``,
+            ``snapshots``, ``latest_updates``, ``snapshot_tree``,
+            ``ops_tree`` and, when not empty, ``metadata``, ``tags``,
+            ``deleted_tags``, ``enabled_feature_flags`` and
+            ``disabled_feature_flags``. ``snapshots`` and ``latest_updates``
+            list only the entries held in this object, with ``num_entries``,
+            ``first_key``, ``last_key`` and ``entries_truncated``.
+            ``latest_updates`` is newest first, so its ``first_key`` is the
+            newest version, the opposite of the key order of ``ops_tree``.
+            ``snapshot_tree`` and ``ops_tree`` are tree roots whose
+            ``children`` give the page ids for
+            :meth:`inspect_catalog_snapshots_page` and
+            :meth:`inspect_catalog_ops_page`.
+
+            Every ``inspect_*`` method but :meth:`inspect_catalog_created`
+            reports a ``header`` describing the binary header of the file it
+            read. Keys: ``written_by`` (the library that wrote that file, e.g.
+            ``ic-2.1.0``), ``app_name``, ``app_version``, ``spec_version`` (the
+            version of that file, which can be older than the repository's
+            after a migration), ``file_type`` and ``compression``.
         """
         result: dict[str, Any] = json.loads(
-            await self._repository.inspect_repo_info_async(pretty=False)
+            await self._repository.inspect_repo_info_async(
+                version=version, full=full, pretty=False
+            )
+        )
+        return result
+
+    def inspect_recent(self, *, full: bool = False) -> dict[str, Any]:
+        """
+        Return the contents of the ``recent`` object, as stored.
+
+        Spec version 3 only. ``recent`` is a copy of a recent repo info
+        version, read to open the repository without listing.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            The same keys as :meth:`inspect_repo_info` on spec version 3.
+        """
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_recent(full=full, pretty=False)
+        )
+        return result
+
+    async def inspect_recent_async(self, *, full: bool = False) -> dict[str, Any]:
+        """
+        Return the contents of the ``recent`` object, as stored.
+
+        Spec version 3 only. ``recent`` is a copy of a recent repo info
+        version, read to open the repository without listing.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            The same keys as :meth:`inspect_repo_info` on spec version 3.
+        """
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_recent_async(full=full, pretty=False)
+        )
+        return result
+
+    def inspect_catalog_created(self) -> dict[str, Any]:
+        """
+        Return the contents of the ``catalog/created`` object, as stored.
+
+        Spec version 3 only. The object marks the repository's creation.
+
+        For people to read: the structure may change in any release.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``path``, ``stored_bytes``, ``first_version`` (the first repo info
+            version) and ``token``.
+        """
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_catalog_created(pretty=False)
+        )
+        return result
+
+    async def inspect_catalog_created_async(self) -> dict[str, Any]:
+        """
+        Return the contents of the ``catalog/created`` object, as stored.
+
+        Spec version 3 only. The object marks the repository's creation.
+
+        For people to read: the structure may change in any release.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``path``, ``stored_bytes``, ``first_version`` (the first repo info
+            version) and ``token``.
+        """
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_catalog_created_async(pretty=False)
+        )
+        return result
+
+    def inspect_node_page(self, page_id: str, *, full: bool = False) -> dict[str, Any]:
+        """
+        Return the contents of one page of a snapshot's node tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``nodes_tree`` root in :meth:`inspect_snapshot`, or of an internal node
+        page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_node_page(page_id, full=full, pretty=False)
+        )
+        return result
+
+    async def inspect_node_page_async(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of a snapshot's node tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``nodes_tree`` root in :meth:`inspect_snapshot`, or of an internal node
+        page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_node_page_async(
+                page_id, full=full, pretty=False
+            )
+        )
+        return result
+
+    def inspect_chunk_refs_page(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of a snapshot's chunk-refs tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``chunk_refs_tree`` root in :meth:`inspect_snapshot`, or of an internal
+        chunk-refs page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_chunk_refs_page(page_id, full=full, pretty=False)
+        )
+        return result
+
+    async def inspect_chunk_refs_page_async(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of a snapshot's chunk-refs tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``chunk_refs_tree`` root in :meth:`inspect_snapshot`, or of an internal
+        chunk-refs page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_chunk_refs_page_async(
+                page_id, full=full, pretty=False
+            )
+        )
+        return result
+
+    def inspect_index_page(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of an index's base tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of an index's
+        ``tree`` in :meth:`inspect_snapshot`, or of an internal index page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        snapshot_id : str | None
+            A snapshot that holds the index. With ``index_name``, keys are
+            shown as values and paths; without, as hex.
+        index_name : str | None
+            The index's name in ``snapshot_id``. Pass both ``snapshot_id`` and
+            ``index_name``, or neither.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        if (snapshot_id is None) != (index_name is None):
+            raise ValueError("pass both snapshot_id and index_name, or neither")
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_index_page(
+                page_id,
+                snapshot_id=snapshot_id,
+                index_name=index_name,
+                full=full,
+                pretty=False,
+            )
+        )
+        return result
+
+    async def inspect_index_page_async(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of an index's base tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of an index's
+        ``tree`` in :meth:`inspect_snapshot`, or of an internal index page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        snapshot_id : str | None
+            A snapshot that holds the index. With ``index_name``, keys are
+            shown as values and paths; without, as hex.
+        index_name : str | None
+            The index's name in ``snapshot_id``. Pass both ``snapshot_id`` and
+            ``index_name``, or neither.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        if (snapshot_id is None) != (index_name is None):
+            raise ValueError("pass both snapshot_id and index_name, or neither")
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_index_page_async(
+                page_id,
+                snapshot_id=snapshot_id,
+                index_name=index_name,
+                full=full,
+                pretty=False,
+            )
+        )
+        return result
+
+    def inspect_index_delta_page(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of an index delta tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of a delta's
+        ``tree`` in :meth:`inspect_snapshot`, or of an internal index delta
+        page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        snapshot_id : str | None
+            A snapshot that holds the index. With ``index_name``, keys are
+            shown as values and paths; without, as hex.
+        index_name : str | None
+            The index's name in ``snapshot_id``. Pass both ``snapshot_id`` and
+            ``index_name``, or neither.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``; a delta leaf also counts its ``puts``
+            and ``tombstones``.
+        """
+        if (snapshot_id is None) != (index_name is None):
+            raise ValueError("pass both snapshot_id and index_name, or neither")
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_index_delta_page(
+                page_id,
+                snapshot_id=snapshot_id,
+                index_name=index_name,
+                full=full,
+                pretty=False,
+            )
+        )
+        return result
+
+    async def inspect_index_delta_page_async(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of an index delta tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of a delta's
+        ``tree`` in :meth:`inspect_snapshot`, or of an internal index delta
+        page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        snapshot_id : str | None
+            A snapshot that holds the index. With ``index_name``, keys are
+            shown as values and paths; without, as hex.
+        index_name : str | None
+            The index's name in ``snapshot_id``. Pass both ``snapshot_id`` and
+            ``index_name``, or neither.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``; a delta leaf also counts its ``puts``
+            and ``tombstones``.
+        """
+        if (snapshot_id is None) != (index_name is None):
+            raise ValueError("pass both snapshot_id and index_name, or neither")
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_index_delta_page_async(
+                page_id,
+                snapshot_id=snapshot_id,
+                index_name=index_name,
+                full=full,
+                pretty=False,
+            )
+        )
+        return result
+
+    def inspect_catalog_snapshots_page(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of the catalog's snapshot tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``snapshot_tree`` root in :meth:`inspect_repo_info`, or of an internal
+        catalog snapshots page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_catalog_snapshots_page(
+                page_id, full=full, pretty=False
+            )
+        )
+        return result
+
+    async def inspect_catalog_snapshots_page_async(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of the catalog's snapshot tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``snapshot_tree`` root in :meth:`inspect_repo_info`, or of an internal
+        catalog snapshots page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_catalog_snapshots_page_async(
+                page_id, full=full, pretty=False
+            )
+        )
+        return result
+
+    def inspect_catalog_ops_page(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of the catalog's ops tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``ops_tree`` root in :meth:`inspect_repo_info`, or of an internal
+        catalog ops page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            self._repository.inspect_catalog_ops_page(page_id, full=full, pretty=False)
+        )
+        return result
+
+    async def inspect_catalog_ops_page_async(
+        self, page_id: str, *, full: bool = False
+    ) -> dict[str, Any]:
+        """
+        Return the contents of one page of the catalog's ops tree, as stored.
+
+        Spec version 3 only. Page ids come from the ``children`` of the
+        ``ops_tree`` root in :meth:`inspect_repo_info`, or of an internal
+        catalog ops page.
+
+        For people to read: the structure may change in any release.
+
+        Parameters
+        ----------
+        page_id : str
+            The page to inspect.
+        full : bool
+            List every entry. By default only the first 20 entries of each
+            list are shown; the summary (``num_entries``, ``first_key``,
+            ``last_key``) always covers all of them.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``page_id``, ``tree``, ``path``, ``stored_bytes``, ``header`` and
+            ``leaf`` or ``internal``.
+        """
+        result: dict[str, Any] = json.loads(
+            await self._repository.inspect_catalog_ops_page_async(
+                page_id, full=full, pretty=False
+            )
         )
         return result
 

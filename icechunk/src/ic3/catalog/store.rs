@@ -489,7 +489,7 @@ impl Created {
         format!("{} {}", self.n, self.token).into()
     }
 
-    fn decode(stored: &[u8]) -> RepositoryResult<Self> {
+    pub(crate) fn decode(stored: &[u8]) -> RepositoryResult<Self> {
         std::str::from_utf8(stored)
             .ok()
             .and_then(|s| s.split_once(' '))

@@ -1,7 +1,7 @@
 // The Icechunk 2 suite: transaction logs, manifests and re-parenting are spec
 // version 2 results. Expiration and GC on spec version 3 are in `test_ic3_gc.rs`;
 // two tests here run on both versions.
-// FIXME(ic3): the diff, rebase and inspect tests here are pinned to spec version 2.
+// FIXME(ic3): the diff and rebase tests here are pinned to spec version 2.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
