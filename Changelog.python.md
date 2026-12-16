@@ -6,6 +6,10 @@
 
 - `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped.
 
+### Fixes
+
+- `Repository.garbage_collect` and `Repository.expire_snapshots` retry when another writer updates the repo info during their repo info write. They used to fail with `ConflictError` on the first such conflict ([#2700](https://github.com/earth-mover/icechunk/issues/2700)).
+
 ## Python Icechunk Library 2.4.2
 
 ### Fixes
