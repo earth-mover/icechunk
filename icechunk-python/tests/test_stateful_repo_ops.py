@@ -1623,7 +1623,10 @@ class VersionControlStateMachine(RuleBasedStateMachine):
             return
         elif ver == 3:
             assert self.repo.get_metadata() == self.model.metadata
-            # FIXME(ic3): inspect_repo_info (deleted tags) is not supported in ic3
+            info = self.repo.inspect_repo_info()
+            assert info["spec_version"] == "3.0"
+            assert set(info.get("deleted_tags", [])) == self.model.deleted_tags
+            assert dict(info.get("metadata", {})) == self.model.metadata
             return
         elif ver == 2:
             expected = "2.0"

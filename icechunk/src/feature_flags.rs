@@ -158,7 +158,7 @@ pub fn find_feature_flag_id(
         .capture()
 }
 
-fn find_flag_by_id(flag_id: u16) -> IcechunkResult<(&'static str, bool)> {
+pub(crate) fn find_flag_by_id(flag_id: u16) -> IcechunkResult<(&'static str, bool)> {
     FEATURE_FLAGS
         .iter()
         .find(|(_, (id, _, _))| *id == flag_id)

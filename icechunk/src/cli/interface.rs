@@ -761,7 +761,7 @@ async fn inspect(
 ) -> Result<()> {
     let repository = open_repository(&args.repo, config).await?;
     let snapshot = parse_reference(&repository, &args.reference).await?;
-    let json = snapshot_json(repository.asset_manager(), &snapshot, true)
+    let json = snapshot_json(repository.asset_manager(), &snapshot, false, true)
         .await
         .context(format!("Failed to inspect snapshot {snapshot}"))?;
     writeln!(writer, "{json}")?;
@@ -1282,7 +1282,7 @@ Date: \w+ \d{2} \d+  \d{2}:\d{2}:\d{2}
 
     #[tokio_test]
     async fn test_inspect() {
-        // Arrange: `inspect` is not supported in spec version 3
+        // Arrange: the IC2 output shape; IC3 snapshots are tested in `inspect::v3`
         let temp = assert_fs::TempDir::new().unwrap();
         let (repo_alias, config, root) = setup_test_repo(&temp, SpecVersionBin::V2).await;
         let args = InspectArgs { repo: repo_alias, reference: "main".to_string() };

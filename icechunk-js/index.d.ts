@@ -222,6 +222,94 @@ export declare class Repository {
    */
   compactIndexes(branch: string, options?: CompactIndexesOptions | undefined | null): Promise<string | null>
   /**
+   * The contents of a snapshot, as stored. On spec version 3: `nodes_tree`,
+   * `chunk_refs_tree` and each index's `tree` and `deltas` are tree roots, an
+   * embedded leaf or an internal root whose `children` give the page ids for
+   * the `inspect*Page` methods. For people to read: the shape may change in any
+   * release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectSnapshot(snapshotId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * The top-level repository metadata, as stored: branches, tags, snapshots and
+   * the latest updates. On spec version 3, `version` picks an older repo info
+   * version, and `snapshot_tree` and `ops_tree` give the page ids for
+   * `inspectCatalogSnapshotsPage` and `inspectCatalogOpsPage`. Every inspect
+   * result but `catalog/created` has a `header` describing the binary header of
+   * the file it read. For people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectRepoInfo(options?: InspectRepoInfoOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * The contents of a manifest, as stored. Spec version 2 only. For people to
+   * read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectManifest(manifestId: string): Promise<Record<string, unknown>>
+  /**
+   * The contents of a snapshot's transaction log, as stored. Spec version 2
+   * only. For people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectTransactionLog(snapshotId: string): Promise<Record<string, unknown>>
+  /**
+   * The contents of the `recent` copy of the repo info, as stored, with the
+   * shape of `inspectRepoInfo`. Spec version 3 only. For people to read: the
+   * shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectRecent(options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * The contents of `catalog/created`, the repository's creation marker:
+   * `path`, `stored_bytes`, `first_version` and `token`. Spec version 3 only.
+   * For people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectCatalogCreated(): Promise<Record<string, unknown>>
+  /**
+   * One page of a snapshot's node tree, as stored: `page_id`, `tree`, `path`,
+   * `stored_bytes`, `header` and `leaf` or `internal`. Spec version 3 only. For
+   * people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectNodePage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of a snapshot's chunk-refs tree, as stored, shaped like
+   * `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectChunkRefsPage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of an index's base tree, as stored, shaped like `inspectNodePage`.
+   * Spec version 3 only. Pass both `snapshotId` and `indexName` to show keys as
+   * values and paths, or neither for hex. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectIndexPage(pageId: string, options?: InspectIndexPageOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of an index delta's tree, as stored, like `inspectIndexPage`; its
+   * leaves also count `puts` and `tombstones`. Spec version 3 only. For people
+   * to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectIndexDeltaPage(pageId: string, options?: InspectIndexPageOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of the repo info's snapshot tree, as stored, shaped like
+   * `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectCatalogSnapshotsPage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of the repo info's ops tree, as stored, shaped like
+   * `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectCatalogOpsPage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
    * The changes from version `from` to version `to`. On spec version 3
    * repositories `from` and `to` can be any two versions, and chunk coordinates
    * are read only when asked for, with `Diff.updatedChunksOf`; on earlier ones
@@ -527,6 +615,37 @@ export interface HttpVirtualChunkResponse {
   etag?: string
   /** Unix timestamp in seconds from the response Last-Modified header. */
   lastModified?: number
+}
+
+/** Options of `Repository.inspectIndexPage` and `Repository.inspectIndexDeltaPage`. */
+export interface InspectIndexPageOptions {
+  /**
+   * A snapshot that holds the index. With `indexName`, keys are shown as values
+   * and paths; without, as hex. Pass both or neither.
+   */
+  snapshotId?: string
+  /** The index's name in `snapshotId`. */
+  indexName?: string
+  /** As in `InspectOptions`. */
+  full?: boolean
+}
+
+/** Options of the `Repository.inspect*` methods that list entries. */
+export interface InspectOptions {
+  /**
+   * List every entry. By default only the first 20 entries of each list are
+   * shown; the summary (`num_entries`, `first_key`, `last_key`) always covers
+   * all of them. Spec version 2 always lists everything.
+   */
+  full?: boolean
+}
+
+/** Options of `Repository.inspectRepoInfo`. */
+export interface InspectRepoInfoOptions {
+  /** Spec version 3 only: the repo info version to inspect, the latest by default. */
+  version?: number
+  /** As in `InspectOptions`. */
+  full?: boolean
 }
 
 export interface ManifestFileInfo {

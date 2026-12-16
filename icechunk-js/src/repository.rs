@@ -5,9 +5,18 @@ use icechunk::Freshness;
 use icechunk::config::{Credentials, RepositoryConfig};
 use icechunk::diff::Diff;
 use icechunk::feature_flags::FeatureFlag;
-use icechunk::format::SnapshotId;
 use icechunk::format::format_constants::SpecVersionBin;
 use icechunk::format::snapshot::SnapshotInfo;
+use icechunk::format::v3::page::PageId;
+use icechunk::format::{ManifestId, SnapshotId};
+use icechunk::inspect::v3::{
+    catalog_created_json, catalog_ops_page_json, catalog_snapshots_page_json,
+    chunk_refs_page_json, index_delta_page_json, index_page_json, node_page_json,
+    recent_json,
+};
+use icechunk::inspect::{
+    manifest_json, repo_info_json, snapshot_json, transaction_log_json,
+};
 use icechunk::repository::{Repository, VersionInfo};
 #[cfg(not(browser))]
 use napi_derive::napi;
@@ -347,6 +356,201 @@ impl JsCompactIndexesOptions {
     }
 }
 
+/// Options of the `Repository.inspect*` methods that list entries.
+#[cfg_attr(not(browser), napi(object, js_name = "InspectOptions"))]
+#[cfg_attr(browser, derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+#[derive(Default)]
+pub struct JsInspectOptions {
+    /// List every entry. By default only the first 20 entries of each list are
+    /// shown; the summary (`num_entries`, `first_key`, `last_key`) always covers
+    /// all of them. Spec version 2 always lists everything.
+    pub full: Option<bool>,
+}
+
+/// Options of `Repository.inspectRepoInfo`.
+#[cfg_attr(not(browser), napi(object, js_name = "InspectRepoInfoOptions"))]
+#[cfg_attr(browser, derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+#[derive(Default)]
+pub struct JsInspectRepoInfoOptions {
+    /// Spec version 3 only: the repo info version to inspect, the latest by default.
+    pub version: Option<i64>,
+    /// As in `InspectOptions`.
+    pub full: Option<bool>,
+}
+
+/// Options of `Repository.inspectIndexPage` and `Repository.inspectIndexDeltaPage`.
+#[cfg_attr(not(browser), napi(object, js_name = "InspectIndexPageOptions"))]
+#[cfg_attr(browser, derive(serde::Deserialize), serde(rename_all = "camelCase"))]
+#[derive(Default)]
+pub struct JsInspectIndexPageOptions {
+    /// A snapshot that holds the index. With `indexName`, keys are shown as values
+    /// and paths; without, as hex. Pass both or neither.
+    pub snapshot_id: Option<String>,
+    /// The index's name in `snapshotId`.
+    pub index_name: Option<String>,
+    /// As in `InspectOptions`.
+    pub full: Option<bool>,
+}
+
+pub(crate) enum PageTree {
+    Nodes,
+    ChunkRefs,
+    CatalogSnapshots,
+    CatalogOps,
+}
+
+/// One `Repository.inspect*` call, its arguments checked.
+pub(crate) enum Inspect {
+    Snapshot(SnapshotId, bool),
+    RepoInfo(Option<u64>, bool),
+    Manifest(ManifestId),
+    TransactionLog(SnapshotId),
+    Recent(bool),
+    CatalogCreated,
+    Page(PageTree, PageId, bool),
+    IndexPage {
+        delta: bool,
+        id: PageId,
+        context: Option<(SnapshotId, String)>,
+        full: bool,
+    },
+}
+
+fn parse_page_id(id: &str) -> Result<PageId, String> {
+    PageId::try_from(id).map_err(|e| e.to_string())
+}
+
+fn full(options: Option<JsInspectOptions>) -> bool {
+    options.and_then(|o| o.full).unwrap_or(false)
+}
+
+impl Inspect {
+    pub(crate) fn snapshot(
+        id: &str,
+        options: Option<JsInspectOptions>,
+    ) -> Result<Self, String> {
+        Ok(Self::Snapshot(parse_snapshot_id(id)?, full(options)))
+    }
+
+    pub(crate) fn repo_info(
+        options: Option<JsInspectRepoInfoOptions>,
+    ) -> Result<Self, String> {
+        let JsInspectRepoInfoOptions { version, full } = options.unwrap_or_default();
+        let version = version
+            .map(|v| {
+                u64::try_from(v)
+                    .map_err(|_| format!("version must not be negative, not {v}"))
+            })
+            .transpose()?;
+        Ok(Self::RepoInfo(version, full.unwrap_or(false)))
+    }
+
+    pub(crate) fn manifest(id: &str) -> Result<Self, String> {
+        Ok(Self::Manifest(ManifestId::try_from(id).map_err(|e| e.to_string())?))
+    }
+
+    pub(crate) fn transaction_log(id: &str) -> Result<Self, String> {
+        Ok(Self::TransactionLog(parse_snapshot_id(id)?))
+    }
+
+    pub(crate) fn recent(options: Option<JsInspectOptions>) -> Self {
+        Self::Recent(full(options))
+    }
+
+    pub(crate) fn page(
+        tree: PageTree,
+        id: &str,
+        options: Option<JsInspectOptions>,
+    ) -> Result<Self, String> {
+        Ok(Self::Page(tree, parse_page_id(id)?, full(options)))
+    }
+
+    /// A page of an index's base tree, or of one of its deltas if `delta`.
+    pub(crate) fn index_page(
+        delta: bool,
+        id: &str,
+        options: Option<JsInspectIndexPageOptions>,
+    ) -> Result<Self, String> {
+        let JsInspectIndexPageOptions { snapshot_id, index_name, full } =
+            options.unwrap_or_default();
+        let context = match (snapshot_id, index_name) {
+            (Some(snapshot_id), Some(index_name)) => {
+                Some((parse_snapshot_id(&snapshot_id)?, index_name))
+            }
+            (None, None) => None,
+            _ => return Err("pass both snapshotId and indexName, or neither".to_string()),
+        };
+        Ok(Self::IndexPage {
+            delta,
+            id: parse_page_id(id)?,
+            context,
+            full: full.unwrap_or(false),
+        })
+    }
+
+    pub(crate) async fn run(
+        self,
+        repo: &tokio::sync::RwLock<Repository>,
+    ) -> Result<serde_json::Value, String> {
+        let repo = repo.read().await;
+        let am = repo.asset_manager();
+        let json = match self {
+            Self::Snapshot(id, full) => snapshot_json(am, &id, full, false).await,
+            Self::RepoInfo(version, full) => {
+                repo_info_json(am, version, full, false).await
+            }
+            Self::Manifest(id) => manifest_json(am, &id, false).await,
+            Self::TransactionLog(id) => transaction_log_json(am, &id, false).await,
+            Self::Recent(full) => recent_json(am, full, false).await,
+            Self::CatalogCreated => catalog_created_json(am, false).await,
+            Self::Page(PageTree::Nodes, id, full) => {
+                node_page_json(am, &id, full, false).await
+            }
+            Self::Page(PageTree::ChunkRefs, id, full) => {
+                chunk_refs_page_json(am, &id, full, false).await
+            }
+            Self::Page(PageTree::CatalogSnapshots, id, full) => {
+                catalog_snapshots_page_json(am, &id, full, false).await
+            }
+            Self::Page(PageTree::CatalogOps, id, full) => {
+                catalog_ops_page_json(am, &id, full, false).await
+            }
+            Self::IndexPage { delta: false, id, context, full } => {
+                index_page_json(am, &id, context, full, false).await
+            }
+            Self::IndexPage { delta: true, id, context, full } => {
+                index_delta_page_json(am, &id, context, full, false).await
+            }
+        }
+        .map_err(|e| chain_message(&e))?;
+        let mut value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        unsafe_integers_to_strings(&mut value);
+        Ok(value)
+    }
+}
+
+/// `Number.MAX_SAFE_INTEGER`
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Replace the integers a JS number can't hold exactly with their decimal strings.
+fn unsafe_integers_to_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(n) => {
+            let magnitude = n.as_u64().or_else(|| n.as_i64().map(i64::unsigned_abs));
+            if magnitude.is_some_and(|m| m > MAX_SAFE_INTEGER) {
+                *value = serde_json::Value::String(n.to_string());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(unsafe_integers_to_strings)
+        }
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(unsafe_integers_to_strings)
+        }
+        _ => {}
+    }
+}
+
 #[cfg_attr(not(browser), napi(js_name = "Repository"))]
 #[cfg_attr(browser, wasm_bindgen::prelude::wasm_bindgen(js_name = Repository))]
 pub struct JsRepository(pub(crate) Arc<tokio::sync::RwLock<Repository>>);
@@ -682,6 +886,160 @@ impl JsRepository {
             .map_err(napi::Error::from_reason)
     }
 
+    // --- Inspect ---
+
+    /// The contents of a snapshot, as stored. On spec version 3: `nodes_tree`,
+    /// `chunk_refs_tree` and each index's `tree` and `deltas` are tree roots, an
+    /// embedded leaf or an internal root whose `children` give the page ids for
+    /// the `inspect*Page` methods. For people to read: the shape may change in any
+    /// release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_snapshot(
+        &self,
+        snapshot_id: String,
+        options: Option<JsInspectOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::snapshot(&snapshot_id, options)).await
+    }
+
+    /// The top-level repository metadata, as stored: branches, tags, snapshots and
+    /// the latest updates. On spec version 3, `version` picks an older repo info
+    /// version, and `snapshot_tree` and `ops_tree` give the page ids for
+    /// `inspectCatalogSnapshotsPage` and `inspectCatalogOpsPage`. Every inspect
+    /// result but `catalog/created` has a `header` describing the binary header of
+    /// the file it read. For people to read: the shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_repo_info(
+        &self,
+        options: Option<JsInspectRepoInfoOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::repo_info(options)).await
+    }
+
+    /// The contents of a manifest, as stored. Spec version 2 only. For people to
+    /// read: the shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_manifest(
+        &self,
+        manifest_id: String,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::manifest(&manifest_id)).await
+    }
+
+    /// The contents of a snapshot's transaction log, as stored. Spec version 2
+    /// only. For people to read: the shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_transaction_log(
+        &self,
+        snapshot_id: String,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::transaction_log(&snapshot_id)).await
+    }
+
+    /// The contents of the `recent` copy of the repo info, as stored, with the
+    /// shape of `inspectRepoInfo`. Spec version 3 only. For people to read: the
+    /// shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_recent(
+        &self,
+        options: Option<JsInspectOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Ok(Inspect::recent(options))).await
+    }
+
+    /// The contents of `catalog/created`, the repository's creation marker:
+    /// `path`, `stored_bytes`, `first_version` and `token`. Spec version 3 only.
+    /// For people to read: the shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_catalog_created(&self) -> napi::Result<serde_json::Value> {
+        self.inspect(Ok(Inspect::CatalogCreated)).await
+    }
+
+    /// One page of a snapshot's node tree, as stored: `page_id`, `tree`, `path`,
+    /// `stored_bytes`, `header` and `leaf` or `internal`. Spec version 3 only. For
+    /// people to read: the shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_node_page(
+        &self,
+        page_id: String,
+        options: Option<JsInspectOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::page(PageTree::Nodes, &page_id, options)).await
+    }
+
+    /// One page of a snapshot's chunk-refs tree, as stored, shaped like
+    /// `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+    /// change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_chunk_refs_page(
+        &self,
+        page_id: String,
+        options: Option<JsInspectOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::page(PageTree::ChunkRefs, &page_id, options)).await
+    }
+
+    /// One page of an index's base tree, as stored, shaped like `inspectNodePage`.
+    /// Spec version 3 only. Pass both `snapshotId` and `indexName` to show keys as
+    /// values and paths, or neither for hex. For people to read: the shape may
+    /// change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_index_page(
+        &self,
+        page_id: String,
+        options: Option<JsInspectIndexPageOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::index_page(false, &page_id, options)).await
+    }
+
+    /// One page of an index delta's tree, as stored, like `inspectIndexPage`; its
+    /// leaves also count `puts` and `tombstones`. Spec version 3 only. For people
+    /// to read: the shape may change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_index_delta_page(
+        &self,
+        page_id: String,
+        options: Option<JsInspectIndexPageOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::index_page(true, &page_id, options)).await
+    }
+
+    /// One page of the repo info's snapshot tree, as stored, shaped like
+    /// `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+    /// change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_catalog_snapshots_page(
+        &self,
+        page_id: String,
+        options: Option<JsInspectOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::page(PageTree::CatalogSnapshots, &page_id, options)).await
+    }
+
+    /// One page of the repo info's ops tree, as stored, shaped like
+    /// `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+    /// change in any release.
+    /// Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub async fn inspect_catalog_ops_page(
+        &self,
+        page_id: String,
+        options: Option<JsInspectOptions>,
+    ) -> napi::Result<serde_json::Value> {
+        self.inspect(Inspect::page(PageTree::CatalogOps, &page_id, options)).await
+    }
+
     // --- Diff ---
 
     /// The changes from version `from` to version `to`. On spec version 3
@@ -759,6 +1117,17 @@ impl JsRepository {
     }
 }
 
+#[cfg(not(browser))]
+impl JsRepository {
+    async fn inspect(
+        &self,
+        inspect: Result<Inspect, String>,
+    ) -> napi::Result<serde_json::Value> {
+        let inspect = inspect.map_err(napi::Error::from_reason)?;
+        inspect.run(&self.0).await.map_err(napi::Error::from_reason)
+    }
+}
+
 #[cfg_attr(not(browser), napi(object, js_name = "ManifestFileInfo"))]
 #[cfg_attr(
     browser,
@@ -778,5 +1147,36 @@ impl From<icechunk::format::snapshot::ManifestFileInfo> for JsManifestFileInfo {
             size_bytes: f.size_bytes as i64,
             num_chunk_refs: f.num_chunk_refs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::unsafe_integers_to_strings;
+
+    #[test]
+    fn unsafe_integers_become_decimal_strings() {
+        let safe = (1i64 << 53) - 1;
+        let mut value = json!({
+            "safe": [safe, -safe, 0, 1.5, 1e300, "text", null, true],
+            "unsafe": [safe + 1, -safe - 1, i64::MIN, u64::MAX],
+            "nested": {"key": {"value": 1_700_000_000_000_000_001i64, "path": "/g"}},
+        });
+        unsafe_integers_to_strings(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "safe": [safe, -safe, 0, 1.5, 1e300, "text", null, true],
+                "unsafe": [
+                    "9007199254740992",
+                    "-9007199254740992",
+                    "-9223372036854775808",
+                    "18446744073709551615",
+                ],
+                "nested": {"key": {"value": "1700000000000000001", "path": "/g"}},
+            })
+        );
     }
 }
