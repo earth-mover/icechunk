@@ -62,7 +62,7 @@ jobs:
           manifest-path: icechunk-python/pyproject.toml
           environments: js
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           # pixi.lock pins rustc, so a toolchain bump invalidates the cache
           key: ${{ matrix.settings.target }}-${{ hashFiles('icechunk-python/pixi.lock') }}
@@ -104,7 +104,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: yarn
@@ -113,7 +113,7 @@ jobs:
         # the runner image ships an older stable; track the current one
         run: rustup update stable --no-self-update && rustup default stable
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           # yarn.lock pins the napi-cross C toolchain. aws-lc-sys's cached CMake
           # build breaks when its compiler path changes.
@@ -238,7 +238,7 @@ jobs:
           version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install just and wasm-bindgen
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.19
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -251,7 +251,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: js-browser
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -283,13 +283,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Install just
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.90.19
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tool: just@1.58.0
       - name: Setup node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
       - name: Download artifact
@@ -330,7 +330,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup node
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           cache: yarn
