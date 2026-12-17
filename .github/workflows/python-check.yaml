@@ -21,6 +21,8 @@ permissions:
 env:
   PYTHON_VERSION: "3.12"
   PIXI_VERSION: "v0.82.1"
+  # uv resolves the test venvs from PyPI with no lockfile; skip releases newer than a week
+  UV_EXCLUDE_NEWER: "7 days"
 
 jobs:
   build-wheels:

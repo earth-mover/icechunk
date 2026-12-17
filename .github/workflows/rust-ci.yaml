@@ -699,7 +699,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          tool: just
+          tool: just@1.58.0
 
       - name: Install Rust toolchain
         run: |
@@ -756,7 +756,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           # the test runner must match the wasm-bindgen crate exactly
-          tool: just,wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+          tool: just@1.58.0,wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
 
       - name: Install Rust toolchain
         run: |
