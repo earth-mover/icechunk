@@ -95,7 +95,8 @@ class S3Options:
             If set to 0, timeout is disabled. When None, the AWS SDK default applies.
             Default: None
         requester_pays: bool
-            Enable requester pays for S3 buckets.
+            Enable requester pays for S3 buckets. AWS bills the account that
+            signs the requests, so this doesn't work with anonymous access.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None
             Override the checksum algorithm used for write requests. When None,

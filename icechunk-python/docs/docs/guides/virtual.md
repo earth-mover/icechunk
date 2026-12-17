@@ -254,6 +254,8 @@ session.store.set_virtual_ref('c/0', 's3://mybucket/my/data/file.nc', offset=100
 
 S3 virtual references require configuring credential for the store to be able to access the specified s3 bucket. See [the configuration docs](./configuration.md#virtual-chunk-credentials) for instructions.
 
+For a [requester pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket, pass `requester_pays=True` to `s3_store`. AWS bills the account whose credentials sign the requests, so anonymous credentials get a 403.
+
 #### GCS
 
 References to files accessible on Google Cloud Storage

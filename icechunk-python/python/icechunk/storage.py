@@ -248,7 +248,8 @@ def s3_storage(
         Timeout requests if no bytes can be transmitted during this period of time.
         If set to 0, timeout is disabled. Default: 60.
     requester_pays: bool
-        Enable requester pays for S3 buckets
+        Enable requester pays for S3 buckets. AWS bills the account that signs the
+        requests, so this doesn't work with anonymous access
     checksum_algorithm: ChecksumAlgorithm | None
         Override the checksum algorithm used for write requests (PutObject,
         UploadPart, DeleteObjects). When ``None`` (default) the AWS SDK picks

@@ -1410,6 +1410,12 @@ impl ObjectStoreBackend for S3ObjectStoreBackend {
                 builder
             };
 
+            let builder = if config.requester_pays {
+                builder.with_request_payer(true)
+            } else {
+                builder
+            };
+
             builder
                 .with_skip_signature(config.anonymous)
                 .with_allow_http(config.allow_http)

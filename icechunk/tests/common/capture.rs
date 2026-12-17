@@ -1,11 +1,11 @@
 //! A fake S3-flavoured object store for wire-level tests, built on wiremock:
 //! stores PUT bodies, serves GET/HEAD (with ranges and `If-None-Match`),
-//! answers list and delete, and records every request's method, path and
-//! `User-Agent`. No multipart support.
+//! answers list, delete and multipart uploads, and records every request's
+//! method, path, `User-Agent` and `x-amz-request-payer`.
 #![allow(dead_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash as _, Hasher as _},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -19,12 +19,16 @@ pub(crate) struct CapturedRequest {
     /// Request path without the query string.
     pub path: String,
     pub user_agent: Option<String>,
+    pub request_payer: Option<String>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     objects: HashMap<String, Vec<u8>>,
     modified: HashMap<String, DateTime<Utc>>,
+    /// Parts of in-progress multipart uploads, by upload id and part number.
+    uploads: HashMap<String, BTreeMap<u32, Vec<u8>>>,
+    next_upload_id: u64,
     requests: Vec<CapturedRequest>,
 }
 
@@ -74,6 +78,7 @@ impl Respond for S3Responder {
             method: req.method.to_string(),
             path: req.url.path().to_string(),
             user_agent: header(req, "user-agent"),
+            request_payer: header(req, "x-amz-request-payer"),
         });
         respond(req, &mut st)
     }
@@ -105,6 +110,13 @@ fn xml(status: u16, body: &str) -> ResponseTemplate {
 fn respond(req: &Request, st: &mut State) -> ResponseTemplate {
     let path = req.url.path().to_string();
     match req.method.as_str() {
+        "PUT" if query(req, "partNumber").is_some() => {
+            let upload_id = query(req, "uploadId").unwrap_or_default();
+            let part = query(req, "partNumber").and_then(|n| n.parse().ok()).unwrap_or(0);
+            let etag = etag_of(&req.body);
+            st.uploads.entry(upload_id).or_default().insert(part, req.body.clone());
+            ResponseTemplate::new(200).insert_header("ETag", etag.as_str())
+        }
         "PUT" => {
             let etag = etag_of(&req.body);
             st.objects.insert(path.clone(), req.body.clone());
@@ -171,6 +183,37 @@ fn respond(req: &Request, st: &mut State) -> ResponseTemplate {
             st.objects.remove(&path);
             st.modified.remove(&path);
             ResponseTemplate::new(204)
+        }
+        "POST" if query(req, "uploads").is_some() => {
+            st.next_upload_id += 1;
+            let upload_id = st.next_upload_id.to_string();
+            st.uploads.insert(upload_id.clone(), BTreeMap::new());
+            xml(
+                200,
+                &format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                ),
+            )
+        }
+        "POST" if query(req, "uploadId").is_some() => {
+            let upload_id = query(req, "uploadId").unwrap_or_default();
+            let Some(parts) = st.uploads.remove(&upload_id) else {
+                return xml(
+                    404,
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchUpload</Code></Error>",
+                );
+            };
+            let body: Vec<u8> = parts.into_values().flatten().collect();
+            let etag = etag_of(&body);
+            st.objects.insert(path.clone(), body);
+            st.modified.insert(path, Utc::now());
+            xml(
+                200,
+                &format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                    etag.replace('"', "&quot;")
+                ),
+            )
         }
         "POST" if query(req, "delete").is_some() => {
             // DeleteObjects: <Delete><Object><Key>k</Key></Object>...</Delete>
