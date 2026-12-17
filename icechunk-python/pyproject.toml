@@ -47,7 +47,7 @@ test = [
   "dask>=2025.2.0",
   "distributed>=2025.2.0",
   "xarray>=2025.07.1",
-  "hypothesis",
+  "hypothesis<6.177.1",
   "pandas-stubs",
   "boto3-stubs[s3]",
   "termcolor",
