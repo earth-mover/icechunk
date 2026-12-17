@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## Python Icechunk Library 2.5.0
 
 ### Features
 
-- `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped.
+- `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped ([#2535](https://github.com/earth-mover/icechunk/pull/2535)).
+
+### Fixes
+
+- `icechunk-js`: ranged reads in `createFetchStorage` require an HTTP 206 response. A server that ignores the `Range` header now fails with a clear error, instead of returning the wrong bytes for sharded arrays ([#2693](https://github.com/earth-mover/icechunk/pull/2693)).
 
 ## Python Icechunk Library 2.4.2
 
