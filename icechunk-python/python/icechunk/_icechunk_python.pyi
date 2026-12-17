@@ -97,6 +97,8 @@ class S3Options:
         requester_pays: bool
             Enable requester pays for S3 buckets. AWS bills the account that
             signs the requests, so this doesn't work with anonymous access.
+            Virtual chunk containers ignore it: readers opt in with
+            ``s3_credentials(..., requester_pays=True)``.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None
             Override the checksum algorithm used for write requests. When None,
@@ -3257,12 +3259,30 @@ class Credentials:
 
         def __new__(cls) -> Credentials.HttpAccess: ...
 
+    class S3RequesterPays:
+        """S3 credentials for a requester-pays virtual chunk container. The reader
+        agrees to pay for its reads, which AWS bills to the account that signs them."""
+
+        def __new__(
+            cls, credentials: _AnyS3Credential
+        ) -> Credentials.S3RequesterPays: ...
+
+    class GcsRequesterPays:
+        """GCS credentials for a requester-pays virtual chunk container. The reader
+        agrees to pay for its reads, which GCS bills to ``billing_project``."""
+
+        def __new__(
+            cls, credentials: _AnyGcsCredential, billing_project: str
+        ) -> Credentials.GcsRequesterPays: ...
+
 type _AnyCredential = (
     Credentials.S3
     | Credentials.Gcs
     | Credentials.Azure
     | Credentials.LocalFileSystemAccess
     | Credentials.HttpAccess
+    | Credentials.S3RequesterPays
+    | Credentials.GcsRequesterPays
 )
 
 @final

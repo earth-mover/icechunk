@@ -768,6 +768,16 @@ pub enum Credentials {
     /// which requires no credentials. This is the explicit replacement for passing
     /// `None` for an `http://`/`https://` container.
     HttpAccess,
+    /// S3 credentials for a requester-pays container. The reader agrees to pay
+    /// for its reads, which AWS bills to the account that signs them.
+    S3RequesterPays(S3Credentials),
+    /// GCS credentials for a requester-pays container. The reader agrees to pay
+    /// for its reads, which GCS bills to `billing_project`.
+    #[cfg(feature = "object-store-gcs")]
+    GcsRequesterPays {
+        credentials: GcsCredentials,
+        billing_project: String,
+    },
 }
 
 #[cfg(test)]

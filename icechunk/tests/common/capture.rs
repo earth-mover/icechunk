@@ -1,7 +1,8 @@
 //! A fake S3-flavoured object store for wire-level tests, built on wiremock:
 //! stores PUT bodies, serves GET/HEAD (with ranges and `If-None-Match`),
 //! answers list, delete and multipart uploads, and records every request's
-//! method, path, `User-Agent` and `x-amz-request-payer`.
+//! method, path, `User-Agent`, `x-amz-request-payer` and `x-goog-user-project`.
+//! GCS XML API reads use the same `/bucket/key` paths, so it serves those too.
 #![allow(dead_code)]
 
 use std::{
@@ -20,6 +21,7 @@ pub(crate) struct CapturedRequest {
     pub path: String,
     pub user_agent: Option<String>,
     pub request_payer: Option<String>,
+    pub user_project: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +81,7 @@ impl Respond for S3Responder {
             path: req.url.path().to_string(),
             user_agent: header(req, "user-agent"),
             request_payer: header(req, "x-amz-request-payer"),
+            user_project: header(req, "x-goog-user-project"),
         });
         respond(req, &mut st)
     }

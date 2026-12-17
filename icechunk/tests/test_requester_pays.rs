@@ -1,12 +1,17 @@
 //! `S3Options::requester_pays` sends `x-amz-request-payer: requester` on every
-//! request of the native and `object_store` S3 storages and of virtual chunk
-//! reads (#1011). The fake store records the header; it doesn't enforce it.
+//! request of the native and `object_store` S3 storages (#1011). Virtual chunk
+//! reads send it only when the reader opts in with
+//! `Credentials::S3RequesterPays`, and bill `Credentials::GcsRequesterPays`'s
+//! project with `x-goog-user-project` (#2319). The fake store records the
+//! headers; it doesn't enforce them.
 
 use std::collections::HashMap;
 
 use crate::common::capture::{CapturedRequest, FakeStore};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
+#[cfg(feature = "object-store-gcs")]
+use icechunk::config::{GcsCredentials, GcsStaticCredentials};
 use icechunk::{
     ObjectStoreConfig, Storage,
     config::{Credentials, S3Credentials, S3Options, S3StaticCredentials},
@@ -147,57 +152,124 @@ async fn object_store_s3_storage_sends_request_payer() {
     }
 }
 
-#[tokio_test]
-async fn virtual_chunk_reads_send_request_payer() {
-    for requester_pays in [true, false] {
-        let store = FakeStore::start().await;
-        let external = new_s3_storage(
-            s3_options(&store, false),
-            "virtual-bucket".to_string(),
+/// Stores `some/file.nc` in `virtual-bucket`, then forgets the requests.
+async fn put_virtual_object(store: &FakeStore) {
+    let external = new_s3_storage(
+        s3_options(store, false),
+        "virtual-bucket".to_string(),
+        None,
+        Some(static_creds()),
+        Vec::new(),
+        Vec::new(),
+        Some(false),
+    )
+    .unwrap();
+    let settings = external.default_settings().await.unwrap();
+    external
+        .put_object(
+            &StorageContext::unattributed(&settings),
+            "some/file.nc",
+            Bytes::from_static(b"0123456789"),
             None,
-            Some(static_creds()),
             Vec::new(),
-            Vec::new(),
-            Some(false),
+            None,
         )
+        .await
+        .unwrap()
+        .must_write()
         .unwrap();
-        let settings = external.default_settings().await.unwrap();
-        external
-            .put_object(
-                &StorageContext::unattributed(&settings),
-                "some/file.nc",
-                Bytes::from_static(b"0123456789"),
-                None,
-                Vec::new(),
-                None,
-            )
-            .await
-            .unwrap()
-            .must_write()
-            .unwrap();
-        store.clear();
+    store.clear();
+}
 
-        let prefix = "s3://virtual-bucket/".to_string();
-        let container = VirtualChunkContainer::new(
-            prefix.clone(),
-            ObjectStoreConfig::S3Compatible(s3_options(&store, requester_pays)),
+async fn read_virtual_chunk(
+    store: ObjectStoreConfig,
+    prefix: &str,
+    credentials: Credentials,
+) -> Bytes {
+    let container = VirtualChunkContainer::new(prefix.to_string(), store).unwrap();
+    let resolver = VirtualChunkResolver::new(
+        [container].into_iter(),
+        HashMap::from([(prefix.to_string(), Some(credentials))]),
+        Settings::default(),
+    );
+    resolver
+        .fetch_chunk(
+            &format!("{prefix}some/file.nc"),
+            &(0..4),
+            None,
+            RequestAttribution::without_node(&UNATTRIBUTED_LABELS),
         )
-        .unwrap();
-        let resolver = VirtualChunkResolver::new(
-            [container].into_iter(),
-            HashMap::from([(prefix, Some(Credentials::S3(static_creds())))]),
-            Settings::default(),
-        );
-        let bytes = resolver
-            .fetch_chunk(
-                "s3://virtual-bucket/some/file.nc",
-                &(0..4),
-                None,
-                RequestAttribution::without_node(&UNATTRIBUTED_LABELS),
-            )
-            .await
-            .unwrap();
+        .await
+        .unwrap()
+}
+
+/// Only the reader's opt-in sends the header; the container's saved
+/// `requester_pays` doesn't make anyone pay.
+#[tokio_test]
+async fn virtual_chunk_reads_send_request_payer_on_opt_in() {
+    for (saved_flag, opt_in) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let store = FakeStore::start().await;
+        put_virtual_object(&store).await;
+
+        let credentials = if opt_in {
+            Credentials::S3RequesterPays(static_creds())
+        } else {
+            Credentials::S3(static_creds())
+        };
+        let bytes = read_virtual_chunk(
+            ObjectStoreConfig::S3Compatible(s3_options(&store, saved_flag)),
+            "s3://virtual-bucket/",
+            credentials,
+        )
+        .await;
         assert_eq!(bytes.as_ref(), b"0123");
-        assert_request_payer(&store.requests(), requester_pays);
+        assert_request_payer(&store.requests(), opt_in);
+    }
+}
+
+#[cfg(feature = "object-store-gcs")]
+#[tokio_test]
+async fn gcs_virtual_chunk_reads_bill_the_readers_project() {
+    for billing_project in [None, Some("reader-project")] {
+        let store = FakeStore::start().await;
+        put_virtual_object(&store).await;
+
+        // object_store's hook for fake GCS servers: no OAuth, requests go to the fake
+        let key = format!(
+            r#"{{"private_key": "", "private_key_id": "", "client_email": "", "disable_oauth": true, "gcs_base_url": "{}"}}"#,
+            store.endpoint()
+        );
+        let gcs = GcsCredentials::Static(GcsStaticCredentials::ServiceAccountKey(key));
+        let credentials = match billing_project {
+            Some(project) => Credentials::GcsRequesterPays {
+                credentials: gcs,
+                billing_project: project.to_string(),
+            },
+            None => Credentials::Gcs(gcs),
+        };
+        let bytes = read_virtual_chunk(
+            ObjectStoreConfig::Gcs(HashMap::from([(
+                "allow_http".to_string(),
+                "true".to_string(),
+            )])),
+            "gs://virtual-bucket/",
+            credentials,
+        )
+        .await;
+        assert_eq!(bytes.as_ref(), b"0123");
+
+        let requests = store.requests();
+        assert!(!requests.is_empty());
+        for r in &requests {
+            assert_eq!(
+                r.user_project.as_deref(),
+                billing_project,
+                "{} {}",
+                r.method,
+                r.path
+            );
+        }
     }
 }

@@ -708,6 +708,7 @@ def gcs_storage(
     read_headers: dict[str, str] | None = None,
     write_headers: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
+    billing_project: str | None = None,
 ) -> Storage:
     """Create a Storage instance that saves data in Google Cloud Storage object store.
 
@@ -752,6 +753,10 @@ def gcs_storage(
         Extra HTTP headers to attach to both read and write requests. They are
         merged with ``read_headers``/``write_headers``, which take precedence per
         role on a key conflict.
+    billing_project: str | None
+        The project a requester-pays bucket's reads and writes bill, sent as
+        ``x-goog-user-project``. The credentials need ``serviceusage.services.use``
+        on it. GCS bills it even for a bucket that isn't requester pays.
     """
     credentials = gcs_credentials(
         service_account_file=service_account_file,
@@ -763,6 +768,8 @@ def gcs_storage(
         get_credentials=get_credentials,
         scatter_initial_credentials=scatter_initial_credentials,
     )
+    if billing_project is not None:
+        headers = {**(headers or {}), "x-goog-user-project": billing_project}
     return Storage.new_gcs(
         bucket=bucket,
         prefix=prefix,

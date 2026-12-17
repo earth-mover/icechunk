@@ -474,6 +474,9 @@ pub enum PyCredentials {
     // the explicit replacements for passing `None`.
     LocalFileSystemAccess(),
     HttpAccess(),
+    // A reader's opt-in to pay for a requester-pays container's reads.
+    S3RequesterPays(PyS3Credentials),
+    GcsRequesterPays { credentials: PyGcsCredentials, billing_project: String },
 }
 
 impl From<PyAzureCredentials> for AzureCredentials {
@@ -503,6 +506,15 @@ impl From<PyCredentials> for Credentials {
             PyCredentials::Azure(cred) => Credentials::Azure(cred.into()),
             PyCredentials::LocalFileSystemAccess() => Credentials::LocalFileSystemAccess,
             PyCredentials::HttpAccess() => Credentials::HttpAccess,
+            PyCredentials::S3RequesterPays(cred) => {
+                Credentials::S3RequesterPays(cred.into())
+            }
+            PyCredentials::GcsRequesterPays { credentials, billing_project } => {
+                Credentials::GcsRequesterPays {
+                    credentials: credentials.into(),
+                    billing_project,
+                }
+            }
         }
     }
 }

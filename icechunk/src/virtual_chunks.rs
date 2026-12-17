@@ -227,15 +227,19 @@ impl VirtualChunkContainer {
         cred: Option<&Credentials>,
     ) -> Result<(), VirtualChunkCredentialsError> {
         match (&self.store, cred) {
-            (ObjectStoreConfig::S3Compatible(_), Some(Credentials::S3(_)) | None) => {
-                Ok(())
-            }
-            (ObjectStoreConfig::S3(_), Some(Credentials::S3(_)) | None) => Ok(()),
+            (
+                ObjectStoreConfig::S3Compatible(_)
+                | ObjectStoreConfig::S3(_)
+                | ObjectStoreConfig::Tigris(_),
+                Some(Credentials::S3(_) | Credentials::S3RequesterPays(_)) | None,
+            ) => Ok(()),
             #[cfg(feature = "object-store-gcs")]
-            (ObjectStoreConfig::Gcs(_), Some(Credentials::Gcs(_)) | None) => Ok(()),
+            (
+                ObjectStoreConfig::Gcs(_),
+                Some(Credentials::Gcs(_) | Credentials::GcsRequesterPays { .. }) | None,
+            ) => Ok(()),
             #[cfg(feature = "object-store-azure")]
             (ObjectStoreConfig::Azure(_), Some(Credentials::Azure(_))) => Ok(()),
-            (ObjectStoreConfig::Tigris(_), Some(Credentials::S3(_)) | None) => Ok(()),
             (ObjectStoreConfig::InMemory, None) => Ok(()),
             #[cfg(feature = "object-store-fs")]
             (
@@ -663,8 +667,9 @@ impl VirtualChunkResolver {
         match &cont.store {
             #[cfg(feature = "s3")]
             ObjectStoreConfig::S3(opts) | ObjectStoreConfig::S3Compatible(opts) => {
-                let creds = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::S3(creds))) => creds,
+                let (creds, requester_pays) = match self.credentials.get(&cont.url_prefix) {
+                    Some(Some(Credentials::S3(creds))) => (creds, false),
+                    Some(Some(Credentials::S3RequesterPays(creds))) => (creds, true),
                     Some(Some(_)) => {
                         Err(VirtualReferenceErrorKind::InvalidCredentials(
                             "S3".to_string(),
@@ -673,9 +678,9 @@ impl VirtualChunkResolver {
                     }
                     Some(None) => {
                         if opts.anonymous {
-                            &S3Credentials::Anonymous
+                            (&S3Credentials::Anonymous, false)
                         } else {
-                            &S3Credentials::FromEnv
+                            (&S3Credentials::FromEnv, false)
                         }
                     }
                     None => {
@@ -686,12 +691,15 @@ impl VirtualChunkResolver {
                         .capture()?
                     }
                 };
-                Ok(Arc::new(S3Fetcher::new(opts, creds, self.settings.clone()).await))
+                // Only the reader's opt-in pays, never the container's saved flag
+                let opts = opts.clone().with_requester_pays(requester_pays);
+                Ok(Arc::new(S3Fetcher::new(&opts, creds, self.settings.clone()).await))
             }
             #[cfg(feature = "s3")]
             ObjectStoreConfig::Tigris(opts) => {
-                let creds = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::S3(creds))) => creds,
+                let (creds, requester_pays) = match self.credentials.get(&cont.url_prefix) {
+                    Some(Some(Credentials::S3(creds))) => (creds, false),
+                    Some(Some(Credentials::S3RequesterPays(creds))) => (creds, true),
                     Some(Some(_)) => {
                         Err(VirtualReferenceErrorKind::InvalidCredentials(
                             "tigris".to_string(),
@@ -700,9 +708,9 @@ impl VirtualChunkResolver {
                     }
                     Some(None) => {
                         if opts.anonymous {
-                            &S3Credentials::Anonymous
+                            (&S3Credentials::Anonymous, false)
                         } else {
-                            &S3Credentials::FromEnv
+                            (&S3Credentials::FromEnv, false)
                         }
                     }
                     None => {
@@ -713,22 +721,21 @@ impl VirtualChunkResolver {
                         .capture()?
                     }
                 };
-                let opts_with_endpoint;
-                let opts = if opts.endpoint_url.is_some() {
-                    opts
-                } else {
-                    opts_with_endpoint =
-                        opts.clone().with_endpoint_url("https://t3.storage.dev");
-                    &opts_with_endpoint
-                };
-                Ok(Arc::new(S3Fetcher::new(opts, creds, self.settings.clone()).await))
+                let mut opts = opts.clone().with_requester_pays(requester_pays);
+                if opts.endpoint_url.is_none() {
+                    opts = opts.with_endpoint_url("https://t3.storage.dev");
+                }
+                Ok(Arc::new(S3Fetcher::new(&opts, creds, self.settings.clone()).await))
             }
             #[cfg(all(not(feature = "s3"), feature = "object-store-s3"))]
             ObjectStoreConfig::S3(opts)
             | ObjectStoreConfig::S3Compatible(opts)
             | ObjectStoreConfig::Tigris(opts) => {
-                let creds = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::S3(creds))) => Some(creds.clone()),
+                let (creds, requester_pays) = match self.credentials.get(&cont.url_prefix) {
+                    Some(Some(Credentials::S3(creds))) => (Some(creds.clone()), false),
+                    Some(Some(Credentials::S3RequesterPays(creds))) => {
+                        (Some(creds.clone()), true)
+                    }
                     Some(Some(_)) => {
                         Err(VirtualReferenceErrorKind::InvalidCredentials(
                             "S3".to_string(),
@@ -737,9 +744,9 @@ impl VirtualChunkResolver {
                     }
                     Some(None) => {
                         if opts.anonymous {
-                            Some(S3Credentials::Anonymous)
+                            (Some(S3Credentials::Anonymous), false)
                         } else {
-                            Some(S3Credentials::FromEnv)
+                            (Some(S3Credentials::FromEnv), false)
                         }
                     }
                     None => {
@@ -765,7 +772,8 @@ impl VirtualChunkResolver {
                         bucket_name,
                         None,
                         creds,
-                        Some(opts.clone()),
+                        // Only the reader's opt-in pays, never the container's saved flag
+                        Some(opts.clone().with_requester_pays(requester_pays)),
                         self.settings.clone(),
                     )
                     .await?,
@@ -804,8 +812,13 @@ impl VirtualChunkResolver {
             }
             #[cfg(feature = "object-store-gcs")]
             ObjectStoreConfig::Gcs(opts) => {
-                let creds = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::Gcs(creds))) => creds,
+                let (creds, billing_project) = match self.credentials.get(&cont.url_prefix)
+                {
+                    Some(Some(Credentials::Gcs(creds))) => (creds, None),
+                    Some(Some(Credentials::GcsRequesterPays {
+                        credentials,
+                        billing_project,
+                    })) => (credentials, Some(billing_project.clone())),
                     Some(Some(_)) => {
                         Err(VirtualReferenceErrorKind::InvalidCredentials(
                             "GCS".to_string(),
@@ -813,7 +826,7 @@ impl VirtualChunkResolver {
                         .capture()?
                     }
                     // FIXME: support from env
-                    Some(None) => &GcsCredentials::Anonymous,
+                    Some(None) => (&GcsCredentials::Anonymous, None),
                     None => {
                         Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
                             url_prefix: cont.url_prefix().to_string(),
@@ -837,6 +850,7 @@ impl VirtualChunkResolver {
                         None,
                         Some(creds.clone()),
                         opts.clone(),
+                        billing_project,
                         self.settings.clone(),
                     )
                     .await?,
@@ -1418,12 +1432,14 @@ impl ObjectStoreFetcher {
         Ok(ObjectStoreFetcher { client, settings })
     }
 
+    /// `billing_project` is the project a requester-pays bucket's reads bill.
     #[cfg(feature = "object-store-gcs")]
     pub async fn new_gcs(
         bucket: String,
         prefix: Option<String>,
         credentials: Option<GcsCredentials>,
         config: HashMap<String, String>,
+        billing_project: Option<String>,
         settings: storage::Settings,
     ) -> Result<Self, VirtualReferenceError> {
         let config = config
@@ -1437,7 +1453,9 @@ impl ObjectStoreFetcher {
             prefix,
             credentials,
             config: Some(config),
-            extra_read_headers: Vec::new(),
+            extra_read_headers: billing_project
+                .map(|project| vec![("x-goog-user-project".to_string(), project)])
+                .unwrap_or_default(),
             extra_write_headers: Vec::new(),
         };
         let client = backend

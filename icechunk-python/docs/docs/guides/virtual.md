@@ -254,7 +254,14 @@ session.store.set_virtual_ref('c/0', 's3://mybucket/my/data/file.nc', offset=100
 
 S3 virtual references require configuring credential for the store to be able to access the specified s3 bucket. See [the configuration docs](./configuration.md#virtual-chunk-credentials) for instructions.
 
-For a [requester pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket, pass `requester_pays=True` to `s3_store`. AWS bills the account whose credentials sign the requests, so anonymous credentials get a 403.
+For a [requester pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket, the reader agrees to pay when authorizing the container, with `requester_pays=True`. AWS bills the account whose credentials sign the requests, so anonymous access doesn't work. Nothing saved in the repository can make a reader pay.
+
+```python
+credentials = ic.containers_credentials(
+    {"s3://usgs-landsat/": ic.s3_credentials(from_env=True, requester_pays=True)}
+)
+repo = ic.Repository.open(storage, authorize_virtual_chunk_access=credentials)
+```
 
 #### GCS
 
@@ -270,6 +277,17 @@ config.set_virtual_chunk_container(ic.virtual.VirtualChunkContainer("gcs://mybuc
 repo = ic.Repository.create(storage, config)
 session = repo.writable_session("main")
 session.store.set_virtual_ref('c/0', 'gcs://mybucket/my/data/file.nc', offset=1000, length=200)
+```
+
+##### Configuration
+
+For a [requester pays](https://cloud.google.com/storage/docs/requester-pays) bucket, the reader names the project to bill when authorizing the container, with `billing_project`. The credentials need `serviceusage.services.use` on that project. GCS bills it even for a bucket that isn't requester pays, so pass it only for containers that need it.
+
+```python
+credentials = ic.containers_credentials(
+    {"gcs://mybucket/my/data/": ic.gcs_credentials(from_env=True, billing_project="my-project")}
+)
+repo = ic.Repository.open(storage, authorize_virtual_chunk_access=credentials)
 ```
 
 #### HTTP

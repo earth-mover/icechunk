@@ -18,6 +18,7 @@ from icechunk import (
     VirtualChunkContainer,
     VirtualChunkSpec,
     containers_credentials,
+    gcs_credentials,
     http_store,
     in_memory_storage,
     local_filesystem_storage,
@@ -28,8 +29,10 @@ from icechunk import (
 from icechunk.credentials import (
     AnyCredential,
     Credentials,
+    GcsCredentials,
     HttpAccess,
     LocalFileSystemAccess,
+    S3Credentials,
     s3_anonymous_credentials,
 )
 from icechunk.repository import Repository
@@ -508,6 +511,24 @@ def test_containers_credentials_passes_through_no_auth_sentinels() -> None:
         "file:///foo/": LocalFileSystemAccess,
         "http://example.com/": HttpAccess,
     }
+
+
+def test_requester_pays_is_the_readers_opt_in() -> None:
+    s3 = s3_credentials(from_env=True, requester_pays=True)
+    gcs = gcs_credentials(from_env=True, billing_project="reader-project")
+    assert isinstance(s3, Credentials.S3RequesterPays)
+    assert isinstance(gcs, Credentials.GcsRequesterPays)
+    result = containers_credentials({"s3://rp/": s3, "gs://rp/": gcs})
+    assert result == {"s3://rp/": s3, "gs://rp/": gcs}
+
+    # without the opt-in, the plain credentials
+    assert isinstance(s3_credentials(from_env=True), S3Credentials.FromEnv)
+    assert isinstance(gcs_credentials(from_env=True), GcsCredentials.FromEnv)
+
+    with pytest.raises(ValueError, match="anonymous"):
+        s3_credentials(anonymous=True, requester_pays=True)
+    with pytest.raises(ValueError, match="needs credentials"):
+        gcs_credentials(anonymous=True, billing_project="reader-project")
 
 
 def test_cannot_write_invalid_urls(any_spec_version: int | None) -> None:
