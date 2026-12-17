@@ -38,7 +38,7 @@ use icechunk_arrow_object_store::object_store::local::LocalFileSystem;
 use icechunk_arrow_object_store::object_store::{GetOptions, ObjectStore, path::Path};
 #[cfg(feature = "s3")]
 use icechunk_s3::aws_sdk_s3::{
-    Client, error::SdkError, operation::get_object::GetObjectError,
+    Client, error::SdkError, operation::get_object::GetObjectError, types::RequestPayer,
 };
 use icechunk_types::ICResultExt as _;
 use quick_cache::sync::Cache;
@@ -1061,6 +1061,7 @@ fn fetcher_cache_key(
 pub struct S3Fetcher {
     client: Arc<Client>,
     settings: storage::Settings,
+    requester_pays: bool,
 }
 
 #[cfg(feature = "s3")]
@@ -1072,7 +1073,7 @@ impl S3Fetcher {
     ) -> Self {
         let client =
             mk_client(opts, credentials.clone(), Vec::new(), Vec::new(), &settings).await;
-        Self { settings, client: Arc::new(client) }
+        Self { settings, client: Arc::new(client), requester_pays: opts.requester_pays }
     }
 }
 
@@ -1116,6 +1117,11 @@ impl ChunkFetcher for S3Fetcher {
             .bucket(bucket_name)
             .key(key)
             .range(range_to_header(&range));
+
+        // A requester-pays bucket refuses reads that don't carry the header (#1011).
+        if self.requester_pays {
+            b = b.request_payer(RequestPayer::Requester);
+        }
 
         match checksum {
             Some(Checksum::LastModified(SecondsSinceEpoch(seconds))) => {

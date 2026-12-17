@@ -833,6 +833,10 @@ impl S3Storage {
             req = req.storage_class(klass);
         }
 
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+
         let conditional_applied = match conditional_for(previous_version, ctx.settings) {
             Some(Conditional::IfNoneMatch) => {
                 req = req.if_none_match("*");
@@ -926,6 +930,10 @@ impl S3Storage {
             multi = multi.storage_class(klass);
         }
 
+        if self.config.requester_pays {
+            multi = multi.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+
         let create_res = multi
             .customize()
             .config_override(attribution_override(ctx))
@@ -965,6 +973,10 @@ impl S3Storage {
                     req = req.checksum_algorithm(to_sdk_checksum(algo));
                 }
 
+                if self.config.requester_pays {
+                    req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+                }
+
                 req.customize()
                     .config_override(attribution_override(ctx))
                     .send()
@@ -1002,6 +1014,10 @@ impl S3Storage {
             Some(Conditional::IfNoneMatch) => req = req.if_none_match("*"),
             Some(Conditional::IfMatch(etag)) => req = req.if_match(strip_quotes(etag)),
             None => {}
+        }
+
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
         }
 
         match req.customize().config_override(attribution_override(ctx)).send().await {
