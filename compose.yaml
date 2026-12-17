@@ -5,7 +5,7 @@ volumes:
 services:
   rustfs:
     container_name: icechunk_rustfs
-    image: rustfs/rustfs:1.0.7
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     hostname: rustfs
     healthcheck:
       test: curl 127.0.0.1:9000/health
@@ -29,7 +29,7 @@ services:
 
   rustfs_init:
     container_name: icechunk_rustfs_init
-    image: rustfs/rc:v0.1.38
+    image: rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a
     restart: "no"
     depends_on:
       rustfs:
@@ -95,7 +95,7 @@ services:
 
   toxiproxy:
     container_name: icechunk_toxiproxy
-    image: ghcr.io/shopify/toxiproxy
+    image: ghcr.io/shopify/toxiproxy:2.13.0@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa
     ports:
       - '8474:8474'
       - '9002:9002'
@@ -109,7 +109,7 @@ services:
       - '9010:9010'
 
   azurite:
-    image: mcr.microsoft.com/azure-storage/azurite:3.38.0
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
     container_name: azurite
     hostname: azurite
     healthcheck:
@@ -130,7 +130,7 @@ services:
   # the box (gRPC on 4317, HTTP on 4318) and serves its UI on 16686.
   jaeger:
     container_name: icechunk_jaeger
-    image: jaegertracing/jaeger:2.23.0
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     profiles: ["jaeger"]
     ports:
       - "16686:16686" # Jaeger UI
@@ -138,7 +138,7 @@ services:
       - "4318:4318" # OTLP HTTP
 
   azurite-init:
-    image: mcr.microsoft.com/azure-storage/azurite:3.38.0
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
     container_name: azurite_init
     restart: "no"
     depends_on:
