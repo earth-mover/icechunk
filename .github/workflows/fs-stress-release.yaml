@@ -113,7 +113,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          tool: just
+          tool: just@1.58.0
 
       - name: Install musl C toolchain
         run: |
