@@ -12,11 +12,16 @@ where:
     offsets:  np.ndarray[uint64]
     lengths:  np.ndarray[uint64]
     inlined:  dict[int, bytes]               — keyed by index within this batch
+
+With ``include_checksums=True`` the batch is an 8-tuple, adding
+``etag_checksum: list[str | None]`` and
+``last_updated_at_checksum: np.ndarray[uint32]``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -159,3 +164,105 @@ def test_iterator_batches_split_at_batch_size() -> None:
     total = sum(b[0].shape[0] for b in batches)
     assert total == 7
     assert len(batches) == 3
+
+
+_LAST_UPDATED = datetime.datetime(2026, 12, 1, tzinfo=datetime.UTC)
+
+
+def _checksum_repo() -> icechunk.Repository:
+    """Two arrays: /c (shape=5) with virtual refs carrying an ETag, a
+    last-modified time and no checksum, interleaved with inline chunks; and
+    /d with one native chunk."""
+    import zarr
+
+    repo = icechunk.Repository.create(
+        storage=icechunk.in_memory_storage(),
+        config=icechunk.RepositoryConfig.default(),
+    )
+    session = repo.writable_session("main")
+    store = session.store
+    group = zarr.group(store=store, overwrite=True)
+    arr = group.create_array("c", shape=(5,), chunks=(1,), dtype="i4", compressors=None)
+    arr[1] = 7  # inline
+    arr[3] = 8  # inline
+    store.set_virtual_ref(
+        "c/c/0",
+        "s3://bucket/a.nc",
+        offset=0,
+        length=10,
+        checksum="0xETAG",
+        validate_container=False,
+    )
+    store.set_virtual_ref(
+        "c/c/2",
+        "s3://bucket/b.nc",
+        offset=10,
+        length=20,
+        checksum=_LAST_UPDATED,
+        validate_container=False,
+    )
+    store.set_virtual_ref(
+        "c/c/4",
+        "s3://bucket/c.nc",
+        offset=30,
+        length=40,
+        validate_container=False,
+    )
+    # larger than the inline threshold, so stored as a native chunk
+    native = group.create_array(
+        "d", shape=(1024,), chunks=(1024,), dtype="i4", compressors=None
+    )
+    native[:] = 1
+    session.commit("checksums")
+    return repo
+
+
+def _checksum_rows(batches: list[Any]) -> dict[int, tuple[Any, ...]]:
+    """Rows of 8-tuple batches keyed by first chunk coordinate."""
+    rows = {}
+    for coords, kinds, paths, _o, _l, _i, etags, last_updated in batches:
+        assert len(etags) == coords.shape[0] == last_updated.shape[0]
+        assert last_updated.dtype == np.uint32
+        for i, c in enumerate(coords):
+            rows[int(c[0])] = (int(kinds[i]), paths[i], etags[i], int(last_updated[i]))
+    return rows
+
+
+def test_iterator_checksums_are_opt_in() -> None:
+    """The default batch stays a 6-tuple even when refs carry checksums."""
+    session = _checksum_repo().readonly_session(branch="main")
+    (batch,) = _drain(session.store.array_chunk_iterator("c", batch_size=100))
+    assert len(batch) == 6
+
+
+def test_iterator_include_checksums() -> None:
+    """ETag and last-modified checksums come back in their own columns,
+    aligned with the other columns across batch boundaries."""
+    session = _checksum_repo().readonly_session(branch="main")
+    secs = int(_LAST_UPDATED.timestamp())
+    want = {
+        0: (ChunkType.virtual, "s3://bucket/a.nc", "0xETAG", 0),
+        1: (ChunkType.inline, "", None, 0),
+        2: (ChunkType.virtual, "s3://bucket/b.nc", None, secs),
+        3: (ChunkType.inline, "", None, 0),
+        4: (ChunkType.virtual, "s3://bucket/c.nc", None, 0),
+    }
+    for batch_size in (100, 2, 1):
+        batches = _drain(
+            session.store.array_chunk_iterator(
+                "c", batch_size=batch_size, include_checksums=True
+            )
+        )
+        assert all(len(b) == 8 for b in batches)
+        assert _checksum_rows(batches) == want
+
+
+def test_iterator_include_checksums_native() -> None:
+    """A native chunk has neither checksum."""
+    session = _checksum_repo().readonly_session(branch="main")
+    batches = _drain(
+        session.store.array_chunk_iterator("d", batch_size=100, include_checksums=True)
+    )
+    ((kind, _path, etag, secs),) = _checksum_rows(batches).values()
+    assert kind == ChunkType.native
+    assert etag is None and secs == 0
