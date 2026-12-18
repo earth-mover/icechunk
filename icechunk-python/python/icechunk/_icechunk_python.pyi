@@ -95,9 +95,9 @@ class S3Options:
             If set to 0, timeout is disabled. When None, the AWS SDK default applies.
             Default: None
         requester_pays: bool
-            Enable requester pays for S3 buckets. AWS bills the account that
-            signs the requests, so this doesn't work with anonymous access.
-            Virtual chunk containers ignore it: readers opt in with
+            Agree to pay to use a requester-pays bucket. You pay for every
+            request and all the data you download, which can cost a lot. A
+            virtual chunk container can't set it: readers agree to pay with
             ``s3_credentials(..., requester_pays=True)``.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None
@@ -3260,16 +3260,17 @@ class Credentials:
         def __new__(cls) -> Credentials.HttpAccess: ...
 
     class S3RequesterPays:
-        """S3 credentials for a requester-pays virtual chunk container. The reader
-        agrees to pay for its reads, which AWS bills to the account that signs them."""
+        """S3 credentials that agree to pay to read a requester-pays bucket: every
+        request and all the data downloaded, which can cost a lot."""
 
         def __new__(
             cls, credentials: _AnyS3Credential
         ) -> Credentials.S3RequesterPays: ...
 
     class GcsRequesterPays:
-        """GCS credentials for a requester-pays virtual chunk container. The reader
-        agrees to pay for its reads, which GCS bills to ``billing_project``."""
+        """GCS credentials that agree to pay to read a requester-pays bucket: every
+        request and all the data downloaded, billed to ``billing_project``, which can
+        cost a lot."""
 
         def __new__(
             cls, credentials: _AnyGcsCredential, billing_project: str

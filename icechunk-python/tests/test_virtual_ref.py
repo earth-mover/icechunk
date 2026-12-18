@@ -530,6 +530,13 @@ def test_requester_pays_is_the_readers_opt_in() -> None:
     with pytest.raises(ValueError, match="needs credentials"):
         gcs_credentials(anonymous=True, billing_project="reader-project")
 
+    # a container can't make its readers pay
+    config = RepositoryConfig.default()
+    with pytest.raises(ValueError, match="requester_pays"):
+        config.set_virtual_chunk_container(
+            VirtualChunkContainer("s3://rp/", s3_store(requester_pays=True))
+        )
+
 
 def test_cannot_write_invalid_urls(any_spec_version: int | None) -> None:
     repo = Repository.create(

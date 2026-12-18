@@ -252,10 +252,9 @@ def s3_credentials(
         set of credentials has expired, the cached value is no longer used. Notice that credentials
         obtained are stored, and they can be sent over the network if you pickle the session/repo.
     requester_pays: bool
-        Authorize a requester-pays virtual chunk container with these credentials: you
-        agree to pay for its reads, which AWS bills to the account that signs them.
-        Returns ``Credentials.S3RequesterPays`` for ``containers_credentials``. For a
-        repository's own storage, use ``s3_storage(requester_pays=True)``.
+        Agree to pay to read a requester-pays bucket. You pay for every request and
+        all the data you download, which can cost a lot. Pass the result to
+        ``containers_credentials``.
     """
     if requester_pays:
         if anonymous:
@@ -436,12 +435,11 @@ def gcs_credentials(
 
     If all arguments are None, credentials are fetched from the operative system environment.
 
-    Pass ``billing_project`` to authorize a requester-pays virtual chunk container with
-    these credentials: you agree to pay for its reads, which GCS bills to that project.
-    The credentials need ``serviceusage.services.use`` on it. GCS bills it even for a
-    bucket that isn't requester pays, so only pass it for containers that need it.
-    Returns ``Credentials.GcsRequesterPays`` for ``containers_credentials``. For a
-    repository's own storage, use ``gcs_storage(billing_project=...)``.
+    Pass ``billing_project`` to read a requester-pays bucket. You agree to pay for every
+    request and all the data you download, billed to that Google Cloud project, which
+    can cost a lot. Google bills the project even if the bucket isn't requester pays,
+    so only set it for buckets that need it. Pass the result to
+    ``containers_credentials``.
     """
     if billing_project is not None:
         if anonymous:
@@ -610,9 +608,9 @@ def containers_credentials(
         For backends that need no authentication, use the explicit
         ``LocalFileSystemAccess`` (``file://``) or ``HttpAccess`` (``http(s)://``)
         sentinels. Passing ``None`` is deprecated and will be unsupported in a
-        future release. For a requester-pays container, pass
-        ``s3_credentials(..., requester_pays=True)`` or
-        ``gcs_credentials(..., billing_project=...)``: only those make you pay.
+        future release. For a requester-pays bucket,
+        ``s3_credentials(..., requester_pays=True)`` and
+        ``gcs_credentials(..., billing_project=...)`` agree to pay for reading it.
 
     Examples
     --------

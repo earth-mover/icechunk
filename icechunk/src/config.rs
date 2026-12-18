@@ -719,6 +719,18 @@ impl RepositoryConfig {
         &mut self,
         cont: VirtualChunkContainer,
     ) -> Result<(), String> {
+        // Each reader agrees to pay with their own credentials, so a container's
+        // flag would make no one pay. Containers saved with it still load.
+        if let ObjectStoreConfig::S3(opts)
+        | ObjectStoreConfig::S3Compatible(opts)
+        | ObjectStoreConfig::Tigris(opts) = &cont.store
+            && opts.requester_pays
+        {
+            return Err("A virtual chunk container can't set requester_pays. Each reader \
+                        agrees to pay when they open the repository, with requester-pays \
+                        credentials (in Python, s3_credentials(..., requester_pays=True))."
+                .to_string());
+        }
         let containers =
             self.virtual_chunk_containers.get_or_insert_with(Default::default);
         if let Some(ref new_name) = cont.name {
@@ -768,11 +780,12 @@ pub enum Credentials {
     /// which requires no credentials. This is the explicit replacement for passing
     /// `None` for an `http://`/`https://` container.
     HttpAccess,
-    /// S3 credentials for a requester-pays container. The reader agrees to pay
-    /// for its reads, which AWS bills to the account that signs them.
+    /// S3 credentials that agree to pay to read a requester-pays bucket: every
+    /// request and all the data downloaded, which can cost a lot.
     S3RequesterPays(S3Credentials),
-    /// GCS credentials for a requester-pays container. The reader agrees to pay
-    /// for its reads, which GCS bills to `billing_project`.
+    /// GCS credentials that agree to pay to read a requester-pays bucket: every
+    /// request and all the data downloaded, billed to `billing_project`, which can
+    /// cost a lot. Google bills the project even if the bucket isn't requester pays.
     #[cfg(feature = "object-store-gcs")]
     GcsRequesterPays {
         credentials: GcsCredentials,
@@ -882,6 +895,24 @@ mod tests {
             max_backoff_ms: Some(2),
         };
         assert_eq!(RepoUpdateRetryConfig { default: Some(full) }.retries(), full);
+    }
+
+    #[icechunk_macros::test]
+    fn test_virtual_chunk_container_refuses_requester_pays() {
+        let mut config = RepositoryConfig::default();
+        for store in [
+            ObjectStoreConfig::S3(S3Options::default().with_requester_pays(true)),
+            ObjectStoreConfig::S3Compatible(
+                S3Options::default().with_requester_pays(true),
+            ),
+            ObjectStoreConfig::Tigris(S3Options::default().with_requester_pays(true)),
+        ] {
+            let cont =
+                VirtualChunkContainer::new("s3://bucket/".to_string(), store).unwrap();
+            let err = config.set_virtual_chunk_container(cont).unwrap_err();
+            assert!(err.contains("requester_pays"), "{err}");
+        }
+        assert_eq!(config.virtual_chunk_containers().count(), 0);
     }
 
     #[icechunk_macros::test]

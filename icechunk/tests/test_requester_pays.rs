@@ -203,8 +203,9 @@ async fn read_virtual_chunk(
         .unwrap()
 }
 
-/// Only the reader's opt-in sends the header; the container's saved
-/// `requester_pays` doesn't make anyone pay.
+/// Only the reader's opt-in sends the header. A container saved with
+/// `requester_pays` (which `set_virtual_chunk_container` now refuses) doesn't
+/// make anyone pay.
 #[tokio_test]
 async fn virtual_chunk_reads_send_request_payer_on_opt_in() {
     for (saved_flag, opt_in) in
