@@ -61,6 +61,10 @@ icechunk._icechunk_python.Credentials.Azure.__new__
 icechunk._icechunk_python.Credentials.Gcs
 icechunk._icechunk_python.Credentials.Gcs.__match_args__
 icechunk._icechunk_python.Credentials.Gcs.__new__
+icechunk._icechunk_python.Credentials.GcsRequesterPays
+icechunk._icechunk_python.Credentials.GcsRequesterPays.__match_args__
+icechunk._icechunk_python.Credentials.GcsRequesterPays.billing_project
+icechunk._icechunk_python.Credentials.GcsRequesterPays.credentials
 icechunk._icechunk_python.Credentials.HttpAccess
 icechunk._icechunk_python.Credentials.HttpAccess.__match_args__
 icechunk._icechunk_python.Credentials.LocalFileSystemAccess
@@ -68,6 +72,9 @@ icechunk._icechunk_python.Credentials.LocalFileSystemAccess.__match_args__
 icechunk._icechunk_python.Credentials.S3
 icechunk._icechunk_python.Credentials.S3.__match_args__
 icechunk._icechunk_python.Credentials.S3.__new__
+icechunk._icechunk_python.Credentials.S3RequesterPays
+icechunk._icechunk_python.Credentials.S3RequesterPays.__match_args__
+icechunk._icechunk_python.Credentials.S3RequesterPays.__new__
 icechunk._icechunk_python.Diff
 icechunk._icechunk_python.FeatureFlag
 icechunk._icechunk_python.GCSummary
