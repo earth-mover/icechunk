@@ -26,6 +26,7 @@ from icechunk import (
     local_filesystem_storage,
     local_filesystem_store,
     s3_credentials,
+    s3_storage,
     s3_store,
 )
 from icechunk.credentials import (
@@ -529,6 +530,8 @@ def test_requester_pays_is_the_readers_opt_in() -> None:
 
     with pytest.raises(ValueError, match="anonymous"):
         s3_credentials(anonymous=True, requester_pays=True)
+    with pytest.raises(ValueError, match="anonymous"):
+        s3_storage(bucket="b", prefix="p", anonymous=True, requester_pays=True)
     with pytest.raises(ValueError, match="needs credentials"):
         gcs_credentials(anonymous=True, billing_project="reader-project")
 

@@ -13,7 +13,7 @@ use futures::TryStreamExt as _;
 use icechunk::{
     ObjectStoreConfig, Storage,
     config::{Credentials, S3Credentials, S3Options, S3StaticCredentials},
-    format::manifest::VirtualReferenceError,
+    format::manifest::{VirtualReferenceError, VirtualReferenceErrorKind},
     new_s3_object_store_storage, new_s3_storage,
     storage::{RequestAttribution, Settings, StorageContext, UNATTRIBUTED_LABELS},
     virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver},
@@ -288,10 +288,11 @@ async fn gcs_virtual_chunk_reads_bill_the_readers_project() {
     }
 }
 
-/// A requester-pays bucket refuses a reader who didn't agree to pay, and the
-/// error says how to. A reader who agreed reads.
+/// A requester-pays bucket refuses a reader who didn't agree to pay, and lets
+/// a reader who agreed read. S3 only says 403, so the error stays a plain fetch
+/// error.
 #[tokio_test]
-async fn s3_refusal_says_how_to_agree_to_pay() {
+async fn s3_requester_pays_bucket_reads_only_after_agreeing() {
     let store = FakeStore::start().await;
     put_virtual_object(&store).await;
     store.require_requester_pays(RequesterPays::S3);
@@ -304,10 +305,7 @@ async fn s3_refusal_says_how_to_agree_to_pay() {
     )
     .await
     .unwrap_err();
-    assert!(
-        err.to_string().contains("s3_credentials(..., requester_pays=True)"),
-        "{err}"
-    );
+    assert!(matches!(err.kind, VirtualReferenceErrorKind::FetchError(_)), "{err}");
 
     let bytes = read_virtual_chunk(
         config,

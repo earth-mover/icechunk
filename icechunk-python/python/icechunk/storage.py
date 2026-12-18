@@ -281,6 +281,8 @@ def s3_storage(
         merged with ``read_headers``/``write_headers``, which take precedence per
         role on a key conflict.
     """
+    if anonymous and requester_pays:
+        raise ValueError("AWS refuses anonymous requests to requester-pays buckets")
 
     credentials = s3_credentials(
         access_key_id=access_key_id,

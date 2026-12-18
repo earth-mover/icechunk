@@ -603,7 +603,8 @@ impl VirtualChunkResolver {
         }
     }
 
-    /// When a bucket refuses a reader who didn't agree to pay, tell them how to.
+    /// When GCS refuses a reader who didn't agree to pay, tell them how to. S3
+    /// refuses with a plain 403, which can't be told apart from other denials.
     fn explain_requester_pays(
         &self,
         err: VirtualReferenceError,
@@ -620,15 +621,6 @@ impl VirtualChunkResolver {
                 ObjectStoreConfig::Gcs(_),
             ) if is_user_project_missing(source.as_ref()) => {
                 VirtualReferenceErrorKind::GcsRequesterPaysBucket {
-                    url_prefix: cont.url_prefix.clone(),
-                    source,
-                }
-            }
-            #[cfg(any(feature = "s3", feature = "object-store-s3"))]
-            (VirtualReferenceErrorKind::FetchError(source), ObjectStoreConfig::S3(_))
-                if is_access_denied(source.as_ref()) =>
-            {
-                VirtualReferenceErrorKind::S3AccessDenied {
                     url_prefix: cont.url_prefix.clone(),
                     source,
                 }
@@ -1010,25 +1002,6 @@ impl VirtualChunkResolver {
 fn is_user_project_missing(err: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(err), |e| e.source())
         .any(|e| e.to_string().contains("UserProjectMissing"))
-}
-
-/// Whether S3 answered 403, which is also how it refuses requester-pays reads
-#[cfg(any(feature = "s3", feature = "object-store-s3"))]
-fn is_access_denied(err: &(dyn std::error::Error + 'static)) -> bool {
-    #[cfg(feature = "s3")]
-    if let Some(err) = err.downcast_ref::<SdkError<GetObjectError>>() {
-        return err.raw_response().is_some_and(|r| r.status().as_u16() == 403);
-    }
-    #[cfg(feature = "object-store-s3")]
-    if let Some(err) =
-        err.downcast_ref::<icechunk_arrow_object_store::object_store::Error>()
-    {
-        return matches!(
-            err,
-            icechunk_arrow_object_store::object_store::Error::PermissionDenied { .. }
-        );
-    }
-    false
 }
 
 /// Extract the object key from a verbatim absolute URL string

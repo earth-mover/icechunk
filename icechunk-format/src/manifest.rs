@@ -252,14 +252,6 @@ pub enum VirtualReferenceErrorKind {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error(
-        "access denied reading {url_prefix}. If it's a requester-pays bucket, reading it costs money. To agree to pay, authorize this container with s3_credentials(..., requester_pays=True) (Python) or Credentials::S3RequesterPays (Rust)"
-    )]
-    S3AccessDenied {
-        url_prefix: String,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
     #[error("the checksum of the object owning the virtual chunk has changed ({0})")]
     ObjectModified(String),
     #[error(
