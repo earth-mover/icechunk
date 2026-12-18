@@ -12,6 +12,7 @@ from icechunk._icechunk_python import (
     GcsCredentials,
     GcsStaticCredentials,
     S3Credentials,
+    S3SignerToken,
     S3StaticCredentials,
 )
 
@@ -32,6 +33,7 @@ __all__ = [
     "HttpAccess",
     "LocalFileSystemAccess",
     "S3Credentials",
+    "S3SignerToken",
     "S3StaticCredentials",
     "azure_anonymous_credentials",
     "azure_credentials",
@@ -48,6 +50,7 @@ __all__ = [
     "s3_credentials",
     "s3_from_env_credentials",
     "s3_refreshable_credentials",
+    "s3_remote_signing_credentials",
     "s3_static_credentials",
 ]
 
@@ -56,6 +59,7 @@ AnyS3Credential = (
     | S3Credentials.Anonymous
     | S3Credentials.FromEnv
     | S3Credentials.Refreshable
+    | S3Credentials.RemoteSigning
 )
 
 AnyGcsStaticCredential = (
@@ -124,6 +128,41 @@ def s3_refreshable_credentials(
     """
     current = get_credentials() if scatter_initial_credentials else None
     return S3Credentials.Refreshable(pickle.dumps(get_credentials), current)
+
+
+def s3_remote_signing_credentials(
+    *,
+    signer_url: str,
+    token: str | None = None,
+    get_token: Callable[[], S3SignerToken | str] | None = None,
+    headers: dict[str, str] | None = None,
+) -> S3Credentials.RemoteSigning:
+    """Create credentials that delegate request signing to a remote signer.
+
+    The client holds no S3 credentials. Before each request is sent to the object
+    store, it is sent (method, URI, headers) to ``signer_url``, which returns the
+    signed headers. This is the Iceberg REST catalog S3 remote signing protocol,
+    as served by catalogs like Lakekeeper.
+
+    Parameters
+    ----------
+    signer_url: str
+        Full URL of the signing endpoint.
+    token: str | None
+        Fixed bearer token sent to the signer in the ``Authorization`` header.
+    get_token: Callable[[], S3SignerToken | str] | None
+        Function returning the bearer token, for tokens that expire. It must be
+        pickleable. It's called on first use, again shortly before the returned
+        ``S3SignerToken.expires_after``, and whenever the signer rejects the token
+        with 401/403. A plain ``str`` return value is treated as never expiring.
+        Can't be combined with ``token``.
+    headers: dict[str, str] | None
+        Extra headers sent to the signer (not to the object store).
+    """
+    if token is not None and get_token is not None:
+        raise ValueError("pass either token or get_token, not both")
+    pickled = pickle.dumps(get_token) if get_token is not None else None
+    return S3Credentials.RemoteSigning(signer_url, token, headers, pickled)
 
 
 def s3_static_credentials(

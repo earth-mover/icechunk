@@ -100,6 +100,13 @@ icechunk-macros.workspace = true
 icechunk-s3 = { workspace = true, features = ["test-util"] }
 
 assert_fs.workspace = true
+# remote signing tests: a local SigV4 signer, over TLS for the CA bundle test
+aws-credential-types.workspace = true
+aws-sigv4.workspace = true
+aws-smithy-runtime-api.workspace = true
+rustls-pki-types.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-rustls.workspace = true
 clap.workspace = true
 criterion.workspace = true
 fs_extra.workspace = true
@@ -167,6 +174,10 @@ required-features = ["logs"]
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[[test]]
+name = "test_remote_signing_ca"
+path = "tests/test_remote_signing_ca.rs"
 
 [[test]]
 name = "test_shuttle"

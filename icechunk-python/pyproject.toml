@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "icechunk"
+name = "icechunk-databaas"
 description = "Icechunk Python"
 requires-python = ">=3.12"
 classifiers = [
@@ -18,7 +18,8 @@ classifiers = [
 ]
 readme = "README.md"
 license = { file = "LICENSE" }
-dynamic = ["version"]
+# The fork's own version: upstream's (Cargo.toml) plus .postN for fork-only fixes.
+version = "2.4.1.post1"
 authors = [{ name = "Earthmover", email = "info@earthmover.io" }]
 
 # This is the minimum zarr version for users. The pixi dev environments set a

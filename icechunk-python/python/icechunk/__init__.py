@@ -73,6 +73,7 @@ from icechunk.credentials import (
     GcsCredentials,
     GcsStaticCredentials,
     S3Credentials,
+    S3SignerToken,
     S3StaticCredentials,
     azure_anonymous_credentials,
     azure_credentials,
@@ -88,6 +89,7 @@ from icechunk.credentials import (
     s3_credentials,
     s3_from_env_credentials,
     s3_refreshable_credentials,
+    s3_remote_signing_credentials,
     s3_static_credentials,
 )
 from icechunk.ops import GCSummary, Update, UpdateType
@@ -191,6 +193,7 @@ __all__ = [
     "RepositoryNotFoundError",
     "S3Credentials",
     "S3Options",
+    "S3SignerToken",
     "S3StaticCredentials",
     "Session",
     "SessionMode",
@@ -237,6 +240,7 @@ __all__ = [
     "s3_credentials",
     "s3_from_env_credentials",
     "s3_refreshable_credentials",
+    "s3_remote_signing_credentials",
     "s3_static_credentials",
     "s3_storage",
     "s3_store",

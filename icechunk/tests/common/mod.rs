@@ -1,4 +1,5 @@
 pub(crate) mod capture;
+pub(crate) mod remote_signer;
 #[expect(dead_code, reason = "only gc_bench lists proxies")]
 pub(crate) mod toxiproxy;
 
