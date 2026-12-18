@@ -409,7 +409,7 @@ pub async fn find_retained(
 pub async fn garbage_collect(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<GCSummary> {
     ensure_repo_writable(
@@ -440,7 +440,7 @@ pub async fn garbage_collect(
 async fn garbage_collect_one_attempt(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
     deadline: Option<tokio::time::Instant>,
 ) -> GCResult<GCSummary> {
@@ -795,7 +795,7 @@ async fn delete_snapshots_from_repo_info(
     asset_manager: &AssetManager,
     keep_snapshots: &mut HashSet<SnapshotId>,
     drop_snapshots: &HashSet<SnapshotId>,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
     deadline: Option<tokio::time::Instant>,
 ) -> GCResult<RepoInfoWrite> {
@@ -918,8 +918,7 @@ async fn delete_snapshots_from_repo_info(
     };
 
     // A lost write retries the closure against the newer repo info
-    let retries = repo_update_retries.copied().unwrap_or_default();
-    match asset_manager.update_repo_info(&retries, do_update).await {
+    match asset_manager.update_repo_info(repo_update_retries, do_update).await {
         Err(_) if timed_out => Ok(RepoInfoWrite::TimedOut),
         res => {
             res?;
@@ -1107,7 +1106,8 @@ mod tests {
             None,
             true,
         );
-        garbage_collect(Arc::clone(&asset_manager), &config, None, 10).await?;
+        garbage_collect(Arc::clone(&asset_manager), &config, &Default::default(), 10)
+            .await?;
 
         let snapshot_prefix = format!("{SNAPSHOTS_FILE_PATH}/");
         let mut reads_per_snapshot: StdHashMap<String, usize> = StdHashMap::new();
@@ -1262,7 +1262,9 @@ mod tests {
             FailMode::Alternate,
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let summary =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
         assert_eq!(summary.snapshots_deleted, 3);
         assert_eq!(summary.transaction_logs_deleted, 3);
         assert_eq!(summary.manifests_deleted, 1);
@@ -1273,7 +1275,9 @@ mod tests {
         assert!(summary.skipped_phases.is_empty());
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
 
-        let second = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let second =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
         assert_eq!(second.chunks_deleted, 4);
         assert_eq!(second.objects_failed_to_delete, 0);
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 0);
@@ -1295,7 +1299,9 @@ mod tests {
             FailMode::Always,
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let summary =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
 
         assert_eq!(summary.snapshots_deleted, 0);
         assert_eq!(summary.objects_failed_to_delete, 3);
@@ -1330,7 +1336,9 @@ mod tests {
         let repo = repo_with_garbage(&backend).await?;
         let (am, flaky) = wrapped_asset_manager(&repo, &backend, None, FailMode::Always);
         // threshold 1: the first failed batch aborts
-        let result = garbage_collect(Arc::clone(&am), &gc_config(1), None, 10).await;
+        let result =
+            garbage_collect(Arc::clone(&am), &gc_config(1), &Default::default(), 10)
+                .await;
         match result {
             Err(GCError::DeletesFailing { prefix, last_error }) => {
                 assert_eq!(prefix, SNAPSHOTS_FILE_PATH);
@@ -1358,7 +1366,9 @@ mod tests {
             FailMode::ShortByOne,
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let summary =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
 
         assert_eq!(summary.snapshots_deleted, 2); // backend reported 3 - 1
         assert_eq!(summary.objects_failed_to_delete, 1);
@@ -1394,9 +1404,14 @@ mod tests {
             FailMode::ThrottleFirst(3),
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config_with(1, 4), None, 10)
-            .await
-            .map_err(|err| format!("GC should survive throttling: {err}"))?;
+        let summary = garbage_collect(
+            Arc::clone(&am),
+            &gc_config_with(1, 4),
+            &Default::default(),
+            10,
+        )
+        .await
+        .map_err(|err| format!("GC should survive throttling: {err}"))?;
 
         assert_eq!(summary.chunks_deleted, 4);
         assert_eq!(summary.throttled_batches, 3);
@@ -1427,9 +1442,14 @@ mod tests {
         // virtual time: the quiet periods do not depend on runner speed
         tokio::time::pause();
         let started = tokio::time::Instant::now();
-        let result = garbage_collect(Arc::clone(&am), &gc_config_with(2, 4), None, 10)
-            .await
-            .map(|summary| summary.chunks_deleted);
+        let result = garbage_collect(
+            Arc::clone(&am),
+            &gc_config_with(2, 4),
+            &Default::default(),
+            10,
+        )
+        .await
+        .map(|summary| summary.chunks_deleted);
         let elapsed = started.elapsed();
 
         match result {
@@ -1474,7 +1494,9 @@ mod tests {
             Some(fan_out),
         );
 
-        let result = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await;
+        let result =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await;
         match result {
             Err(err) => {
                 assert!(err.to_string().contains("injected listing failure"), "{err}");
@@ -1521,7 +1543,7 @@ mod tests {
         let config =
             gc_config(50).with_timeout(Some(std::time::Duration::from_millis(100)));
 
-        let summary = garbage_collect(am, &config, None, 10).await?;
+        let summary = garbage_collect(am, &config, &Default::default(), 10).await?;
 
         assert_eq!(
             summary,
@@ -1551,8 +1573,9 @@ mod tests {
 
         let started = std::time::Instant::now();
         let am2 = Arc::clone(&am);
-        let run =
-            tokio::spawn(async move { garbage_collect(am2, &config, None, 10).await });
+        let run = tokio::spawn(async move {
+            garbage_collect(am2, &config, &Default::default(), 10).await
+        });
         while flaky.running_deletes() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -1567,7 +1590,9 @@ mod tests {
         assert_eq!(summary.chunks_deleted, 0);
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
 
-        let second = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let second =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
         assert_eq!(second.timed_out_phase, None);
         assert_eq!(second.transaction_logs_deleted, 3);
         assert_eq!(second.manifests_deleted, 1);
@@ -1622,8 +1647,7 @@ mod tests {
         );
 
         let summary =
-            garbage_collect(am, &gc_config(10), Some(&fast_repo_update_retries(3)), 10)
-                .await?;
+            garbage_collect(am, &gc_config(10), &fast_repo_update_retries(3), 10).await?;
 
         assert_eq!(summary.snapshots_deleted, 2);
         assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 2);
@@ -1655,8 +1679,7 @@ mod tests {
         let (am, wrapper) = rival_asset_manager(&repo, &backend, 1, rival);
 
         let summary =
-            garbage_collect(am, &gc_config(10), Some(&fast_repo_update_retries(3)), 10)
-                .await?;
+            garbage_collect(am, &gc_config(10), &fast_repo_update_retries(3), 10).await?;
 
         assert_eq!(summary.snapshots_deleted, 0);
         assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 2, "GC did not start over");
@@ -1683,8 +1706,7 @@ mod tests {
         );
 
         let res =
-            garbage_collect(am, &gc_config(10), Some(&fast_repo_update_retries(3)), 10)
-                .await;
+            garbage_collect(am, &gc_config(10), &fast_repo_update_retries(3), 10).await;
 
         assert!(
             matches!(
@@ -1727,7 +1749,7 @@ mod tests {
         let config = gc_config(10).with_timeout(Some(timeout));
 
         let summary =
-            garbage_collect(am, &config, Some(&fast_repo_update_retries(3)), 10).await?;
+            garbage_collect(am, &config, &fast_repo_update_retries(3), 10).await?;
 
         assert_eq!(
             summary,

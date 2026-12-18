@@ -1187,15 +1187,21 @@ mod tests {
             None,
             false,
         );
-        let run_gc =
-            || garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100);
+        let run_gc = || {
+            garbage_collect(
+                Arc::clone(repo.asset_manager()),
+                &gc_config,
+                repo.config().repo_update_retries(),
+                100,
+            )
+        };
         let run_expire = || {
             expire(
                 Arc::clone(repo.asset_manager()),
                 Utc::now(),
                 ExpiredRefAction::Ignore,
                 ExpiredRefAction::Ignore,
-                None,
+                repo.config().repo_update_retries(),
                 100,
             )
         };
@@ -1237,7 +1243,7 @@ mod tests {
                 Utc::now(),
                 branches,
                 tags,
-                None,
+                repo.config().repo_update_retries(),
                 100,
             )
         };

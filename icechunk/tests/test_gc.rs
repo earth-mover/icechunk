@@ -154,8 +154,13 @@ async fn do_test_gc(
         None,
         false,
     );
-    let summary =
-        garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    let summary = garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     assert_eq!(summary, GCSummary::default());
     assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 1110);
     for idx in 0..10 {
@@ -175,8 +180,13 @@ async fn do_test_gc(
     assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 1110);
     assert_eq!(repo.asset_manager().list_manifests().await?.count().await, 111);
 
-    let summary =
-        garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    let summary = garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     assert_eq!(summary.chunks_deleted, 10);
     // only one manifest was re-created, so there is only one garbage manifest
     assert_eq!(summary.manifests_deleted, 1);
@@ -239,8 +249,13 @@ async fn do_test_gc(
         None,
         false,
     );
-    let summary =
-        garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    let summary = garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     assert_eq!(summary.snapshots_deleted, 2);
 
     // The last 3 should still be accessible
@@ -289,8 +304,13 @@ async fn test_gc_cutoff_inside_listed_second_in_tigris()
         None,
         false,
     );
-    let summary =
-        garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    let summary = garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     assert_eq!(summary.snapshots_deleted, 0);
     repo.readonly_session(&VersionInfo::SnapshotId(dangling)).await?;
 
@@ -472,7 +492,7 @@ async fn do_test_expire_and_garbage_collect(
         expire_older_than,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -533,7 +553,8 @@ async fn do_test_expire_and_garbage_collect(
     ));
 
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
     // other expired snapshots are pointed by tags
     assert_eq!(summary.snapshots_deleted, 5);
 
@@ -543,7 +564,8 @@ async fn do_test_expire_and_garbage_collect(
     repo.delete_tag("tag1").await?;
 
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
     // other expired snapshots are pointed by tag2
     assert_eq!(summary.snapshots_deleted, 1);
 
@@ -553,7 +575,8 @@ async fn do_test_expire_and_garbage_collect(
     repo.delete_tag("tag2").await?;
 
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
     // tag2 snapshosts are not released yet because it's in the path to root from main
     // this behavior changed in IC 2.0
     assert_eq!(summary.snapshots_deleted, 0);
@@ -591,7 +614,7 @@ async fn test_expire_and_garbage_collect_deleting_expired_refs()
         // This is different compared to the previous test
         ExpiredRefAction::Delete,
         ExpiredRefAction::Delete,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -614,7 +637,8 @@ async fn test_expire_and_garbage_collect_deleting_expired_refs()
         false,
     );
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
 
     assert_eq!(summary.snapshots_deleted, 7);
     // The 7 released snapshots' files are deleted, but their transaction logs
@@ -676,7 +700,7 @@ async fn test_diff_complete_after_expire_and_gc() -> Result<(), Box<dyn std::err
         expire_older_than,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -698,7 +722,8 @@ async fn test_diff_complete_after_expire_and_gc() -> Result<(), Box<dyn std::err
         false,
     );
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
     // the 3 expired snapshot files are deleted, but their transaction logs are
     // all retained: /c's pruned_ancestor_tx_logs references them.
     assert_eq!(summary.snapshots_deleted, 3);
@@ -767,7 +792,7 @@ async fn test_gc_deletes_only_unreferenced_expired_tx_logs()
         expire_older_than,
         ExpiredRefAction::Delete,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -791,7 +816,8 @@ async fn test_gc_deletes_only_unreferenced_expired_tx_logs()
         false,
     );
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
 
     // All 5 released snapshot files are deleted...
     assert_eq!(summary.snapshots_deleted, 5);
@@ -837,7 +863,7 @@ async fn test_gc_retains_snapshot_between_flushed_and_created_at()
         Utc::now() + chrono::Duration::days(1),
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -874,7 +900,8 @@ async fn test_gc_retains_snapshot_between_flushed_and_created_at()
         None,
         false,
     );
-    let summary = garbage_collect(Arc::clone(&am), &gc_config, None, 100).await?;
+    let summary =
+        garbage_collect(Arc::clone(&am), &gc_config, &Default::default(), 100).await?;
 
     // Only /b's snapshot file is deleted; /c's file is too new.
     assert_eq!(summary.snapshots_deleted, 1);
@@ -918,7 +945,7 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
         Utc::now() + chrono::Duration::days(1),
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -947,7 +974,8 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
         None,
         false,
     );
-    let summary = garbage_collect(Arc::clone(&am), &gc_config, None, 100).await?;
+    let summary =
+        garbage_collect(Arc::clone(&am), &gc_config, &Default::default(), 100).await?;
     assert_eq!(summary.snapshots_deleted, 1);
     assert_eq!(summary.transaction_logs_deleted, 0);
     am.fetch_transaction_log(&a).await?;
@@ -962,7 +990,7 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
         Utc::now() + chrono::Duration::days(1),
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1002,7 +1030,8 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
         None,
         false,
     );
-    let summary = garbage_collect(Arc::clone(&am), &gc_config, None, 100).await?;
+    let summary =
+        garbage_collect(Arc::clone(&am), &gc_config, &Default::default(), 100).await?;
 
     // GC deletes only /b's tx log: no repo-info snapshot references it
     // anymore. /a's log survives as the tip of main. /c's files are too
@@ -1035,7 +1064,8 @@ async fn test_gc_deletes_pruned_tx_logs_of_expire_released_snapshot()
         None,
         false,
     );
-    let summary = garbage_collect(Arc::clone(&am), &gc_config, None, 100).await?;
+    let summary =
+        garbage_collect(Arc::clone(&am), &gc_config, &Default::default(), 100).await?;
     assert_eq!(summary.snapshots_deleted, 1);
     assert_eq!(summary.transaction_logs_deleted, 1);
     let on_disk: Vec<_> = am.list_snapshots().await?.try_collect().await?;
@@ -1118,7 +1148,7 @@ async fn test_repeated_expiration_accumulates_pruned_logs()
         threshold1,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1135,7 +1165,7 @@ async fn test_repeated_expiration_accumulates_pruned_logs()
         threshold2,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1154,7 +1184,7 @@ async fn test_repeated_expiration_accumulates_pruned_logs()
         vec![g0.clone(), a.clone(), b.clone(), c.clone()]
     );
 
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
 
     // Diff still reports every group despite two rounds of collapse + GC.
     let diff = repo
@@ -1209,7 +1239,7 @@ async fn test_reparent_accumulates_existing_pruned_logs()
         None,
         false,
     );
-    garbage_collect(Arc::clone(&am), &gc_config, None, 100).await?;
+    garbage_collect(Arc::clone(&am), &gc_config, &Default::default(), 100).await?;
 
     let (written, _) = am.fetch_repo_info().await?;
     let edited = written.find_snapshot(&c)?;
@@ -1225,7 +1255,7 @@ async fn test_reparent_accumulates_existing_pruned_logs()
         expire_threshold,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1239,7 +1269,7 @@ async fn test_reparent_accumulates_existing_pruned_logs()
     assert_eq!(c_ancestry[0].pruned_ancestor_tx_logs, vec![a.clone(), b.clone()]);
 
     // Diff from the initial commit still sees every group after GC.
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
     let diff = repo
         .diff(
             &VersionInfo::SnapshotId(initial_id),
@@ -1277,7 +1307,7 @@ async fn test_amend_preserves_pruned_logs() -> Result<(), Box<dyn std::error::Er
         threshold,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1300,7 +1330,7 @@ async fn test_amend_preserves_pruned_logs() -> Result<(), Box<dyn std::error::Er
         vec![g0.clone(), a.clone(), b.clone()]
     );
 
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
 
     let diff = repo
         .diff(
@@ -1361,13 +1391,13 @@ async fn test_rebase_detects_conflict_in_pruned_ancestor()
         threshold,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
     assert!(r.released_snapshots.contains(&x));
 
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
 
     // The conflict exists only in pruned ancestor X's log; the tip's own log
     // (/other) does not conflict. Rebase must still surface it.
@@ -1424,11 +1454,11 @@ async fn test_rebase_errors_on_missing_pruned_ancestor_log()
         threshold,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
 
     // Simulate an older GC having deleted the pruned ancestor's tx log.
     am.storage()
@@ -1477,11 +1507,11 @@ async fn test_diff_skips_missing_pruned_log() -> Result<(), Box<dyn std::error::
         threshold,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
 
     // Delete /a's pruned-ancestor tx log, then diff: it should still succeed.
     am.storage()
@@ -1540,7 +1570,7 @@ async fn test_inspect_shows_synthetic_composite() -> Result<(), Box<dyn std::err
         threshold,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1565,7 +1595,7 @@ async fn test_inspect_shows_synthetic_composite() -> Result<(), Box<dyn std::err
 
     // GC retains the pruned-ancestor logs (c references them), so the composite
     // stays complete. Now simulate an older GC having deleted one of them.
-    garbage_collect(Arc::clone(&am), &clean_all_now(), None, 100).await?;
+    garbage_collect(Arc::clone(&am), &clean_all_now(), &Default::default(), 100).await?;
     am.storage()
         .delete_batch(
             &StorageContext::unattributed(am.storage_settings()),
@@ -1658,7 +1688,8 @@ async fn test_gc_reset_branch() -> Result<(), Box<dyn std::error::Error>> {
         false,
     );
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
     assert_eq!(summary.snapshots_deleted, 1);
 
     // snaps[2] is the dropped ancestor sitting between the retained
@@ -1690,7 +1721,8 @@ async fn test_gc_reset_branch() -> Result<(), Box<dyn std::error::Error>> {
         .try_collect::<Vec<_>>();
 
     // garbage_collect also traces ancestry
-    let summary = garbage_collect(asset_manager, &gc_config, None, 100).await?;
+    let summary =
+        garbage_collect(asset_manager, &gc_config, &Default::default(), 100).await?;
     assert_eq!(summary.snapshots_deleted, 0);
 
     repo.readonly_session(&VersionInfo::SnapshotId(snaps[3].clone())).await?;
@@ -1737,7 +1769,7 @@ async fn test_expire_deletes_branch_sharing_tip_with_main()
         expire_older_than,
         ExpiredRefAction::Delete,
         ExpiredRefAction::Ignore,
-        None,
+        &Default::default(),
         100,
     )
     .await?;
@@ -1819,7 +1851,12 @@ async fn test_gc_completes_with_one_decode_slot() -> Result<(), Box<dyn std::err
     );
     let summary = tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        garbage_collect(Arc::clone(repo.asset_manager()), &config, None, 100),
+        garbage_collect(
+            Arc::clone(repo.asset_manager()),
+            &config,
+            &Default::default(),
+            100,
+        ),
     )
     .await??;
     assert_eq!(summary.snapshots_deleted, 0);
@@ -1910,7 +1947,8 @@ async fn test_fork_snapshots_are_unregistered() -> Result<(), Box<dyn std::error
         false,
     );
     let summary =
-        garbage_collect(Arc::clone(&asset_manager), &gc_config, None, 100).await?;
+        garbage_collect(Arc::clone(&asset_manager), &gc_config, &Default::default(), 100)
+            .await?;
     assert_eq!(summary.snapshots_deleted, 1);
     assert!(listed_snapshots(&repo).await?.iter().all(|s| s.id != fork_snap));
 

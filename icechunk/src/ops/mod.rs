@@ -120,15 +120,14 @@ pub(crate) fn warn_on_low_fd_limit(peak_requests: u64, op_name: &str) {
 /// Run `op`, retrying with backoff while it fails because the repo info
 /// object changed under it. `op_name` names the operation in the retry log.
 pub(crate) async fn retry_on_repo_info_update<T, Fut>(
-    retries: Option<&RepoUpdateRetryConfig>,
+    retries: &RepoUpdateRetryConfig,
     op_name: &'static str,
     op: impl FnMut() -> Fut,
 ) -> GCResult<T>
 where
     Fut: Future<Output = GCResult<T>>,
 {
-    let default_retry_config = RepoUpdateRetryConfig::default();
-    let retry_config = retries.unwrap_or(&default_retry_config).retries();
+    let retry_config = retries.retries();
 
     let backoff = ExponentialBuilder::new()
         .with_min_delay(Duration::from_millis(retry_config.initial_backoff_ms() as u64))
@@ -688,16 +687,15 @@ mod tests {
             }),
         };
         let attempts = AtomicUsize::new(0);
-        let res: Result<(), _> =
-            retry_on_repo_info_update(Some(&retries), "test", || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                async {
-                    Err(GCError::Repository(RepositoryError::capture(
-                        RepositoryErrorKind::RepoInfoUpdated,
-                    )))
-                }
-            })
-            .await;
+        let res: Result<(), _> = retry_on_repo_info_update(&retries, "test", || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(GCError::Repository(RepositoryError::capture(
+                    RepositoryErrorKind::RepoInfoUpdated,
+                )))
+            }
+        })
+        .await;
         assert!(res.is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
