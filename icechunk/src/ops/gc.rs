@@ -427,6 +427,7 @@ pub async fn garbage_collect(
         garbage_collect_one_attempt(
             Arc::clone(&asset_manager),
             config,
+            repo_update_retries,
             num_updates_per_repo_info_file,
             deadline,
         )
@@ -439,6 +440,7 @@ pub async fn garbage_collect(
 async fn garbage_collect_one_attempt(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
+    repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
     deadline: Option<tokio::time::Instant>,
 ) -> GCResult<GCSummary> {
@@ -494,13 +496,25 @@ async fn garbage_collect_one_attempt(
     let mut written_repo_info: Option<Arc<RepoInfo>> = None;
     if config.deletes_snapshots() {
         if !config.dry_run && repo_info.is_some() {
-            written_repo_info = delete_snapshots_from_repo_info(
+            match delete_snapshots_from_repo_info(
                 asset_manager.as_ref(),
                 &mut keep_snapshots,
                 &drop_snapshots,
+                repo_update_retries,
                 num_updates_per_repo_info_file,
+                deadline,
             )
-            .await?;
+            .await?
+            {
+                RepoInfoWrite::Written(written) => written_repo_info = written,
+                RepoInfoWrite::TimedOut => {
+                    info!("Timed out retrying the repo info write, nothing changed");
+                    return Ok(GCSummary {
+                        timed_out_phase: Some(GCRunPhase::FindRetained),
+                        ..Default::default()
+                    });
+                }
+            }
         }
         if out_of_time(&mut summary, GCRunPhase::Snapshots) {
             return Ok(summary);
@@ -775,15 +789,26 @@ async fn find_garbage(
 /// `drop_snapshots`; snapshots in 2b are in neither map.
 ///
 /// It adds any new snapshots that must be kept to `keep_snapshots`
+///
+/// No write attempt starts after `deadline`.
 async fn delete_snapshots_from_repo_info(
     asset_manager: &AssetManager,
     keep_snapshots: &mut HashSet<SnapshotId>,
     drop_snapshots: &HashSet<SnapshotId>,
+    repo_update_retries: Option<&RepoUpdateRetryConfig>,
     num_updates_per_repo_info_file: u16,
-) -> GCResult<Option<Arc<RepoInfo>>> {
+    deadline: Option<tokio::time::Instant>,
+) -> GCResult<RepoInfoWrite> {
     trace!("deleting snapshots from repo info");
     let mut written_repo_info: Option<Arc<RepoInfo>> = None;
+    let mut timed_out = false;
     let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
+        if deadline_passed(deadline) {
+            timed_out = true;
+            return Err(RepositoryError::capture(RepositoryErrorKind::Other(
+                "GC timed out before its repo info write".to_string(),
+            )));
+        }
         raise_if_feature_flag_disabled(
             repo_info.as_ref(),
             GARBAGE_COLLECTION_FLAG,
@@ -892,15 +917,23 @@ async fn delete_snapshots_from_repo_info(
         Ok(new_repo_info)
     };
 
-    let single_attempt = RepoUpdateRetryConfig {
-        default: Some(storage::RetriesSettings {
-            max_tries: Some(NonZeroU16::MIN),
-            ..Default::default()
-        }),
-    };
-    let _ = asset_manager.update_repo_info(&single_attempt, do_update).await?;
+    // A lost write retries the closure against the newer repo info
+    let retries = repo_update_retries.copied().unwrap_or_default();
+    match asset_manager.update_repo_info(&retries, do_update).await {
+        Err(_) if timed_out => Ok(RepoInfoWrite::TimedOut),
+        res => {
+            res?;
+            Ok(RepoInfoWrite::Written(written_repo_info))
+        }
+    }
+}
 
-    Ok(written_repo_info)
+/// How GC's repo info write ended.
+enum RepoInfoWrite {
+    /// The repo info GC wrote.
+    Written(Option<Arc<RepoInfo>>),
+    /// The deadline passed before a write attempt; nothing was written.
+    TimedOut,
 }
 
 #[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
@@ -1022,8 +1055,13 @@ mod tests {
     use crate::{
         Storage,
         format::{CHUNKS_FILE_PATH, SNAPSHOTS_FILE_PATH},
-        ops::deleter::testing::{
-            FailMode, wrapped_asset_manager, wrapped_asset_manager_listing,
+        ops::{
+            deleter::testing::{
+                FailMode, wrapped_asset_manager, wrapped_asset_manager_listing,
+            },
+            testing::{
+                Rival, fast_repo_update_retries, rival_asset_manager, rival_commits,
+            },
         },
         storage::new_in_memory_storage,
         test_utils::{logging_asset_manager, repo_with_converging_refs},
@@ -1034,7 +1072,10 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     use chrono::Duration;
     #[cfg(not(feature = "shuttle"))]
-    use std::{collections::HashMap as StdHashMap, sync::atomic::Ordering};
+    use std::{
+        collections::HashMap as StdHashMap,
+        sync::{Mutex, atomic::Ordering},
+    };
 
     /// GC must read each snapshot at most once. Snapshots newer than the
     /// metadata cutoff used to be fetched twice: once walking the ref
@@ -1532,6 +1573,174 @@ mod tests {
         assert_eq!(second.manifests_deleted, 1);
         assert_eq!(second.chunks_deleted, 4);
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 0);
+        Ok(())
+    }
+
+    /// `INITIAL -> c0 -> .. -> c4` with `main` reset to `c2`, and no ref left
+    /// at `c3` or `c4`, so GC drops those two. Returns `c4` too.
+    #[cfg(not(feature = "shuttle"))]
+    async fn repo_with_dropped_tip(
+        backend: &Arc<dyn Storage + Send + Sync>,
+    ) -> Result<(crate::Repository, SnapshotId), Box<dyn std::error::Error>> {
+        let repo = repo_with_converging_refs(backend).await?;
+        let tip = repo.lookup_tag("tip").await?;
+        let mid = repo.lookup_tag("mid").await?;
+        repo.delete_tag("tip").await?;
+        repo.delete_branch("other").await?;
+        repo.reset_branch("main", &mid, None).await?;
+        Ok((repo, tip))
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    fn uncached(
+        repo: &crate::Repository,
+        backend: &Arc<dyn Storage + Send + Sync>,
+    ) -> AssetManager {
+        AssetManager::new_no_cache(
+            Arc::clone(backend),
+            repo.storage_settings().clone(),
+            SpecVersionBin::V2,
+            1,
+            100,
+        )
+    }
+
+    /// A commit that beats GC's repo info write has a kept parent. GC's
+    /// retried write keeps it without starting over.
+    #[tokio_test]
+    async fn gc_keeps_a_commit_that_wins_its_repo_info_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, _) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let (am, wrapper) = rival_asset_manager(
+            &repo,
+            &backend,
+            1,
+            rival_commits(Arc::clone(&repo), Arc::clone(&made)),
+        );
+
+        let summary =
+            garbage_collect(am, &gc_config(10), Some(&fast_repo_update_retries(3)), 10)
+                .await?;
+
+        assert_eq!(summary.snapshots_deleted, 2);
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 2);
+        assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 1, "GC started over");
+        let rival_snap = made.lock().expect("poison lock")[0].clone();
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_branch("main")?, rival_snap);
+        uncached(&repo, &backend).fetch_snapshot(&rival_snap).await?;
+        Ok(())
+    }
+
+    /// A tag that beats GC's repo info write points to a snapshot GC drops.
+    /// GC starts over and keeps it.
+    #[tokio_test]
+    async fn gc_starts_over_when_a_rival_tags_a_dropped_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let rival: Rival = {
+            let (repo, tip) = (Arc::clone(&repo), tip.clone());
+            Box::new(move || {
+                let (repo, tip) = (Arc::clone(&repo), tip.clone());
+                Box::pin(async move {
+                    repo.create_tag("revived", &tip).await.expect("a rival tag");
+                })
+            })
+        };
+        let (am, wrapper) = rival_asset_manager(&repo, &backend, 1, rival);
+
+        let summary =
+            garbage_collect(am, &gc_config(10), Some(&fast_repo_update_retries(3)), 10)
+                .await?;
+
+        assert_eq!(summary.snapshots_deleted, 0);
+        assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 2, "GC did not start over");
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_tag("revived")?, tip);
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
+        Ok(())
+    }
+
+    /// GC gives up after `max_tries` lost repo info writes, before deleting
+    /// anything.
+    #[tokio_test]
+    async fn gc_gives_up_after_max_tries_lost_repo_info_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let (am, wrapper) = rival_asset_manager(
+            &repo,
+            &backend,
+            usize::MAX,
+            rival_commits(Arc::clone(&repo), Arc::clone(&made)),
+        );
+
+        let res =
+            garbage_collect(am, &gc_config(10), Some(&fast_repo_update_retries(3)), 10)
+                .await;
+
+        assert!(
+            matches!(
+                res,
+                Err(GCError::Repository(RepositoryError {
+                    kind: RepositoryErrorKind::RepoUpdateAttemptsLimit(3),
+                    ..
+                }))
+            ),
+            "{res:?}"
+        );
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 3);
+        assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 1, "GC started over");
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
+        Ok(())
+    }
+
+    /// The deadline passes while GC is about to retry a lost repo info write.
+    /// GC stops without writing, so it changed nothing.
+    #[tokio_test]
+    async fn timeout_while_retrying_the_repo_info_write_changes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let timeout = std::time::Duration::from_secs(1);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let rival: Rival = {
+            let commit = rival_commits(Arc::clone(&repo), Arc::clone(&made));
+            Box::new(move || {
+                let committed = commit();
+                Box::pin(async move {
+                    committed.await;
+                    // GC's deadline started before the rival ran
+                    tokio::time::sleep(timeout).await;
+                })
+            })
+        };
+        let (am, wrapper) = rival_asset_manager(&repo, &backend, 1, rival);
+        let config = gc_config(10).with_timeout(Some(timeout));
+
+        let summary =
+            garbage_collect(am, &config, Some(&fast_repo_update_retries(3)), 10).await?;
+
+        assert_eq!(
+            summary,
+            GCSummary {
+                timed_out_phase: Some(GCRunPhase::FindRetained),
+                ..Default::default()
+            }
+        );
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 1);
+        let rival_snap = made.lock().expect("poison lock")[0].clone();
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_branch("main")?, rival_snap);
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
         Ok(())
     }
 }
