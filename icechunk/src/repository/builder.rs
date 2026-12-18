@@ -435,7 +435,7 @@ async fn create(
     debug_assert!(
         Repository::fetch_spec_version_labelled(
             Arc::clone(&storage),
-            None,
+            Some(storage_settings.clone()),
             attribution.clone()
         )
         .await
@@ -462,9 +462,7 @@ async fn open(
     debug!("Opening Repository");
 
     // Merge user-provided storage settings with backend defaults upfront so
-    // that every code path initializes the shared storage client with the
-    // same settings. The S3 client is lazily built via `OnceCell`, so the
-    // first caller locks in the config permanently.
+    // that the initial probe uses the caller's configured timeouts/retries.
     let storage_defaults = storage.default_settings().await.inject()?;
     let settings = match config.as_ref().and_then(|c| c.storage().cloned()) {
         Some(user_storage) => storage_defaults.merge(user_storage),
@@ -531,10 +529,9 @@ async fn open(
     // merge user config on top of persisted config and library defaults
     let merged_config = config.map(|c| repo_config.merge(c)).unwrap_or(repo_config);
 
-    // Re-merge in case persisted config introduced additional storage
-    // settings. Note: the S3 client is already initialized with `settings`
-    // from above, so only Icechunk-level settings (concurrency, etc.) can
-    // change here.
+    // Re-merge in case persisted config introduced additional storage settings;
+    // the storage layer's client cache will select or build a client matching
+    // these updated settings for subsequent requests.
     let storage_settings = match merged_config.storage.clone() {
         Some(s) => settings.merge(s),
         None => settings,
