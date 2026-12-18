@@ -4,7 +4,8 @@
 #' `repo$readonly_session()`; writable sessions from `repo$writable_session()` track
 #' uncommitted changes until `commit()`.
 #'
-#' Get a key/value interface with `$store`.
+#' Get a key/value interface with `$store`, a pizzarr store with
+#' [as_pizzarr_store()], or a zarr store with [as_zarr_store()].
 #'
 #' A commit fails with an `icechunk_conflict_error` when the branch moved after the
 #' session started; see [icechunk_conditions].
