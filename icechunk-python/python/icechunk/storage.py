@@ -161,7 +161,18 @@ def s3_store(
     requester_pays: bool = False,
     checksum_algorithm: ChecksumAlgorithm | None = None,
 ) -> ObjectStoreConfig.S3Compatible | ObjectStoreConfig.S3:
-    """Build an ObjectStoreConfig instance for S3 or S3 compatible object stores."""
+    """Build an ObjectStoreConfig instance for S3 or S3 compatible object stores.
+
+    ``requester_pays`` is deprecated: a virtual chunk container can't make its readers
+    pay, so ``True`` raises. Readers agree to pay with
+    ``s3_credentials(..., requester_pays=True)``.
+    """
+    if requester_pays:
+        raise ValueError(
+            "A virtual chunk container can't set requester_pays. Each reader agrees to "
+            "pay when they open the repository, by authorizing the container with "
+            "s3_credentials(..., requester_pays=True)."
+        )
 
     options = S3Options(
         region=region,

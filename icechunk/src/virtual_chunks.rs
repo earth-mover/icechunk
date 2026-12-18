@@ -40,7 +40,7 @@ use icechunk_arrow_object_store::object_store::{GetOptions, ObjectStore, path::P
 use icechunk_s3::aws_sdk_s3::{
     Client, error::SdkError, operation::get_object::GetObjectError, types::RequestPayer,
 };
-use icechunk_types::ICResultExt as _;
+use icechunk_types::{ICError, ICResultExt as _};
 use quick_cache::sync::Cache;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -570,7 +570,8 @@ impl VirtualChunkResolver {
     async fn get_fetcher(
         &self,
         chunk_location: &Url,
-    ) -> Result<Arc<dyn ChunkFetcher>, VirtualReferenceError> {
+    ) -> Result<(Arc<dyn ChunkFetcher>, &VirtualChunkContainer), VirtualReferenceError>
+    {
         let location = chunk_location.to_string();
         let location = urlencoding::decode(location.as_str()).capture()?;
         let cont = self
@@ -583,13 +584,58 @@ impl VirtualChunkResolver {
         let cache_key = fetcher_cache_key(cont, chunk_location)?;
         // TODO: we shouldn't need to clone the container name
         match self.fetchers.get_value_or_guard_async(&cache_key).await {
-            Ok(fetcher) => Ok(Arc::clone(&fetcher)),
+            Ok(fetcher) => Ok((Arc::clone(&fetcher), cont)),
             Err(guard) => {
                 let fetcher = self.mk_fetcher_for(cont, chunk_location).await?;
                 let _fail_is_ok = guard.insert(Arc::clone(&fetcher));
-                Ok(fetcher)
+                Ok((fetcher, cont))
             }
         }
+    }
+
+    /// Whether the reader agreed to pay for this container's requester-pays bucket.
+    fn agreed_to_pay(&self, cont: &VirtualChunkContainer) -> bool {
+        match self.credentials.get(&cont.url_prefix) {
+            Some(Some(Credentials::S3RequesterPays(_))) => true,
+            #[cfg(feature = "object-store-gcs")]
+            Some(Some(Credentials::GcsRequesterPays { .. })) => true,
+            _ => false,
+        }
+    }
+
+    /// When a bucket refuses a reader who didn't agree to pay, tell them how to.
+    fn explain_requester_pays(
+        &self,
+        err: VirtualReferenceError,
+        cont: &VirtualChunkContainer,
+    ) -> VirtualReferenceError {
+        if self.agreed_to_pay(cont) {
+            return err;
+        }
+        let ICError { kind, context } = err;
+        let kind = match (kind, &cont.store) {
+            #[cfg(feature = "object-store-gcs")]
+            (
+                VirtualReferenceErrorKind::FetchError(source),
+                ObjectStoreConfig::Gcs(_),
+            ) if is_user_project_missing(source.as_ref()) => {
+                VirtualReferenceErrorKind::GcsRequesterPaysBucket {
+                    url_prefix: cont.url_prefix.clone(),
+                    source,
+                }
+            }
+            #[cfg(any(feature = "s3", feature = "object-store-s3"))]
+            (VirtualReferenceErrorKind::FetchError(source), ObjectStoreConfig::S3(_))
+                if is_access_denied(source.as_ref()) =>
+            {
+                VirtualReferenceErrorKind::S3AccessDenied {
+                    url_prefix: cont.url_prefix.clone(),
+                    source,
+                }
+            }
+            (kind, _) => kind,
+        };
+        ICError { kind, context }
     }
 
     pub async fn fetch_chunk(
@@ -613,8 +659,11 @@ impl VirtualChunkResolver {
             })
             .capture()?;
         let key = resolved_object_key(&location)?;
-        let fetcher = self.get_fetcher(&url).await?;
-        fetcher.fetch_chunk(&url, &key, range, checksum, attribution).await
+        let (fetcher, cont) = self.get_fetcher(&url).await?;
+        fetcher
+            .fetch_chunk(&url, &key, range, checksum, attribution)
+            .await
+            .map_err(|err| self.explain_requester_pays(err, cont))
     }
 
     /// Validate that a virtual chunk location can be written: a container must
@@ -662,6 +711,12 @@ impl VirtualChunkResolver {
                 .capture();
             }
             return Ok(Arc::clone(fetcher));
+        }
+        if self.agreed_to_pay(cont) {
+            tracing::info!(
+                "Requester pays: you pay for every request to {} and all the data downloaded from it",
+                cont.url_prefix
+            );
         }
         #[expect(clippy::unimplemented)]
         match &cont.store {
@@ -948,6 +1003,32 @@ impl VirtualChunkResolver {
             }
         }
     }
+}
+
+/// Whether GCS refused a request for lacking the project a requester-pays bucket bills
+#[cfg(feature = "object-store-gcs")]
+fn is_user_project_missing(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source())
+        .any(|e| e.to_string().contains("UserProjectMissing"))
+}
+
+/// Whether S3 answered 403, which is also how it refuses requester-pays reads
+#[cfg(any(feature = "s3", feature = "object-store-s3"))]
+fn is_access_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+    #[cfg(feature = "s3")]
+    if let Some(err) = err.downcast_ref::<SdkError<GetObjectError>>() {
+        return err.raw_response().is_some_and(|r| r.status().as_u16() == 403);
+    }
+    #[cfg(feature = "object-store-s3")]
+    if let Some(err) =
+        err.downcast_ref::<icechunk_arrow_object_store::object_store::Error>()
+    {
+        return matches!(
+            err,
+            icechunk_arrow_object_store::object_store::Error::PermissionDenied { .. }
+        );
+    }
+    false
 }
 
 /// Extract the object key from a verbatim absolute URL string
@@ -2126,7 +2207,7 @@ mod tests {
         );
 
         let url = Url::parse("file:///example/foo.nc").unwrap();
-        let fetcher = resolver.get_fetcher(&url).await.unwrap();
+        let (fetcher, _) = resolver.get_fetcher(&url).await.unwrap();
 
         // These should reflect the custom settings, not defaults or hardcoded values
         assert_eq!(fetcher.max_concurrent_requests_for_object().get(), 42);

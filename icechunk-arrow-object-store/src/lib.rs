@@ -2245,6 +2245,11 @@ pub async fn new_s3_object_store_storage(
                 .to_string(),
         )));
     }
+    if config.requester_pays {
+        tracing::info!(
+            "Requester pays: you pay for every request to s3://{bucket} and all the data downloaded from it"
+        );
+    }
     let storage = ObjectStorage::new_s3(
         bucket,
         prefix,
@@ -2294,6 +2299,15 @@ pub fn new_gcs_storage(
             key.parse::<GoogleConfigKey>().map(|k| (k, value)).ok()
         })
         .collect();
+    if let Some((_, project)) = extra_read_headers
+        .iter()
+        .chain(&extra_write_headers)
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-goog-user-project"))
+    {
+        tracing::info!(
+            "Requester pays: you pay for every request to gs://{bucket} and all the data downloaded from it, billed to project {project}"
+        );
+    }
     let storage = ObjectStorage::new_gcs(
         bucket,
         prefix,

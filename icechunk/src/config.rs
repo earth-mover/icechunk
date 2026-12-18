@@ -726,10 +726,13 @@ impl RepositoryConfig {
         | ObjectStoreConfig::Tigris(opts) = &cont.store
             && opts.requester_pays
         {
-            return Err("A virtual chunk container can't set requester_pays. Each reader \
-                        agrees to pay when they open the repository, with requester-pays \
-                        credentials (in Python, s3_credentials(..., requester_pays=True))."
-                .to_string());
+            return Err(
+                "A virtual chunk container can't set requester_pays. Each reader \
+                        agrees to pay when they open the repository, by authorizing the \
+                        container with s3_credentials(..., requester_pays=True) (Python) \
+                        or Credentials::S3RequesterPays (Rust)."
+                    .to_string(),
+            );
         }
         let containers =
             self.virtual_chunk_containers.get_or_insert_with(Default::default);

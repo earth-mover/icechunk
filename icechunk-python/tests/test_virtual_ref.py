@@ -531,10 +531,14 @@ def test_requester_pays_is_the_readers_opt_in() -> None:
         gcs_credentials(anonymous=True, billing_project="reader-project")
 
     # a container can't make its readers pay
+    with pytest.raises(ValueError, match="requester_pays"):
+        s3_store(requester_pays=True)
     config = RepositoryConfig.default()
     with pytest.raises(ValueError, match="requester_pays"):
         config.set_virtual_chunk_container(
-            VirtualChunkContainer("s3://rp/", s3_store(requester_pays=True))
+            VirtualChunkContainer(
+                "s3://rp/", ObjectStoreConfig.S3(S3Options(requester_pays=True))
+            )
         )
 
 

@@ -24,6 +24,15 @@ pub(crate) struct CapturedRequest {
     pub user_project: Option<String>,
 }
 
+/// How a requester-pays bucket refuses a request that doesn't agree to pay.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RequesterPays {
+    /// 403 without `x-amz-request-payer`
+    S3,
+    /// 400 `UserProjectMissing` without `x-goog-user-project`
+    Gcs,
+}
+
 #[derive(Debug, Default)]
 struct State {
     objects: HashMap<String, Vec<u8>>,
@@ -32,6 +41,7 @@ struct State {
     uploads: HashMap<String, BTreeMap<u32, Vec<u8>>>,
     next_upload_id: u64,
     requests: Vec<CapturedRequest>,
+    requester_pays: Option<RequesterPays>,
 }
 
 #[derive(Debug)]
@@ -64,6 +74,12 @@ impl FakeStore {
         self.lock().requests.clear();
     }
 
+    /// From now on, refuse requests that don't agree to pay, like a
+    /// requester-pays bucket.
+    pub(crate) fn require_requester_pays(&self, cloud: RequesterPays) {
+        self.lock().requester_pays = Some(cloud);
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -83,7 +99,21 @@ impl Respond for S3Responder {
             request_payer: header(req, "x-amz-request-payer"),
             user_project: header(req, "x-goog-user-project"),
         });
-        respond(req, &mut st)
+        match st.requester_pays {
+            Some(RequesterPays::S3) if header(req, "x-amz-request-payer").is_none() => {
+                xml(
+                    403,
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+                )
+            }
+            Some(RequesterPays::Gcs) if header(req, "x-goog-user-project").is_none() => {
+                xml(
+                    400,
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>UserProjectMissing</Code><Message>Bucket is a requester pays bucket but no user project provided.</Message></Error>",
+                )
+            }
+            _ => respond(req, &mut st),
+        }
     }
 }
 

@@ -1750,6 +1750,11 @@ pub fn s3_storage(
                 .to_string(),
         ));
     }
+    if config.requester_pays {
+        tracing::info!(
+            "Requester pays: you pay for every request to s3://{bucket} and all the data downloaded from it"
+        );
+    }
 
     S3Storage::new(
         config,
