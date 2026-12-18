@@ -329,6 +329,9 @@ pub async fn mk_client(
         region
     };
 
+    // v2026_12_14 makes IMDS and login rely on a static-stability identity cache,
+    // but this client sets its own lazy cache below.
+    #[expect(deprecated, reason = "v2026_12_14 needs an identity cache change")]
     let mut aws_config =
         aws_config::defaults(BehaviorVersion::v2026_11_17()).region(region);
 
