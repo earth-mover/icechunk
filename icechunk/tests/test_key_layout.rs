@@ -329,8 +329,13 @@ async fn empty_prefix_gc_actually_deletes_chunks()
         None,
         false,
     );
-    let summary =
-        garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    let summary = garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     assert_eq!(summary.chunks_deleted, 1, "GC should report one deleted chunk");
 
     let chunks_after =
@@ -411,7 +416,13 @@ async fn rooted_roundtrip_body(
         None,
         false,
     );
-    garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     Ok(())
 }
 

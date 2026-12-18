@@ -70,7 +70,7 @@ pub async fn expire(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
     ensure_repo_writable(asset_manager.as_ref(), "expire", EXPIRATION_FLAG, "expiration")
@@ -102,7 +102,7 @@ pub async fn expire_v2(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
     retry_on_repo_info_update(repo_update_retries, "expire", async || {
@@ -125,7 +125,7 @@ async fn expire_v2_one_attempt(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
     info!("Expiration started");
@@ -377,8 +377,7 @@ async fn expire_v2_one_attempt(
 
     // A lost write retries the closure, which then fails with `RepoInfoUpdated`
     // and `expire_v2` starts over.
-    let retries = repo_update_retries.copied().unwrap_or_default();
-    let _ = asset_manager.update_repo_info(&retries, do_update).await?;
+    let _ = asset_manager.update_repo_info(repo_update_retries, do_update).await?;
 
     deleted_tags.extend(deleted_branches);
 
@@ -424,7 +423,7 @@ mod tests {
             Utc::now() + chrono::Duration::hours(1),
             ExpiredRefAction::Ignore,
             ExpiredRefAction::Ignore,
-            Some(&fast_repo_update_retries(3)),
+            &fast_repo_update_retries(3),
             10,
         )
         .await?;

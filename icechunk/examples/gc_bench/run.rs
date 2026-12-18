@@ -10,6 +10,7 @@ use chrono::{TimeDelta, Utc};
 use icechunk::{
     Repository, Storage,
     asset_manager::AssetManager,
+    config::RepoUpdateRetryConfig,
     ops::{
         gc::{GCConfig, garbage_collect},
         stats::repo_chunks_storage,
@@ -27,6 +28,7 @@ struct Opened {
     am: Arc<AssetManager>,
     metering: Arc<MeteringStorage>,
     num_updates_per_file: u16,
+    repo_update_retries: RepoUpdateRetryConfig,
 }
 
 /// Set up toxics if requested, wrap storage in the meter, open the repo.
@@ -46,6 +48,7 @@ async fn open(name: &str, net: &NetArgs) -> Result<Opened, BoxError> {
         am: Arc::clone(repo.asset_manager()),
         metering,
         num_updates_per_file: repo.config().num_updates_per_repo_info_file(),
+        repo_update_retries: *repo.config().repo_update_retries(),
     })
 }
 
@@ -120,7 +123,7 @@ pub(crate) async fn gc(args: GcArgs) -> Result<(), BoxError> {
     let result = garbage_collect(
         Arc::clone(&opened.am),
         &config,
-        None,
+        &opened.repo_update_retries,
         opened.num_updates_per_file,
     )
     .await;
