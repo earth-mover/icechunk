@@ -129,7 +129,7 @@ jobs:
           echo "AWS_LC_SYS_TARGET_CXX=g++" >> $GITHUB_ENV
         shell: bash
       - name: Install dependencies
-        run: yarn install
+        run: yarn install --immutable
       - name: Build
         run: yarn build --target "$TARGET" --use-napi-cross
         shell: bash
@@ -243,7 +243,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           # the CLI must match the wasm-bindgen crate exactly
-          tool: just,wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+          tool: just@1.58.0,wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       - name: Install Rust target
         run: rustup target add wasm32-unknown-unknown
       - name: Install LLVM toolchain for wasm C deps
@@ -287,7 +287,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          tool: just
+          tool: just@1.58.0
       - name: Setup node
         uses: actions/setup-node@v7.1.0
         with:
@@ -320,7 +320,7 @@ jobs:
         working-directory: ./icechunk-js
     permissions:
       contents: write # to publish the release
-      id-token: write # for npm provenance attestation
+      id-token: write # for npm trusted publishing (OIDC) and provenance
     needs:
       - test-macOS-windows-binding
       - test-linux-binding
@@ -336,7 +336,7 @@ jobs:
           cache: yarn
           cache-dependency-path: icechunk-js/yarn.lock
       - name: Install dependencies
-        run: yarn install
+        run: yarn install --immutable
       - name: Create npm dirs
         run: yarn napi create-npm-dirs
       - name: Include licenses in npm packages
@@ -360,10 +360,18 @@ jobs:
       - name: List packages
         run: ls -R ./npm
         shell: bash
-      - name: Publish
+      - name: Check npm supports trusted publishing
+        # npm exchanges the job's OIDC token for a publish token from 11.5.1 on
         run: |
-          npm config set provenance true
-          echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" >> ~/.npmrc
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" \
+            || { echo "npm $(npm --version) is older than 11.5.1 and cannot publish with OIDC"; exit 1; }
+      - name: Publish
+        # Trusted publishing: npm authenticates with the job's OIDC token, no
+        # NPM_TOKEN. Each package (the main one and every npm/* platform
+        # package) needs this repo and workflow (js-ci.yaml) set as its trusted
+        # publisher on npmjs.com. Provenance is attached automatically.
+        run: |
           VERSION=$(node -p "require('./package.json').version")
           if echo "$VERSION" | grep -q "-"; then
             TAG=${VERSION%%-*}; TAG=${VERSION#"$TAG"-}; TAG=${TAG%%.*}
@@ -373,4 +381,3 @@ jobs:
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
