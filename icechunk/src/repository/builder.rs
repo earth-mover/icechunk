@@ -507,16 +507,19 @@ async fn open(
     let spec_version = detected.spec_version();
     trace!(%spec_version, "Repository version found");
 
-    let (persisted_config, config_version) = match detected {
-        DetectedSpecVersion::V2Plus { repo_info, .. } => {
-            (repo_info.config().inject()?, storage::VersionInfo::for_creation())
-        }
+    let (persisted_config, config_version, detected_repo_info) = match detected {
+        DetectedSpecVersion::V2Plus { repo_info, version_info, .. } => (
+            repo_info.config().inject()?,
+            storage::VersionInfo::for_creation(),
+            Some((repo_info, version_info)),
+        ),
         DetectedSpecVersion::V1 => {
             // V1 repos: use the config.yaml result we already fetched
-            match config_yaml_result? {
+            let (c, v) = match config_yaml_result? {
                 Some((c, v)) => (Some(c), v),
                 None => (None, storage::VersionInfo::for_creation()),
-            }
+            };
+            (c, v, None)
         }
     };
 
@@ -555,6 +558,12 @@ async fn open(
         )
         .with_attribution(attribution),
     );
+    // Reuse the repo info fetched during detection: the next fetch (e.g. from
+    // a readonly_session right after open) becomes a conditional request
+    // instead of a full download.
+    if let Some((repo_info, version_info)) = detected_repo_info {
+        asset_manager.seed_repo_info(repo_info, version_info)?;
+    }
 
     Repository::new(
         spec_version,

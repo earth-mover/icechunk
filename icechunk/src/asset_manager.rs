@@ -669,6 +669,28 @@ impl AssetManager {
         }
     }
 
+    /// Seed the repo info cache with a value fetched earlier (for example,
+    /// during spec version detection in `Repository::open`).
+    ///
+    /// The next [`Self::fetch_repo_info`] call still revalidates against
+    /// storage, but with a conditional request using the seeded version, so an
+    /// unchanged repo info is not downloaded again.
+    pub fn seed_repo_info(
+        &self,
+        repo_info: Arc<RepoInfo>,
+        version_info: VersionInfo,
+    ) -> RepositoryResult<()> {
+        if self.use_repo_info_cache {
+            let mut repo_cache = self
+                .repo_cache
+                .write()
+                .map_err(|_| RepositoryErrorKind::PoisonLock)
+                .capture()?;
+            *repo_cache = Some((repo_info, version_info));
+        }
+        Ok(())
+    }
+
     pub fn fail_unless_spec_at_least(
         &self,
         minimum_spec_version: SpecVersionBin,
