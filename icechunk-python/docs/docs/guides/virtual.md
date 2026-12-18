@@ -257,7 +257,7 @@ S3 virtual references require configuring credential for the store to be able to
 ##### Requester pays
 
 !!! warning "You pay to read a requester-pays bucket"
-    With `requester_pays=True`, you agree to pay for every request and all the data you download from the bucket. Reading a lot of data can cost a lot of money.
+    With `requester_pays=True`, you agree to pay for every request and all the data you download from the bucket. 
 
 To read virtual chunks from a [requester-pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket, agree to pay when you open the repository:
 
@@ -289,7 +289,7 @@ session.store.set_virtual_ref('c/0', 'gcs://mybucket/my/data/file.nc', offset=10
 ##### Requester pays
 
 !!! warning "You pay to read a requester-pays bucket"
-    With `billing_project`, you agree to pay for every request and all the data you download from the bucket. Google bills that Google Cloud project. Reading a lot of data can cost a lot of money. Google bills the project even if the bucket isn't requester pays, so only set it for buckets that need it.
+    With `billing_project`, you agree to pay for every request and all the data you download from the bucket. Google bills that Google Cloud project. Google bills the project even if the bucket isn't requester pays, so only set it for buckets that need it.
 
 To read virtual chunks from a [requester-pays](https://cloud.google.com/storage/docs/requester-pays) bucket, name the project that pays when you open the repository:
 

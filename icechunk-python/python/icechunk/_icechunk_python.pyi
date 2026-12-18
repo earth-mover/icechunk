@@ -96,8 +96,8 @@ class S3Options:
             Default: None
         requester_pays: bool
             Agree to pay to use a requester-pays bucket. You pay for every
-            request and all the data you download, which can cost a lot. A
-            virtual chunk container can't set it: readers agree to pay with
+            request and all the data you download. A virtual chunk container 
+            can't set it: readers agree to pay with
             ``s3_credentials(..., requester_pays=True)``.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None
@@ -3261,7 +3261,7 @@ class Credentials:
 
     class S3RequesterPays:
         """S3 credentials that agree to pay to read a requester-pays bucket: every
-        request and all the data downloaded, which can cost a lot."""
+        request and all the data downloaded."""
 
         def __new__(
             cls, credentials: _AnyS3Credential
@@ -3269,8 +3269,7 @@ class Credentials:
 
     class GcsRequesterPays:
         """GCS credentials that agree to pay to read a requester-pays bucket: every
-        request and all the data downloaded, billed to ``billing_project``, which can
-        cost a lot."""
+        request and all the data downloaded, billed to ``billing_project``."""
 
         def __new__(
             cls, credentials: _AnyGcsCredential, billing_project: str
