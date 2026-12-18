@@ -1,0 +1,192 @@
+name: Rust Check - Upstream (deprecations)
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  schedule:
+    - cron: "0 2 * * *" # Daily at 02:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  # Only deprecations fail here. Regular CI denies all other warnings.
+  RUSTFLAGS: "-D deprecated"
+  PIXI_VERSION: "v0.82.1"
+  # Title of the issue the report job keeps up to date, and the close job closes.
+  DEPRECATIONS_ISSUE_TITLE: "Nightly deprecation check failed"
+  DEPRECATIONS_ISSUE_ASSIGNEE: "li-em"
+
+jobs:
+  deprecations:
+    name: deprecations-upstream
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    outputs:
+      deprecated-outcome: ${{ steps.deprecated.outcome }}
+      behavior-version-outcome: ${{ steps.behavior-version.outcome }}
+    if: ${{
+      (contains(github.event.pull_request.labels.*.name, 'test-upstream') && github.event_name == 'pull_request')
+      || github.event_name == 'workflow_dispatch'
+      || github.event_name == 'schedule'
+      }}
+    steps:
+      - name: Checkout icechunk
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: ${{ env.PIXI_VERSION }}
+          cache: false
+          activate-environment: true
+          manifest-path: icechunk-python/pyproject.toml
+
+      - name: Update dependencies to the newest compatible versions
+        run: |
+          cargo update
+          # Same aws-lc-sys workaround as the zarrs-upstream-build recipe in the Justfile
+          cargo update -p cc --precise 1.5.1
+
+      - name: Check for deprecated APIs
+        id: deprecated
+        shell: bash
+        run: |
+          just check --all-targets 2>&1 | tee deprecated-output.log
+
+      - name: Check for a newer AWS BehaviorVersion
+        id: behavior-version
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo test -p icechunk-s3 --lib -- --ignored behavior_version_is_latest 2>&1 |
+            tee behavior-version-output.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: deprecations-logs
+          path: |
+            deprecated-output.log
+            behavior-version-output.log
+          if-no-files-found: ignore
+
+  deprecations-report:
+    name: deprecations-upstream-report
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    needs: deprecations
+    permissions:
+      issues: write # needed to create/update the issue when the nightly check fails
+    if: |
+      always()
+      && (needs.deprecations.outputs.deprecated-outcome == 'failure'
+        || needs.deprecations.outputs.behavior-version-outcome == 'failure')
+      && github.event_name == 'schedule'
+      && github.repository_owner == 'earth-mover'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: deprecations-logs
+          path: logs
+
+      - name: Create or update failure issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DEPRECATED_OUTCOME: ${{ needs.deprecations.outputs.deprecated-outcome }}
+          BEHAVIOR_VERSION_OUTCOME: ${{ needs.deprecations.outputs.behavior-version-outcome }}
+        run: |
+          output=""
+          # Only the logs of failed checks go in the issue.
+          for check in "deprecated:$DEPRECATED_OUTCOME" "behavior-version:$BEHAVIOR_VERSION_OUTCOME"; do
+            [ "${check#*:}" = "failure" ] || continue
+            log="logs/${check%%:*}-output.log"
+            output+="=== $log ===
+          "
+            if [ -f "$log" ]; then
+              output+="$(tail -100 "$log")
+          "
+            else
+              output+="No output captured
+          "
+            fi
+          done
+
+          # Fill the template. Bash ${var//pat/repl} expands an `&` in the
+          # replacement to the matched text, which corrupts compiler output.
+          issue_body=$(
+            WORKFLOW="$WORKFLOW_NAME" DATE="$(date -u)" OUTPUT="$output" \
+            python3 - <<'PY'
+          import os
+
+          template = open(".github/deprecations-failure-template.md").read()
+          keys = ("WORKFLOW", "RUN_ID", "RUN_URL", "DATE", "DEPRECATED_OUTCOME",
+                  "BEHAVIOR_VERSION_OUTCOME", "OUTPUT")
+          for key in keys:
+              template = template.replace("{{%s}}" % key, os.environ[key])
+          print(template, end="")
+          PY
+          )
+
+          number=$(gh issue list --state open --limit 200 --json number,title |
+            jq -r --arg t "$DEPRECATIONS_ISSUE_TITLE" 'map(select(.title == $t)) | .[0].number // empty')
+
+          if [ -n "$number" ]; then
+            echo "$issue_body" | gh issue edit "$number" --body-file - \
+              --add-assignee "$DEPRECATIONS_ISSUE_ASSIGNEE"
+            echo "Updated existing issue #$number"
+          else
+            echo "$issue_body" | gh issue create \
+              --title "$DEPRECATIONS_ISSUE_TITLE" \
+              --body-file - \
+              --label "CI" \
+              --assignee "$DEPRECATIONS_ISSUE_ASSIGNEE"
+            echo "Created new issue"
+          fi
+
+  deprecations-close:
+    name: deprecations-upstream-close
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    needs: deprecations
+    permissions:
+      issues: write # needed to close the issue once the nightly check passes again
+    if: |
+      needs.deprecations.outputs.deprecated-outcome == 'success'
+      && needs.deprecations.outputs.behavior-version-outcome == 'success'
+      && github.event_name == 'schedule'
+      && github.repository_owner == 'earth-mover'
+    steps:
+      - name: Close the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          number=$(gh issue list --state open --limit 200 --json number,title |
+            jq -r --arg t "$DEPRECATIONS_ISSUE_TITLE" 'map(select(.title == $t)) | .[0].number // empty')
+          if [ -z "$number" ]; then
+            echo "no open issue titled '$DEPRECATIONS_ISSUE_TITLE'"
+            exit 0
+          fi
+          gh issue close "$number" --comment \
+            "The nightly deprecation check passed again: $RUN_URL. Closing. A later failure opens a new issue."
