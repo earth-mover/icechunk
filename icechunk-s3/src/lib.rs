@@ -304,6 +304,15 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
     })
 }
 
+/// AWS SDK behavior version of the S3 client. The nightly deprecations check compares it with
+/// `BehaviorVersion::latest()`.
+// v2026_12_14 makes IMDS and login rely on a static-stability identity cache,
+// but `mk_client` sets its own lazy cache.
+#[expect(deprecated, reason = "v2026_12_14 needs an identity cache change")]
+fn behavior_version() -> BehaviorVersion {
+    BehaviorVersion::v2026_11_17()
+}
+
 #[instrument(skip(credentials))]
 pub async fn mk_client(
     config: &S3Options,
@@ -329,8 +338,7 @@ pub async fn mk_client(
         region
     };
 
-    let mut aws_config =
-        aws_config::defaults(BehaviorVersion::v2026_11_17()).region(region);
+    let mut aws_config = aws_config::defaults(behavior_version()).region(region);
 
     if let Some(endpoint) = endpoint {
         aws_config = aws_config.endpoint_url(endpoint);
@@ -2025,6 +2033,17 @@ mod tests {
     use super::*;
 
     // Readback classification is unit-tested in `icechunk_storage::readback`.
+
+    #[test]
+    #[ignore = "fails when AWS adds a BehaviorVersion; the nightly deprecations check runs it"]
+    fn behavior_version_is_latest() {
+        let latest = BehaviorVersion::latest();
+        assert!(
+            behavior_version().is_at_least(latest),
+            "AWS released {latest:?}; icechunk-s3 uses {:?}",
+            behavior_version()
+        );
+    }
 
     async fn client_timeouts(settings: &Settings) -> TimeoutConfig {
         let options = S3Options::default()
