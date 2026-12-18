@@ -111,7 +111,9 @@ fn xml(status: u16, body: &str) -> ResponseTemplate {
 }
 
 fn respond(req: &Request, st: &mut State) -> ResponseTemplate {
-    let path = req.url.path().to_string();
+    // object_store's GCS client percent-encodes the whole object path
+    let path = urlencoding::decode(req.url.path())
+        .map_or_else(|_| req.url.path().to_string(), |p| p.into_owned());
     match req.method.as_str() {
         "PUT" if query(req, "partNumber").is_some() => {
             let upload_id = query(req, "uploadId").unwrap_or_default();
