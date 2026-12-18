@@ -1,0 +1,31 @@
+Package: icechunk
+Title: Read and Write 'Icechunk' Repositories (Experimental)
+Version: 0.0.0.9000
+Authors@R: c(
+    person("Joe", "Hamman", email = "joe@earthmover.io", role = c("aut", "cre")),
+    person("Earthmover PBC", role = c("cph", "fnd"))
+  )
+Description: Binds the 'Icechunk' Rust library, a transactional storage engine
+    for 'Zarr' version 3 data with commits, branches and tags, on local
+    disk, in memory, on 'Amazon S3' and S3-compatible services, and on
+    'Google Cloud Storage'. Repositories open as sessions, which read and
+    write Zarr keys. This is an experimental prototype: its interface may change without notice
+    and it is not ready for production use.
+License: Apache License (>= 2)
+URL: https://github.com/earth-mover/icechunk, https://icechunk.io
+BugReports: https://github.com/earth-mover/icechunk/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Depends: R (>= 4.2)
+Imports:
+    jsonlite,
+    R6,
+    utils
+Suggests:
+    parallel,
+    testthat (>= 3.0.0),
+    withr
+Config/testthat/edition: 3
+Config/rextendr/version: 0.5.0
+SystemRequirements: Cargo (Rust's package manager), rustc >= 1.95
+Config/roxygen2/version: 8.1.1
