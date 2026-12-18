@@ -15,16 +15,17 @@ use futures::{
     stream::{self, BoxStream},
 };
 use http::header::{HeaderName, HeaderValue};
-#[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
 use icechunk_storage::Timeout;
 #[cfg(feature = "s3")]
 use icechunk_storage::s3_config::{S3Credentials, S3Options};
 use icechunk_storage::{
-    ConcurrencySettings, DeleteObjectsResult, ETag, Generation, GetModifiedResult,
-    ListInfo, RepositoryCreation, RetriesSettings, Settings, Storage, StorageContext,
-    StorageError, StorageErrorKind, StorageInfo, StorageResult, VersionInfo,
-    VersionedUpdateResult, filter_ids_by_id_prefix, obj_not_found_res, obj_store_error,
-    obj_store_error_res, other_error,
+    ClientSettingsKey, ConcurrencySettings, DeleteObjectsResult, ETag, Generation,
+    GetModifiedResult, ListInfo, RepositoryCreation, RetriesSettings, Settings, Storage,
+    StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult,
+    VersionInfo, VersionedUpdateResult,
+    client_cache::ClientCache,
+    filter_ids_by_id_prefix, obj_not_found_res, obj_store_error, obj_store_error_res,
+    other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -66,7 +67,10 @@ use std::{
     ops::Range,
     path::{Path as StdPath, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{OnceCell, RwLock};
 
@@ -140,29 +144,41 @@ const CLIENT_CONFIG_KEYS: &[ClientConfigKey] = &[
     ClientConfigKey::UserAgent,
 ];
 
-/// Apply [`Settings::timeouts`] to `opts`. Only the connect and per-attempt
+/// Apply client-baked timeouts to `opts`. Only the connect and per-attempt
 /// timeouts have `object_store` equivalents; unset fields keep `opts` as is.
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
-fn with_timeouts(opts: ClientOptions, settings: &Settings) -> ClientOptions {
-    let timeouts = settings.timeouts().copied().unwrap_or_default();
-    let opts = match timeouts.connect_timeout() {
+fn with_timeouts(opts: ClientOptions, key: &ClientSettingsKey) -> ClientOptions {
+    let opts = match key.connect_timeout() {
         Timeout::Unset => opts,
         Timeout::Disabled => opts.with_connect_timeout_disabled(),
         Timeout::After(duration) => opts.with_connect_timeout(duration),
     };
-    match timeouts.operation_attempt_timeout() {
+    match key.operation_attempt_timeout() {
         Timeout::Unset => opts,
         Timeout::Disabled => opts.with_timeout_disabled(),
         Timeout::After(duration) => opts.with_timeout(duration),
     }
 }
 
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
+fn retry_config(key: &ClientSettingsKey) -> RetryConfig {
+    RetryConfig {
+        backoff: BackoffConfig {
+            init_backoff: core::time::Duration::from_millis(
+                key.initial_backoff_ms() as u64
+            ),
+            max_backoff: core::time::Duration::from_millis(key.max_backoff_ms() as u64),
+            base: 2.,
+        },
+        max_retries: key.max_tries().get() as usize - 1,
+        retry_timeout: core::time::Duration::from_secs(5 * 60),
+    }
+}
+
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
-fn sets_client_timeouts(settings: &Settings) -> bool {
-    settings.timeouts().is_some_and(|timeouts| {
-        timeouts.connect_timeout() != Timeout::Unset
-            || timeouts.operation_attempt_timeout() != Timeout::Unset
-    })
+fn sets_client_timeouts(key: &ClientSettingsKey) -> bool {
+    key.connect_timeout() != Timeout::Unset
+        || key.operation_attempt_timeout() != Timeout::Unset
 }
 
 /// Build a [`HeaderMap`] from name/value pairs, failing on invalid input so
@@ -180,7 +196,7 @@ fn headers_to_header_map(
 }
 
 /// The builder's [`ClientOptions`] with `headers` as default headers and
-/// [`Settings::timeouts`] applied, or `None` if there is nothing to apply.
+/// client-baked timeouts applied, or `None` if there is nothing to apply.
 ///
 /// `object_store` takes default headers and disabled timeouts only through
 /// [`ClientOptions`], and applying it via `with_client_options` *replaces* the
@@ -191,13 +207,13 @@ fn headers_to_header_map(
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 fn rebuilt_client_options<F>(
     headers: &[(String, String)],
-    settings: &Settings,
+    key: &ClientSettingsKey,
     read_config: F,
 ) -> Result<Option<ClientOptions>, StorageError>
 where
     F: Fn(ClientConfigKey) -> Option<String>,
 {
-    if headers.is_empty() && !sets_client_timeouts(settings) {
+    if headers.is_empty() && !sets_client_timeouts(key) {
         return Ok(None);
     }
     let opts = CLIENT_CONFIG_KEYS.iter().fold(ClientOptions::new(), |opts, &key| {
@@ -211,7 +227,7 @@ where
     } else {
         opts.with_default_headers(headers_to_header_map(headers)?)
     };
-    Ok(Some(with_timeouts(opts, settings)))
+    Ok(Some(with_timeouts(opts, key)))
 }
 
 /// Sort headers so equal sets compare equal regardless of order (see
@@ -327,6 +343,27 @@ pub enum AzureCredentials {
     Refreshable(Arc<dyn AzureCredentialsFetcher>),
 }
 
+fn default_in_memory_store() -> Arc<InMemory> {
+    Arc::new(InMemory::new())
+}
+
+async fn run_blocking<F, R>(f: F) -> StorageResult<R>
+where
+    F: FnOnce() -> StorageResult<R> + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|e| other_error(format!("client builder task failed: {e}")))?
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        f()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ObjectStorage {
     backend: Arc<dyn ObjectStoreBackend>,
@@ -334,18 +371,19 @@ pub struct ObjectStorage {
     /// prefix.
     #[serde(skip)]
     allow_empty_prefix_creation: bool,
-    /// Lazily-built client for read operations. We use `OnceCell` to allow async
-    /// initialization, because serde does not support async function calls from
-    /// deserialization.
-    ///
-    /// When the backend's read and write header sets are equal (the common case,
-    /// including no custom headers at all) this single client serves both roles
-    /// and `write_client` stays empty — preserving the single-connection-pool
-    /// behavior. The two cells diverge only when read and write headers differ.
+    /// Single cached store for backends whose client never depends on `Settings`
+    /// (e.g. `LocalFileSystemObjectStoreBackend`).
     #[serde(skip)]
-    read_client: OnceCell<Arc<dyn ObjectStore>>,
+    fixed_client: OnceCell<Arc<dyn ObjectStore>>,
+    /// Bounded cache of settings-keyed HTTP clients for read operations.
+    /// Serves both read and write roles when headers do not differ.
     #[serde(skip)]
-    write_client: OnceCell<Arc<dyn ObjectStore>>,
+    read_clients: OnceLock<ClientCache<dyn ObjectStore>>,
+    /// Lazily initialized only when read and write headers differ.
+    #[serde(skip)]
+    write_clients: OnceLock<ClientCache<dyn ObjectStore>>,
+    #[serde(skip)]
+    ignored_timeout_warned: AtomicBool,
 }
 
 impl ObjectStorage {
@@ -353,8 +391,10 @@ impl ObjectStorage {
         ObjectStorage {
             backend,
             allow_empty_prefix_creation: false,
-            read_client: OnceCell::new(),
-            write_client: OnceCell::new(),
+            fixed_client: OnceCell::new(),
+            read_clients: OnceLock::new(),
+            write_clients: OnceLock::new(),
+            ignored_timeout_warned: AtomicBool::new(false),
         }
     }
 
@@ -370,7 +410,7 @@ impl ObjectStorage {
     ///
     /// This implementation should not be used in production code.
     pub async fn new_in_memory() -> Result<ObjectStorage, StorageError> {
-        let backend = Arc::new(InMemoryObjectStoreBackend);
+        let backend = Arc::new(InMemoryObjectStoreBackend::new());
         let storage = ObjectStorage::from_backend(backend);
         Ok(storage)
     }
@@ -467,43 +507,51 @@ impl ObjectStorage {
         Ok(storage)
     }
 
-    /// Get the client, initializing it if it hasn't been initialized yet. This is necessary because the
-    /// client is not serializeable and must be initialized after deserialization. Under normal construction
-    /// the original client is returned immediately.
+    /// Get or lazily build an `object_store` client honoring `settings` and `role`.
     #[instrument(skip_all)]
     async fn get_client(
         &self,
         settings: &Settings,
         role: Role,
-    ) -> StorageResult<&Arc<dyn ObjectStore>> {
-        // When read and write headers are equal (the default, and the
-        // no-custom-headers case), a single client serves both roles so we keep
-        // exactly one connection pool. Only when they differ do we build a
-        // second, role-specific client.
-        if self.backend.read_write_headers_differ() {
-            match role {
-                Role::Read => {
-                    self.read_client
-                        .get_or_try_init(|| async {
-                            self.backend.mk_object_store(settings, Role::Read)
-                        })
-                        .await
-                }
-                Role::Write => {
-                    self.write_client
-                        .get_or_try_init(|| async {
-                            self.backend.mk_object_store(settings, Role::Write)
-                        })
-                        .await
-                }
-            }
-        } else {
-            self.read_client
+    ) -> StorageResult<Arc<dyn ObjectStore>> {
+        if !self.backend.client_varies_with_settings() {
+            return self
+                .fixed_client
                 .get_or_try_init(|| async {
-                    self.backend.mk_object_store(settings, Role::Read)
+                    let backend = Arc::clone(&self.backend);
+                    let key =
+                        ClientSettingsKey::from_settings(settings).for_object_store();
+                    run_blocking(move || backend.mk_object_store(&key, Role::Read)).await
                 })
                 .await
+                .map(Arc::clone);
         }
+
+        let full_key = ClientSettingsKey::from_settings(settings);
+        if (full_key.read_timeout() != Timeout::Unset
+            || full_key.operation_timeout() != Timeout::Unset)
+            && !self.ignored_timeout_warned.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                "object_store backend ignores read_timeout_ms and operation_timeout_ms; \
+                 only connect_timeout_ms and operation_attempt_timeout_ms apply"
+            );
+        }
+        let key = full_key.for_object_store();
+
+        let (cache, build_role) =
+            if self.backend.read_write_headers_differ() && role == Role::Write {
+                (self.write_clients.get_or_init(ClientCache::default), Role::Write)
+            } else {
+                (self.read_clients.get_or_init(ClientCache::default), Role::Read)
+            };
+
+        cache
+            .get_or_try_init_async(&key, || async {
+                let backend = Arc::clone(&self.backend);
+                run_blocking(move || backend.mk_object_store(&key, build_role)).await
+            })
+            .await
     }
 
     /// We need this because `object_store`'s local file implementation doesn't sort refs. Since this
@@ -1030,9 +1078,14 @@ pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
     /// Backends without per-role headers (or without an HTTP layer) ignore it.
     fn mk_object_store(
         &self,
-        settings: &Settings,
+        key: &ClientSettingsKey,
         role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError>;
+
+    /// Whether [`Self::mk_object_store`] varies with [`ClientSettingsKey`].
+    fn client_varies_with_settings(&self) -> bool {
+        true
+    }
 
     /// Whether this backend's read and write header sets differ.
     ///
@@ -1085,7 +1138,22 @@ pub trait ObjectStoreBackend: Debug + Display + Sync + Send {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct InMemoryObjectStoreBackend;
+pub struct InMemoryObjectStoreBackend {
+    #[serde(skip, default = "default_in_memory_store")]
+    store: Arc<InMemory>,
+}
+
+impl Default for InMemoryObjectStoreBackend {
+    fn default() -> Self {
+        Self { store: default_in_memory_store() }
+    }
+}
+
+impl InMemoryObjectStoreBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 impl Display for InMemoryObjectStoreBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1101,10 +1169,14 @@ impl ObjectStoreBackend for InMemoryObjectStoreBackend {
 
     fn mk_object_store(
         &self,
-        _settings: &Settings,
+        _key: &ClientSettingsKey,
         _role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError> {
-        Ok(Arc::new(InMemory::new()))
+        Ok(Arc::clone(&self.store) as Arc<dyn ObjectStore>)
+    }
+
+    fn client_varies_with_settings(&self) -> bool {
+        false
     }
 
     fn prefix(&self) -> String {
@@ -1158,7 +1230,7 @@ impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
 
     fn mk_object_store(
         &self,
-        _settings: &Settings,
+        _key: &ClientSettingsKey,
         _role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError> {
         let path = std::fs::canonicalize(&self.path).map_err(|err| {
@@ -1181,6 +1253,10 @@ impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
     }
 
     fn supports_storage_class(&self) -> bool {
+        false
+    }
+
+    fn client_varies_with_settings(&self) -> bool {
         false
     }
 
@@ -1254,7 +1330,7 @@ impl ObjectStoreBackend for HttpObjectStoreBackend {
 
     fn mk_object_store(
         &self,
-        settings: &Settings,
+        key: &ClientSettingsKey,
         // HTTP storage is read-only; its `headers` apply to every (read) request.
         _role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError> {
@@ -1292,24 +1368,12 @@ impl ObjectStoreBackend for HttpObjectStoreBackend {
             }
             client_opts = client_opts.with_default_headers(header_map);
         }
-        let client_opts = with_timeouts(client_opts, settings);
+        let client_opts = with_timeouts(client_opts, key);
 
         let builder = HttpBuilder::new()
             .with_url(&self.url)
             .with_client_options(client_opts)
-            .with_retry(RetryConfig {
-                backoff: BackoffConfig {
-                    init_backoff: core::time::Duration::from_millis(
-                        settings.retries().initial_backoff_ms() as u64,
-                    ),
-                    max_backoff: core::time::Duration::from_millis(
-                        settings.retries().max_backoff_ms() as u64,
-                    ),
-                    base: 2.,
-                },
-                max_retries: settings.retries().max_tries().get() as usize - 1,
-                retry_timeout: core::time::Duration::from_secs(5 * 60),
-            });
+            .with_retry(retry_config(key));
 
         let builder =
             builder.with_http_connector(attribution::AttributedHttpConnector::default());
@@ -1375,7 +1439,7 @@ impl ObjectStoreBackend for S3ObjectStoreBackend {
 
     fn mk_object_store(
         &self,
-        settings: &Settings,
+        key: &ClientSettingsKey,
         role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError> {
         let builder = AmazonS3Builder::new();
@@ -1422,19 +1486,7 @@ impl ObjectStoreBackend for S3ObjectStoreBackend {
             .with_bucket_name(&self.bucket)
             .with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch);
 
-        let builder = builder.with_retry(RetryConfig {
-            backoff: BackoffConfig {
-                init_backoff: core::time::Duration::from_millis(
-                    settings.retries().initial_backoff_ms() as u64,
-                ),
-                max_backoff: core::time::Duration::from_millis(
-                    settings.retries().max_backoff_ms() as u64,
-                ),
-                base: 2.,
-            },
-            max_retries: settings.retries().max_tries().get() as usize - 1,
-            retry_timeout: core::time::Duration::from_secs(5 * 60),
-        });
+        let builder = builder.with_retry(retry_config(key));
 
         // Apply custom headers and timeouts last: read every resolved client
         // option back out and re-pack it with them, so the replacing
@@ -1443,8 +1495,8 @@ impl ObjectStoreBackend for S3ObjectStoreBackend {
             Role::Read => &self.extra_read_headers,
             Role::Write => &self.extra_write_headers,
         };
-        let opts = rebuilt_client_options(headers, settings, |key| {
-            builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(key))
+        let opts = rebuilt_client_options(headers, key, |k| {
+            builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(k))
         })?;
         let builder = match opts {
             Some(opts) => builder.with_client_options(opts),
@@ -1518,7 +1570,7 @@ impl ObjectStoreBackend for AzureObjectStoreBackend {
 
     fn mk_object_store(
         &self,
-        settings: &Settings,
+        key: &ClientSettingsKey,
         // TODO: Azure custom-header support
         _role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError> {
@@ -1556,27 +1608,15 @@ impl ObjectStoreBackend for AzureObjectStoreBackend {
             .fold(builder, |builder, (key, value)| builder.with_config(*key, value));
         // Apply timeouts last, preserving resolved client options. See the
         // matching block in `S3ObjectStoreBackend::mk_object_store` for rationale.
-        let opts = rebuilt_client_options(&[], settings, |key| {
-            builder.get_config_value(&AzureConfigKey::Client(key))
+        let opts = rebuilt_client_options(&[], key, |k| {
+            builder.get_config_value(&AzureConfigKey::Client(k))
         })?;
         let builder = match opts {
             Some(opts) => builder.with_client_options(opts),
             None => builder,
         };
 
-        let builder = builder.with_retry(RetryConfig {
-            backoff: BackoffConfig {
-                init_backoff: core::time::Duration::from_millis(
-                    settings.retries().initial_backoff_ms() as u64,
-                ),
-                max_backoff: core::time::Duration::from_millis(
-                    settings.retries().max_backoff_ms() as u64,
-                ),
-                base: 2.,
-            },
-            max_retries: settings.retries().max_tries().get() as usize - 1,
-            retry_timeout: core::time::Duration::from_secs(5 * 60),
-        });
+        let builder = builder.with_retry(retry_config(key));
 
         let builder =
             builder.with_http_connector(attribution::AttributedHttpConnector::default());
@@ -1640,7 +1680,7 @@ impl ObjectStoreBackend for GcsObjectStoreBackend {
 
     fn mk_object_store(
         &self,
-        settings: &Settings,
+        key: &ClientSettingsKey,
         role: Role,
     ) -> Result<Arc<dyn ObjectStore>, StorageError> {
         let builder = GoogleCloudStorageBuilder::new();
@@ -1686,19 +1726,7 @@ impl ObjectStoreBackend for GcsObjectStoreBackend {
             .iter()
             .fold(builder, |builder, (key, value)| builder.with_config(*key, value));
 
-        let builder = builder.with_retry(RetryConfig {
-            backoff: BackoffConfig {
-                init_backoff: core::time::Duration::from_millis(
-                    settings.retries().initial_backoff_ms() as u64,
-                ),
-                max_backoff: core::time::Duration::from_millis(
-                    settings.retries().max_backoff_ms() as u64,
-                ),
-                base: 2.,
-            },
-            max_retries: settings.retries().max_tries().get() as usize - 1,
-            retry_timeout: core::time::Duration::from_secs(5 * 60),
-        });
+        let builder = builder.with_retry(retry_config(key));
 
         // Apply custom headers and timeouts last, preserving resolved client
         // options. See the matching block in
@@ -1707,8 +1735,8 @@ impl ObjectStoreBackend for GcsObjectStoreBackend {
             Role::Read => &self.extra_read_headers,
             Role::Write => &self.extra_write_headers,
         };
-        let opts = rebuilt_client_options(headers, settings, |key| {
-            builder.get_config_value(&GoogleConfigKey::Client(key))
+        let opts = rebuilt_client_options(headers, key, |k| {
+            builder.get_config_value(&GoogleConfigKey::Client(k))
         })?;
         let builder = match opts {
             Some(opts) => builder.with_client_options(opts),
@@ -2304,7 +2332,7 @@ mod s3_header_tests {
     use std::sync::Arc;
 
     use icechunk_macros::tokio_test;
-    use icechunk_storage::{Settings, s3_config::S3Options};
+    use icechunk_storage::{ClientSettingsKey, Settings, s3_config::S3Options};
 
     use super::{ObjectStorage, ObjectStoreBackend as _, Role, S3ObjectStoreBackend};
 
@@ -2345,7 +2373,7 @@ mod s3_header_tests {
         let settings = Settings::default();
         let read_client = storage.get_client(&settings, Role::Read).await.unwrap();
         let write_client = storage.get_client(&settings, Role::Write).await.unwrap();
-        Arc::ptr_eq(read_client, write_client)
+        Arc::ptr_eq(&read_client, &write_client)
     }
 
     /// No headers, or equal read/write sets (in any order) -> a single shared
@@ -2392,15 +2420,17 @@ mod s3_header_tests {
             &[("x-amz-meta-reader", "r")],
             &[("x-amz-acl", "bucket-owner-full-control")],
         );
-        assert!(b.mk_object_store(&Settings::default(), Role::Read).is_ok());
-        assert!(b.mk_object_store(&Settings::default(), Role::Write).is_ok());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, Role::Read).is_ok());
+        assert!(b.mk_object_store(&key, Role::Write).is_ok());
     }
 
     /// An invalid header name surfaces as an error at client-build time.
     #[test]
     fn test_mk_object_store_invalid_header_errs() {
         let b = backend(&[], &[("bad header", "v")]);
-        assert!(b.mk_object_store(&Settings::default(), Role::Write).is_err());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, Role::Write).is_err());
     }
 
     /// Headers round-trip through serde, and `skip_serializing_if` keeps the
@@ -2425,7 +2455,7 @@ mod s3_header_tests {
 mod http_tests {
     use std::collections::HashMap;
 
-    use icechunk_storage::Settings;
+    use icechunk_storage::{ClientSettingsKey, Settings};
 
     use super::{HttpObjectStoreBackend, ObjectStoreBackend as _};
 
@@ -2453,14 +2483,16 @@ mod http_tests {
     #[test]
     fn test_mk_object_store_opts_only() {
         let b = backend(&[("allow_http", "true")], &[]);
-        assert!(b.mk_object_store(&Settings::default(), super::Role::Read).is_ok());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, super::Role::Read).is_ok());
     }
 
     /// Store builds with headers only (no opts).
     #[test]
     fn test_mk_object_store_headers_only() {
         let b = backend(&[], &[("Authorization", "Bearer token123")]);
-        assert!(b.mk_object_store(&Settings::default(), super::Role::Read).is_ok());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, super::Role::Read).is_ok());
     }
 
     /// Store builds when both opts and headers are present — the opts-clobber
@@ -2469,40 +2501,44 @@ mod http_tests {
     fn test_mk_object_store_opts_and_headers() {
         let b =
             backend(&[("allow_http", "true")], &[("Authorization", "Bearer token123")]);
-        assert!(b.mk_object_store(&Settings::default(), super::Role::Read).is_ok());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, super::Role::Read).is_ok());
     }
 
     /// A header name containing a space is invalid and must return Err.
     #[test]
     fn test_mk_object_store_invalid_header_name() {
         let b = backend(&[], &[("bad header", "value")]);
-        assert!(b.mk_object_store(&Settings::default(), super::Role::Read).is_err());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, super::Role::Read).is_err());
     }
 
     /// A header value containing a newline is invalid and must return Err.
     #[test]
     fn test_mk_object_store_invalid_header_value() {
         let b = backend(&[], &[("X-Custom", "val\nue")]);
-        assert!(b.mk_object_store(&Settings::default(), super::Role::Read).is_err());
+        let key = ClientSettingsKey::from_settings(&Settings::default());
+        assert!(b.mk_object_store(&key, super::Role::Read).is_err());
     }
 }
 
 #[cfg(all(test, any(feature = "s3", feature = "gcs", feature = "azure")))]
 mod timeout_tests {
-    use icechunk_storage::{Settings, TimeoutSettings};
+    use icechunk_storage::{ClientSettingsKey, Settings, TimeoutSettings};
     use object_store::{ClientConfigKey, ClientOptions};
 
     use super::{rebuilt_client_options, with_timeouts};
 
-    fn settings(connect_ms: Option<u32>, attempt_ms: Option<u32>) -> Settings {
-        Settings {
+    fn key(connect_ms: Option<u32>, attempt_ms: Option<u32>) -> ClientSettingsKey {
+        let settings = Settings {
             timeouts: Some(TimeoutSettings {
                 connect_timeout_ms: connect_ms,
                 operation_attempt_timeout_ms: attempt_ms,
                 ..Default::default()
             }),
             ..Default::default()
-        }
+        };
+        ClientSettingsKey::from_settings(&settings).for_object_store()
     }
 
     fn timeouts(opts: &ClientOptions) -> (Option<String>, Option<String>) {
@@ -2518,15 +2554,16 @@ mod timeout_tests {
             .with_config(ClientConfigKey::ConnectTimeout, "7s")
             .with_config(ClientConfigKey::Timeout, "5s");
         let kept = (Some("7s".to_string()), Some("5s".to_string()));
+        let default_key = ClientSettingsKey::from_settings(&Settings::default());
 
-        assert_eq!(timeouts(&with_timeouts(config.clone(), &Settings::default())), kept);
-        assert_eq!(timeouts(&with_timeouts(config.clone(), &settings(None, None))), kept);
+        assert_eq!(timeouts(&with_timeouts(config.clone(), &default_key)), kept);
+        assert_eq!(timeouts(&with_timeouts(config.clone(), &key(None, None))), kept);
         assert_eq!(
-            timeouts(&with_timeouts(config.clone(), &settings(Some(2_000), Some(3_000)))),
+            timeouts(&with_timeouts(config.clone(), &key(Some(2_000), Some(3_000)))),
             (Some("2s".to_string()), Some("3s".to_string()))
         );
         assert_eq!(
-            timeouts(&with_timeouts(config, &settings(Some(0), Some(0)))),
+            timeouts(&with_timeouts(config, &key(Some(0), Some(0)))),
             (None, None)
         );
     }
@@ -2548,13 +2585,17 @@ mod timeout_tests {
             }),
             ..Default::default()
         };
-        for no_rebuild in [Settings::default(), settings(None, None), unmapped] {
+        for no_rebuild in [
+            ClientSettingsKey::from_settings(&Settings::default()),
+            key(None, None),
+            ClientSettingsKey::from_settings(&unmapped).for_object_store(),
+        ] {
             assert!(
                 rebuilt_client_options(&[], &no_rebuild, read_config).unwrap().is_none()
             );
         }
 
-        let opts = rebuilt_client_options(&[], &settings(None, Some(0)), read_config)
+        let opts = rebuilt_client_options(&[], &key(None, Some(0)), read_config)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2562,5 +2603,138 @@ mod timeout_tests {
             Some("http://proxy:3128")
         );
         assert_eq!(opts.get_config_value(&ClientConfigKey::Timeout), None);
+    }
+}
+
+#[cfg(test)]
+mod client_cache_tests {
+    use icechunk_macros::tokio_test;
+    use icechunk_storage::{
+        ConcurrencySettings, RetriesSettings, Settings, StorageContext, TimeoutSettings,
+    };
+
+    use super::*;
+
+    #[tokio_test]
+    async fn in_memory_preserves_state_and_pointer_across_settings() {
+        let storage = ObjectStorage::new_in_memory().await.unwrap();
+        let default_settings = Settings::default();
+        let ctx1 = StorageContext::unattributed(&default_settings);
+        storage
+            .put_object(
+                &ctx1,
+                "repo",
+                Bytes::from_static(b"hello-world"),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap()
+            .must_write()
+            .unwrap();
+
+        let custom = Settings {
+            timeouts: Some(TimeoutSettings {
+                operation_attempt_timeout_ms: Some(250),
+                ..Default::default()
+            }),
+            retries: Some(RetriesSettings {
+                max_tries: NonZeroU16::new(2),
+                initial_backoff_ms: Some(5),
+                max_backoff_ms: Some(10),
+            }),
+            ..Default::default()
+        };
+
+        let c1 = storage.get_client(&default_settings, Role::Read).await.unwrap();
+        let c2 = storage.get_client(&custom, Role::Read).await.unwrap();
+        assert!(Arc::ptr_eq(&c1, &c2));
+        assert!(storage.read_clients.get().is_none());
+        assert!(storage.write_clients.get().is_none());
+
+        let ctx2 = StorageContext::unattributed(&custom);
+        let (mut stream, _) =
+            storage.get_object_range(&ctx2, "repo", None).await.unwrap();
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(buf, b"hello-world");
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio_test]
+    async fn http_storage_rebuilds_only_on_client_baked_settings() {
+        let url = Url::parse("http://127.0.0.1:1").unwrap();
+        let storage = ObjectStorage::new_http(&url, None, None).unwrap();
+
+        let s_default = Settings::default();
+        let s_per_request = Settings {
+            concurrency: Some(ConcurrencySettings {
+                max_concurrent_requests_for_object: NonZeroU16::new(9),
+                ideal_concurrent_request_size: None,
+            }),
+            storage_class: Some("GLACIER".to_string()),
+            ..Default::default()
+        };
+        let s_ignored_timeouts = Settings {
+            timeouts: Some(TimeoutSettings {
+                read_timeout_ms: Some(123),
+                operation_timeout_ms: Some(456),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let s_custom_attempt = Settings {
+            timeouts: Some(TimeoutSettings {
+                operation_attempt_timeout_ms: Some(250),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let c1 = storage.get_client(&s_default, Role::Read).await.unwrap();
+        let c2 = storage.get_client(&s_per_request, Role::Read).await.unwrap();
+        let c3 = storage.get_client(&s_ignored_timeouts, Role::Read).await.unwrap();
+        let c4 = storage.get_client(&s_custom_attempt, Role::Read).await.unwrap();
+
+        assert!(Arc::ptr_eq(&c1, &c2));
+        assert!(Arc::ptr_eq(&c1, &c3));
+        assert!(!Arc::ptr_eq(&c1, &c4));
+    }
+
+    #[cfg(feature = "s3")]
+    #[tokio_test]
+    async fn role_specific_clients_refresh_on_settings_change() {
+        let storage = ObjectStorage::new_s3(
+            "testbucket".to_string(),
+            Some("p".to_string()),
+            None,
+            Some(S3Options::default().with_region("us-east-1")),
+            vec![("x-read".to_string(), "1".to_string())],
+            vec![("x-write".to_string(), "1".to_string())],
+        )
+        .await
+        .unwrap();
+
+        let s1 = Settings::default();
+        let s2 = Settings {
+            timeouts: Some(TimeoutSettings {
+                operation_attempt_timeout_ms: Some(300),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let r1 = storage.get_client(&s1, Role::Read).await.unwrap();
+        let w1 = storage.get_client(&s1, Role::Write).await.unwrap();
+        let r2 = storage.get_client(&s2, Role::Read).await.unwrap();
+        let w2 = storage.get_client(&s2, Role::Write).await.unwrap();
+
+        assert!(!Arc::ptr_eq(&r1, &w1));
+        assert!(!Arc::ptr_eq(&r1, &r2));
+        assert!(!Arc::ptr_eq(&w1, &w2));
+        assert!(!Arc::ptr_eq(&r2, &w2));
     }
 }
