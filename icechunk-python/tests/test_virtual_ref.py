@@ -1,3 +1,4 @@
+import pickle
 import uuid
 import warnings
 from collections.abc import Sized
@@ -19,6 +20,7 @@ from icechunk import (
     VirtualChunkSpec,
     containers_credentials,
     gcs_credentials,
+    gcs_store,
     http_store,
     in_memory_storage,
     local_filesystem_storage,
@@ -540,6 +542,30 @@ def test_requester_pays_is_the_readers_opt_in() -> None:
                 "s3://rp/", ObjectStoreConfig.S3(S3Options(requester_pays=True))
             )
         )
+
+
+def test_requester_pays_credentials_survive_pickle(tmp_path: Path) -> None:
+    config = RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        VirtualChunkContainer("s3://rp/", s3_store(region="us-east-1"))
+    )
+    config.set_virtual_chunk_container(VirtualChunkContainer("gs://rp/", gcs_store()))
+    credentials = containers_credentials(
+        {
+            "s3://rp/": s3_credentials(from_env=True, requester_pays=True),
+            "gs://rp/": gcs_credentials(from_env=True, billing_project="reader-project"),
+        }
+    )
+    repo = Repository.create(
+        storage=local_filesystem_storage(str(tmp_path)),
+        config=config,
+        authorize_virtual_chunk_access=credentials,
+    )
+
+    # the Dask / multiprocessing path: repos and sessions travel pickled
+    repo = pickle.loads(pickle.dumps(repo))
+    session = pickle.loads(pickle.dumps(repo.readonly_session("main")))
+    assert session.snapshot_id == repo.lookup_branch("main")
 
 
 def test_cannot_write_invalid_urls(any_spec_version: int | None) -> None:

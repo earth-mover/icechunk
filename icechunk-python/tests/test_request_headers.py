@@ -10,11 +10,13 @@ reads it back with a raw S3 client
 
 import pickle
 import uuid
+from typing import Any
 
 import numpy as np
 import pytest
 
 import icechunk as ic
+import icechunk.storage
 import zarr
 from tests.conftest import Permission, get_minio_client
 
@@ -89,3 +91,32 @@ def test_write_headers_survive_pickle_and_reach_storage() -> None:
 
     head = client.head_object(Bucket=BUCKET, Key=chunk_keys[0])
     assert head.get("Metadata", {}).get(WRITE_HEADER_META_KEY) == WRITE_HEADER_VALUE
+
+
+def test_gcs_billing_project_bills_reads_and_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Rust tests check the header reaches GCS; this checks gcs_storage sends it
+    # on both roles and keeps the caller's own headers.
+    calls: list[dict[str, Any]] = []
+
+    class RecordingStorage:
+        @staticmethod
+        def new_gcs(**kwargs: Any) -> None:
+            calls.append(kwargs)
+
+    monkeypatch.setattr(icechunk.storage, "Storage", RecordingStorage)
+    ic.gcs_storage(
+        bucket="b",
+        prefix="p",
+        from_env=True,
+        headers={"x-goog-acl": "private"},
+        billing_project="reader-project",
+    )
+    ic.gcs_storage(bucket="b", prefix="p", from_env=True)
+
+    assert calls[0]["headers"] == {
+        "x-goog-acl": "private",
+        "x-goog-user-project": "reader-project",
+    }
+    assert calls[1]["headers"] is None

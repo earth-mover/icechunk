@@ -10,8 +10,6 @@ use std::collections::HashMap;
 use crate::common::capture::{CapturedRequest, FakeStore, RequesterPays};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
-#[cfg(feature = "object-store-gcs")]
-use icechunk::config::{GcsCredentials, GcsStaticCredentials};
 use icechunk::{
     ObjectStoreConfig, Storage,
     config::{Credentials, S3Credentials, S3Options, S3StaticCredentials},
@@ -19,6 +17,11 @@ use icechunk::{
     new_s3_object_store_storage, new_s3_storage,
     storage::{RequestAttribution, Settings, StorageContext, UNATTRIBUTED_LABELS},
     virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver},
+};
+#[cfg(feature = "object-store-gcs")]
+use icechunk::{
+    config::{GcsCredentials, GcsStaticCredentials},
+    storage::new_gcs_storage,
 };
 use icechunk_macros::tokio_test;
 
@@ -343,4 +346,127 @@ async fn gcs_refusal_says_how_to_agree_to_pay() {
     .await
     .unwrap();
     assert_eq!(bytes.as_ref(), b"0123");
+}
+
+/// What a repository or session goes through when it's pickled, e.g. for a
+/// dask worker.
+fn pickled(resolver: &VirtualChunkResolver) -> VirtualChunkResolver {
+    rmp_serde::from_slice(&rmp_serde::to_vec(resolver).unwrap()).unwrap()
+}
+
+/// The reader's agreement to pay survives pickling.
+#[tokio_test]
+async fn requester_pays_survives_pickling() {
+    let store = FakeStore::start().await;
+    put_virtual_object(&store).await;
+    let s3_prefix = "s3://virtual-bucket/".to_string();
+    let s3 = VirtualChunkContainer::new(
+        s3_prefix.clone(),
+        ObjectStoreConfig::S3Compatible(s3_options(&store, false)),
+    )
+    .unwrap();
+    let resolver = pickled(&VirtualChunkResolver::new(
+        [s3].into_iter(),
+        HashMap::from([(s3_prefix, Some(Credentials::S3RequesterPays(static_creds())))]),
+        Settings::default(),
+    ));
+    resolver
+        .fetch_chunk(
+            "s3://virtual-bucket/some/file.nc",
+            &(0..4),
+            None,
+            RequestAttribution::without_node(&UNATTRIBUTED_LABELS),
+        )
+        .await
+        .unwrap();
+    assert_request_payer(&store.requests(), true);
+}
+
+#[cfg(feature = "object-store-gcs")]
+#[tokio_test]
+async fn gcs_requester_pays_survives_pickling() {
+    let store = FakeStore::start().await;
+    put_virtual_object(&store).await;
+    let prefix = "gs://virtual-bucket/".to_string();
+    let gcs = VirtualChunkContainer::new(prefix.clone(), fake_gcs_config()).unwrap();
+    let credentials = Credentials::GcsRequesterPays {
+        credentials: fake_gcs_credentials(&store),
+        billing_project: "reader-project".to_string(),
+    };
+    let resolver = pickled(&VirtualChunkResolver::new(
+        [gcs].into_iter(),
+        HashMap::from([(prefix, Some(credentials))]),
+        Settings::default(),
+    ));
+    resolver
+        .fetch_chunk(
+            "gs://virtual-bucket/some/file.nc",
+            &(0..4),
+            None,
+            RequestAttribution::without_node(&UNATTRIBUTED_LABELS),
+        )
+        .await
+        .unwrap();
+    let requests = store.requests();
+    assert!(!requests.is_empty());
+    for r in &requests {
+        assert_eq!(
+            r.user_project.as_deref(),
+            Some("reader-project"),
+            "{} {}",
+            r.method,
+            r.path
+        );
+    }
+}
+
+/// A GCS repository's own storage bills its project on reads and writes, as
+/// Python's `gcs_storage(billing_project=...)` sets it up.
+#[cfg(feature = "object-store-gcs")]
+#[tokio_test]
+async fn gcs_storage_bills_its_project() {
+    let store = FakeStore::start().await;
+    let billing = vec![("x-goog-user-project".to_string(), "reader-project".to_string())];
+    let storage = new_gcs_storage(
+        "bucket".to_string(),
+        Some("prefix".to_string()),
+        Some(fake_gcs_credentials(&store)),
+        Some(HashMap::from([("allow_http".to_string(), "true".to_string())])),
+        billing.clone(),
+        billing,
+    )
+    .unwrap();
+    let settings = storage.default_settings().await.unwrap();
+    let ctx = StorageContext::unattributed(&settings);
+    storage
+        .put_object(
+            &ctx,
+            "chunks/c",
+            Bytes::from_static(b"chunk"),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap()
+        .must_write()
+        .unwrap();
+    let (mut reader, _) =
+        storage.get_object(&ctx, "chunks/c", Some(&(0..3))).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf).await.unwrap();
+    assert_eq!(buf, b"chu");
+
+    let requests = store.requests();
+    let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert!(methods.contains(&"PUT") && methods.contains(&"GET"), "{requests:#?}");
+    for r in &requests {
+        assert_eq!(
+            r.user_project.as_deref(),
+            Some("reader-project"),
+            "{} {}",
+            r.method,
+            r.path
+        );
+    }
 }
