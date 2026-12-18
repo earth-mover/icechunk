@@ -253,8 +253,7 @@ def s3_credentials(
         obtained are stored, and they can be sent over the network if you pickle the session/repo.
     requester_pays: bool
         Agree to pay to read a requester-pays bucket. You pay for every request and
-        all the data you download, which can cost a lot. Pass the result to
-        ``containers_credentials``.
+        all the data you download. Pass the result to ``containers_credentials``.
     """
     if requester_pays:
         if anonymous:
@@ -436,10 +435,9 @@ def gcs_credentials(
     If all arguments are None, credentials are fetched from the operative system environment.
 
     Pass ``billing_project`` to read a requester-pays bucket. You agree to pay for every
-    request and all the data you download, billed to that Google Cloud project, which
-    can cost a lot. Google bills the project even if the bucket isn't requester pays,
-    so only set it for buckets that need it. Pass the result to
-    ``containers_credentials``.
+    request and all the data you download, billed to that Google Cloud project. Google
+    bills the project even if the bucket isn't requester pays, so only set it for
+    buckets that need it. Pass the result to ``containers_credentials``.
     """
     if billing_project is not None:
         if anonymous:

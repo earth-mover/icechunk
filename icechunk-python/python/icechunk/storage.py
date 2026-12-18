@@ -260,7 +260,7 @@ def s3_storage(
         If set to 0, timeout is disabled. Default: 60.
     requester_pays: bool
         Agree to pay to use a requester-pays bucket. You pay for every request and
-        all the data you download, which can cost a lot.
+        all the data you download.
     checksum_algorithm: ChecksumAlgorithm | None
         Override the checksum algorithm used for write requests (PutObject,
         UploadPart, DeleteObjects). When ``None`` (default) the AWS SDK picks
@@ -766,9 +766,9 @@ def gcs_storage(
         role on a key conflict.
     billing_project: str | None
         Agree to pay to use a requester-pays bucket, billed to this Google Cloud
-        project. You pay for every request and all the data you download, which can
-        cost a lot. Google bills the project even if the bucket isn't requester pays,
-        so only set it for buckets that need it.
+        project. You pay for every request and all the data you download. Google bills
+        the project even if the bucket isn't requester pays, so only set it for buckets
+        that need it.
     """
     credentials = gcs_credentials(
         service_account_file=service_account_file,

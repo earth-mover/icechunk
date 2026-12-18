@@ -96,7 +96,7 @@ class S3Options:
             Default: None
         requester_pays: bool
             Agree to pay to use a requester-pays bucket. You pay for every
-            request and all the data you download. A virtual chunk container 
+            request and all the data you download. A virtual chunk container
             can't set it: readers agree to pay with
             ``s3_credentials(..., requester_pays=True)``.
             Default: False

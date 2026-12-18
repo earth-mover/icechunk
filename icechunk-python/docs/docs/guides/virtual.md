@@ -257,7 +257,7 @@ S3 virtual references require configuring credential for the store to be able to
 ##### Requester pays
 
 !!! warning "You pay to read a requester-pays bucket"
-    With `requester_pays=True`, you agree to pay for every request and all the data you download from the bucket. 
+    With `requester_pays=True`, you agree to pay for every request and all the data you download from the bucket.
 
 To read virtual chunks from a [requester-pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket, agree to pay when you open the repository:
 

@@ -784,11 +784,11 @@ pub enum Credentials {
     /// `None` for an `http://`/`https://` container.
     HttpAccess,
     /// S3 credentials that agree to pay to read a requester-pays bucket: every
-    /// request and all the data downloaded, which can cost a lot.
+    /// request and all the data downloaded.
     S3RequesterPays(S3Credentials),
     /// GCS credentials that agree to pay to read a requester-pays bucket: every
-    /// request and all the data downloaded, billed to `billing_project`, which can
-    /// cost a lot. Google bills the project even if the bucket isn't requester pays.
+    /// request and all the data downloaded, billed to `billing_project`. Google
+    /// bills the project even if the bucket isn't requester pays.
     #[cfg(feature = "object-store-gcs")]
     GcsRequesterPays {
         credentials: GcsCredentials,

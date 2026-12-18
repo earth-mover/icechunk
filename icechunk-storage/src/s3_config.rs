@@ -40,8 +40,8 @@ pub struct S3Options {
     pub force_path_style: bool,
     pub network_stream_timeout_seconds: Option<u32>,
     /// Agree to pay to use a requester-pays bucket: every request and all the
-    /// data downloaded, which can cost a lot. A virtual chunk container can't
-    /// set it; readers agree to pay with `Credentials::S3RequesterPays`.
+    /// data downloaded. A virtual chunk container can't set it; readers agree
+    /// to pay with `Credentials::S3RequesterPays`.
     #[serde(default)]
     pub requester_pays: bool,
     #[serde(default)]
