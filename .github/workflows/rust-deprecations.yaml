@@ -54,8 +54,6 @@ jobs:
       - name: Update dependencies to the newest compatible versions
         run: |
           cargo update
-          # Same aws-lc-sys workaround as the zarrs-upstream-build recipe in the Justfile
-          cargo update -p cc --precise 1.5.1
 
       - name: Check for deprecated APIs
         id: deprecated
