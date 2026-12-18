@@ -1,6 +1,6 @@
 from collections.abc import Iterable
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -275,10 +275,13 @@ class IcechunkStore(Store, SyncMixin):
             key, location, offset, length, checksum, validate_container
         )
 
+    @overload
     def array_chunk_iterator(
         self,
         array_path: str,
-        batch_size: int = 100_000,
+        batch_size: int = ...,
+        *,
+        include_checksums: Literal[False] = ...,
     ) -> AsyncCloseableIterator[
         tuple[
             "np.ndarray[tuple[int, int], np.dtype[np.uint32]]",  # coords (n, ndim)
@@ -288,7 +291,63 @@ class IcechunkStore(Store, SyncMixin):
             "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # lengths (n,)
             dict[int, bytes],  # inlined
         ]
-    ]:
+    ]: ...
+
+    @overload
+    def array_chunk_iterator(
+        self,
+        array_path: str,
+        batch_size: int = ...,
+        *,
+        include_checksums: Literal[True],
+    ) -> AsyncCloseableIterator[
+        tuple[
+            "np.ndarray[tuple[int, int], np.dtype[np.uint32]]",  # coords (n, ndim)
+            "np.ndarray[tuple[int], np.dtype[np.uint8]]",  # kinds (n,)
+            list[str],  # paths
+            "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # offsets (n,)
+            "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # lengths (n,)
+            dict[int, bytes],  # inlined
+            list[str | None],  # etag_checksum
+            "np.ndarray[tuple[int], np.dtype[np.uint32]]",  # last_updated_at_checksum
+        ]
+    ]: ...
+
+    @overload
+    def array_chunk_iterator(
+        self,
+        array_path: str,
+        batch_size: int = ...,
+        *,
+        include_checksums: bool,
+    ) -> AsyncCloseableIterator[
+        tuple[
+            "np.ndarray[tuple[int, int], np.dtype[np.uint32]]",  # coords (n, ndim)
+            "np.ndarray[tuple[int], np.dtype[np.uint8]]",  # kinds (n,)
+            list[str],  # paths
+            "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # offsets (n,)
+            "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # lengths (n,)
+            dict[int, bytes],  # inlined
+        ]
+        | tuple[
+            "np.ndarray[tuple[int, int], np.dtype[np.uint32]]",  # coords (n, ndim)
+            "np.ndarray[tuple[int], np.dtype[np.uint8]]",  # kinds (n,)
+            list[str],  # paths
+            "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # offsets (n,)
+            "np.ndarray[tuple[int], np.dtype[np.uint64]]",  # lengths (n,)
+            dict[int, bytes],  # inlined
+            list[str | None],  # etag_checksum
+            "np.ndarray[tuple[int], np.dtype[np.uint32]]",  # last_updated_at_checksum
+        ]
+    ]: ...
+
+    def array_chunk_iterator(
+        self,
+        array_path: str,
+        batch_size: int = 100_000,
+        *,
+        include_checksums: bool = False,
+    ) -> AsyncCloseableIterator[Any]:
         """Async iterator yielding columnar batches of chunk references for one array.
 
         Each batch is a 6-tuple; row ``i`` across the columns describes one
@@ -319,14 +378,36 @@ class IcechunkStore(Store, SyncMixin):
         yielding — relative ``vcc://name/path`` forms expand to absolute URLs;
         absolute URLs pass through unchanged. Missing chunks are not yielded.
 
+        With ``include_checksums=True`` each batch is an 8-tuple: the six
+        columns above, then two more in the same row order::
+
+            etag_checksum:             list[str | None]     ETag of a virtual
+                                                             row; None for other
+                                                             rows and for virtual
+                                                             rows without one
+            last_updated_at_checksum:  np.ndarray[uint32]   last-modified time of
+                                                             a virtual row, in
+                                                             seconds since the
+                                                             epoch; 0 otherwise
+
+        These are the two checksum forms of ``VirtualChunkSpec``
+        (``etag_checksum``, ``last_updated_at_checksum``). A virtual row has
+        at most one of the two. The last-modified time is whole seconds; to
+        pass it back to ``set_virtual_ref`` convert it to a timezone-aware
+        ``datetime``. A stored last-modified checksum of exactly 0
+        (1970-01-01) reads the same as no checksum.
+
         Parameters
         ----------
         array_path : str
             Zarr path to the array (e.g. ``"a"`` or ``"/group/var"``).
         batch_size : int
             Maximum number of rows per batch.
+        include_checksums : bool
+            Also yield the ``etag_checksum`` and ``last_updated_at_checksum``
+            columns. Default is False, which keeps the 6-tuple.
         """
-        return self._store.array_chunk_iterator(array_path, batch_size)
+        return self._store.array_chunk_iterator(array_path, batch_size, include_checksums)
 
     async def set_virtual_ref_async(
         self,
