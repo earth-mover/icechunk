@@ -440,6 +440,8 @@ def gcs_credentials(
     buckets that need it. Pass the result to ``containers_credentials``.
     """
     if billing_project is not None:
+        if not billing_project:
+            raise ValueError("billing_project can't be empty")
         if anonymous:
             raise ValueError("GCS needs credentials to bill a requester-pays read")
         return Credentials.GcsRequesterPays(

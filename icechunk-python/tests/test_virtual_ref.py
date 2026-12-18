@@ -20,6 +20,7 @@ from icechunk import (
     VirtualChunkSpec,
     containers_credentials,
     gcs_credentials,
+    gcs_storage,
     gcs_store,
     http_store,
     in_memory_storage,
@@ -534,6 +535,23 @@ def test_requester_pays_is_the_readers_opt_in() -> None:
         s3_storage(bucket="b", prefix="p", anonymous=True, requester_pays=True)
     with pytest.raises(ValueError, match="needs credentials"):
         gcs_credentials(anonymous=True, billing_project="reader-project")
+    with pytest.raises(ValueError, match="needs credentials"):
+        gcs_storage(
+            bucket="b", prefix="p", anonymous=True, billing_project="reader-project"
+        )
+    with pytest.raises(ValueError, match="empty"):
+        gcs_credentials(from_env=True, billing_project="")
+    with pytest.raises(ValueError, match="empty"):
+        gcs_storage(bucket="b", prefix="p", from_env=True, billing_project="")
+    # the header can't also be set by hand, in any case
+    with pytest.raises(ValueError, match="not both"):
+        gcs_storage(
+            bucket="b",
+            prefix="p",
+            from_env=True,
+            read_headers={"X-Goog-User-Project": "other-project"},
+            billing_project="reader-project",
+        )
 
     # a container can't make its readers pay
     with pytest.raises(ValueError, match="requester_pays"):

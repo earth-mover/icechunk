@@ -783,6 +783,19 @@ def gcs_storage(
         scatter_initial_credentials=scatter_initial_credentials,
     )
     if billing_project is not None:
+        if not billing_project:
+            raise ValueError("billing_project can't be empty")
+        if anonymous:
+            raise ValueError("GCS needs credentials to bill a requester-pays bucket")
+        if any(
+            name.lower() == "x-goog-user-project"
+            for role_headers in (headers, read_headers, write_headers)
+            for name in role_headers or {}
+        ):
+            raise ValueError(
+                "Set the billing project with billing_project or with the "
+                "x-goog-user-project header, not both"
+            )
         headers = {**(headers or {}), "x-goog-user-project": billing_project}
     return Storage.new_gcs(
         bucket=bucket,
