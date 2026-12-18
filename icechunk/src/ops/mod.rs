@@ -240,7 +240,16 @@ pub fn pointed_snapshots_v2(
     let res = stream::iter(ids)
         .map(move |id| {
             let asset_manager = Arc::clone(&asset_manager);
-            async move { asset_manager.fetch_snapshot(&id).await }
+            // Spawn so the body is read while the consumer does not poll this stream:
+            // R2 resets a response that stays unread for about two minutes.
+            let mut fetch = AbortOnDrop(crate::rt::spawn(async move {
+                asset_manager.fetch_snapshot(&id).await
+            }));
+            async move {
+                (&mut fetch.0)
+                    .await
+                    .map_err(|err| RepositoryError::capture(err.into()))?
+            }
         })
         .buffer_unordered(max_concurrent_fetches.get() as usize);
     Ok(res)
@@ -656,15 +665,18 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use futures::TryStreamExt as _;
-    use std::{collections::HashSet, num::NonZeroU16, sync::Arc};
+    use std::{collections::HashSet, num::NonZeroU16, sync::Arc, time::Duration};
 
     use bytes::Bytes;
 
     use crate::{
         Repository, Storage,
-        format::{Path, SNAPSHOTS_FILE_PATH, format_constants::SpecVersionBin},
+        format::{
+            Path, SNAPSHOTS_FILE_PATH, SnapshotId, format_constants::SpecVersionBin,
+        },
         new_in_memory_storage,
         ops::pointed_snapshots,
+        storage::latency::LatencyStorage,
         test_utils::{logging_asset_manager, repo_with_converging_refs},
     };
 
@@ -760,6 +772,46 @@ mod tests {
             .filter(|(_, path)| path.starts_with(SNAPSHOTS_FILE_PATH))
             .count();
         assert_eq!(snapshot_reads, 6);
+        Ok(())
+    }
+
+    /// GC holds the stream unpolled while it walks one snapshot's manifests;
+    /// the other started fetches must still run to the end.
+    #[tokio::test]
+    async fn test_pointed_snapshots_v2_fetches_finish_while_unpolled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_converging_refs(&backend).await?;
+        let ids: Vec<SnapshotId> = pointed_snapshots(
+            Arc::clone(repo.asset_manager()),
+            None,
+            &HashSet::new(),
+            NonZeroU16::new(10).unwrap(),
+        )
+        .await?
+        .map_ok(|snap| snap.id())
+        .try_collect()
+        .await?;
+        assert_eq!(ids.len(), 6);
+
+        let slow: Arc<dyn Storage + Send + Sync> =
+            Arc::new(LatencyStorage::new(Arc::clone(&backend), 0, 10));
+        let slow_repo = Repository::open(slow).execute().await?;
+        let asset_manager = Arc::clone(slow_repo.asset_manager());
+        let no_extra_roots = HashSet::new();
+        let snaps = pointed_snapshots(
+            Arc::clone(&asset_manager),
+            None,
+            &no_extra_roots,
+            NonZeroU16::new(10).unwrap(),
+        )
+        .await?;
+        let mut snaps = std::pin::pin!(snaps);
+        assert!(snaps.try_next().await?.is_some());
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cached = ids.iter().filter(|id| asset_manager.is_snapshot_cached(id)).count();
+        assert_eq!(cached, ids.len());
         Ok(())
     }
 }
