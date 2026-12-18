@@ -424,7 +424,7 @@ icechunk.in_memory_storage()
 ### Requester-pays buckets
 
 !!! warning "You pay to use a requester-pays bucket"
-    These options make you pay for every request and all the data you download from the bucket. Reading a lot of data can cost a lot of money.
+    These options make you pay for every request and all the data you download from the bucket. 
 
 To open a repository in a requester-pays bucket, agree to pay:
 
