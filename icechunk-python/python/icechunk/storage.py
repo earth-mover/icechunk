@@ -163,16 +163,10 @@ def s3_store(
 ) -> ObjectStoreConfig.S3Compatible | ObjectStoreConfig.S3:
     """Build an ObjectStoreConfig instance for S3 or S3 compatible object stores.
 
-    ``requester_pays`` is deprecated: a virtual chunk container can't make its readers
-    pay, so ``True`` raises. Readers agree to pay with
-    ``s3_credentials(..., requester_pays=True)``.
+    ``requester_pays`` declares a virtual chunk container's bucket requester pays.
+    Readers must then also agree to pay, with
+    ``s3_credentials(..., requester_pays=True)``. Either one alone is an error.
     """
-    if requester_pays:
-        raise ValueError(
-            "A virtual chunk container can't set requester_pays. Each reader agrees to "
-            "pay when they open the repository, by authorizing the container with "
-            "s3_credentials(..., requester_pays=True)."
-        )
 
     options = S3Options(
         region=region,
@@ -694,6 +688,7 @@ def hf_storage(
 
 def gcs_store(
     opts: dict[str, str] | None = None,
+    requester_pays: bool = False,
 ) -> ObjectStoreConfig.Gcs:
     """Build an ObjectStoreConfig instance for Google Cloud Storage object stores.
 
@@ -701,7 +696,13 @@ def gcs_store(
     ----------
     opts: dict[str, str] | None
         A dictionary of options for the Google Cloud Storage object store. See https://docs.rs/object_store/latest/object_store/gcp/enum.GoogleConfigKey.html#variants for a list of possible configuration keys.
+    requester_pays: bool
+        Declare a virtual chunk container's bucket requester pays. Readers must then
+        also agree to pay, with ``gcs_credentials(..., billing_project=...)``. Either
+        one alone is an error.
     """
+    if requester_pays:
+        opts = {**(opts or {}), "requester_pays": "true"}
     return ObjectStoreConfig.Gcs(opts)
 
 

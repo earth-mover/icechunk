@@ -253,7 +253,8 @@ def s3_credentials(
         obtained are stored, and they can be sent over the network if you pickle the session/repo.
     requester_pays: bool
         Agree to pay to read a requester-pays bucket. You pay for every request and
-        all the data you download. Pass the result to ``containers_credentials``.
+        all the data you download. Pass the result to ``containers_credentials``,
+        for a virtual chunk container declared with ``s3_store(requester_pays=True)``.
     """
     if requester_pays:
         if anonymous:
@@ -437,7 +438,8 @@ def gcs_credentials(
     Pass ``billing_project`` to read a requester-pays bucket. You agree to pay for every
     request and all the data you download, billed to that Google Cloud project. Google
     bills the project even if the bucket isn't requester pays, so only set it for
-    buckets that need it. Pass the result to ``containers_credentials``.
+    buckets that need it. Pass the result to ``containers_credentials``, for a virtual
+    chunk container declared with ``gcs_store(requester_pays=True)``.
     """
     if billing_project is not None:
         if not billing_project:
@@ -611,6 +613,7 @@ def containers_credentials(
         future release. For a requester-pays bucket,
         ``s3_credentials(..., requester_pays=True)`` and
         ``gcs_credentials(..., billing_project=...)`` agree to pay for reading it.
+        The container must be declared requester pays too.
 
     Examples
     --------

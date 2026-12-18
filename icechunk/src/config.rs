@@ -719,21 +719,6 @@ impl RepositoryConfig {
         &mut self,
         cont: VirtualChunkContainer,
     ) -> Result<(), String> {
-        // Each reader agrees to pay with their own credentials, so a container's
-        // flag would make no one pay. Containers saved with it still load.
-        if let ObjectStoreConfig::S3(opts)
-        | ObjectStoreConfig::S3Compatible(opts)
-        | ObjectStoreConfig::Tigris(opts) = &cont.store
-            && opts.requester_pays
-        {
-            return Err(
-                "A virtual chunk container can't set requester_pays. Each reader \
-                        agrees to pay when they open the repository, by authorizing the \
-                        container with s3_credentials(..., requester_pays=True) (Python) \
-                        or Credentials::S3RequesterPays (Rust)."
-                    .to_string(),
-            );
-        }
         let containers =
             self.virtual_chunk_containers.get_or_insert_with(Default::default);
         if let Some(ref new_name) = cont.name {
@@ -901,21 +886,56 @@ mod tests {
     }
 
     #[icechunk_macros::test]
-    fn test_virtual_chunk_container_refuses_requester_pays() {
-        let mut config = RepositoryConfig::default();
-        for store in [
-            ObjectStoreConfig::S3(S3Options::default().with_requester_pays(true)),
-            ObjectStoreConfig::S3Compatible(
-                S3Options::default().with_requester_pays(true),
-            ),
-            ObjectStoreConfig::Tigris(S3Options::default().with_requester_pays(true)),
-        ] {
-            let cont =
-                VirtualChunkContainer::new("s3://bucket/".to_string(), store).unwrap();
-            let err = config.set_virtual_chunk_container(cont).unwrap_err();
-            assert!(err.contains("requester_pays"), "{err}");
+    fn test_requester_pays_needs_the_container_and_the_reader() {
+        use super::{Credentials, S3Credentials};
+
+        let plain = Credentials::S3(S3Credentials::FromEnv);
+        let paying = Credentials::S3RequesterPays(S3Credentials::FromEnv);
+        for flag in [false, true] {
+            let opts = S3Options::default().with_requester_pays(flag);
+            for store in [
+                ObjectStoreConfig::S3(opts.clone()),
+                ObjectStoreConfig::S3Compatible(opts.clone()),
+                ObjectStoreConfig::Tigris(opts.clone()),
+            ] {
+                let cont = VirtualChunkContainer::new("s3://bucket/".to_string(), store)
+                    .unwrap();
+                let mut config = RepositoryConfig::default();
+                config.set_virtual_chunk_container(cont.clone()).unwrap();
+                assert_eq!(cont.requester_pays(), flag);
+                assert_eq!(cont.validate_credentials(Some(&plain)).is_ok(), !flag);
+                assert_eq!(cont.validate_credentials(Some(&paying)).is_ok(), flag);
+                assert_eq!(cont.validate_credentials(None).is_ok(), !flag);
+            }
         }
-        assert_eq!(config.virtual_chunk_containers().count(), 0);
+    }
+
+    #[cfg(feature = "object-store-gcs")]
+    #[icechunk_macros::test]
+    fn test_gcs_requester_pays_needs_the_container_and_the_reader() {
+        use super::{Credentials, GcsCredentials};
+        use crate::virtual_chunks::GCS_REQUESTER_PAYS_OPTION;
+        use std::collections::HashMap;
+
+        let plain = Credentials::Gcs(GcsCredentials::FromEnv);
+        let paying = Credentials::GcsRequesterPays {
+            credentials: GcsCredentials::FromEnv,
+            billing_project: "reader-project".to_string(),
+        };
+        for flag in [false, true] {
+            let opts = HashMap::from([(
+                GCS_REQUESTER_PAYS_OPTION.to_string(),
+                flag.to_string(),
+            )]);
+            let cont = VirtualChunkContainer::new(
+                "gs://bucket/".to_string(),
+                ObjectStoreConfig::Gcs(opts),
+            )
+            .unwrap();
+            assert_eq!(cont.requester_pays(), flag);
+            assert_eq!(cont.validate_credentials(Some(&plain)).is_ok(), !flag);
+            assert_eq!(cont.validate_credentials(Some(&paying)).is_ok(), flag);
+        }
     }
 
     #[icechunk_macros::test]

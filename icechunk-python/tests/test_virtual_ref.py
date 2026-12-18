@@ -4,6 +4,7 @@ import warnings
 from collections.abc import Sized
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -553,24 +554,52 @@ def test_requester_pays_is_the_readers_opt_in() -> None:
             billing_project="reader-project",
         )
 
-    # a container can't make its readers pay
-    with pytest.raises(ValueError, match="requester_pays"):
-        s3_store(requester_pays=True)
-    config = RepositoryConfig.default()
-    with pytest.raises(ValueError, match="requester_pays"):
+
+def test_requester_pays_needs_the_container_and_the_reader() -> None:
+    def create(requester_pays: bool, credentials: dict[str, Any]) -> Repository:
+        config = RepositoryConfig.default()
         config.set_virtual_chunk_container(
             VirtualChunkContainer(
-                "s3://rp/", ObjectStoreConfig.S3(S3Options(requester_pays=True))
+                "s3://rp/", s3_store(region="us-east-1", requester_pays=requester_pays)
             )
         )
+        config.set_virtual_chunk_container(
+            VirtualChunkContainer("gs://rp/", gcs_store(requester_pays=requester_pays))
+        )
+        return Repository.create(
+            storage=in_memory_storage(),
+            config=config,
+            authorize_virtual_chunk_access=containers_credentials(credentials),
+        )
+
+    plain_s3 = s3_credentials(from_env=True)
+    paying_s3 = s3_credentials(from_env=True, requester_pays=True)
+    plain_gcs = gcs_credentials(from_env=True)
+    paying_gcs = gcs_credentials(from_env=True, billing_project="reader-project")
+
+    create(False, {"s3://rp/": plain_s3, "gs://rp/": plain_gcs})
+    create(True, {"s3://rp/": paying_s3, "gs://rp/": paying_gcs})
+
+    # the container declares it, and the reader didn't agree to pay
+    for prefix, plain in [("s3://rp/", plain_s3), ("gs://rp/", plain_gcs)]:
+        with pytest.raises(IcechunkError, match="To agree to pay"):
+            create(True, {prefix: plain})
+    # the reader agreed to pay for a container that doesn't declare it
+    for prefix, paying in [("s3://rp/", paying_s3), ("gs://rp/", paying_gcs)]:
+        with pytest.raises(IcechunkError, match="isn't a requester-pays"):
+            create(False, {prefix: paying})
 
 
 def test_requester_pays_credentials_survive_pickle(tmp_path: Path) -> None:
     config = RepositoryConfig.default()
     config.set_virtual_chunk_container(
-        VirtualChunkContainer("s3://rp/", s3_store(region="us-east-1"))
+        VirtualChunkContainer(
+            "s3://rp/", s3_store(region="us-east-1", requester_pays=True)
+        )
     )
-    config.set_virtual_chunk_container(VirtualChunkContainer("gs://rp/", gcs_store()))
+    config.set_virtual_chunk_container(
+        VirtualChunkContainer("gs://rp/", gcs_store(requester_pays=True))
+    )
     credentials = containers_credentials(
         {
             "s3://rp/": s3_credentials(from_env=True, requester_pays=True),

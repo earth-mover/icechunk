@@ -22,6 +22,7 @@ use icechunk::{
 use icechunk::{
     config::{GcsCredentials, GcsStaticCredentials},
     storage::new_gcs_storage,
+    virtual_chunks::GCS_REQUESTER_PAYS_OPTION,
 };
 use icechunk_macros::tokio_test;
 
@@ -218,18 +219,17 @@ fn fake_gcs_credentials(store: &FakeStore) -> GcsCredentials {
 }
 
 #[cfg(feature = "object-store-gcs")]
-fn fake_gcs_config() -> ObjectStoreConfig {
-    ObjectStoreConfig::Gcs(HashMap::from([(
-        "allow_http".to_string(),
-        "true".to_string(),
-    )]))
+fn fake_gcs_config(requester_pays: bool) -> ObjectStoreConfig {
+    ObjectStoreConfig::Gcs(HashMap::from([
+        ("allow_http".to_string(), "true".to_string()),
+        (GCS_REQUESTER_PAYS_OPTION.to_string(), requester_pays.to_string()),
+    ]))
 }
 
-/// Only the reader's opt-in sends the header. A container saved with
-/// `requester_pays` (which `set_virtual_chunk_container` now refuses) doesn't
-/// make anyone pay.
+/// Requester pays takes both sides: the container declares it and the reader
+/// agrees. Either one alone is refused before any request is sent.
 #[tokio_test]
-async fn virtual_chunk_reads_send_request_payer_on_opt_in() {
+async fn virtual_chunk_reads_need_the_container_and_the_reader() {
     for (saved_flag, opt_in) in
         [(false, false), (false, true), (true, false), (true, true)]
     {
@@ -241,15 +241,23 @@ async fn virtual_chunk_reads_send_request_payer_on_opt_in() {
         } else {
             Credentials::S3(static_creds())
         };
-        let bytes = read_virtual_chunk(
+        let res = read_virtual_chunk(
             ObjectStoreConfig::S3Compatible(s3_options(&store, saved_flag)),
             "s3://virtual-bucket/",
             credentials,
         )
-        .await
-        .unwrap();
-        assert_eq!(bytes.as_ref(), b"0123");
-        assert_request_payer(&store.requests(), opt_in);
+        .await;
+        if saved_flag == opt_in {
+            assert_eq!(res.unwrap().as_ref(), b"0123");
+            assert_request_payer(&store.requests(), opt_in);
+        } else {
+            let err = res.unwrap_err();
+            assert!(
+                matches!(err.kind, VirtualReferenceErrorKind::RequesterPays(_)),
+                "{err}"
+            );
+            assert!(store.requests().is_empty());
+        }
     }
 }
 
@@ -268,10 +276,13 @@ async fn gcs_virtual_chunk_reads_bill_the_readers_project() {
             },
             None => Credentials::Gcs(gcs),
         };
-        let bytes =
-            read_virtual_chunk(fake_gcs_config(), "gs://virtual-bucket/", credentials)
-                .await
-                .unwrap();
+        let bytes = read_virtual_chunk(
+            fake_gcs_config(billing_project.is_some()),
+            "gs://virtual-bucket/",
+            credentials,
+        )
+        .await
+        .unwrap();
         assert_eq!(bytes.as_ref(), b"0123");
 
         let requests = store.requests();
@@ -288,9 +299,9 @@ async fn gcs_virtual_chunk_reads_bill_the_readers_project() {
     }
 }
 
-/// A requester-pays bucket refuses a reader who didn't agree to pay, and lets
-/// a reader who agreed read. S3 only says 403, so the error stays a plain fetch
-/// error.
+/// A requester-pays bucket whose container doesn't say so refuses the read. S3
+/// only says 403, so the error stays a plain fetch error. Once the container
+/// declares it, a reader who agrees can read.
 #[tokio_test]
 async fn s3_requester_pays_bucket_reads_only_after_agreeing() {
     let store = FakeStore::start().await;
@@ -299,7 +310,7 @@ async fn s3_requester_pays_bucket_reads_only_after_agreeing() {
     let config = ObjectStoreConfig::S3(s3_options(&store, false));
 
     let err = read_virtual_chunk(
-        config.clone(),
+        config,
         "s3://virtual-bucket/",
         Credentials::S3(static_creds()),
     )
@@ -308,7 +319,7 @@ async fn s3_requester_pays_bucket_reads_only_after_agreeing() {
     assert!(matches!(err.kind, VirtualReferenceErrorKind::FetchError(_)), "{err}");
 
     let bytes = read_virtual_chunk(
-        config,
+        ObjectStoreConfig::S3(s3_options(&store, true)),
         "s3://virtual-bucket/",
         Credentials::S3RequesterPays(static_creds()),
     )
@@ -319,22 +330,25 @@ async fn s3_requester_pays_bucket_reads_only_after_agreeing() {
 
 #[cfg(feature = "object-store-gcs")]
 #[tokio_test]
-async fn gcs_refusal_says_how_to_agree_to_pay() {
+async fn gcs_refusal_says_how_to_set_up_requester_pays() {
     let store = FakeStore::start().await;
     put_virtual_object(&store).await;
     store.require_requester_pays(RequesterPays::Gcs);
 
     let err = read_virtual_chunk(
-        fake_gcs_config(),
+        fake_gcs_config(false),
         "gs://virtual-bucket/",
         Credentials::Gcs(fake_gcs_credentials(&store)),
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("billing_project"), "{err}");
+    assert!(
+        matches!(err.kind, VirtualReferenceErrorKind::GcsRequesterPaysBucket { .. }),
+        "{err}"
+    );
 
     let bytes = read_virtual_chunk(
-        fake_gcs_config(),
+        fake_gcs_config(true),
         "gs://virtual-bucket/",
         Credentials::GcsRequesterPays {
             credentials: fake_gcs_credentials(&store),
@@ -360,7 +374,7 @@ async fn requester_pays_survives_pickling() {
     let s3_prefix = "s3://virtual-bucket/".to_string();
     let s3 = VirtualChunkContainer::new(
         s3_prefix.clone(),
-        ObjectStoreConfig::S3Compatible(s3_options(&store, false)),
+        ObjectStoreConfig::S3Compatible(s3_options(&store, true)),
     )
     .unwrap();
     let resolver = pickled(&VirtualChunkResolver::new(
@@ -386,7 +400,7 @@ async fn gcs_requester_pays_survives_pickling() {
     let store = FakeStore::start().await;
     put_virtual_object(&store).await;
     let prefix = "gs://virtual-bucket/".to_string();
-    let gcs = VirtualChunkContainer::new(prefix.clone(), fake_gcs_config()).unwrap();
+    let gcs = VirtualChunkContainer::new(prefix.clone(), fake_gcs_config(true)).unwrap();
     let credentials = Credentials::GcsRequesterPays {
         credentials: fake_gcs_credentials(&store),
         billing_project: "reader-project".to_string(),

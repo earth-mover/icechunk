@@ -222,6 +222,40 @@ impl VirtualChunkContainer {
         self.url_prefix.as_str()
     }
 
+    /// Whether the container declares its bucket requester pays. Readers must
+    /// then agree to pay with requester-pays credentials.
+    pub fn requester_pays(&self) -> bool {
+        match &self.store {
+            ObjectStoreConfig::S3(opts)
+            | ObjectStoreConfig::S3Compatible(opts)
+            | ObjectStoreConfig::Tigris(opts) => opts.requester_pays,
+            #[cfg(feature = "object-store-gcs")]
+            ObjectStoreConfig::Gcs(opts) => opts
+                .get(GCS_REQUESTER_PAYS_OPTION)
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            _ => false,
+        }
+    }
+
+    /// Both sides must agree: the container declares requester pays, and the
+    /// reader's credentials agree to pay. Either one alone is an error.
+    pub fn validate_requester_pays(
+        &self,
+        cred: Option<&Credentials>,
+    ) -> Result<(), VirtualChunkCredentialsError> {
+        match (self.requester_pays(), agrees_to_pay(cred)) {
+            (true, false) => Err(format!(
+                "{} is a requester-pays virtual chunk container: you pay for every request and all the data you download. To agree to pay, authorize it with s3_credentials(..., requester_pays=True) or gcs_credentials(..., billing_project=...) (Python), or Credentials::S3RequesterPays or Credentials::GcsRequesterPays (Rust)",
+                self.url_prefix
+            )),
+            (false, true) => Err(format!(
+                "{} isn't a requester-pays virtual chunk container, so it doesn't take requester-pays credentials. Authorize it with plain credentials, or declare the container requester pays",
+                self.url_prefix
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub fn validate_credentials(
         &self,
         cred: Option<&Credentials>,
@@ -262,7 +296,23 @@ impl VirtualChunkContainer {
             (store, cred) => Err(format!(
                 "Virtual chunk container credentials do not match store type. store={store:?}, credentials={cred:?}"
             )),
-        }
+        }?;
+        self.validate_requester_pays(cred)
+    }
+}
+
+/// The option that declares a GCS virtual chunk container requester pays. GCS
+/// options are a plain map, so the flag is one of its keys.
+#[cfg(feature = "object-store-gcs")]
+pub const GCS_REQUESTER_PAYS_OPTION: &str = "requester_pays";
+
+/// Whether the credentials agree to pay for a requester-pays bucket.
+fn agrees_to_pay(cred: Option<&Credentials>) -> bool {
+    match cred {
+        Some(Credentials::S3RequesterPays(_)) => true,
+        #[cfg(feature = "object-store-gcs")]
+        Some(Credentials::GcsRequesterPays { .. }) => true,
+        _ => false,
     }
 }
 
@@ -595,16 +645,12 @@ impl VirtualChunkResolver {
 
     /// Whether the reader agreed to pay for this container's requester-pays bucket.
     fn agreed_to_pay(&self, cont: &VirtualChunkContainer) -> bool {
-        match self.credentials.get(&cont.url_prefix) {
-            Some(Some(Credentials::S3RequesterPays(_))) => true,
-            #[cfg(feature = "object-store-gcs")]
-            Some(Some(Credentials::GcsRequesterPays { .. })) => true,
-            _ => false,
-        }
+        agrees_to_pay(self.credentials.get(&cont.url_prefix).and_then(Option::as_ref))
     }
 
-    /// When GCS refuses a reader who didn't agree to pay, tell them how to. S3
-    /// refuses with a plain 403, which can't be told apart from other denials.
+    /// When GCS refuses a read because the bucket is requester pays and its
+    /// container doesn't say so, explain it. S3 refuses with a plain 403, which
+    /// can't be told apart from other denials.
     fn explain_requester_pays(
         &self,
         err: VirtualReferenceError,
@@ -704,6 +750,11 @@ impl VirtualChunkResolver {
             }
             return Ok(Arc::clone(fetcher));
         }
+        if let Some(cred) = self.credentials.get(&cont.url_prefix) {
+            cont.validate_requester_pays(cred.as_ref())
+                .map_err(VirtualReferenceErrorKind::RequesterPays)
+                .capture()?;
+        }
         if self.agreed_to_pay(cont) {
             tracing::info!(
                 "Requester pays: you pay for every request to {} and all the data downloaded from it",
@@ -738,7 +789,7 @@ impl VirtualChunkResolver {
                         .capture()?
                     }
                 };
-                // Only the reader's opt-in pays, never the container's saved flag
+                // The container's flag alone never pays: the reader must agree too
                 let opts = opts.clone().with_requester_pays(requester_pays);
                 Ok(Arc::new(S3Fetcher::new(&opts, creds, self.settings.clone()).await))
             }
@@ -819,7 +870,7 @@ impl VirtualChunkResolver {
                         bucket_name,
                         None,
                         creds,
-                        // Only the reader's opt-in pays, never the container's saved flag
+                        // The container's flag alone never pays: the reader must agree too
                         Some(opts.clone().with_requester_pays(requester_pays)),
                         self.settings.clone(),
                     )

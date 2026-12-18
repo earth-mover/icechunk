@@ -245,13 +245,15 @@ pub enum VirtualReferenceErrorKind {
     #[error("error fetching virtual reference")]
     FetchError(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(
-        "{url_prefix} is a requester-pays bucket, so reading it costs money. To agree to pay, authorize this container with gcs_credentials(..., billing_project=...) (Python) or Credentials::GcsRequesterPays (Rust)"
+        "{url_prefix} is a requester-pays bucket, but its virtual chunk container doesn't say so. Declare the container with gcs_store(requester_pays=True) (Python) or the requester_pays option (Rust). Readers then agree to pay with gcs_credentials(..., billing_project=...) (Python) or Credentials::GcsRequesterPays (Rust)"
     )]
     GcsRequesterPaysBucket {
         url_prefix: String,
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    #[error("{0}")]
+    RequesterPays(String),
     #[error("the checksum of the object owning the virtual chunk has changed ({0})")]
     ObjectModified(String),
     #[error(

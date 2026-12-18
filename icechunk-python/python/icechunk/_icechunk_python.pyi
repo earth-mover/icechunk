@@ -95,9 +95,10 @@ class S3Options:
             If set to 0, timeout is disabled. When None, the AWS SDK default applies.
             Default: None
         requester_pays: bool
-            Agree to pay to use a requester-pays bucket. You pay for every
-            request and all the data you download. A virtual chunk container
-            can't set it: readers agree to pay with
+            For a repository's storage, agree to pay to use a requester-pays
+            bucket. You pay for every request and all the data you download.
+            On a virtual chunk container it declares the bucket requester
+            pays, and readers must also agree to pay with
             ``s3_credentials(..., requester_pays=True)``.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None

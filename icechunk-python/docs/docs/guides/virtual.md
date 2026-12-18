@@ -259,7 +259,15 @@ S3 virtual references require configuring credential for the store to be able to
 !!! warning "You pay to read a requester-pays bucket"
     With `requester_pays=True`, you agree to pay for every request and all the data you download from the bucket.
 
-To read virtual chunks from a [requester-pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket, agree to pay when you open the repository:
+Reading virtual chunks from a [requester-pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html) bucket takes two steps. Whoever sets up the repository declares the container requester pays:
+
+```python
+config.set_virtual_chunk_container(
+    ic.virtual.VirtualChunkContainer("s3://usgs-landsat/", ic.storage.s3_store(region="us-west-2", requester_pays=True))
+)
+```
+
+Each reader then agrees to pay when they open the repository:
 
 ```python
 credentials = ic.containers_credentials(
@@ -267,6 +275,8 @@ credentials = ic.containers_credentials(
 )
 repo = ic.Repository.open(storage, authorize_virtual_chunk_access=credentials)
 ```
+
+Icechunk refuses either one alone: a declared container needs credentials that agree to pay, and credentials that agree to pay only work on a declared container.
 
 #### GCS
 
@@ -291,7 +301,15 @@ session.store.set_virtual_ref('c/0', 'gcs://mybucket/my/data/file.nc', offset=10
 !!! warning "You pay to read a requester-pays bucket"
     With `billing_project`, you agree to pay for every request and all the data you download from the bucket. Google bills that Google Cloud project. Google bills the project even if the bucket isn't requester pays, so only set it for buckets that need it.
 
-To read virtual chunks from a [requester-pays](https://cloud.google.com/storage/docs/requester-pays) bucket, name the project that pays when you open the repository:
+Reading virtual chunks from a [requester-pays](https://cloud.google.com/storage/docs/requester-pays) bucket takes two steps. Whoever sets up the repository declares the container requester pays:
+
+```python
+config.set_virtual_chunk_container(
+    ic.virtual.VirtualChunkContainer("gcs://mybucket/my/data/", ic.storage.gcs_store(requester_pays=True))
+)
+```
+
+Each reader then names the project that pays when they open the repository. Icechunk refuses either one alone.
 
 ```python
 credentials = ic.containers_credentials(
