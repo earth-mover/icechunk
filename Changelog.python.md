@@ -6,22 +6,25 @@
 
 - Requester pays works for virtual chunks on S3 and GCS. The container declares it with `s3_store(requester_pays=True)` or `gcs_store(requester_pays=True)`, and each reader agrees to pay with `s3_credentials(..., requester_pays=True)` or `gcs_credentials(..., billing_project=...)`. Either one without the other is an error when the repository is opened ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
 - `gcs_storage` takes `billing_project`, to use a requester-pays GCS bucket as a repository's storage ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
-- `IcechunkStore.array_chunk_iterator` takes `include_checksums`. With it, each batch adds two columns: the ETag and the last-modified time of each virtual reference ([#2697](https://github.com/earth-mover/icechunk/pull/2697)).
 
 ### Fixes
 
 - S3 repositories with `requester_pays=True` send the requester-pays header on writes too. Single-part and multipart uploads used to leave it out ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
-- `Repository.garbage_collect` and `Repository.expire_snapshots` retry when another writer updates the repo info during their repo info write. They used to fail with `ConflictError` on the first such conflict ([#2700](https://github.com/earth-mover/icechunk/issues/2700)).
 
 ## Python Icechunk Library 2.5.0
 
 ### Features
 
 - `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped ([#2535](https://github.com/earth-mover/icechunk/pull/2535)).
+- `IcechunkStore.array_chunk_iterator` takes `include_checksums`. With it, each batch adds two columns: the ETag and the last-modified time of each virtual reference ([#2697](https://github.com/earth-mover/icechunk/pull/2697)).
 
 ### Fixes
 
 - `icechunk-js`: ranged reads in `createFetchStorage` require an HTTP 206 response. A server that ignores the `Range` header now fails with a clear error, instead of returning the wrong bytes for sharded arrays ([#2693](https://github.com/earth-mover/icechunk/pull/2693)).
+
+### Fixes
+
+- `Repository.garbage_collect` and `Repository.expire_snapshots` retry when another writer updates the repo info during their repo info write. They used to fail with `ConflictError` on the first such conflict ([#2700](https://github.com/earth-mover/icechunk/issues/2700)).
 
 ## Python Icechunk Library 2.4.2
 
