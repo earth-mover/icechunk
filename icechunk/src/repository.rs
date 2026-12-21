@@ -44,7 +44,7 @@ use crate::{
     feature_flags::{
         COMMIT_FLAG, CREATE_BRANCH_FLAG, CREATE_TAG_FLAG, CommitFlag, DELETE_BRANCH_FLAG,
         DELETE_TAG_FLAG, FeatureFlag, MERGE_FLAG, MOVE_NODE_FLAG, RESET_BRANCH_FLAG,
-        SET_DEFAULT_COMMIT_METADATA_FLAG, UPDATE_CONFIG_FLAG,
+        SET_DEFAULT_COMMIT_METADATA_FLAG, SQUASH_FLAG, UPDATE_CONFIG_FLAG,
         UPDATE_REPOSITORY_METADATA_FLAG, feature_flags_of, find_feature_flag_id,
         raise_if_commit_flags_disabled, raise_if_feature_flag_disabled,
     },
@@ -62,10 +62,13 @@ use crate::{
     ic3::{
         self,
         catalog::{
-            RepoInfoV3, ops,
+            RepoInfoV3,
+            edit::{NewSnapshot, RepoEdit, SnapshotTarget},
+            ops,
             snapshots::{self, SnapshotTable},
             store::{self, ReplacedRepo, replaced_repo},
         },
+        commit::write_squash_snapshot,
         compact::CompactionScope,
         diff::LazyDiff,
         index::ensure_indexes_supported,
@@ -2588,7 +2591,7 @@ impl Repository {
         }
         self.raise_if_cant_write("Cannot merge").await?;
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
-        let required_flags = self.merge_commit_flags();
+        let required_flags = self.commit_flags(MERGE_FLAG);
         raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
         let mut source_id = self.resolve_in_v3(&info, source).await?;
         let message = options.message.unwrap_or_else(|| {
@@ -2716,11 +2719,12 @@ impl Repository {
         }))
     }
 
-    /// The flags a merge commit requires.
-    fn merge_commit_flags(&self) -> Vec<CommitFlag> {
+    /// The flags a commit of `operation` requires: `commit`, `operation` and, when
+    /// default commit metadata is set, `set_default_commit_metadata`.
+    fn commit_flags(&self, operation: u16) -> Vec<CommitFlag> {
         let mut flags = vec![
             CommitFlag { id: COMMIT_FLAG, noun: None },
-            CommitFlag { id: MERGE_FLAG, noun: None },
+            CommitFlag { id: operation, noun: None },
         ];
         if !self.default_commit_metadata.is_empty() {
             flags.push(CommitFlag {
@@ -2729,6 +2733,47 @@ impl Repository {
             });
         }
         flags
+    }
+
+    /// Joins the commits of `branch` after `onto` into one new commit (design doc 023).
+    /// Checks the flags `commit` and `squash`, not `amend` and not the content flags.
+    #[instrument(skip(self, properties))]
+    pub async fn squash(
+        &self,
+        branch: &str,
+        onto: &VersionInfo,
+        message: &str,
+        properties: Option<SnapshotProperties>,
+    ) -> RepositoryResult<SnapshotId> {
+        if self.spec_version < SpecVersionBin::V3 {
+            // ic[impl squash.version.v3-only]
+            return requires_spec_version_3("squash", self.spec_version);
+        }
+        self.raise_if_cant_write("Cannot squash").await?;
+        let info = self.fail_unless_modifiable_v3("Cannot squash").await?;
+        let flags = self.commit_flags(SQUASH_FLAG);
+        // ic[impl squash.flags.checked]
+        raise_if_commit_flags_disabled(&info.data, "squash", &flags).inject()?;
+        let onto = self.resolve_in_v3(&info, onto).await?;
+        let tip = Self::branch_tip_v3(&info, branch)?;
+        // refuses an invalid `onto` before anything is written
+        let mut table = SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data);
+        snapshots::squash_series(&mut table, branch, &tip, &onto).await?;
+        // as `Session::commit` does: the given properties override the defaults
+        let mut merged = self.default_commit_metadata.clone();
+        merged.extend(properties.unwrap_or_default());
+        let snapshot =
+            write_squash_snapshot(&self.asset_manager, &tip, &onto, message, &merged)
+                .await?;
+        let target =
+            SnapshotTarget::Squash { name: branch.to_string(), expected_tip: tip, onto };
+        let edit =
+            RepoEdit::AddSnapshot(NewSnapshot::new(&snapshot, None, target, &flags));
+        // ic[impl squash.concurrent.retry]
+        self.asset_manager
+            .update_repo_info_v3(self.config.repo_update_retries(), &edit)
+            .await?;
+        Ok(snapshot.id().clone())
     }
 
     /// Merges detached snapshots written on `base` (see [`Session::write_detached`])
@@ -2826,7 +2871,7 @@ impl Repository {
         }
         self.raise_if_cant_write("Cannot merge").await?;
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
-        let required_flags = self.merge_commit_flags();
+        let required_flags = self.commit_flags(MERGE_FLAG);
         raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
         if sources.is_empty() {
             return Ok(BatchOutcome { tip: None, merged: vec![], skipped: vec![] });

@@ -1491,8 +1491,9 @@ async fn merges_and_rebases_record_the_target_tip()
     Ok(())
 }
 
-#[tokio_test]
-async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> {
+/// A repository whose `main` has the granule indexes and one index delta, with its tip.
+pub(crate) async fn repo_with_an_index_delta()
+-> Result<(Repository, SnapshotId), Box<dyn std::error::Error>> {
     let storage = new_in_memory_storage().await?;
     let repo = create_v3_with(
         &storage,
@@ -1510,7 +1511,12 @@ async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> 
     let mut s = repo.writable_session("main").await?;
     s.add_group(granule_path(0), group_meta(&granule_attrs(0, 5))).await?;
     let tip = s.commit("granule").execute().await?;
+    Ok((repo, tip))
+}
 
+#[tokio_test]
+async fn compaction_records_the_tip() -> Result<(), Box<dyn std::error::Error>> {
+    let (repo, tip) = repo_with_an_index_delta().await?;
     let compacted =
         repo.compact_indexes("main", CompactionScope::All, None).await?.expect("a delta");
     assert_eq!(parent_of(&repo, &compacted).await?, Some(tip));

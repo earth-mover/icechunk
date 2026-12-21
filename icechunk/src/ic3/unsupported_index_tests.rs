@@ -419,6 +419,21 @@ async fn merges_are_refused() -> TestResult {
 }
 
 #[tokio_test]
+async fn squashes_are_refused() -> TestResult {
+    for how in DOCTORS {
+        let repo = repo().await?;
+        let onto = VersionInfo::SnapshotId(repo.lookup_branch("main").await?);
+        doctor(&repo, "main", how).await?;
+        let repo = reopen(&repo).await?;
+        let before = repo.lookup_branch("main").await?;
+        let res = repo.squash("main", &onto, "squashed", None).await;
+        assert!(res.as_ref().is_err_and(unsupported_repo), "{how:?}: {res:?}");
+        assert_eq!(repo.lookup_branch("main").await?, before, "{how:?}");
+    }
+    Ok(())
+}
+
+#[tokio_test]
 async fn rebases_onto_it_are_refused() -> TestResult {
     for how in DOCTORS {
         let repo = repo().await?;

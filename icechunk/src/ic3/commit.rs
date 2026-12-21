@@ -49,7 +49,7 @@ use crate::{
             refs::packed_block_size,
         },
     },
-    repository::RepositoryResult,
+    repository::{RepositoryResult, session_to_repository_error},
     session::{CommitMethod, SessionError, SessionResult},
 };
 
@@ -176,6 +176,43 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
     };
     let snapshot = am.write_snapshot_v3(&data).await.inject()?;
     Ok(CommitResult { snapshot, assigned })
+}
+
+/// Writes a snapshot with the content of `tip` and the parent `onto`; the repo info is
+/// left to the caller.
+pub async fn write_squash_snapshot(
+    am: &Arc<AssetManager>,
+    tip: &SnapshotId,
+    onto: &SnapshotId,
+    message: &str,
+    properties: &SnapshotProperties,
+) -> RepositoryResult<Arc<SnapshotV3>> {
+    let tip = am.fetch_snapshot_v3(tip).await?;
+    ensure_indexes_supported(&tip).map_err(session_to_repository_error)?;
+    // ic[impl squash.result.generation]
+    let generation = tip
+        .data
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| invalid("snapshot generation overflow"))?;
+    // ic[impl squash.result.timestamp]
+    let flushed_at = flushed_after(&[&tip]);
+    let data = SnapshotData {
+        // ic[impl squash.result.new-id]
+        id: new_snapshot_id(flushed_at).or_repo()?,
+        flushed_at,
+        // ic[impl squash.result.message]
+        message: message.to_string(),
+        metadata: stored_metadata(properties)?,
+        kind: SnapshotKind::Commit,
+        generation,
+        parent_id: Some(onto.clone()),
+        // ic[impl squash.result.content]
+        nodes: tip.data.nodes.clone(),
+        chunk_refs: tip.data.chunk_refs.clone(),
+        indexes: tip.data.indexes.clone(),
+    };
+    am.write_snapshot_v3(&data).await
 }
 
 /// Now, truncated to µs, but strictly after every snapshot of `after`: see
