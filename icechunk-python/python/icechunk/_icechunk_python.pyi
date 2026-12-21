@@ -95,7 +95,11 @@ class S3Options:
             If set to 0, timeout is disabled. When None, the AWS SDK default applies.
             Default: None
         requester_pays: bool
-            Enable requester pays for S3 buckets.
+            For a repository's storage, agree to pay to use a requester-pays
+            bucket. You pay for every request and all the data you download.
+            On a virtual chunk container it declares the bucket requester
+            pays, and readers must also agree to pay with
+            ``s3_credentials(..., requester_pays=True)``.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None
             Override the checksum algorithm used for write requests. When None,
@@ -3267,12 +3271,30 @@ class Credentials:
 
         def __new__(cls) -> Credentials.HttpAccess: ...
 
+    class S3RequesterPays:
+        """S3 credentials that agree to pay to read a requester-pays bucket: every
+        request and all the data downloaded."""
+
+        def __new__(
+            cls, credentials: _AnyS3Credential
+        ) -> Credentials.S3RequesterPays: ...
+
+    class GcsRequesterPays:
+        """GCS credentials that agree to pay to read a requester-pays bucket: every
+        request and all the data downloaded, billed to ``billing_project``."""
+
+        def __new__(
+            cls, credentials: _AnyGcsCredential, billing_project: str
+        ) -> Credentials.GcsRequesterPays: ...
+
 type _AnyCredential = (
     Credentials.S3
     | Credentials.Gcs
     | Credentials.Azure
     | Credentials.LocalFileSystemAccess
     | Credentials.HttpAccess
+    | Credentials.S3RequesterPays
+    | Credentials.GcsRequesterPays
 )
 
 @final

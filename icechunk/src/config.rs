@@ -768,6 +768,17 @@ pub enum Credentials {
     /// which requires no credentials. This is the explicit replacement for passing
     /// `None` for an `http://`/`https://` container.
     HttpAccess,
+    /// S3 credentials that agree to pay to read a requester-pays bucket: every
+    /// request and all the data downloaded.
+    S3RequesterPays(S3Credentials),
+    /// GCS credentials that agree to pay to read a requester-pays bucket: every
+    /// request and all the data downloaded, billed to `billing_project`. Google
+    /// bills the project even if the bucket isn't requester pays.
+    #[cfg(feature = "object-store-gcs")]
+    GcsRequesterPays {
+        credentials: GcsCredentials,
+        billing_project: String,
+    },
 }
 
 #[cfg(test)]
@@ -872,6 +883,59 @@ mod tests {
             max_backoff_ms: Some(2),
         };
         assert_eq!(RepoUpdateRetryConfig { default: Some(full) }.retries(), full);
+    }
+
+    #[icechunk_macros::test]
+    fn test_requester_pays_needs_the_container_and_the_reader() {
+        use super::{Credentials, S3Credentials};
+
+        let plain = Credentials::S3(S3Credentials::FromEnv);
+        let paying = Credentials::S3RequesterPays(S3Credentials::FromEnv);
+        for flag in [false, true] {
+            let opts = S3Options::default().with_requester_pays(flag);
+            for store in [
+                ObjectStoreConfig::S3(opts.clone()),
+                ObjectStoreConfig::S3Compatible(opts.clone()),
+                ObjectStoreConfig::Tigris(opts.clone()),
+            ] {
+                let cont = VirtualChunkContainer::new("s3://bucket/".to_string(), store)
+                    .unwrap();
+                let mut config = RepositoryConfig::default();
+                config.set_virtual_chunk_container(cont.clone()).unwrap();
+                assert_eq!(cont.requester_pays(), flag);
+                assert_eq!(cont.validate_credentials(Some(&plain)).is_ok(), !flag);
+                assert_eq!(cont.validate_credentials(Some(&paying)).is_ok(), flag);
+                assert_eq!(cont.validate_credentials(None).is_ok(), !flag);
+            }
+        }
+    }
+
+    #[cfg(feature = "object-store-gcs")]
+    #[icechunk_macros::test]
+    fn test_gcs_requester_pays_needs_the_container_and_the_reader() {
+        use super::{Credentials, GcsCredentials};
+        use crate::virtual_chunks::GCS_REQUESTER_PAYS_OPTION;
+        use std::collections::HashMap;
+
+        let plain = Credentials::Gcs(GcsCredentials::FromEnv);
+        let paying = Credentials::GcsRequesterPays {
+            credentials: GcsCredentials::FromEnv,
+            billing_project: "reader-project".to_string(),
+        };
+        for flag in [false, true] {
+            let opts = HashMap::from([(
+                GCS_REQUESTER_PAYS_OPTION.to_string(),
+                flag.to_string(),
+            )]);
+            let cont = VirtualChunkContainer::new(
+                "gs://bucket/".to_string(),
+                ObjectStoreConfig::Gcs(opts),
+            )
+            .unwrap();
+            assert_eq!(cont.requester_pays(), flag);
+            assert_eq!(cont.validate_credentials(Some(&plain)).is_ok(), !flag);
+            assert_eq!(cont.validate_credentials(Some(&paying)).is_ok(), flag);
+        }
     }
 
     #[icechunk_macros::test]
