@@ -417,6 +417,24 @@ pub(crate) fn batch_outcome_to_py(
         .into_py_any(py)
 }
 
+/// Fails with `RequiresSpecVersion3` for `operation` unless `repository` is of spec
+/// version 3.
+pub(crate) fn require_spec_version_3(
+    repository: &Repository,
+    operation: &str,
+) -> Result<(), PyIcechunkStoreError> {
+    if repository.spec_version() < SpecVersionBin::V3 {
+        return Err(RepositoryError::capture(
+            RepositoryErrorKind::RequiresSpecVersion3 {
+                operation: operation.to_string(),
+                version: repository.spec_version() as u8,
+            },
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Merges the version `source` names into the branch `into`; `None` when there
 /// was nothing to merge.
 pub(crate) async fn merge_named(
@@ -426,15 +444,7 @@ pub(crate) async fn merge_named(
     options: MergeOptions,
 ) -> Result<Option<String>, PyIcechunkStoreError> {
     // before resolving `source`: an unknown name must not hide the refusal
-    if repository.spec_version() < SpecVersionBin::V3 {
-        return Err(RepositoryError::capture(
-            RepositoryErrorKind::RequiresSpecVersion3 {
-                operation: "merge".to_string(),
-                version: repository.spec_version() as u8,
-            },
-        )
-        .into());
-    }
+    require_spec_version_3(repository, "merge")?;
     let version = repository.version_named(source).await?;
     Ok(match repository.merge(&version, into, options).await? {
         MergeOutcome::Merged(id) => Some(id.to_string()),

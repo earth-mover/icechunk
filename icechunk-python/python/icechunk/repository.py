@@ -1600,6 +1600,65 @@ class Repository:
             tries=tries,
         )
 
+    def squash(
+        self,
+        branch: str,
+        onto: str,
+        *,
+        message: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        """
+        Join the last commits of a branch into one commit (spec version 3 repositories only).
+
+        The commits after `onto`, up to the tip of `branch`, become one new commit
+        with the data of the tip. Its parent is `onto`. The old commits stay in the
+        repository until garbage collection, and a tag or a branch keeps them.
+        Do not squash commits that another branch starts from or has merged.
+
+        Parameters
+        ----------
+        branch : str
+            The branch to squash.
+        onto : str
+            The branch, tag or snapshot id of an ancestor of the tip of `branch`.
+            It must not be the tip.
+        message : str
+            The message of the new commit.
+        metadata : dict[str, Any] | None
+            The metadata of the new commit, over the default commit metadata.
+
+        Returns
+        -------
+        str
+            The id of the new commit.
+
+        Raises
+        ------
+        icechunk.InvalidInputError
+            With kind `invalid-squash-onto` when `onto` is the tip of `branch`
+            or is not an ancestor of it.
+        icechunk.IcechunkError
+            When `branch` or `onto` is not found.
+        icechunk.ConflictError
+            When `branch` moved during the squash.
+        """
+        # ic[impl squash.result.message]
+        return self._repository.squash(branch, onto, message=message, metadata=metadata)
+
+    async def squash_async(
+        self,
+        branch: str,
+        onto: str,
+        *,
+        message: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        """Join the last commits of a branch into one commit (async version of `squash`)."""
+        return await self._repository.squash_async(
+            branch, onto, message=message, metadata=metadata
+        )
+
     def merge_batch(
         self,
         into: str,

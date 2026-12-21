@@ -58,7 +58,7 @@ use crate::{
     merge::{
         CustomResolver, PyBatchConflictPolicy, PySide, RepositoryId, batch_outcome_to_py,
         merge_batch, merge_batch_options, merge_named, merge_options, parse_snapshot_id,
-        raise_if_resolving,
+        raise_if_resolving, require_spec_version_3,
     },
     python_logs::UpgradeLogs,
     session::PySession,
@@ -345,6 +345,21 @@ pub struct PyDiff {
     updated_chunks: OnceLock<ChunksByArray>,
     /// Reads chunk coordinates on demand (spec version 3).
     lazy: Option<Arc<LazyDiff>>,
+}
+
+/// Squashes the commits of `branch` after the version `onto` names; returns the id of the new commit.
+async fn squash_named(
+    repository: &Repository,
+    branch: &str,
+    onto: &str,
+    message: &str,
+    metadata: Option<PySnapshotProperties>,
+) -> Result<String, PyIcechunkStoreError> {
+    // before resolving `onto`: an unknown name must not hide the refusal
+    require_spec_version_3(repository, "squash")?;
+    let onto = repository.version_named(onto).await?;
+    let id = repository.squash(branch, &onto, message, metadata.map(Into::into)).await?;
+    Ok(id.to_string())
 }
 
 fn path_strings(paths: BTreeSet<Path>) -> BTreeSet<String> {
@@ -2997,6 +3012,39 @@ impl PyRepository {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let repository = repository.read().await;
             Ok(merge_named(&repository, &source, &into, options).await?)
+        })
+    }
+
+    #[pyo3(signature = (branch, onto, *, message, metadata = None))]
+    fn squash(
+        &self,
+        py: Python<'_>,
+        branch: String,
+        onto: String,
+        message: String,
+        metadata: Option<PySnapshotProperties>,
+    ) -> PyResult<String> {
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
+                let repository = self.0.read().await;
+                Ok(squash_named(&repository, &branch, &onto, &message, metadata).await?)
+            })
+        })
+    }
+
+    #[pyo3(signature = (branch, onto, *, message, metadata = None))]
+    fn squash_async<'py>(
+        &'py self,
+        py: Python<'py>,
+        branch: String,
+        onto: String,
+        message: String,
+        metadata: Option<PySnapshotProperties>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let repository = repository.read().await;
+            Ok(squash_named(&repository, &branch, &onto, &message, metadata).await?)
         })
     }
 

@@ -123,6 +123,32 @@ for snapshot in repo.ancestry(branch="main"):
     print(snapshot)
 ```
 
+## Squash commits
+
+A squash joins the last commits of a branch into one commit.
+The user gives the message and the metadata of the new commit.
+The new commit has the data of the old tip.
+A squash is not an expiration: it has no date cutoff and it does not release old data.
+Squash is available in spec version 3 repositories.
+
+```python
+before = repo.lookup_branch("main")
+for batch in batches:
+    session = repo.writable_session("main")
+    write(session, batch)
+    session.commit(f"batch {batch.name}")
+
+repo.squash("main", onto=before, message="Ingest 2026-12")
+```
+
+The old commits stay in the repository until garbage collection.
+A tag or a branch that points to an old commit keeps it.
+
+Do not squash commits that another branch starts from or has merged.
+A later merge with that branch can bring back a change that the squashed commits reverted.
+
+To protect the history of a repository, disable `amend`, `squash` and `reset_branch`.
+
 ## Transaction Context Manager
 
 To simplify the process of updating a repo, Icechunk provides a `transaction` context manager which yields an `IcechunkStore` object directly:

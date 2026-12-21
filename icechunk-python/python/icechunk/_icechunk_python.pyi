@@ -2802,6 +2802,22 @@ class PyRepository:
         | None = None,
         tries: int = 10,
     ) -> str | None: ...
+    def squash(
+        self,
+        branch: str,
+        onto: str,
+        *,
+        message: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> str: ...
+    async def squash_async(
+        self,
+        branch: str,
+        onto: str,
+        *,
+        message: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> str: ...
     def merge_batch(
         self,
         into: str,

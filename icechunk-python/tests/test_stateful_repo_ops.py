@@ -209,6 +209,15 @@ class CommitAmendedUpdateModel(UpdateModel):
     new_snap_id: str
 
 
+@dataclass(eq=False)
+class CommitsSquashedUpdateModel(UpdateModel):
+    ictype = ic.UpdateType.CommitsSquashed
+    branch: str
+    previous_snap_id: str
+    new_snap_id: str
+    onto_snap_id: str
+
+
 @dataclass
 class ExpireInfo:
     expired_snapshots: set[str]
@@ -401,6 +410,16 @@ class Model:
                 self.pruned_ancestor_tx_logs[prev_snap_id]
             )
         self.ops_log.append(CommitAmendedUpdateModel(self.branch, prev_snap_id, snap.id))
+
+    def squash(self, onto: str, snap: SnapshotInfo) -> None:
+        """Replace the commits of the branch after `onto` with `snap`."""
+        assert self.branch is not None
+        prev_snap_id = self.branch_heads[self.branch]
+        self._commit(snap)
+        self.commits[snap.id].parent_id = onto
+        self.ops_log.append(
+            CommitsSquashedUpdateModel(self.branch, prev_snap_id, snap.id, onto)
+        )
 
     def set_metadata(self, meta: dict[str, Any]) -> None:
         self.metadata = meta
@@ -1197,6 +1216,32 @@ class VersionControlStateMachine(RuleBasedStateMachine):
 
         # Update model
         self.model.amend(snapinfo)
+        return commit_id
+
+    @rule(data=st.data(), message=st.text(max_size=MAX_TEXT_SIZE), target=commits)
+    @precondition(
+        lambda self: (
+            self.model.spec_version >= 3
+            and not self.model.changes_made
+            and self.model.branch is not None
+            and len(self.model.ancestor_chain(self.model.branch_heads[self.model.branch]))
+            > 1
+        )
+    )
+    def squash(self, data: st.DataObject, message: str) -> str:
+        branch = self.session.branch
+        assert branch is not None
+        tip = self.model.branch_heads[branch]
+        onto = data.draw(st.sampled_from(self.model.ancestor_chain(tip)[1:]))
+        note(f"Squashing branch {branch!r} onto {onto!r}")
+
+        commit_id = self.repo.squash(branch, onto, message=message)
+        snapinfo = next(iter(self.repo.ancestry(branch=branch)))
+        assert snapinfo.id == commit_id
+        assert snapinfo.parent_id == onto
+        self.session = self.repo.writable_session(branch)
+
+        self.model.squash(onto, snapinfo)
         return commit_id
 
     @rule(ref=commits)
