@@ -1,12 +1,16 @@
 //! Python representations of manifest types, e.g. chunk payloads and references.
 
+use std::borrow::Cow;
+
 use crate::display::{PyRepr, ReprMode};
-use crate::impl_pickle_reduce;
+use crate::{errors::PyIcechunkStoreError, impl_pickle_reduce};
 use chrono::Utc;
 use icechunk::{
     format::{
         ChunkLength, ChunkOffset,
-        manifest::{Checksum, ChunkRef, SecondsSinceEpoch, VirtualChunkRef},
+        manifest::{
+            Checksum, ChunkPayload, ChunkRef, SecondsSinceEpoch, VirtualChunkRef,
+        },
     },
     storage::ETag,
 };
@@ -160,5 +164,32 @@ impl PyChunkRef {
     }
     fn _repr_html_(&self) -> String {
         <Self as PyRepr>::_repr_html_(self)
+    }
+}
+
+#[derive(IntoPyObject)]
+pub(crate) enum PyChunkPayload {
+    // Converted to a Python `bytes`, which copies.
+    Inline(Cow<'static, [u8]>),
+    Native(PyChunkRef),
+    Virtual(PyVirtualChunkRef),
+}
+
+// Fallible: the `icechunk_format` crate might define new ChunkPayload variants
+// which this routine as written would not handle.
+impl TryFrom<ChunkPayload> for PyChunkPayload {
+    type Error = PyIcechunkStoreError;
+    fn try_from(p: ChunkPayload) -> Result<Self, Self::Error> {
+        match p {
+            ChunkPayload::Inline(b) => Ok(Self::Inline(Cow::Owned(b.to_vec()))),
+            ChunkPayload::Ref(r) => Ok(Self::Native(r.into())),
+            ChunkPayload::Virtual(v) => Ok(Self::Virtual(v.into())),
+            _ => {
+                let msg = format!(
+                    "Unsupported chunk payload type: {p:?}. Expected one of: (bytes, chunk reference, virtual chunk reference).",
+                );
+                Err(PyIcechunkStoreError::PyValueError(msg))
+            }
+        }
     }
 }
