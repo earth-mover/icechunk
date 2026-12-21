@@ -130,7 +130,7 @@ unreachable_pub = "warn"
 # Allow `#[cfg(feature = "shuttle")]` in crates that don't define the feature.
 # `icechunk_macros::tokio_test` expands to `#[cfg(not(feature = "shuttle"))]` so
 # every downstream crate that uses the macro inherits the cfg.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("shuttle"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("shuttle"))', 'cfg(verus_only)'] }
 # Clarity
 elided_lifetimes_in_paths = "warn"
 missing_debug_implementations = "warn"
