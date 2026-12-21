@@ -85,6 +85,7 @@ pub const SET_DEFAULT_COMMIT_METADATA_FLAG: u16 = 19;
 pub const UPDATE_REPOSITORY_METADATA_FLAG: u16 = 20;
 pub const REWRITE_MANIFESTS_FLAG: u16 = 21;
 pub const MERGE_FLAG: u16 = 22;
+pub const SQUASH_FLAG: u16 = 23;
 
 /// Query the repo info object and determine if the feature flag is enabled or not.
 /// This function takes into account user settings in repo info object and the
@@ -203,6 +204,7 @@ pub(crate) static FEATURE_FLAGS: LazyLock<HashMap<&str, (u16, bool, SpecVersionB
             ("update_repository_metadata", (UPDATE_REPOSITORY_METADATA_FLAG, true, V1)),
             ("rewrite_manifests", (REWRITE_MANIFESTS_FLAG, true, V1)),
             ("merge", (MERGE_FLAG, true, V3)),
+            ("squash", (SQUASH_FLAG, true, V3)),
         ]);
         //  check we didn't duplicate ids
         debug_assert_eq!(
@@ -1357,24 +1359,20 @@ mod tests {
         }
     }
 
-    /// `merge` exists from spec version 3: older repositories neither list it nor
-    /// accept it.
-    #[tokio::test]
-    async fn merge_flag_only_on_spec_version_3() {
+    /// The flag `name` exists from spec version 3: older repositories don't accept
+    /// it.
+    async fn check_flag_only_on_spec_version_3(name: &str, id: u16) {
         let v2 = new_repo_v2().await;
-        let ids: HashSet<u16> =
-            v2.feature_flags().await.unwrap().map(|f| f.id()).collect();
-        assert_eq!(ids, (1..=21).filter(|&id| id != 17).collect());
         let updates =
             v2.ops_log().await.unwrap().0.try_collect::<Vec<_>>().await.unwrap();
         assert!(matches!(
-            v2.set_feature_flag("merge", Some(false)).await,
+            v2.set_feature_flag(name, Some(false)).await,
             Err(RepositoryError {
                 kind: RepositoryErrorKind::FormatError(
-                    IcechunkFormatErrorKind::InvalidFeatureFlagName { name }
+                    IcechunkFormatErrorKind::InvalidFeatureFlagName { name: refused }
                 ),
                 ..
-            }) if name == "merge"
+            }) if refused == name
         ));
         assert_eq!(
             v2.ops_log().await.unwrap().0.try_collect::<Vec<_>>().await.unwrap().len(),
@@ -1383,15 +1381,31 @@ mod tests {
 
         let v3 = new_repo().await;
         assert_eq!(v3.spec_version(), SpecVersionBin::V3);
-        let merge = v3
+        let flag = v3
             .feature_flags()
             .await
             .unwrap()
-            .find(|f| f.name() == "merge")
-            .expect("the merge flag");
-        assert_eq!(merge.id(), MERGE_FLAG);
-        assert!(merge.default_enabled() && merge.in_default_state() && merge.enabled());
-        v3.set_feature_flag("merge", Some(false)).await.unwrap();
+            .find(|f| f.name() == name)
+            .expect("the flag");
+        assert_eq!(flag.id(), id);
+        assert!(flag.default_enabled() && flag.in_default_state() && flag.enabled());
+        v3.set_feature_flag(name, Some(false)).await.unwrap();
+    }
+
+    /// `merge` exists from spec version 3: older repositories neither list it nor
+    /// accept it.
+    #[tokio::test]
+    async fn merge_flag_only_on_spec_version_3() {
+        let v2 = new_repo_v2().await;
+        let ids: HashSet<u16> =
+            v2.feature_flags().await.unwrap().map(|f| f.id()).collect();
+        assert_eq!(ids, (1..=21).filter(|&id| id != 17).collect());
+        check_flag_only_on_spec_version_3("merge", MERGE_FLAG).await;
+    }
+
+    #[tokio::test]
+    async fn squash_flag_only_on_spec_version_3() {
+        check_flag_only_on_spec_version_3("squash", SQUASH_FLAG).await;
     }
 
     #[tokio::test]

@@ -87,6 +87,7 @@ All flags default to enabled. IDs are fixed; the code holds them in
 | 20 | update_repository_metadata  | implemented                                        |
 | 21 | rewrite_manifests           | implemented                                        |
 | 22 | merge                       | implemented, spec version 3 only                   |
+| 23 | squash                      | implemented, spec version 3 only                   |
 
 ## Flag interactions
 

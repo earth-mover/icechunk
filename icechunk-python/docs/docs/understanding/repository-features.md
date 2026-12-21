@@ -184,6 +184,7 @@ All flags are enabled by default on a new repository. The current set of flags i
 | `set_default_commit_metadata` | Commits from a repository that has default commit metadata.               |
 | `rewrite_manifests`           | `Repository.rewrite_manifests`.                                           |
 | `merge`                       | `Repository.merge`. Spec version 3 only.                                  |
+| `squash`                      | `Repository.squash`. Spec version 3 only.                                 |
 | `create_branch`               | Creating new branches.                                                    |
 | `delete_branch`               | Deleting branches.                                                        |
 | `reset_branch`                | `Repository.reset_branch`.                                                |
