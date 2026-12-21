@@ -204,7 +204,9 @@ async fn one_attempt(
             .await?
             .iter()
             .filter_map(|(_, op)| match op_effect(&op.update_type) {
-                OpEffect::Added(id) => Some(id.clone()),
+                OpEffect::Added(id) | OpEffect::Replaced { added: id, .. } => {
+                    Some(id.clone())
+                }
                 OpEffect::StartOver | OpEffect::Neutral => None,
             })
             .collect();

@@ -448,6 +448,9 @@ pub(crate) enum OpEffect<'a> {
     StartOver,
     /// The op added this snapshot entry.
     Added(&'a SnapshotId),
+    /// The op added the entry `added` in place of the tip `replaced`. `added` shares
+    /// its pages with `replaced`, without a link to it.
+    Replaced { added: &'a SnapshotId, replaced: &'a SnapshotId },
     /// Ref, config, metadata, status and flag changes. The refs are checked on their
     /// own.
     Neutral,
@@ -458,9 +461,11 @@ pub(crate) fn op_effect(update: &UpdateType) -> OpEffect<'_> {
     match update {
         UpdateType::NewCommitUpdate { new_snap_id, .. }
         | UpdateType::BranchMergedUpdate { new_snap_id, .. }
-        | UpdateType::CommitAmendedUpdate { new_snap_id, .. }
         | UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => {
             OpEffect::Added(new_snap_id)
+        }
+        UpdateType::CommitAmendedUpdate { new_snap_id, previous_snap_id, .. } => {
+            OpEffect::Replaced { added: new_snap_id, replaced: previous_snap_id }
         }
         UpdateType::ExpirationRanUpdate
         | UpdateType::GCRanUpdate
@@ -523,6 +528,11 @@ async fn check_removal(
             OpEffect::StartOver => return Err(start_over()),
             OpEffect::Neutral => continue,
             OpEffect::Added(new_id) => new_id,
+            // the plan removes the tip whose pages the new entry needs
+            OpEffect::Replaced { replaced, .. } if removed(replaced) => {
+                return Err(start_over());
+            }
+            OpEffect::Replaced { added, .. } => added,
         };
         // the plan would remove it; a new scan sees it as it is now
         if removed(new_id) {
@@ -2081,6 +2091,39 @@ mod tests {
             }
         }
         assert!(held.is_empty(), "the plan held over {held:?}");
+        Ok(())
+    }
+
+    /// `count` commits on `main`, and a removal plan made while `main` is at the first
+    /// one. `main` is at the last commit again on return; the plan removes that commit.
+    async fn gc_plan_for_a_reset_tip(
+        repo: &Repo,
+        count: usize,
+    ) -> Result<(Vec<Arc<SnapshotV3>>, Removal), Box<dyn Error>> {
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(repo, "main", &repo.first, count, &mut clock).await?;
+        repo.change(reset("main", main[0].id(), None)).await?;
+        let removal = removal_for(repo, &[main[0].id()]).await?;
+        assert_eq!(removal.removed.len(), count - 1);
+        repo.change(reset("main", main[count - 1].id(), None)).await?;
+        Ok((main, removal))
+    }
+
+    #[tokio_test]
+    async fn a_removal_starts_over_when_an_amend_replaces_a_removed_tip() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let (main, removal) = gc_plan_for_a_reset_tip(&repo, 2).await?;
+        let tip = &main[1];
+        let amended = snapshot(
+            &repo.am,
+            Some(main[0].id()),
+            tip.data.generation + 1,
+            Utc::now().trunc_subsecs(6),
+        )
+        .await?;
+        repo.change(on_branch(&amended, "main", tip.id(), CommitMethod::Amend, None))
+            .await?;
+        assert!(is_start_over(&repo, RepoEdit::RemoveSnapshots(Arc::new(removal))).await);
         Ok(())
     }
 }
