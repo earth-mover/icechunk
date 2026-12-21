@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- `Session` gains `get_chunk_payload` and `get_chunk_payload_async` methods for retrieving the stored representation of a chunk at a particular chunk index ([#2723](https://github.com/earth-mover/icechunk/pull/2723)). The stored representation of a chunk takes one of the following values:
+  - `bytes`, for a chunk stored directly in the chunk manifest.
+  - `ChunkRef`, for a reference to a chunk stored in the repository.
+  - `VirtualChunkRef`, for a reference to a chunk stored outside the repository.
+  - `None`, when no chunk is stored for a given chunk index.
+
 ## Python Icechunk Library 2.6.0
 
 ### Features
