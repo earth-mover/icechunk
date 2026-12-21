@@ -2817,10 +2817,14 @@ impl PyRepository {
         py.detach(move || {
             let result =
                 pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
-                    let (asset_manager, num_updates) = {
+                    let (asset_manager, num_updates, retries) = {
                         let lock = self.0.read().await;
                         let num_updates = lock.config().num_updates_per_repo_info_file();
-                        (Arc::clone(lock.asset_manager()), num_updates)
+                        (
+                            Arc::clone(lock.asset_manager()),
+                            num_updates,
+                            *lock.config().repo_update_retries(),
+                        )
                     };
 
                     let result = expire(
@@ -2836,7 +2840,7 @@ impl PyRepository {
                         } else {
                             ExpiredRefAction::Ignore
                         },
-                        None,
+                        &retries,
                         num_updates,
                     )
                     .await
@@ -2864,10 +2868,14 @@ impl PyRepository {
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         pyo3_async_runtimes::tokio::future_into_py::<_, HashSet<String>>(py, async move {
-            let (asset_manager, num_updates) = {
+            let (asset_manager, num_updates, retries) = {
                 let lock = repository.read().await;
                 let num_updates = lock.config().num_updates_per_repo_info_file();
-                (Arc::clone(lock.asset_manager()), num_updates)
+                (
+                    Arc::clone(lock.asset_manager()),
+                    num_updates,
+                    *lock.config().repo_update_retries(),
+                )
             };
 
             let result = expire(
@@ -2883,7 +2891,7 @@ impl PyRepository {
                 } else {
                     ExpiredRefAction::Ignore
                 },
-                None,
+                &retries,
                 num_updates,
             )
             .await
@@ -2925,13 +2933,17 @@ impl PyRepository {
                         dry_run,
                     )
                     .with_timeout(timeout);
-                    let (asset_manager, num_updates) = {
+                    let (asset_manager, num_updates, retries) = {
                         let lock = self.0.read().await;
                         let num_updates = lock.config().num_updates_per_repo_info_file();
-                        (Arc::clone(lock.asset_manager()), num_updates)
+                        (
+                            Arc::clone(lock.asset_manager()),
+                            num_updates,
+                            *lock.config().repo_update_retries(),
+                        )
                     };
                     let result =
-                        garbage_collect(asset_manager, &gc_config, None, num_updates)
+                        garbage_collect(asset_manager, &gc_config, &retries, num_updates)
                             .await
                             .map_err(PyIcechunkStoreError::GCError)?;
                     Ok::<_, PyIcechunkStoreError>(result.into())
@@ -2972,14 +2984,19 @@ impl PyRepository {
                 dry_run,
             )
             .with_timeout(timeout);
-            let (asset_manager, num_updates) = {
+            let (asset_manager, num_updates, retries) = {
                 let lock = repository.read().await;
                 let num_updates = lock.config().num_updates_per_repo_info_file();
-                (Arc::clone(lock.asset_manager()), num_updates)
+                (
+                    Arc::clone(lock.asset_manager()),
+                    num_updates,
+                    *lock.config().repo_update_retries(),
+                )
             };
-            let result = garbage_collect(asset_manager, &gc_config, None, num_updates)
-                .await
-                .map_err(PyIcechunkStoreError::GCError)?;
+            let result =
+                garbage_collect(asset_manager, &gc_config, &retries, num_updates)
+                    .await
+                    .map_err(PyIcechunkStoreError::GCError)?;
             Ok(result.into())
         })
     }

@@ -11,6 +11,10 @@
 
 - `icechunk-js`: ranged reads in `createFetchStorage` require an HTTP 206 response. A server that ignores the `Range` header now fails with a clear error, instead of returning the wrong bytes for sharded arrays ([#2693](https://github.com/earth-mover/icechunk/pull/2693)).
 
+### Fixes
+
+- `Repository.garbage_collect` and `Repository.expire_snapshots` retry when another writer updates the repo info during their repo info write. They used to fail with `ConflictError` on the first such conflict ([#2700](https://github.com/earth-mover/icechunk/issues/2700)).
+
 ## Python Icechunk Library 2.4.2
 
 ### Fixes
