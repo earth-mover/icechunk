@@ -348,6 +348,10 @@ pub enum RepositoryErrorKind {
     )]
     MergeBaseAmbiguous { candidates: Vec<SnapshotId> },
     #[error(
+        "cannot squash branch {branch} onto {onto}: it is the branch tip, or it is not an ancestor of the tip over parent links"
+    )]
+    InvalidSquashOnto { branch: String, onto: SnapshotId },
+    #[error(
         "can't merge snapshot {source_snapshot} into snapshot {target_snapshot}: their only common ancestor is the initial snapshot, and both come from Icechunk 2 history that expiration may have cut, so what each side changed can't be told from what they shared. The repository is unchanged. To combine them, write the data of one into a session on the other"
     )]
     MergeHistoryMissing { target_snapshot: SnapshotId, source_snapshot: SnapshotId },
@@ -464,6 +468,7 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::CatalogUnavailable(_)
         | K::MergeAttemptsExhausted { .. }
         | K::MergeBaseAmbiguous { .. }
+        | K::InvalidSquashOnto { .. }
         | K::MergeHistoryMissing { .. }
         | K::MergeSourceMoved { .. }
         | K::MergeBatchAborted { .. }

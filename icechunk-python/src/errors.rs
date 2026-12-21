@@ -115,6 +115,7 @@ pub(crate) mod codes {
         MERGE_BATCH_WRONG_BASE => "merge-batch-wrong-base",
         MERGE_BATCH_BASE_NOT_IN_BRANCH => "merge-batch-base-not-in-branch",
         MERGE_BATCH_DUPLICATE_SOURCE => "merge-batch-duplicate-source",
+        INVALID_SQUASH_ONTO => "invalid-squash-onto",
         // not found
         NODE_NOT_FOUND => "node-not-found",
         ANCESTOR_NODE_NOT_FOUND => "ancestor-node-not-found",
@@ -503,6 +504,9 @@ fn classify_repository(kind: &RepositoryErrorKind) -> Classified {
         // the message names the source
         K::MergeBatchSourceFailed { kind, .. } => classify_repository(kind),
         K::MergeBaseAmbiguous { .. } => general(codes::MERGE_BASE_AMBIGUOUS),
+        K::InvalidSquashOnto { .. } => {
+            class("InvalidInputError", codes::INVALID_SQUASH_ONTO)
+        }
         K::MergeHistoryMissing { .. } => general(codes::MERGE_HISTORY_MISSING),
         K::MergeIndexConflict { .. } => general(codes::MERGE_INDEX_CONFLICT),
         K::InvalidMergeResolution { .. } => general(codes::INVALID_MERGE_RESOLUTION),

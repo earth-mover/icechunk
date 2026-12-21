@@ -88,6 +88,7 @@ class ErrorKind(StrEnum):
     MERGE_BATCH_WRONG_BASE = "merge-batch-wrong-base"
     MERGE_BATCH_BASE_NOT_IN_BRANCH = "merge-batch-base-not-in-branch"
     MERGE_BATCH_DUPLICATE_SOURCE = "merge-batch-duplicate-source"
+    INVALID_SQUASH_ONTO = "invalid-squash-onto"
     # not found
     NODE_NOT_FOUND = "node-not-found"
     ANCESTOR_NODE_NOT_FOUND = "ancestor-node-not-found"

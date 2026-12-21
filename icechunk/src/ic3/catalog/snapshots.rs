@@ -19,6 +19,7 @@ use crate::{
         v3::{
             V3Result,
             repo_info::{RepoInfoData, SnapshotEntry, snapshot_id_of, snapshot_key},
+            squash_links::SeriesLinks,
         },
     },
     ic3::{
@@ -386,6 +387,53 @@ pub(crate) async fn is_ancestor(
             Some((parent, parent_entry)) => (id, entry) = (parent, parent_entry),
             None => return Ok(false),
         }
+    }
+}
+
+/// The merge links of each commit from `tip` down to the child of `onto`, newest first.
+// ic[impl squash.onto.ancestor]
+// ic[impl squash.errors.onto-invalid]
+// ic[impl squash.errors.onto-not-found]
+// ic[impl squash.concurrent.onto-lost]
+pub(crate) async fn squash_series(
+    table: &mut SnapshotTable<'_>,
+    branch: &str,
+    tip: &SnapshotId,
+    onto: &SnapshotId,
+) -> RepositoryResult<Vec<SeriesLinks>> {
+    let invalid = || {
+        RepositoryError::capture(RepositoryErrorKind::InvalidSquashOnto {
+            branch: branch.to_string(),
+            onto: onto.clone(),
+        })
+    };
+    if tip == onto {
+        return Err(invalid());
+    }
+    let onto_generation = table.expect(onto).await?.generation;
+    let mut series = Vec::new();
+    let mut id = tip.clone();
+    let mut entry = table.expect(tip).await?;
+    loop {
+        // a commit not above the generation of `onto` cannot descend from it
+        if entry.generation <= onto_generation {
+            return Err(invalid());
+        }
+        series.push(series_links(&entry));
+        match parent_of(table, &id, &entry).await? {
+            Some((parent, _)) if parent == *onto => return Ok(series),
+            Some((parent, parent_entry)) => (id, entry) = (parent, parent_entry),
+            None => return Err(invalid()),
+        }
+    }
+}
+
+/// The links of `entry` that a snapshot standing in for it takes over.
+pub(crate) fn series_links(entry: &SnapshotEntry) -> SeriesLinks {
+    SeriesLinks {
+        merge_source: entry.merge_source.clone(),
+        merged_ancestors: entry.merged_ancestors.clone(),
+        history_may_be_missing: entry.history_may_be_missing,
     }
 }
 

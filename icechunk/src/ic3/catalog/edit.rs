@@ -5,7 +5,12 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use chrono::{DateTime, Utc};
 use icechunk_types::{ICResultExt as _, error::ICResultCtxExt as _};
 
-use super::{RepoInfoV3, ops::ops_since, snapshots::SnapshotTable, squash::NewLinks};
+use super::{
+    RepoInfoV3,
+    ops::ops_since,
+    snapshots::{SnapshotTable, series_links, squash_series},
+    squash::NewLinks,
+};
 use crate::{
     RepositoryConfig,
     asset_manager::{AssetManager, Modification},
@@ -26,6 +31,7 @@ use crate::{
             repo_info::{
                 ChangeId, Op, RepoInfoData, RootToken, SnapshotEntry, snapshot_key,
             },
+            squash_links::squashed_links,
         },
     },
     ic3::{
@@ -171,6 +177,8 @@ pub(crate) enum SnapshotTarget {
         method: CommitMethod,
         merge_source_branch: Option<String>,
     },
+    /// A squash of the commits after `onto` on a branch whose tip must be `expected_tip`.
+    Squash { name: String, expected_tip: SnapshotId, onto: SnapshotId },
     /// A snapshot no branch follows, with its parent.
     Detached { parent: SnapshotId },
 }
@@ -382,8 +390,20 @@ async fn change(
                 let target = BranchTarget {
                     branch: name,
                     expected_tip,
-                    method: *method,
+                    placement: match method {
+                        CommitMethod::NewCommit => Placement::NewCommit,
+                        CommitMethod::Amend => Placement::Amend,
+                    },
                     merge_source_branch: merge_source_branch.as_deref(),
+                };
+                add_on_branch(&mut table, base, next, snap, target).await
+            }
+            SnapshotTarget::Squash { name, expected_tip, onto } => {
+                let target = BranchTarget {
+                    branch: name,
+                    expected_tip,
+                    placement: Placement::Squash { onto },
+                    merge_source_branch: None,
                 };
                 add_on_branch(&mut table, base, next, snap, target).await
             }
@@ -666,11 +686,19 @@ fn check_new_id(base: &RepoInfoData, id: &SnapshotId) -> RepositoryResult<()> {
     Ok(())
 }
 
+/// Where `add_on_branch` puts the new snapshot, and what it replaces.
+#[derive(Debug, Clone, Copy)]
+enum Placement<'a> {
+    NewCommit,
+    Amend,
+    Squash { onto: &'a SnapshotId },
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BranchTarget<'a> {
     branch: &'a str,
     expected_tip: &'a SnapshotId,
-    method: CommitMethod,
+    placement: Placement<'a>,
     merge_source_branch: Option<&'a str>,
 }
 
@@ -682,9 +710,14 @@ async fn add_on_branch(
     snap: &NewSnapshot,
     target: BranchTarget<'_>,
 ) -> RepositoryResult<UpdateType> {
-    let BranchTarget { branch, expected_tip, method, merge_source_branch } = target;
-    raise_if_commit_flags_disabled(base, "commit", &snap.required_flags).inject()?;
+    let BranchTarget { branch, expected_tip, placement, merge_source_branch } = target;
+    let verb = match placement {
+        Placement::Squash { .. } => "squash",
+        Placement::NewCommit | Placement::Amend => "commit",
+    };
+    raise_if_commit_flags_disabled(base, verb, &snap.required_flags).inject()?;
     let tip = base.resolve_branch(branch).inject()?;
+    // ic[impl squash.concurrent.tip-moved]
     if tip != *expected_tip {
         return Err(RepositoryError::capture(RepositoryErrorKind::Conflict {
             expected_parent: Some(expected_tip.clone()),
@@ -706,27 +739,39 @@ async fn add_on_branch(
         }
     }
     let tip_entry = table.expect(expected_tip).await?;
-    let parent = match method {
-        CommitMethod::NewCommit => expected_tip.clone(),
-        CommitMethod::Amend => tip_entry.parent_id.clone().ok_or_else(|| {
+    // ic[impl squash.result.parent]
+    let parent = match placement {
+        Placement::NewCommit => expected_tip.clone(),
+        Placement::Amend => tip_entry.parent_id.clone().ok_or_else(|| {
             RepositoryError::capture(RepositoryErrorKind::NoAmendForInitialCommit)
         })?,
+        Placement::Squash { onto } => onto.clone(),
     };
-    let merge_source = match method {
-        CommitMethod::NewCommit => snap.merge_source.clone(),
-        CommitMethod::Amend => {
-            snap.merge_source.clone().or_else(|| tip_entry.merge_source.clone())
+    // an amend or a squash stands in for the commits it replaces, links and mark included
+    // ic[impl squash.series.one]
+    let links = match placement {
+        Placement::NewCommit => None,
+        Placement::Amend => {
+            let series = [series_links(&tip_entry)];
+            Some(squashed_links(&parent, &series))
+        }
+        Placement::Squash { onto } => {
+            let series = squash_series(table, branch, expected_tip, onto).await?;
+            Some(squashed_links(onto, &series))
         }
     };
-    // an amend stands in for the commit it amends, links included
-    let merged_ancestors = match method {
-        CommitMethod::NewCommit => Vec::new(),
-        CommitMethod::Amend => tip_entry
-            .merged_ancestors
-            .iter()
-            .filter(|id| Some(*id) != merge_source.as_ref())
-            .cloned()
-            .collect(),
+    let (merge_source, merged_ancestors, history_may_be_missing) = match links {
+        None => (snap.merge_source.clone(), Vec::new(), false),
+        Some(links) => {
+            // a merge source of the new snapshot replaces the one of the series
+            let merge_source = snap.merge_source.clone().or(links.merge_source);
+            let merged_ancestors = links
+                .merged_ancestors
+                .into_iter()
+                .filter(|id| Some(id) != merge_source.as_ref())
+                .collect();
+            (merge_source, merged_ancestors, links.history_may_be_missing)
+        }
     };
     let source_generation = match &snap.merge_source {
         Some(source) => Some(table.expect(source).await?.generation),
@@ -734,29 +779,41 @@ async fn add_on_branch(
     };
     let generations: Vec<u64> =
         [Some(tip_entry.generation), source_generation].into_iter().flatten().collect();
+    // each link of a series is below a commit of the series, which is at or below the tip
+    // ic[impl squash.links.lower-generation]
     check_generation(snap, &generations)?;
     check_new_id(base, &snap.id)?;
     let mut entry = snap.entry(parent, merge_source, merged_ancestors);
-    // an amend stands in for the commit it amends, the mark included
-    entry.history_may_be_missing =
-        matches!(method, CommitMethod::Amend) && tip_entry.history_may_be_missing;
+    entry.history_may_be_missing = history_may_be_missing;
+    // ic[impl squash.result.one-commit]
+    // ic[impl squash.concurrent.atomic]
+    // ic[impl squash.old.entries-kept]
     next.snapshots.insert(snap.id.clone(), entry);
+    // the edit changes no other ref
+    // ic[impl squash.old.refs-kept]
     next.branches.insert(branch.to_string(), snap.id.clone());
     let branch = branch.to_string();
     let new_snap_id = snap.id.clone();
-    Ok(match (method, &snap.merge_source) {
-        (CommitMethod::NewCommit, None) => {
+    Ok(match (placement, &snap.merge_source) {
+        (Placement::NewCommit, None) => {
             UpdateType::NewCommitUpdate { branch, new_snap_id }
         }
-        (CommitMethod::NewCommit, Some(source)) => UpdateType::BranchMergedUpdate {
+        (Placement::NewCommit, Some(source)) => UpdateType::BranchMergedUpdate {
             branch,
             new_snap_id,
             source_snap_id: source.clone(),
         },
-        (CommitMethod::Amend, _) => UpdateType::CommitAmendedUpdate {
+        (Placement::Amend, _) => UpdateType::CommitAmendedUpdate {
             branch,
             previous_snap_id: expected_tip.clone(),
             new_snap_id,
+        },
+        // ic[impl squash.ops-log.update]
+        (Placement::Squash { onto }, _) => UpdateType::CommitsSquashedUpdate {
+            branch,
+            previous_snap_id: expected_tip.clone(),
+            new_snap_id,
+            onto_snap_id: onto.clone(),
         },
     })
 }
@@ -778,7 +835,8 @@ mod tests {
         },
         config::{Ic3Config, RepoUpdateRetryConfig},
         feature_flags::{
-            COMMIT_FLAG, EXPIRATION_FLAG, GARBAGE_COLLECTION_FLAG, MOVE_NODE_FLAG,
+            AMEND_FLAG, COMMIT_FLAG, EXPIRATION_FLAG, GARBAGE_COLLECTION_FLAG,
+            MOVE_NODE_FLAG, SQUASH_FLAG,
         },
         format::{repo_info::RepoState as _, v3::ids::new_snapshot_id},
         ic3::{
@@ -1662,7 +1720,7 @@ mod tests {
         let (main, side, plan) = planned(&repo).await?;
         let tip = &main[5];
 
-        // a commit, a flush and an amend whose links are kept snapshots
+        // a commit, a flush, an amend and a squash whose links are kept snapshots
         let next = child(&repo.am, tip).await?;
         repo.change(commit(&next, "main", tip.id())).await?;
         let flushed = child(&repo.am, &side).await?;
@@ -1676,6 +1734,8 @@ mod tests {
         .await?;
         repo.change(on_branch(&amended, "main", next.id(), CommitMethod::Amend, None))
             .await?;
+        let joined = squashed(&repo, &main[1], &amended).await?;
+        repo.change(squash_on(&joined, "main", amended.id(), main[1].id())).await?;
         // refs onto kept snapshots, and changes that are not about snapshots
         repo.change(create_branch("b", main[1].id())).await?;
         repo.change(create_tag("t", side.id())).await?;
@@ -1696,11 +1756,13 @@ mod tests {
             next.id(),
             flushed.id(),
             amended.id(),
+            joined.id(),
         ];
         assert_eq!(left.len(), expected.len());
         assert!(expected.iter().all(|id| left.contains_key(*id)));
         assert_eq!(left[tip.id()], Some(main[1].id().clone()));
         assert_eq!(left[amended.id()], Some(tip.id().clone()));
+        assert_eq!(left[joined.id()], Some(main[1].id().clone()));
         assert_eq!(after.data.branches["b"], *tip.id());
         Ok(())
     }
@@ -1719,6 +1781,7 @@ mod tests {
         let mut held = Vec::new();
         for row in [
             "merge",
+            "squash",
             "branch",
             "tag",
             "reset",
@@ -1743,6 +1806,13 @@ mod tests {
                         source,
                     );
                     repo.change(edit).await?;
+                }
+                // a squash that replaces a removed tip with a snapshot of kept links
+                "squash" => {
+                    let (onto, tip) = (&main[1], &main[3]);
+                    repo.change(reset("main", tip.id(), None)).await?;
+                    let q = squashed(&repo, onto, tip).await?;
+                    repo.change(squash_on(&q, "main", tip.id(), onto.id())).await?;
                 }
                 "branch" => {
                     repo.change(create_branch("b", main[3].id())).await?;
@@ -2095,6 +2165,347 @@ mod tests {
         Ok(())
     }
 
+    fn squash_on(
+        snap: &SnapshotV3,
+        branch: &str,
+        tip: &SnapshotId,
+        onto: &SnapshotId,
+    ) -> RepoEdit {
+        let target = SnapshotTarget::Squash {
+            name: branch.to_string(),
+            expected_tip: tip.clone(),
+            onto: onto.clone(),
+        };
+        let flags = [
+            CommitFlag { id: COMMIT_FLAG, noun: None },
+            CommitFlag { id: SQUASH_FLAG, noun: None },
+        ];
+        RepoEdit::AddSnapshot(NewSnapshot::new(snap, None, target, &flags))
+    }
+
+    /// A snapshot to replace the commits after `onto`, above `tip`.
+    async fn squashed(
+        repo: &Repo,
+        onto: &SnapshotV3,
+        tip: &SnapshotV3,
+    ) -> Result<Arc<SnapshotV3>, Box<dyn Error>> {
+        Ok(snapshot(
+            &repo.am,
+            Some(onto.id()),
+            tip.data.generation + 1,
+            Utc::now().trunc_subsecs(6),
+        )
+        .await?)
+    }
+
+    /// `info` with `change` applied to the entry of `id`.
+    fn with_entry(
+        info: &RepoInfoV3,
+        id: &SnapshotId,
+        change: impl FnOnce(&mut SnapshotEntry),
+    ) -> Result<RepoInfoV3, Box<dyn Error>> {
+        let mut data = info.data.clone();
+        change(data.snapshots.get_mut(id).ok_or("an entry")?);
+        Ok(RepoInfoV3 { n: info.n, data })
+    }
+
+    async fn applied(
+        repo: &Repo,
+        base: &RepoInfoV3,
+        edit: &RepoEdit,
+    ) -> RepositoryResult<RepoInfoData> {
+        apply(&repo.am, base, edit, Utc::now().trunc_subsecs(6), &mut EditMemo::default())
+            .await
+    }
+
+    // ic[verify squash.result.one-commit]
+    // ic[verify squash.result.parent]
+    // ic[verify squash.concurrent.atomic]
+    // ic[verify squash.ops-log.update]
+    #[tokio_test]
+    async fn a_squash_adds_one_entry_and_moves_the_branch() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 3, &mut clock).await?;
+        let (m, t3) = (repo.first.id(), main[2].id());
+        let before = repo.latest();
+        let q = squashed(&repo, &repo.first, &main[2]).await?;
+
+        let (after, op) = changed(&repo, squash_on(&q, "main", t3, m)).await?;
+        assert_eq!(after.data.branches["main"], *q.id());
+        assert_eq!(after.data.snapshots[q.id()].parent_id.as_ref(), Some(m));
+        assert_eq!(after.data.snapshots.len(), before.data.snapshots.len() + 1);
+        assert_eq!(
+            op,
+            UpdateType::CommitsSquashedUpdate {
+                branch: "main".to_string(),
+                previous_snap_id: t3.clone(),
+                new_snap_id: q.id().clone(),
+                onto_snap_id: m.clone(),
+            }
+        );
+        Ok(())
+    }
+
+    // ic[verify squash.old.entries-kept]
+    // ic[verify squash.old.refs-kept]
+    #[tokio_test]
+    async fn a_squash_keeps_the_other_entries_and_refs() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 3, &mut clock).await?;
+        repo.change(create_tag("t", main[1].id())).await?;
+        repo.change(create_branch("dev", main[0].id())).await?;
+        let before = repo.latest();
+        let q = squashed(&repo, &repo.first, &main[2]).await?;
+
+        let (after, _) =
+            changed(&repo, squash_on(&q, "main", main[2].id(), repo.first.id())).await?;
+        for id in [repo.first.id(), main[0].id(), main[1].id(), main[2].id()] {
+            assert_eq!(after.data.snapshots[id], before.data.snapshots[id]);
+        }
+        assert_eq!(after.data.tags, before.data.tags);
+        assert_eq!(after.data.branches["dev"], *main[0].id());
+        assert_eq!(after.data.tags["t"], *main[1].id());
+        Ok(())
+    }
+
+    // ic[verify squash.links.merge-source]
+    // ic[verify squash.links.merged-ancestors]
+    // ic[verify squash.links.history-mark]
+    // ic[verify squash.links.lower-generation]
+    #[tokio_test]
+    async fn a_squash_takes_the_merge_links_of_its_series() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 7, &mut clock).await?;
+        let mut side = Vec::new();
+        let mut parent = Arc::clone(&repo.first);
+        for _ in 0..5 {
+            let snap = child(&repo.am, &parent).await?;
+            repo.change(detached(&snap, parent.id())).await?;
+            side.push(Arc::clone(&snap));
+            parent = snap;
+        }
+        // the example of the spec: X merges S3 and Y merges S5
+        let (x, y, tip) = (main[3].id(), main[5].id(), main[6].id());
+        let (s3, s5) = (side[2].id().clone(), side[4].id().clone());
+        let base = repo.latest();
+        let base = with_entry(&base, x, |e| e.merge_source = Some(s3.clone()))?;
+        let base = with_entry(&base, y, |e| e.merge_source = Some(s5.clone()))?;
+        let q = squashed(&repo, &repo.first, &main[6]).await?;
+        let edit = squash_on(&q, "main", tip, repo.first.id());
+
+        let next = applied(&repo, &base, &edit).await?;
+        let entry = &next.snapshots[q.id()];
+        assert_eq!(entry.merge_source.as_ref(), Some(&s5));
+        assert_eq!(entry.merged_ancestors, std::slice::from_ref(&s3));
+        assert!(!entry.history_may_be_missing);
+
+        let marked =
+            with_entry(&base, main[0].id(), |e| e.history_may_be_missing = true)?;
+        let next = applied(&repo, &marked, &edit).await?;
+        assert!(next.snapshots[q.id()].history_may_be_missing);
+
+        for link in [&s3, &s5] {
+            assert!(next.snapshots[link].generation < next.snapshots[q.id()].generation);
+        }
+        Ok(())
+    }
+
+    // ic[verify squash.series.one]
+    #[tokio_test]
+    async fn a_squash_of_one_commit_gives_the_entry_of_an_amend() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 2, &mut clock).await?;
+        let mut side = Vec::new();
+        for _ in 0..3 {
+            let snap = child(&repo.am, &repo.first).await?;
+            repo.change(detached(&snap, repo.first.id())).await?;
+            side.push(snap.id().clone());
+        }
+        let (source, mut ancestors) =
+            (side[0].clone(), vec![side[1].clone(), side[2].clone()]);
+        ancestors.sort();
+        let (onto, tip) = (&main[0], &main[1]);
+        let plain = repo.latest();
+        let loaded = with_entry(&plain, tip.id(), |e| {
+            e.merge_source = Some(source.clone());
+            e.merged_ancestors = ancestors.clone();
+            e.history_may_be_missing = true;
+        })?;
+        let q = squashed(&repo, onto, tip).await?;
+
+        let cases = [
+            (plain.as_ref(), None, Vec::new(), false),
+            (&loaded, Some(&source), ancestors.clone(), true),
+        ];
+        for (base, merge_source, merged_ancestors, marked) in cases {
+            let amend_edit = on_branch(&q, "main", tip.id(), CommitMethod::Amend, None);
+            let squash_edit = squash_on(&q, "main", tip.id(), onto.id());
+            let by_amend = applied(&repo, base, &amend_edit).await?;
+            let by_squash = applied(&repo, base, &squash_edit).await?;
+            assert_eq!(by_amend.snapshots[q.id()], by_squash.snapshots[q.id()]);
+            let entry = &by_squash.snapshots[q.id()];
+            assert_eq!(entry.parent_id.as_ref(), Some(onto.id()));
+            assert_eq!(entry.merge_source.as_ref(), merge_source);
+            assert_eq!(entry.merged_ancestors, merged_ancestors);
+            assert_eq!(entry.history_may_be_missing, marked);
+        }
+        Ok(())
+    }
+
+    // ic[verify squash.concurrent.tip-moved]
+    #[tokio_test]
+    async fn a_squash_fails_when_the_tip_moved() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 3, &mut clock).await?;
+        let q = squashed(&repo, &repo.first, &main[1]).await?;
+
+        let kind =
+            fails(&repo, squash_on(&q, "main", main[1].id(), repo.first.id())).await;
+        assert!(
+            matches!(
+                &kind,
+                RepositoryErrorKind::Conflict { expected_parent, actual_parent }
+                    if expected_parent.as_ref() == Some(main[1].id())
+                        && actual_parent.as_ref() == Some(main[2].id())
+            ),
+            "{kind:?}"
+        );
+        Ok(())
+    }
+
+    // ic[verify squash.onto.ancestor]
+    // ic[verify squash.errors.onto-invalid]
+    // ic[verify squash.concurrent.onto-lost]
+    #[tokio_test]
+    async fn a_squash_refuses_an_onto_that_is_not_below_the_tip() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 3, &mut clock).await?;
+        repo.change(create_branch("dev", repo.first.id())).await?;
+        let dev = commits(&repo, "dev", &repo.first, 1, &mut clock).await?;
+        let side = child(&repo.am, &repo.first).await?;
+        repo.change(detached(&side, repo.first.id())).await?;
+        // X merges the side snapshot, so that it is reached only through a merge source
+        let base = repo.latest();
+        let base = with_entry(&base, main[1].id(), |e| {
+            e.merge_source = Some(side.id().clone());
+        })?;
+        let tip = &main[2];
+        let q = squashed(&repo, &repo.first, tip).await?;
+
+        for onto in [tip.id(), dev[0].id(), side.id()] {
+            let edit = squash_on(&q, "main", tip.id(), onto);
+            let kind =
+                applied(&repo, &base, &edit).await.expect_err("an invalid onto").kind;
+            assert!(
+                matches!(
+                    &kind,
+                    RepositoryErrorKind::InvalidSquashOnto { branch, onto: o }
+                        if branch == "main" && o == onto
+                ),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // ic[verify squash.errors.onto-not-found]
+    #[tokio_test]
+    async fn a_squash_refuses_an_onto_without_an_entry() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 2, &mut clock).await?;
+        let q = squashed(&repo, &repo.first, &main[1]).await?;
+        let unknown = new_snapshot_id(Utc::now())?;
+
+        let kind = fails(&repo, squash_on(&q, "main", main[1].id(), &unknown)).await;
+        assert!(is_not_found(&kind), "{kind:?}");
+        Ok(())
+    }
+
+    // ic[verify squash.onto.ancestor]
+    #[tokio_test]
+    async fn a_squash_reads_a_series_from_the_snapshot_tree() -> TestResult {
+        let repo = repo(&small_marks()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 30, &mut clock).await?;
+        let before = repo.latest();
+        assert!(
+            !before.data.snapshots.contains_key(main[0].id()),
+            "an entry of the tree"
+        );
+        let (onto, tip) = (&main[0], &main[29]);
+        let q = squashed(&repo, onto, tip).await?;
+
+        let (after, _) =
+            changed(&repo, squash_on(&q, "main", tip.id(), onto.id())).await?;
+        assert_eq!(after.data.snapshots[q.id()].parent_id.as_ref(), Some(onto.id()));
+        Ok(())
+    }
+
+    // ic[verify squash.flags.checked]
+    #[tokio_test]
+    async fn a_squash_needs_its_flags() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 2, &mut clock).await?;
+        let q = squashed(&repo, &repo.first, &main[1]).await?;
+        let edit = squash_on(&q, "main", main[1].id(), repo.first.id());
+        let set = |id, value| RepoEdit::SetFeatureFlag { id, value };
+
+        for flag in [SQUASH_FLAG, COMMIT_FLAG] {
+            repo.change(set(flag, Some(false))).await?;
+            assert!(is_flag_disabled(&fails(&repo, edit.clone()).await), "{flag}");
+            repo.change(set(flag, None)).await?;
+        }
+        repo.change(set(AMEND_FLAG, Some(false))).await?;
+        changed(&repo, edit).await?;
+        Ok(())
+    }
+
+    // ic[verify squash.concurrent.retry]
+    #[tokio_test]
+    async fn a_squash_holds_on_a_newer_repo_info() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 3, &mut clock).await?;
+        let q = squashed(&repo, &repo.first, &main[2]).await?;
+        let edit = squash_on(&q, "main", main[2].id(), repo.first.id());
+
+        repo.hooks.set_rival(
+            rival_change(repo.rival(), create_tag("theirs", repo.first.id())),
+            1,
+        );
+        let info = repo.change(edit).await?;
+        assert!(info.data.tags.contains_key("theirs"));
+        assert_eq!(info.data.branches["main"], *q.id());
+        Ok(())
+    }
+
+    // ic[verify squash.concurrent.onto-lost]
+    #[tokio_test]
+    async fn a_squash_fails_when_an_expiration_released_onto() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let mut clock = Utc::now().trunc_subsecs(3);
+        let main = commits(&repo, "main", &repo.first, 5, &mut clock).await?;
+        let (onto, tip) = (&main[0], &main[4]);
+        let q = squashed(&repo, onto, tip).await?;
+        let edit = squash_on(&q, "main", tip.id(), onto.id());
+
+        let plan = plan_for(&repo, &[tip.id()]).await?;
+        assert!(plan.removal.removed.contains(onto.id()));
+        repo.change(RepoEdit::Expire(Arc::new(plan))).await?;
+        let kind = fails(&repo, edit).await;
+        assert!(is_not_found(&kind), "{kind:?}");
+        assert_eq!(repo.latest().data.branches["main"], *tip.id());
+        Ok(())
+    }
+
     /// `count` commits on `main`, and a removal plan made while `main` is at the first
     /// one. `main` is at the last commit again on return; the plan removes that commit.
     async fn gc_plan_for_a_reset_tip(
@@ -2111,17 +2522,22 @@ mod tests {
     }
 
     #[tokio_test]
+    async fn a_removal_starts_over_when_a_squash_replaces_a_removed_tip() -> TestResult {
+        let repo = repo(&Ic3Config::default()).await?;
+        let (main, removal) = gc_plan_for_a_reset_tip(&repo, 3).await?;
+        let (onto, tip) = (&repo.first, &main[2]);
+        let q = squashed(&repo, onto, tip).await?;
+        repo.change(squash_on(&q, "main", tip.id(), onto.id())).await?;
+        assert!(is_start_over(&repo, RepoEdit::RemoveSnapshots(Arc::new(removal))).await);
+        Ok(())
+    }
+
+    #[tokio_test]
     async fn a_removal_starts_over_when_an_amend_replaces_a_removed_tip() -> TestResult {
         let repo = repo(&Ic3Config::default()).await?;
         let (main, removal) = gc_plan_for_a_reset_tip(&repo, 2).await?;
         let tip = &main[1];
-        let amended = snapshot(
-            &repo.am,
-            Some(main[0].id()),
-            tip.data.generation + 1,
-            Utc::now().trunc_subsecs(6),
-        )
-        .await?;
+        let amended = squashed(&repo, &main[0], tip).await?;
         repo.change(on_branch(&amended, "main", tip.id(), CommitMethod::Amend, None))
             .await?;
         assert!(is_start_over(&repo, RepoEdit::RemoveSnapshots(Arc::new(removal))).await);
