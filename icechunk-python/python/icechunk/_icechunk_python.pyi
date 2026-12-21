@@ -2452,6 +2452,18 @@ class UpdateType:
         def source_snap_id(self) -> str: ...
 
     @final
+    class CommitsSquashed(UpdateType):
+        """The last commits of a branch were joined into one commit."""
+        @property
+        def branch(self) -> str: ...
+        @property
+        def previous_snap_id(self) -> str: ...
+        @property
+        def new_snap_id(self) -> str: ...
+        @property
+        def onto_snap_id(self) -> str: ...
+
+    @final
     class BranchReset(UpdateType):
         """A branch was reset to a different snapshot."""
         @property

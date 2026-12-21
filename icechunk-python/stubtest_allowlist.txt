@@ -215,6 +215,8 @@ icechunk._icechunk_python.UpdateType.BranchReset.__match_args__
 icechunk._icechunk_python.UpdateType.BranchReset.__new__
 icechunk._icechunk_python.UpdateType.CommitAmended.__match_args__
 icechunk._icechunk_python.UpdateType.CommitAmended.__new__
+icechunk._icechunk_python.UpdateType.CommitsSquashed.__match_args__
+icechunk._icechunk_python.UpdateType.CommitsSquashed.__new__
 icechunk._icechunk_python.UpdateType.ConfigChanged.__match_args__
 icechunk._icechunk_python.UpdateType.ExpirationRan.__match_args__
 icechunk._icechunk_python.UpdateType.FeatureFlagChanged.__new__

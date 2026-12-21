@@ -943,23 +943,63 @@ impl PyRepoStatus {
 #[pyclass(name = "UpdateType", eq)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PyUpdateType {
-    BranchCreated { name: String },
-    BranchDeleted { name: String, previous_snap_id: String },
-    BranchMerged { branch: String, new_snap_id: String, source_snap_id: String },
-    BranchReset { name: String, previous_snap_id: String },
-    CommitAmended { branch: String, previous_snap_id: String, new_snap_id: String },
+    BranchCreated {
+        name: String,
+    },
+    BranchDeleted {
+        name: String,
+        previous_snap_id: String,
+    },
+    BranchMerged {
+        branch: String,
+        new_snap_id: String,
+        source_snap_id: String,
+    },
+    BranchReset {
+        name: String,
+        previous_snap_id: String,
+    },
+    CommitAmended {
+        branch: String,
+        previous_snap_id: String,
+        new_snap_id: String,
+    },
+    CommitsSquashed {
+        branch: String,
+        previous_snap_id: String,
+        new_snap_id: String,
+        onto_snap_id: String,
+    },
     ConfigChanged {},
     ExpirationRan {},
-    FeatureFlagChanged { id: u16, new_value: Option<bool> },
+    FeatureFlagChanged {
+        id: u16,
+        new_value: Option<bool>,
+    },
     GCRan {},
     MetadataChanged {},
-    NewCommit { branch: String, new_snap_id: String },
-    NewDetachedSnapshot { new_snap_id: String },
+    NewCommit {
+        branch: String,
+        new_snap_id: String,
+    },
+    NewDetachedSnapshot {
+        new_snap_id: String,
+    },
     RepoInitialized {},
-    RepoMigrated { from_version: u8, to_version: u8 },
-    RepoStatusChanged { status: PyRepoStatus },
-    TagCreated { name: String },
-    TagDeleted { name: String, previous_snap_id: String },
+    RepoMigrated {
+        from_version: u8,
+        to_version: u8,
+    },
+    RepoStatusChanged {
+        status: PyRepoStatus,
+    },
+    TagCreated {
+        name: String,
+    },
+    TagDeleted {
+        name: String,
+        previous_snap_id: String,
+    },
 }
 
 #[pymethods]
@@ -987,6 +1027,14 @@ impl PyUpdateType {
             ),
             Self::BranchMerged { branch, new_snap_id, source_snap_id } => format!(
                 "icechunk.ops.UpdateType.BranchMerged(branch=\"{branch}\", new_snap_id=\"{new_snap_id}\", source_snap_id=\"{source_snap_id}\")",
+            ),
+            Self::CommitsSquashed {
+                branch,
+                previous_snap_id,
+                new_snap_id,
+                onto_snap_id,
+            } => format!(
+                "icechunk.ops.UpdateType.CommitsSquashed(branch=\"{branch}\", previous_snap_id=\"{previous_snap_id}\", new_snap_id=\"{new_snap_id}\", onto_snap_id=\"{onto_snap_id}\")",
             ),
             Self::BranchReset { name, previous_snap_id } => format!(
                 "icechunk.ops.UpdateType.BranchReset(name=\"{name}\", previous_snap_id=\"{previous_snap_id}\")"
@@ -1295,6 +1343,26 @@ fn mk_update(
                 .into_any()
                 .unbind()
             }
+            UpdateType::CommitsSquashedUpdate {
+                branch,
+                previous_snap_id,
+                new_snap_id,
+                onto_snap_id,
+            } => Bound::new(
+                py,
+                PyUpdate {
+                    kind: PyUpdateType::CommitsSquashed {
+                        branch: branch.clone(),
+                        previous_snap_id: previous_snap_id.to_string(),
+                        new_snap_id: new_snap_id.to_string(),
+                        onto_snap_id: onto_snap_id.to_string(),
+                    },
+                    updated_at,
+                    backup_path,
+                },
+            )?
+            .into_any()
+            .unbind(),
             UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => Bound::new(
                 py,
                 PyUpdate {

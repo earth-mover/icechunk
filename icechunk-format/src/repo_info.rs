@@ -288,6 +288,12 @@ pub enum UpdateType {
         new_snap_id: SnapshotId,
         source_snap_id: SnapshotId,
     },
+    CommitsSquashedUpdate {
+        branch: String,
+        previous_snap_id: SnapshotId,
+        new_snap_id: SnapshotId,
+        onto_snap_id: SnapshotId,
+    },
     NewDetachedSnapshotUpdate {
         new_snap_id: SnapshotId,
     },
@@ -2255,6 +2261,13 @@ fn update_type_to_fb<'bldr>(
             })
             .capture()
         }
+        // ic[impl squash.ops-log.v2-refused]
+        UpdateType::CommitsSquashedUpdate { .. } => {
+            Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: SpecVersionBin::V2 as u8,
+            })
+            .capture()
+        }
         UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => {
             let object_id12 = generated::ObjectId12::new(&new_snap_id.0);
             let new_snap_id = Some(&object_id12);
@@ -2841,9 +2854,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn adding_a_branch_merged_update_is_refused() -> Result<(), Box<dyn std::error::Error>>
-    {
+    /// An Icechunk 2 repo info refuses to add a snapshot with the update that
+    /// `update_of` makes for it.
+    fn assert_refused_in_icechunk_2(update_of: impl FnOnce(SnapshotId) -> UpdateType) {
         let repo = RepoInfo::initial(
             SpecVersionBin::V2,
             info_at(0x10, None, None, 1_000_000),
@@ -2856,17 +2869,32 @@ mod tests {
             SpecVersionBin::V2,
             c.clone(),
             Some("main"),
-            UpdateType::BranchMergedUpdate {
-                branch: "main".to_string(),
-                new_snap_id: c.id,
-                source_snap_id: SnapshotId::new([0x10; 12]),
-            },
+            update_of(c.id),
             Some(at(2_000_000)),
             "backup",
             100,
         );
         assert!(refused_for_version(&res, 2), "{res:?}");
-        Ok(())
+    }
+
+    #[test]
+    fn adding_a_branch_merged_update_is_refused() {
+        assert_refused_in_icechunk_2(|new_snap_id| UpdateType::BranchMergedUpdate {
+            branch: "main".to_string(),
+            new_snap_id,
+            source_snap_id: SnapshotId::new([0x10; 12]),
+        });
+    }
+
+    // ic[verify squash.ops-log.v2-refused]
+    #[test]
+    fn the_icechunk_2_repo_info_refuses_a_squash() {
+        assert_refused_in_icechunk_2(|new_snap_id| UpdateType::CommitsSquashedUpdate {
+            branch: "main".to_string(),
+            previous_snap_id: SnapshotId::new([0x20; 12]),
+            new_snap_id,
+            onto_snap_id: SnapshotId::new([0x10; 12]),
+        });
     }
 
     #[test]

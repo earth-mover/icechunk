@@ -158,7 +158,8 @@ table Snapshot {
   indexes: [Index];          // by index id
   // The snapshot this one was written on: the session's snapshot for a commit,
   // the target's tip for a merge, the amended commit's parent for an amend,
-  // the branch tip for an index compaction. Absent for the initial snapshot.
+  // `onto` for a squash, the branch tip for an index compaction. Absent for the
+  // initial snapshot.
   // The repo info's parent link is authoritative for snapshots in the repo
   // info; this field also identifies the base of snapshots that are not.
   parent_id: ObjectId12;
@@ -194,6 +195,8 @@ table RepoStatus {
 // | 16   | RepoStatusChangedUpdate   | availability byte, varint set time in µs, byte 0 or  |
 // |      |                           | 1, then the reason string if 1                       |
 // | 17   | BranchMergedUpdate        | branch, new snapshot id, source snapshot id          |
+// | 18   | CommitsSquashedUpdate     | branch, previous snapshot id, new snapshot id, onto  |
+// |      |                           | snapshot id                                          |
 
 // Version N of the repository's state, stored at catalog/roots/<xx>/<yy>/<N>.
 table RepoInfo {

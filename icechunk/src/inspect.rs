@@ -319,6 +319,20 @@ impl From<UpdateType> for UpdateTypeInspect {
                     }),
                 }
             }
+            UpdateType::CommitsSquashedUpdate {
+                branch,
+                previous_snap_id,
+                new_snap_id,
+                onto_snap_id,
+            } => Self {
+                type_name: "CommitsSquashedUpdate".into(),
+                details: serde_json::json!({
+                    "branch": branch,
+                    "previous_snap_id": previous_snap_id.to_string(),
+                    "new_snap_id": new_snap_id.to_string(),
+                    "onto_snap_id": onto_snap_id.to_string(),
+                }),
+            },
             UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => Self {
                 type_name: "NewDetachedSnapshotUpdate".into(),
                 details: serde_json::json!({

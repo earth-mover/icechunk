@@ -108,6 +108,7 @@ Every repository mutation creates exactly one log entry. The `kind` field tells 
 | `UpdateType.NewCommit` | `branch`, `new_snap_id` | Committing a session |
 | `UpdateType.CommitAmended` | `branch`, `previous_snap_id`, `new_snap_id` | Committing with amend |
 | `UpdateType.BranchMerged` | `branch`, `new_snap_id`, `source_snap_id` | Merging a branch into another |
+| `UpdateType.CommitsSquashed` | `branch`, `previous_snap_id`, `new_snap_id`, `onto_snap_id` | Joining the last commits of a branch (`squash`) |
 | `UpdateType.NewDetachedSnapshot` | `new_snap_id` | Flushing a session (anonymous snapshot) |
 
 #### Branches and Tags

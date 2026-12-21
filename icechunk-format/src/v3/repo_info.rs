@@ -297,6 +297,7 @@ mod kind {
     pub(super) const FEATURE_FLAG_CHANGED: u8 = 15;
     pub(super) const REPO_STATUS_CHANGED: u8 = 16;
     pub(super) const BRANCH_MERGED: u8 = 17;
+    pub(super) const COMMITS_SQUASHED: u8 = 18;
 }
 
 impl Op {
@@ -378,6 +379,19 @@ impl Op {
                 put_id(&mut out, new_snap_id);
                 put_id(&mut out, source_snap_id);
             }
+            // ic[impl squash.ops-log.update]
+            U::CommitsSquashedUpdate {
+                branch,
+                previous_snap_id,
+                new_snap_id,
+                onto_snap_id,
+            } => {
+                out.push(kind::COMMITS_SQUASHED);
+                s(&mut out, branch);
+                put_id(&mut out, previous_snap_id);
+                put_id(&mut out, new_snap_id);
+                put_id(&mut out, onto_snap_id);
+            }
         }
         Ok(out)
     }
@@ -450,6 +464,12 @@ impl Op {
                 branch: r.string()?,
                 new_snap_id: r.id()?,
                 source_snap_id: r.id()?,
+            },
+            kind::COMMITS_SQUASHED => U::CommitsSquashedUpdate {
+                branch: r.string()?,
+                previous_snap_id: r.id()?,
+                new_snap_id: r.id()?,
+                onto_snap_id: r.id()?,
             },
             k => return Err(malformed(format!("op kind {k}"))),
         };
@@ -1061,9 +1081,16 @@ mod tests {
                 new_snap_id: id(8),
                 source_snap_id: id(9),
             },
+            UpdateType::CommitsSquashedUpdate {
+                branch: name(),
+                previous_snap_id: id(10),
+                new_snap_id: id(11),
+                onto_snap_id: id(12),
+            },
         ]
     }
 
+    // ic[verify squash.ops-log.update]
     #[test]
     fn ops_round_trip() {
         for (i, update_type) in all_update_types().into_iter().enumerate() {
@@ -1083,7 +1110,7 @@ mod tests {
         };
         assert!(Op::decode(&raw(1, &[])).is_ok());
         assert!(is_malformed(Op::decode(&raw(0, &[]))));
-        assert!(is_malformed(Op::decode(&raw(18, &[]))));
+        assert!(is_malformed(Op::decode(&raw(19, &[]))));
 
         let op = Op {
             updated_at: t(9),

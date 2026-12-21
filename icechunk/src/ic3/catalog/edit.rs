@@ -464,7 +464,8 @@ pub(crate) fn op_effect(update: &UpdateType) -> OpEffect<'_> {
         | UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => {
             OpEffect::Added(new_snap_id)
         }
-        UpdateType::CommitAmendedUpdate { new_snap_id, previous_snap_id, .. } => {
+        UpdateType::CommitsSquashedUpdate { new_snap_id, previous_snap_id, .. }
+        | UpdateType::CommitAmendedUpdate { new_snap_id, previous_snap_id, .. } => {
             OpEffect::Replaced { added: new_snap_id, replaced: previous_snap_id }
         }
         UpdateType::ExpirationRanUpdate
