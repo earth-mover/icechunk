@@ -319,6 +319,11 @@ impl AssetManager {
         self.snapshot_cache.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_snapshot_cached(&self, snapshot_id: &SnapshotId) -> bool {
+        self.snapshot_cache.get(snapshot_id).is_some()
+    }
+
     #[instrument(skip_all)]
     pub async fn fetch_config(
         &self,
