@@ -304,6 +304,15 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
     })
 }
 
+/// AWS SDK behavior version of the S3 client. The nightly deprecations check compares it with
+/// `BehaviorVersion::latest()`.
+// v2026_12_14 makes IMDS and login rely on a static-stability identity cache,
+// but `mk_client` sets its own lazy cache.
+#[expect(deprecated, reason = "v2026_12_14 needs an identity cache change")]
+fn behavior_version() -> BehaviorVersion {
+    BehaviorVersion::v2026_11_17()
+}
+
 #[instrument(skip(credentials))]
 pub async fn mk_client(
     config: &S3Options,
@@ -329,8 +338,7 @@ pub async fn mk_client(
         region
     };
 
-    let mut aws_config =
-        aws_config::defaults(BehaviorVersion::v2026_11_17()).region(region);
+    let mut aws_config = aws_config::defaults(behavior_version()).region(region);
 
     if let Some(endpoint) = endpoint {
         aws_config = aws_config.endpoint_url(endpoint);
@@ -833,6 +841,10 @@ impl S3Storage {
             req = req.storage_class(klass);
         }
 
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+
         let conditional_applied = match conditional_for(previous_version, ctx.settings) {
             Some(Conditional::IfNoneMatch) => {
                 req = req.if_none_match("*");
@@ -926,6 +938,10 @@ impl S3Storage {
             multi = multi.storage_class(klass);
         }
 
+        if self.config.requester_pays {
+            multi = multi.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+        }
+
         let create_res = multi
             .customize()
             .config_override(attribution_override(ctx))
@@ -965,6 +981,10 @@ impl S3Storage {
                     req = req.checksum_algorithm(to_sdk_checksum(algo));
                 }
 
+                if self.config.requester_pays {
+                    req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
+                }
+
                 req.customize()
                     .config_override(attribution_override(ctx))
                     .send()
@@ -1002,6 +1022,10 @@ impl S3Storage {
             Some(Conditional::IfNoneMatch) => req = req.if_none_match("*"),
             Some(Conditional::IfMatch(etag)) => req = req.if_match(strip_quotes(etag)),
             None => {}
+        }
+
+        if self.config.requester_pays {
+            req = req.request_payer(aws_sdk_s3::types::RequestPayer::Requester);
         }
 
         match req.customize().config_override(attribution_override(ctx)).send().await {
@@ -1734,6 +1758,11 @@ pub fn s3_storage(
                 .to_string(),
         ));
     }
+    if config.requester_pays {
+        tracing::info!(
+            "Requester pays: you pay for every request to s3://{bucket} and all the data downloaded from it"
+        );
+    }
 
     S3Storage::new(
         config,
@@ -2025,6 +2054,17 @@ mod tests {
     use super::*;
 
     // Readback classification is unit-tested in `icechunk_storage::readback`.
+
+    #[test]
+    #[ignore = "fails when AWS adds a BehaviorVersion; the nightly deprecations check runs it"]
+    fn behavior_version_is_latest() {
+        let latest = BehaviorVersion::latest();
+        assert!(
+            behavior_version().is_at_least(latest),
+            "AWS released {latest:?}; icechunk-s3 uses {:?}",
+            behavior_version()
+        );
+    }
 
     async fn client_timeouts(settings: &Settings) -> TimeoutConfig {
         let options = S3Options::default()

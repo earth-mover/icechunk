@@ -1,5 +1,16 @@
 # Changelog
 
+## Python Icechunk Library 2.6.0
+
+### Features
+
+- Requester pays works for virtual chunks on S3 and GCS. The container declares it with `s3_store(requester_pays=True)` or `gcs_store(requester_pays=True)`, and each reader agrees to pay with `s3_credentials(..., requester_pays=True)` or `gcs_credentials(..., billing_project=...)`. Either one without the other is an error when the repository is opened ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
+- `gcs_storage` takes `billing_project`, to use a requester-pays GCS bucket as a repository's storage ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
+
+### Fixes
+
+- S3 repositories with `requester_pays=True` send the requester-pays header on writes too. Single-part and multipart uploads used to leave it out ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
+
 ## Python Icechunk Library 2.5.0
 
 ### Features
