@@ -27,12 +27,24 @@ pub struct LoggingStorage {
     /// backend, `Some` overrides it either way.
     #[serde(default)]
     native_id_prefixes: Option<bool>,
+    #[serde(skip)]
+    conditional_get_log: Mutex<Vec<(String, bool)>>,
 }
 
 #[cfg(test)]
 impl LoggingStorage {
     pub fn new(backend: Arc<dyn Storage + Send + Sync>) -> Self {
-        Self { backend, fetch_log: Mutex::new(Vec::new()), native_id_prefixes: None }
+        Self {
+            backend,
+            fetch_log: Mutex::new(Vec::new()),
+            native_id_prefixes: None,
+            conditional_get_log: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `get_object_conditional` call as `(path, had_previous_version)`.
+    pub fn conditional_get_log(&self) -> Vec<(String, bool)> {
+        self.conditional_get_log.lock().expect("poison lock").clone()
     }
 
     /// Report `native` from `lists_id_prefixes_natively` instead of what the
@@ -172,6 +184,14 @@ impl Storage for LoggingStorage {
         path: &str,
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<GetModifiedResult> {
+        self.fetch_log
+            .lock()
+            .expect("poison lock")
+            .push(("get_object_conditional".to_string(), path.to_string()));
+        self.conditional_get_log
+            .lock()
+            .expect("poison lock")
+            .push((path.to_string(), previous_version.is_some()));
         self.backend.get_object_conditional(ctx, path, previous_version).await
     }
 
