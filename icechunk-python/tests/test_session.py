@@ -382,7 +382,7 @@ async def test_get_chunk_payload_relative_path(
 async def test_get_chunk_payload_negative_coordinate(
     chunk_payload_session: Session, use_async: bool
 ) -> None:
-    with pytest.raises(OverflowError, match="too small"):
+    with pytest.raises(OverflowError, match="coords"):
         await _get_chunk_payload(chunk_payload_session, use_async, "/group/array", [-1])
 
 
