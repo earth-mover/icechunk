@@ -30,6 +30,7 @@
 
 ### Fixes
 
+- `Repository.garbage_collect` no longer fails on Cloudflare R2 with `Connection reset by peer` in `fetch_snapshot`. Snapshot downloads that GC starts now run to the end while GC walks another snapshot's manifests, so R2 does not reset them ([#2714](https://github.com/earth-mover/icechunk/issues/2714)).
 - `icechunk-js`: ranged reads in `createFetchStorage` require an HTTP 206 response. A server that ignores the `Range` header now fails with a clear error, instead of returning the wrong bytes for sharded arrays ([#2693](https://github.com/earth-mover/icechunk/pull/2693)).
 
 ### Fixes
