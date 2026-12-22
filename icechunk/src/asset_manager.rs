@@ -1328,6 +1328,17 @@ impl AssetManager {
             .into_version())
     }
 
+    /// The current version whatever this manager's [`Freshness`], confirmed as a reader
+    /// confirms: it works where a writer can't confirm, as on a read-only filesystem.
+    pub(crate) async fn fetch_current_repo_info_v3_as_reader(
+        &self,
+    ) -> RepositoryResult<Arc<RepoInfoV3>> {
+        Ok(self
+            .fetch_repo_info_v3_with(Freshness::Current, Confirmer::Reader)
+            .await?
+            .into_version())
+    }
+
     async fn fetch_repo_info_v3_with(
         &self,
         freshness: Freshness,
@@ -1950,6 +1961,12 @@ impl AssetManager {
     /// The largest decoded page a read accepts.
     pub(crate) fn ic3_decoded_cap(&self) -> usize {
         ic3_read_cap(&self.ic3_config)
+    }
+
+    /// The stored bytes of the object at `path`, with one GET that bypasses the page
+    /// caches.
+    pub(crate) async fn get_ic3_object(&self, path: &str) -> RepositoryResult<Bytes> {
+        self.fill_context().get_ic3_object(path).await
     }
 
     /// Like [`AssetManager::run_blocking`], handing `f` the decode permit so it can

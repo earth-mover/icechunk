@@ -2946,12 +2946,84 @@ class PyRepository:
         max_decoded_manifest_mem_bytes: int = 4 * 1024 * 1024 * 1024,
         max_concurrent_manifest_fetches: int = 500,
     ) -> ChunkStorageStats: ...
-    def inspect_snapshot(self, snapshot_id: str, *, pretty: bool = True) -> str: ...
-    async def inspect_snapshot_async(
-        self, snapshot_id: str, *, pretty: bool = True
+    def inspect_snapshot(
+        self, snapshot_id: str, *, full: bool = False, pretty: bool = True
     ) -> str: ...
-    def inspect_repo_info(self, *, pretty: bool = True) -> str: ...
-    async def inspect_repo_info_async(self, *, pretty: bool = True) -> str: ...
+    async def inspect_snapshot_async(
+        self, snapshot_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    def inspect_repo_info(
+        self, *, version: int | None = None, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    async def inspect_repo_info_async(
+        self, *, version: int | None = None, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    def inspect_recent(self, *, full: bool = False, pretty: bool = True) -> str: ...
+    async def inspect_recent_async(
+        self, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    def inspect_catalog_created(self, *, pretty: bool = True) -> str: ...
+    async def inspect_catalog_created_async(self, *, pretty: bool = True) -> str: ...
+    def inspect_node_page(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    async def inspect_node_page_async(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    def inspect_chunk_refs_page(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    async def inspect_chunk_refs_page_async(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    def inspect_index_page(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+        pretty: bool = True,
+    ) -> str: ...
+    async def inspect_index_page_async(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+        pretty: bool = True,
+    ) -> str: ...
+    def inspect_index_delta_page(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+        pretty: bool = True,
+    ) -> str: ...
+    async def inspect_index_delta_page_async(
+        self,
+        page_id: str,
+        *,
+        snapshot_id: str | None = None,
+        index_name: str | None = None,
+        full: bool = False,
+        pretty: bool = True,
+    ) -> str: ...
+    def inspect_catalog_snapshots_page(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    async def inspect_catalog_snapshots_page_async(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    def inspect_catalog_ops_page(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
+    async def inspect_catalog_ops_page_async(
+        self, page_id: str, *, full: bool = False, pretty: bool = True
+    ) -> str: ...
     def inspect_manifest(self, manifest_id: str, *, pretty: bool = True) -> str: ...
     async def inspect_manifest_async(
         self, manifest_id: str, *, pretty: bool = True

@@ -17,8 +17,9 @@ use super::{
 use crate::config::{JsRepositoryConfig, JsStorageSettings};
 use crate::diff::{DiffData, JsDiff};
 use crate::repository::{
-    JsCompactIndexesOptions, JsCredentials, JsDiffOptions, JsFeatureFlag,
-    JsManifestFileInfo, JsRepository, JsSnapshotInfo, JsVersionOptions,
+    Inspect, JsCompactIndexesOptions, JsCredentials, JsDiffOptions, JsFeatureFlag,
+    JsInspectIndexPageOptions, JsInspectOptions, JsInspectRepoInfoOptions,
+    JsManifestFileInfo, JsRepository, JsSnapshotInfo, JsVersionOptions, PageTree,
     ReadonlySessionOptions, convert_config, convert_credentials, convert_spec_version,
     diff_versions, parse_freshness, parse_snapshot_id, readonly_session_version,
     version_options_to_version_info,
@@ -39,6 +40,24 @@ fn credentials(
 ) -> JsResult<HashMap<String, Option<icechunk::config::Credentials>>> {
     let creds: Option<HashMap<String, Option<JsCredentials>>> = from_js_optional(value)?;
     convert_credentials(creds).map_err(js_error)
+}
+
+/// Run the inspect call `inspect`, resolving to a plain object.
+fn inspect(repo: &Arc<RwLock<Repository>>, inspect: JsResult<Inspect>) -> Promise {
+    let repo = Arc::clone(repo);
+    spawn(async move {
+        let value = inspect?.run(&repo).await.map_err(js_error)?;
+        to_js(&value)
+    })
+}
+
+/// [`inspect`] with the call built from its options object.
+fn inspect_with<O: serde::de::DeserializeOwned>(
+    repo: &Arc<RwLock<Repository>>,
+    options: JsValue,
+    call: impl FnOnce(Option<O>) -> Result<Inspect, String>,
+) -> Promise {
+    inspect(repo, from_js_optional(options).and_then(|o| call(o).map_err(js_error)))
 }
 
 fn config(value: JsValue) -> JsResult<Option<icechunk::config::RepositoryConfig>> {
@@ -337,6 +356,100 @@ impl JsRepository {
                     .await
                     .map_err(js_error)?;
             to_js_nullable(id)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectSnapshot)]
+    pub fn inspect_snapshot(&self, snapshot_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::snapshot(&snapshot_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectRepoInfo)]
+    pub fn inspect_repo_info(&self, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectRepoInfoOptions>| {
+            Inspect::repo_info(o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectManifest)]
+    pub fn inspect_manifest(&self, manifest_id: String) -> Promise {
+        inspect(&self.0, Inspect::manifest(&manifest_id).map_err(js_error))
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectTransactionLog)]
+    pub fn inspect_transaction_log(&self, snapshot_id: String) -> Promise {
+        inspect(&self.0, Inspect::transaction_log(&snapshot_id).map_err(js_error))
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectRecent)]
+    pub fn inspect_recent(&self, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Ok(Inspect::recent(o))
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectCatalogCreated)]
+    pub fn inspect_catalog_created(&self) -> Promise {
+        inspect(&self.0, Ok(Inspect::CatalogCreated))
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectNodePage)]
+    pub fn inspect_node_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::Nodes, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectChunkRefsPage)]
+    pub fn inspect_chunk_refs_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::ChunkRefs, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectIndexPage)]
+    pub fn inspect_index_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectIndexPageOptions>| {
+            Inspect::index_page(false, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectIndexDeltaPage)]
+    pub fn inspect_index_delta_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectIndexPageOptions>| {
+            Inspect::index_page(true, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectCatalogSnapshotsPage)]
+    pub fn inspect_catalog_snapshots_page(
+        &self,
+        page_id: String,
+        options: JsValue,
+    ) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::CatalogSnapshots, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectCatalogOpsPage)]
+    pub fn inspect_catalog_ops_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::CatalogOps, &page_id, o)
         })
     }
 
