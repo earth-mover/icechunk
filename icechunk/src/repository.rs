@@ -3879,7 +3879,7 @@ mod tests {
         drop(created);
 
         let logging = Arc::new(LoggingStorage::new(Arc::clone(&backend)));
-        let storage: Arc<dyn Storage + Send + Sync> = logging.clone();
+        let storage: Arc<dyn Storage + Send + Sync> = Arc::clone(&logging) as _;
         let repo = Repository::open(storage).execute().await?;
         let _session =
             repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?;
