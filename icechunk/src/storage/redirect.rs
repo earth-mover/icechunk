@@ -359,8 +359,9 @@ impl Storage for RedirectStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
-        self.backend().await?.confirm(ctx, path, who).await
+        self.backend().await?.confirm(ctx, path, who, held).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {

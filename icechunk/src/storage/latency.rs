@@ -105,9 +105,13 @@ impl Storage for LatencyStorage {
         ctx: &StorageContext<'_>,
         path: &str,
         who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
-        self.sleep_for_read().await;
-        self.backend.confirm(ctx, path, who).await
+        let confirmed = self.backend.confirm(ctx, path, who, held).await;
+        if !matches!(confirmed, Ok(Confirmed::AsHeld)) {
+            self.sleep_for_read().await;
+        }
+        confirmed
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -298,7 +302,7 @@ mod tests {
 
         let start = std::time::Instant::now();
         let confirmed =
-            storage.confirm(&ctx, "test/key", Confirmer::Writer).await.unwrap();
+            storage.confirm(&ctx, "test/key", Confirmer::Writer, false).await.unwrap();
         assert_eq!(confirmed, Confirmed::Present("hello".into()));
         let confirm_with_latency = start.elapsed();
         assert!(

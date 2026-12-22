@@ -62,7 +62,7 @@ use crate::{
     ic3::{
         self,
         catalog::{
-            RepoInfoV3, ops,
+            StoredVersion, ops,
             snapshots::{self, SnapshotTable},
             store::{self, ReplacedRepo, replaced_repo},
         },
@@ -183,7 +183,7 @@ pub enum DetectedSpecVersion {
         repo_info: Arc<RepoInfo>,
     },
     /// The latest repo info, which seeds the opened repository's cache.
-    V3(Arc<RepoInfoV3>),
+    V3(StoredVersion),
 }
 
 impl DetectedSpecVersion {
@@ -755,7 +755,7 @@ impl Repository {
         // an unfinished creation is reported only if no older repository is found: a
         // half-done upgrade also leaves `catalog/created` without a root
         let mut unfinished = None;
-        let v3_error = match v3_am.fetch_repo_info_v3().await {
+        let v3_error = match v3_am.fetch_stored_repo_info_v3().await {
             Ok(latest) => return Ok(Some(DetectedSpecVersion::V3(latest))),
             Err(RepositoryError {
                 kind: RepositoryErrorKind::RepositoryDoesntExist,
@@ -828,7 +828,8 @@ impl Repository {
                     Err(RepositoryErrorKind::UpgradeUnfinished).capture()
                 }
                 ReplacedRepo::Switched => {
-                    Ok(Some(DetectedSpecVersion::V3(v3_am.fetch_repo_info_v3().await?)))
+                    let latest = v3_am.fetch_stored_repo_info_v3().await?;
+                    Ok(Some(DetectedSpecVersion::V3(latest)))
                 }
             };
         }

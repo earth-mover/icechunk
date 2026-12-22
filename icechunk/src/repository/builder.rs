@@ -26,7 +26,7 @@ use crate::{
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
-    ic3::catalog::{RepoInfoV3, store},
+    ic3::catalog::{StoredVersion, store},
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -591,7 +591,7 @@ async fn open(
     check_storage_holds(storage.as_ref(), spec_version).await?;
 
     let repo_info_v3_seed = match &detected {
-        DetectedSpecVersion::V3(latest) => Some(Arc::clone(latest)),
+        DetectedSpecVersion::V3(latest) => Some(latest.clone()),
         DetectedSpecVersion::V1 | DetectedSpecVersion::V2Plus { .. } => None,
     };
     let (persisted_config, undecodable_config, config_version) = match detected {
@@ -637,7 +637,7 @@ fn assemble(
     attribution: Attribution,
     freshness: Freshness,
     authorize_virtual_chunk_access: HashMap<String, Option<Credentials>>,
-    repo_info_v3_seed: Option<Arc<RepoInfoV3>>,
+    repo_info_v3_seed: Option<StoredVersion>,
 ) -> RepositoryResult<Repository> {
     let (persisted_config, undecodable_config, config_version) = stored;
     // Merge three layers of config (In order of preference):

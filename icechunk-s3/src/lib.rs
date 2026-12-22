@@ -1290,8 +1290,9 @@ impl Storage for S3Storage {
         ctx: &StorageContext<'_>,
         path: &str,
         _who: Confirmer,
+        held: bool,
     ) -> StorageResult<Confirmed> {
-        confirm_by_get(self, ctx, path).await
+        confirm_by_get(self, ctx, path, held).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {

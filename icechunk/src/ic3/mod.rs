@@ -112,8 +112,8 @@ pub(crate) mod test_utils {
         },
         new_in_memory_storage,
         storage::{
-            self, DeleteObjectsResult, GetModifiedResult, ListInfo, PutCondition,
-            Settings, StorageContext, StorageErrorKind, StorageResult,
+            self, Confirmed, Confirmer, DeleteObjectsResult, GetModifiedResult, ListInfo,
+            PutCondition, Settings, StorageContext, StorageErrorKind, StorageResult,
             VersionedUpdateResult, WriteHint,
             intercepting::{Intercept, InterceptingStorage},
             metering::MeteringStorage,
@@ -292,6 +292,25 @@ pub(crate) mod test_utils {
                 return Err(StorageError::capture(StorageErrorKind::ObjectNotFound));
             }
             backend.get_object_conditional(ctx, path, previous_version).await
+        }
+
+        /// A confirm of a root that read, as `GET confirm`: the backend's own GET
+        /// doesn't come through here.
+        async fn confirm(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            who: Confirmer,
+            held: bool,
+        ) -> StorageResult<Confirmed> {
+            let confirmed = backend.confirm(ctx, path, who, held).await;
+            if !matches!(confirmed, Ok(Confirmed::AsHeld))
+                && path.starts_with(&format!("{CATALOG_ROOTS_DIR}/"))
+            {
+                self.record("GET confirm");
+            }
+            confirmed
         }
 
         async fn put_object(
