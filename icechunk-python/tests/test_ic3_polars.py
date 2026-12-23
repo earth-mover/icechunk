@@ -199,9 +199,10 @@ def test_scan_index_missing_values() -> None:
     assert full["path"].to_list() == ["/g1", "/g3", "/g2", "/g4", "/g0"]
     missing = pl.DataFrame(session.index_table("x", where=ic.Missing("x")))
     assert missing.rows() == [(None, "/g1"), (None, "/g3")]
+    in_or_null = v.is_in([1, None], nulls_equal=True)
     preds = [v >= 2, v < 3, v.is_null(), v.is_not_null(), v.is_in([1, None]), v == 1]
-    expected = assert_scan_matches(session, "x", preds)
-    assert [e.height for e in expected] == [2, 2, 2, 3, 1, 1]
+    expected = assert_scan_matches(session, "x", [*preds, in_or_null])
+    assert [e.height for e in expected] == [2, 2, 2, 3, 1, 1, 3]
 
 
 def test_scan_index_enum_literal() -> None:

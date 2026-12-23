@@ -114,7 +114,7 @@ def _node_query(node: Any, index: str) -> Query | None:
         case {
             "Function": {
                 "input": [{"Column": "value"}, values],
-                "function": {"Boolean": {"IsIn": _}},
+                "function": {"Boolean": {"IsIn": {"nulls_equal": False}}},
             }
         }:
             # a list scalar explodes, a Series literal does not
