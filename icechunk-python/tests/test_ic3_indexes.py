@@ -631,7 +631,7 @@ def test_index_table_batches(granules: Granules) -> None:
     table = session.index_table("tile")
     full = pl.DataFrame(table)
     for _ in range(2):
-        parts = [pl.DataFrame(b) for b in table.batches()]
+        parts = [pl.DataFrame(b) for b in table._batches()]
         assert parts
         assert pl.concat(parts).rows() == full.rows()
 
@@ -678,7 +678,7 @@ def test_index_table_where(
     assert held is None or any(v == held for v, _ in expected)
     assert pl.DataFrame(table).rows() == expected
     if not expected:
-        assert list(table.batches()) == []
+        assert list(table._batches()) == []
 
 
 def test_index_table_where_invalid_json(granules: Granules) -> None:

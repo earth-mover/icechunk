@@ -53,7 +53,7 @@ impl PyIndexTable {
     }
 
     /// Each call starts a new scan. The iterator gives one `IndexBatch` for each batch.
-    fn batches(&self) -> PyAsyncCloseableIterator {
+    fn _batches(&self) -> PyAsyncCloseableIterator {
         let batches = self.0.stream().map(|batch| {
             let batch = PyIndexBatch(batch.map_err(PyIcechunkStoreError::SessionError)?);
             Python::attach(|py| batch.into_py_any(py))

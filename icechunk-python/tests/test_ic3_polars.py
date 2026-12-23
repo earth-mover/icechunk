@@ -344,14 +344,14 @@ class CountingBatches:
 def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
     real = session._session
-    batch = next(iter(real.index_table("tile").batches()))
+    batch = next(iter(real.index_table("tile")._batches()))
     counter = CountingBatches(batch)
 
     class Table:
         def __arrow_c_schema__(self) -> object:
             return real.index_table("tile").__arrow_c_schema__()
 
-        def batches(self) -> Any:
+        def _batches(self) -> Any:
             return iter(counter)
 
     class Inner(TableSpy):
@@ -384,8 +384,10 @@ def test_scan_index_join(granules: Granules) -> None:  # noqa: F811
         ("cloud", "value IN (3, 90)", v.is_in([3, 90])),
         (
             "datetime",
-            "value >= TIMESTAMPTZ '2025-07-05 00:00:00+00'"
-            " AND value < TIMESTAMPTZ '2025-07-20 00:00:00+00'",
+            (
+                "value >= TIMESTAMPTZ '2025-07-05 00:00:00+00'"
+                " AND value < TIMESTAMPTZ '2025-07-20 00:00:00+00'"
+            ),
             (v >= pl.lit(UTC_5)) & (v < pl.lit(UTC_20)),
         ),
         ("datetime", "value IN (TIMESTAMPTZ '2025-07-01 00:00:00+00')", v == UTC_1),

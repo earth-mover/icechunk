@@ -33,11 +33,17 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
     always `index_table` filtered by the predicate. It needs `polars` to be installed.
     Tested with Polars 2.1.
 
+    A join reads the full index: Polars and DuckDB do not send the join keys to the
+    scan. For a small frame of keys, filter with `is_in` first.
+
+    >>> tiles = scan_index(session, "tile")  # doctest: +SKIP
+    >>> mine = tiles.filter(pl.col("value").is_in(df["tile"].implode()))  # doctest: +SKIP
+    >>> df.lazy().join(mine, left_on="tile", right_on="value").collect()  # doctest: +SKIP
+
     DuckDB pushes a ``WHERE`` into the lazy frame. The scan applies it. This needs
     ``pyarrow``, because DuckDB reads the schema through it. DuckDB collects the
     filtered rows once for each scan.
 
-    >>> tiles = scan_index(session, "tile")  # doctest: +SKIP
     >>> duckdb.sql("SELECT * FROM tiles WHERE value >= 'T02'")  # doctest: +SKIP
 
     Parameters
@@ -64,7 +70,7 @@ def scan_index(session: Session, index: str) -> pl.LazyFrame:
         query = None if predicate is None else _to_query(predicate, index)
         table = session._session.index_table(index, *table_filter(query), superset=True)
         remaining = n_rows
-        for batch in table.batches():
+        for batch in table._batches():
             df = pl.DataFrame(batch)
             if predicate is not None:
                 df = df.filter(predicate)
