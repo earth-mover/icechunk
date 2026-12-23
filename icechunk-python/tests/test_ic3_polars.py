@@ -274,7 +274,16 @@ def test_scan_index_pushes_where(granules: Granules) -> None:  # noqa: F811
 
     cases: list[tuple[str, Any, Any]] = [
         ("cloud", v >= 95, {"range": {"index": "cloud", "lo": {"arrow": 0}}}),
-        ("cloud", v.is_in([3, 90]), {"or": [eq(0), eq(1)]}),
+        # Polars rewrites each form before the source gets it
+        *(
+            ("cloud", v.is_in(items), {"or": [eq(0), eq(1)]})
+            for items in [
+                [3, 90],
+                pl.Series([3, 90]),
+                pl.Series("keys", [3, 90]).implode(),
+                pl.lit(pl.Series([3, 90])).implode(),
+            ]
+        ),
         (
             "tile",
             v.is_between(pl.lit("T03"), pl.lit("T07")),
@@ -358,25 +367,41 @@ def test_scan_index_join(granules: Granules) -> None:  # noqa: F811
     assert_frame_equal(got.collect().sort("path"), expected.sort("path"))
 
 
-def test_duckdb_where_through_scan_index(granules: Granules) -> None:  # noqa: F811
+@pytest.mark.parametrize(
+    ("index", "where", "pred"),
+    [
+        ("tile", "value >= 'T02' AND value < 'T03'", (v >= "T02") & (v < "T03")),
+        ("tile", "value IN ('T02', 'T05')", v.is_in(["T02", "T05"])),
+        ("cloud", "value IN (3, 90)", v.is_in([3, 90])),
+        (
+            "cloud",
+            "value = 3 OR value BETWEEN 90 AND 95",
+            (v == 3) | (v >= 90) & (v <= 95),
+        ),
+    ],
+)
+def test_duckdb_where_through_scan_index(
+    granules: Granules,  # noqa: F811
+    index: str,
+    where: str,
+    pred: Any,
+) -> None:
     duckdb = pytest.importorskip("duckdb")
     pytest.importorskip("pyarrow")
     session = granules.repo.readonly_session("main")
+    full = pl.DataFrame(session.index_table(index))
     spy = TableSpy(session._session)
     session._session = spy  # type: ignore[assignment]
-    t = scan_index(session, "tile")  # noqa: F841
+    t = scan_index(session, index)  # noqa: F841
     spy.calls.clear()
-    rows = duckdb.sql(
-        "SELECT value, path FROM t WHERE value >= 'T02' AND value < 'T03'"
-    ).fetchall()
-    got = pl.DataFrame(rows, schema=["value", "path"], orient="row")
-    expected = pl.DataFrame(session.index_table("tile")).filter(
-        (v >= "T02") & (v < "T03")
-    )
+    rows = duckdb.sql(f"SELECT path FROM t WHERE {where}").fetchall()
+    expected = full.filter(pred)
     assert expected.height > 0
-    assert got.sort("value", "path").equals(expected.sort("value", "path"))
-    wheres = [c for c in spy.calls if c.get("where_json")]
-    assert len(wheres) == 1
+    assert sorted(p for (p,) in rows) == sorted(expected["path"])
+    [call] = spy.calls
+    # the pushed filter alone gives the rows
+    pushed = spy.inner.index_table(index, call["where_json"], call["literals"], True)
+    assert pl.DataFrame(pushed).equals(expected)
 
 
 READERS_WITHOUT_PYARROW = """

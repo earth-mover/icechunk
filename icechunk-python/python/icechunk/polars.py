@@ -117,12 +117,21 @@ def _node_query(node: Any, index: str) -> Query | None:
                 "function": {"Boolean": {"IsIn": {"nulls_equal": False}}},
             }
         }:
-            # a list scalar explodes, a Series literal does not
-            items = _evaluate(values, explode=_literal_kind(values) != "series")
+            items = _evaluate(values)
+            if items is not None and isinstance(items.dtype, pl.List | pl.Array):
+                items = items.explode()
             # an empty `Or` is invalid; no leaf keeps all rows
             if items is None or items.len() == 0:
                 return None
             return Or(tuple(Eq(index, items.slice(i, 1)) for i in range(items.len())))
+        # DuckDB wraps `IN` in this null test; a filter drops the null rows
+        case {
+            "Ternary": {
+                "truthy": {"Literal": {"Scalar": {"Null": _}}},
+                "falsy": falsy,
+            }
+        }:
+            return _node_query(falsy, index)
     return None
 
 
@@ -139,26 +148,23 @@ def _compare(op: str, lit: pl.Series | None, index: str) -> Query | None:
     return None
 
 
-def _literal_kind(node: Any) -> str | None:
-    """The kind of a literal node under any casts: `"series"` or `"scalar"`.
-    None for another node."""
+def _is_literal(node: Any) -> bool:
+    """A literal under any casts and aliases."""
     match node:
-        case {"Literal": {"Series": _}}:
-            return "series"
-        case {"Literal": {"Scalar": _} | {"Dyn": _}}:
-            return "scalar"
-        case {"Cast": {"expr": expr}}:
-            return _literal_kind(expr)
-    return None
+        case {"Literal": {"Series": _} | {"Scalar": _} | {"Dyn": _}}:
+            return True
+        case {"Cast": {"expr": expr}} | {"Alias": [expr, _]}:
+            return _is_literal(expr)
+    return False
 
 
-def _evaluate(node: Any, explode: bool = False) -> pl.Series | None:
+def _evaluate(node: Any) -> pl.Series | None:
     """The values of a constant node as a Series in their Polars type; None if not constant.
     The Rust filter takes a Series of one non-null value as a comparison literal."""
-    if _literal_kind(node) is None:
+    if not _is_literal(node):
         return None
     try:
         expr = pl.Expr.deserialize(io.StringIO(json.dumps(node)), format="json")
-        return pl.select(expr.explode() if explode else expr).to_series()
+        return pl.select(expr).to_series()
     except pl.exceptions.PolarsError:
         return None
