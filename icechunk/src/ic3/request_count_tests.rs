@@ -12,19 +12,21 @@ use futures::TryStreamExt as _;
 use icechunk_macros::tokio_test;
 
 use crate::{
-    Repository,
+    Repository, RepositoryConfig,
     config::Ic3Config,
     format::{
         ChunkIndices, Path,
+        format_constants::SpecVersionBin,
         manifest::ChunkPayload,
         snapshot::{ArrayShape, DimensionName},
     },
     ic3::{
         snapshot::TreeSel,
-        test_utils::{Req, create_v3, recorded_storage},
+        test_utils::{Req, create_v3, put_recent, recent_bytes, recorded_storage},
         tree::TreeReader,
     },
     repository::{MergeOptions, VersionInfo},
+    storage,
 };
 
 fn path(p: &str) -> Path {
@@ -87,6 +89,57 @@ async fn writable_session_and_commit_round_trips()
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(recorder.take().is_empty());
+    Ok(())
+}
+
+/// Without the create-only condition a root can be replaced, so a commit reads its base
+/// again and, since a 200 doesn't prove the root is this writer's, its root back.
+#[tokio_test]
+async fn a_commit_without_conditional_creates_reads_its_roots_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (storage, recorder) = recorded_storage().await;
+    let settings = storage::Settings {
+        unsafe_use_conditional_create: Some(false),
+        ..storage::Settings::default()
+    };
+    let config = RepositoryConfig {
+        ic3: Some(Ic3Config::default()),
+        storage: Some(settings),
+        ..RepositoryConfig::default()
+    };
+    let repo = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V3)
+        .config(config)
+        .execute()
+        .await?;
+    let mut session = repo.writable_session("main").await?;
+    recorder.take();
+    session.add_group(Path::root(), group_meta()).await?;
+    session.commit("root").execute().await?;
+    assert_eq!(
+        recorder.take(),
+        ["GET", "GET", "GET confirm", "PUT", "GET confirm", "PUT recent"]
+    );
+    Ok(())
+}
+
+/// An open whose `recent` lags finds the newer root in its probes and uses it without
+/// reading it again: on an object store the probe's read is the confirm.
+#[tokio_test]
+async fn an_open_past_a_lagging_recent_doesnt_read_the_newest_root_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (storage, recorder) = recorded_storage().await;
+    let repo = create_v3(&storage, &Ic3Config::default()).await?;
+    let lagging = recent_bytes(storage.as_ref()).await?;
+    let mut session = repo.writable_session("main").await?;
+    session.add_group(Path::root(), group_meta()).await?;
+    let snap = session.commit("root").execute().await?;
+    put_recent(storage.as_ref(), lagging).await?;
+    recorder.take();
+
+    let reopened = Repository::open(Arc::clone(&storage)).execute().await?;
+    assert_eq!(recorder.take(), ["GET recent", "GET", "GET"]);
+    assert_eq!(reopened.lookup_branch("main").await?, snap);
     Ok(())
 }
 

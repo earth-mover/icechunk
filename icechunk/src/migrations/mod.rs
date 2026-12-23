@@ -25,7 +25,8 @@ use crate::{
         V1_REFS_FILE_PATH,
         format_constants::SpecVersionBin,
         repo_info::{
-            RepoAvailability, RepoHeader, RepoInfo, RepoStatus, UpdateInfo, UpdateType,
+            RepoAvailability, RepoInfo, RepoStatus, StoredRepoStatus, UpdateInfo,
+            UpdateType,
         },
         snapshot::SnapshotInfo,
     },
@@ -62,11 +63,6 @@ pub enum MigrationErrorKind {
         "the storage instance used to initialize this repo is read-only, the migration process needs to make changes in object store"
     )]
     ReadonlyRepo,
-
-    #[error(
-        "this repository can't be upgraded to Icechunk 3: its storage (a filesystem) can't hold Icechunk 3 repositories yet. Nothing was changed"
-    )]
-    UnsupportedStorage,
 
     #[error(
         "this repository can't be upgraded to Icechunk 3: it is already Icechunk 3. Nothing was changed. There is nothing to do: use it with Icechunk 3 clients, and run delete_icechunk_2_files (`icechunk repo delete-icechunk-2-files` on the command line) when you no longer need its Icechunk 2 files"
@@ -778,14 +774,11 @@ pub async fn migrate_1_to_2(
             config_bytes.as_deref(),
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoHeader::new(
-                &[],
-                &RepoStatus {
-                    availability: RepoAvailability::Online,
-                    set_at: root_time,
-                    limited_availability_reason: None,
-                },
-            ),
+            &StoredRepoStatus::new(&RepoStatus {
+                availability: RepoAvailability::Online,
+                set_at: root_time,
+                limited_availability_reason: None,
+            }),
         )
         .inject()?,
     );

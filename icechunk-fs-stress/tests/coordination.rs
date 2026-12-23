@@ -2,11 +2,15 @@
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, thread,
     time::{Duration, Instant},
 };
 
+use icechunk::format::{
+    format_constants::SpecVersionBin,
+    v3::ids::{CATALOG_CREATED, RECENT},
+};
 use icechunk_fs_stress::{
     config::{Mode, RunConfig},
     control::{
@@ -14,10 +18,8 @@ use icechunk_fs_stress::{
         write_control,
     },
     layout::RunRoot,
-    log::{Record, read_all_logs},
-    repo_mode,
-    storage_mode::REPO_KEY,
-    supervisor,
+    log::read_all_logs,
+    repo_mode, supervisor,
 };
 
 const POLL: Duration = Duration::from_millis(10);
@@ -120,16 +122,10 @@ async fn init_writes_the_layout() {
     for dir in [root.hosts_dir(), root.done_dir()] {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "{}", dir.display());
     }
-    // Only `init`'s log, with the first version's number.
-    let logs = read_all_logs(&root).unwrap();
-    let records: Vec<&Record> = logs.values().flatten().collect();
-    assert!(
-        matches!(&records[..], [Record::Start { host, .. }, Record::InitVersion { .. }]
-            if host == "init"),
-        "{logs:?}"
-    );
-    assert!(root.storage().join("repo.d").is_dir());
-    assert!(!root.storage().join(REPO_KEY).exists());
+    assert_eq!(read_all_logs(&root).unwrap(), BTreeMap::new());
+    for key in [CATALOG_CREATED, RECENT] {
+        assert!(root.storage().join(key).is_file(), "{key}");
+    }
     let mut names: Vec<_> = fs::read_dir(root.root())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -172,13 +168,15 @@ async fn init_rejects_bad_configs_before_creating_anything() {
 }
 
 #[tokio::test]
-async fn repository_init_creates_a_repository_with_only_main() {
+async fn repository_init_creates_an_ic3_repository_with_only_main() {
     let dir = tempfile::tempdir().unwrap();
     let root = RunRoot::new(dir.path().join("run"));
     let config = RunConfig::defaults(Mode::Repository, 1);
     supervisor::init(&root, &config).await.unwrap();
     assert_eq!(read_control(&root).unwrap(), Control::Wait);
+    assert!(root.storage().join(CATALOG_CREATED).is_file());
     let repo = repo_mode::open_repo(&root, &config, None).await.unwrap();
+    assert_eq!(repo.spec_version(), SpecVersionBin::V3);
     assert_eq!(
         repo.list_branches().await.unwrap(),
         BTreeSet::from([repo_mode::MAIN_BRANCH.to_owned()])

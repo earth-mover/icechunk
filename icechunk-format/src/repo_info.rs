@@ -14,7 +14,6 @@ use crate::{
     format_constants::SpecVersionBin,
     lookup_index_by_key,
     snapshot::{SnapshotInfo, SnapshotProperties},
-    writer_features::{FeatureName, WriterFeature},
 };
 
 use chrono::{DateTime, Utc};
@@ -70,7 +69,7 @@ fn serialize_raw_availability<S: serde::Serializer>(
 }
 
 impl StoredRepoStatus {
-    pub(crate) fn new(status: &RepoStatus) -> Self {
+    pub fn new(status: &RepoStatus) -> Self {
         StoredRepoStatus {
             availability: status.availability.into(),
             set_at: status.set_at,
@@ -160,55 +159,6 @@ impl StoredRepoStatus {
     }
 }
 
-/// Why `writer_features`, as stored, makes a repo info malformed: unsorted or
-/// duplicated names.
-fn writer_features_defects(writer_features: &[FeatureName]) -> Vec<String> {
-    let mut defects = Vec::new();
-    if !writer_features.is_sorted() {
-        defects.push("writer_features is not sorted".into());
-    }
-    if writer_features.iter().collect::<BTreeSet<_>>().len() != writer_features.len() {
-        defects.push("writer_features has duplicates".into());
-    }
-    defects
-}
-
-/// The status of a repo info storing `status` and `writer_features`: a malformed
-/// repo info reads as `ReadOnly`, with a reason naming the defects before any
-/// other reason.
-pub(crate) fn status_as_read(
-    status: &StoredRepoStatus,
-    writer_features: &[FeatureName],
-) -> RepoStatus {
-    let status = status.repo_status();
-    let defects = writer_features_defects(writer_features);
-    if defects.is_empty() {
-        return status;
-    }
-    let malformed = format!("malformed repo info: {}", defects.join("; "));
-    let reason = match status.limited_availability_reason {
-        Some(reason) => format!("{malformed}; {reason}"),
-        None => malformed,
-    };
-    RepoStatus {
-        availability: RepoAvailability::ReadOnly,
-        set_at: status.set_at,
-        limited_availability_reason: Some(reason),
-    }
-}
-
-/// See [`RepoInfo::check_writable_shape`].
-pub(crate) fn check_writer_features_shape(
-    writer_features: &[FeatureName],
-) -> IcechunkResult<()> {
-    let defects = writer_features_defects(writer_features);
-    if defects.is_empty() {
-        Ok(())
-    } else {
-        Err(IcechunkFormatErrorKind::MalformedRepoInfo(defects.join("; "))).capture()
-    }
-}
-
 impl TryFrom<generated::RepoStatus<'_>> for StoredRepoStatus {
     type Error = IcechunkFormatError;
 
@@ -220,40 +170,6 @@ impl TryFrom<generated::RepoStatus<'_>> for StoredRepoStatus {
                 .limited_availability_reason()
                 .map(|s| s.to_string()),
         })
-    }
-}
-
-/// What every rebuild of a repo info carries over: the writer features and the
-/// status, exactly as stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoHeader {
-    writer_features: Vec<FeatureName>,
-    status: StoredRepoStatus,
-}
-
-impl RepoHeader {
-    /// The header of a new repo info.
-    pub fn new(writer_features: &[WriterFeature], status: &RepoStatus) -> Self {
-        let names: BTreeSet<FeatureName> =
-            writer_features.iter().copied().map(FeatureName::from).collect();
-        Self::from_names(names.into_iter().collect(), status)
-    }
-
-    fn from_names(writer_features: Vec<FeatureName>, status: &RepoStatus) -> Self {
-        Self { status: StoredRepoStatus::new(status), writer_features }
-    }
-
-    /// The same writer features with a new status.
-    fn with_status(self, status: &RepoStatus) -> Self {
-        Self::from_names(self.writer_features, status)
-    }
-
-    pub fn writer_features(&self) -> &[FeatureName] {
-        &self.writer_features
-    }
-
-    pub fn status(&self) -> &StoredRepoStatus {
-        &self.status
     }
 }
 
@@ -443,7 +359,7 @@ impl RepoInfo {
         config_bytes: Option<&[u8]>,
         sorted_enabled_feature_flags: Option<EFFIt>,
         sorted_disabled_feature_flags: Option<DFFIt>,
-        header: &RepoHeader,
+        status: &StoredRepoStatus,
     ) -> IcechunkResult<Self> {
         let mut snapshots: Vec<_> = snapshots.into_iter().collect();
         snapshots.sort_by_key(|a| a.id.0);
@@ -470,7 +386,7 @@ impl RepoInfo {
             config_bytes,
             sorted_enabled_feature_flags,
             sorted_disabled_feature_flags,
-            header,
+            status,
         )
     }
 
@@ -493,7 +409,7 @@ impl RepoInfo {
         config_bytes: Option<&[u8]>,
         sorted_enabled_feature_flags: Option<EFFIt>,
         sorted_disabled_feature_flags: Option<DFFIt>,
-        header: &RepoHeader,
+        status: &StoredRepoStatus,
     ) -> IcechunkResult<Self> {
         trace!("Creating new repo info from parts");
         if spec_version != SpecVersionBin::V2 {
@@ -634,15 +550,7 @@ impl RepoInfo {
             .try_collect()?;
         let snapshots = builder.create_vector(&snapshots);
 
-        let status = header.status.to_fb(&mut builder);
-        let writer_features = (!header.writer_features.is_empty()).then(|| {
-            let names: Vec<_> = header
-                .writer_features
-                .iter()
-                .map(|name| builder.create_string(name.as_str()))
-                .collect();
-            builder.create_vector(&names)
-        });
+        let status = status.to_fb(&mut builder);
 
         let metadata_items: Vec<_> = metadata
             .iter()
@@ -683,7 +591,6 @@ impl RepoInfo {
             config,
             enabled_feature_flags,
             disabled_feature_flags,
-            writer_features,
             ..Default::default()
         };
         let repo = generated::Repo::create(&mut builder, &repo_args);
@@ -831,7 +738,6 @@ impl RepoInfo {
         num_updates_per_file: u16,
         config: Option<&C>,
         update_time: Option<DateTime<Utc>>,
-        writer_features: &[WriterFeature],
     ) -> Self {
         #[expect(clippy::expect_used)]
         let config_bytes =
@@ -861,14 +767,11 @@ impl RepoInfo {
             config_bytes.as_deref(),
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoHeader::new(
-                writer_features,
-                &RepoStatus {
-                    availability: RepoAvailability::Online,
-                    set_at: update_time.unwrap_or_else(Utc::now),
-                    limited_availability_reason: None,
-                },
-            ),
+            &StoredRepoStatus::new(&RepoStatus {
+                availability: RepoAvailability::Online,
+                set_at: update_time.unwrap_or_else(Utc::now),
+                limited_availability_reason: None,
+            }),
         )
         .expect("Cannot generate initial snapshot")
     }
@@ -941,10 +844,9 @@ impl RepoInfo {
             .try_collect()
     }
 
-    /// The repository status. A malformed repo info reads as `ReadOnly`, with
-    /// a reason naming the defects before any other reason.
+    /// The repository status, as read: see [`StoredRepoStatus::repo_status`].
     pub fn status(&self) -> IcechunkResult<RepoStatus> {
-        Ok(status_as_read(&self.raw_status()?, &self.raw_writer_features()?))
+        Ok(self.raw_status()?.repo_status())
     }
 
     /// The status as stored.
@@ -952,43 +854,12 @@ impl RepoInfo {
         self.root()?.status().try_into()
     }
 
-    /// The writer features exactly as listed, empty when absent.
-    pub fn raw_writer_features(&self) -> IcechunkResult<Vec<FeatureName>> {
-        Ok(self
-            .root()?
-            .writer_features()
-            .map(|names| names.iter().map(FeatureName::new).collect())
-            .unwrap_or_default())
-    }
-
-    /// The listed writer features, sorted and without duplicates.
-    pub fn writer_features(&self) -> IcechunkResult<BTreeSet<FeatureName>> {
-        Ok(self.raw_writer_features()?.into_iter().collect())
-    }
-
-    /// The header every rebuild of this repo info copies.
-    pub fn header(&self) -> IcechunkResult<RepoHeader> {
-        Ok(RepoHeader {
-            writer_features: self.raw_writer_features()?,
-            status: self.raw_status()?,
-        })
-    }
-
-    /// A [`IcechunkFormatErrorKind::MalformedRepoInfo`] error if this repo
-    /// info is malformed: its writer features, as stored, are unsorted or
-    /// duplicated. A malformed repo info is readable but not modifiable.
-    pub fn check_writable_shape(&self) -> IcechunkResult<()> {
-        check_writer_features_shape(&self.raw_writer_features()?)
-    }
-
-    /// The same repo info with `writer_features` and `status` stored exactly
-    /// as given, including malformed shapes and values this library never
-    /// writes.
+    /// The same repo info with `status` stored exactly as given, including values
+    /// this library never writes.
     #[cfg(any(test, feature = "fault-injection"))]
-    pub fn with_raw_header_for_tests(
+    pub fn with_raw_status_for_tests(
         &self,
-        writer_features: Vec<FeatureName>,
-        status: StoredRepoStatus,
+        status: &StoredRepoStatus,
     ) -> IcechunkResult<Self> {
         let snaps: Vec<_> = self.all_snapshots()?.try_collect()?;
         let latest_updates = self.latest_updates()?;
@@ -1004,7 +875,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &RepoHeader { writer_features, status },
+            status,
         )
     }
 
@@ -1155,7 +1026,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             eff.map(|it| it.into_iter()),
             dff.map(|it| it.into_iter()),
-            &self.header()?,
+            &self.raw_status()?,
         )
     }
 
@@ -1219,7 +1090,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &self.header()?,
+            &self.raw_status()?,
         )?;
         Ok(res)
     }
@@ -1273,7 +1144,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.header()?,
+                    &self.raw_status()?,
                 )?)
             }
             None => Err(IcechunkFormatErrorKind::SnapshotIdNotFound {
@@ -1324,7 +1195,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.header()?,
+                    &self.raw_status()?,
                 )
             }
             Err(IcechunkFormatError {
@@ -1381,7 +1252,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.header()?,
+                    &self.raw_status()?,
                 )?)
             }
             None => Err(IcechunkFormatErrorKind::SnapshotIdNotFound {
@@ -1445,7 +1316,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.header()?,
+                    &self.raw_status()?,
                 )?)
             }
             None => Err(IcechunkFormatErrorKind::SnapshotIdNotFound {
@@ -1501,7 +1372,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.header()?,
+                    &self.raw_status()?,
                 )
             }
             Err(IcechunkFormatError {
@@ -1546,7 +1417,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &self.header()?,
+            &self.raw_status()?,
         )
     }
 
@@ -1585,7 +1456,7 @@ impl RepoInfo {
             Some(config_bytes.as_slice()),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &self.header()?,
+            &self.raw_status()?,
         )
     }
 
@@ -1605,9 +1476,9 @@ impl RepoInfo {
         let snaps: Vec<_> = self.all_snapshots()?.try_collect()?;
         let latest_updates = self.latest_updates()?;
         let rbu = self.repo_before_updates()?;
-        let header = self.header()?.with_status(status);
+        let stored = StoredRepoStatus::new(status);
         if let Some((previous_file, num_updates_per_file)) = update_config {
-            let status_update = header.status.clone();
+            let status_update = stored.clone();
             Self::from_parts(
                 spec_version,
                 self.all_tags()?,
@@ -1633,7 +1504,7 @@ impl RepoInfo {
                 self.config_bytes_raw()?.as_deref(),
                 self.enabled_feature_flags()?,
                 self.disabled_feature_flags()?,
-                &header,
+                &stored,
             )
         } else {
             Self::from_parts(
@@ -1649,122 +1520,9 @@ impl RepoInfo {
                 self.config_bytes_raw()?.as_deref(),
                 self.enabled_feature_flags()?,
                 self.disabled_feature_flags()?,
-                &header,
+                &stored,
             )
         }
-    }
-
-    /// Add and remove writer features, keeping the status.
-    /// Appends a `RepoStatusChangedUpdate` at `update_time`
-    /// carrying the full new status, and refuses a change that changes nothing.
-    pub fn with_writer_features(
-        &self,
-        spec_version: SpecVersionBin,
-        add: &[WriterFeature],
-        remove: &[WriterFeature],
-        previous_file: &str,
-        update_time: DateTime<Utc>,
-        num_updates_per_file: u16,
-    ) -> IcechunkResult<Self> {
-        let names = |features: &[WriterFeature]| -> Vec<FeatureName> {
-            features.iter().copied().map(FeatureName::from).collect()
-        };
-        self.change_writer_features(
-            spec_version,
-            &names(add),
-            &names(remove),
-            previous_file,
-            update_time,
-            num_updates_per_file,
-        )
-    }
-
-    /// [`RepoInfo::with_writer_features`] for any name that follows the
-    /// specification's grammar, such as features this implementation doesn't
-    /// define.
-    #[cfg(any(test, feature = "fault-injection"))]
-    pub fn with_writer_features_for_tests(
-        &self,
-        spec_version: SpecVersionBin,
-        add: &[FeatureName],
-        remove: &[FeatureName],
-        previous_file: &str,
-        update_time: DateTime<Utc>,
-        num_updates_per_file: u16,
-    ) -> IcechunkResult<Self> {
-        for name in add {
-            FeatureName::parse(name.as_str())?;
-        }
-        self.change_writer_features(
-            spec_version,
-            add,
-            remove,
-            previous_file,
-            update_time,
-            num_updates_per_file,
-        )
-    }
-
-    fn change_writer_features(
-        &self,
-        spec_version: SpecVersionBin,
-        add: &[FeatureName],
-        remove: &[FeatureName],
-        previous_file: &str,
-        update_time: DateTime<Utc>,
-        num_updates_per_file: u16,
-    ) -> IcechunkResult<Self> {
-        let invalid = |msg: String| {
-            Err(IcechunkFormatErrorKind::InvalidWriterFeatureChange(msg)).capture()
-        };
-        if add.is_empty() && remove.is_empty() {
-            return invalid("no writer feature to add or remove".to_string());
-        }
-        let listed = self.writer_features()?;
-        let mut features = listed.clone();
-        for name in remove {
-            if !features.remove(name) {
-                return invalid(format!("{name} is not listed"));
-            }
-        }
-        for name in add {
-            if listed.contains(name) || !features.insert(name.clone()) {
-                return invalid(format!("{name} is already listed"));
-            }
-        }
-
-        let header =
-            RepoHeader::from_names(features.into_iter().collect(), &self.status()?);
-        let snaps: Vec<_> = self.all_snapshots()?.try_collect()?;
-        let latest_updates = self.latest_updates()?;
-        let rbu = self.repo_before_updates()?;
-        Self::from_parts(
-            spec_version,
-            self.all_tags()?,
-            self.all_branches()?,
-            self.deleted_tags()?,
-            snaps,
-            &self.metadata()?,
-            |builder| {
-                Self::mk_latest_updates(
-                    builder,
-                    UpdateInfo {
-                        update_type: UpdateType::RepoStatusChangedUpdate {
-                            status: header.status.clone(),
-                        },
-                        update_time,
-                        previous_updates: latest_updates,
-                    },
-                    Some(previous_file),
-                    num_updates_per_file,
-                    rbu,
-                )
-            },
-            self.config_bytes_raw()?.as_deref(),
-            self.enabled_feature_flags()?,
-            self.disabled_feature_flags()?,
-            &header,
-        )
     }
 
     /// Check that `buffer` passes every check [`RepoInfo::from_buffer`] applies.
@@ -2175,22 +1933,12 @@ impl RepoInfo {
 pub trait RepoState {
     /// The stored setting of a feature flag; `None` if the repo info doesn't set it.
     fn feature_flag_enabled(&self, id: u16) -> IcechunkResult<Option<bool>>;
-    fn writer_features(&self) -> IcechunkResult<BTreeSet<FeatureName>>;
-    fn check_writable_shape(&self) -> IcechunkResult<()>;
     fn status(&self) -> IcechunkResult<RepoStatus>;
 }
 
 impl RepoState for RepoInfo {
     fn feature_flag_enabled(&self, id: u16) -> IcechunkResult<Option<bool>> {
         RepoInfo::feature_flag_enabled(self, id)
-    }
-
-    fn writer_features(&self) -> IcechunkResult<BTreeSet<FeatureName>> {
-        RepoInfo::writer_features(self)
-    }
-
-    fn check_writable_shape(&self) -> IcechunkResult<()> {
-        RepoInfo::check_writable_shape(self)
     }
 
     fn status(&self) -> IcechunkResult<RepoStatus> {
@@ -2578,7 +2326,6 @@ mod tests {
                 100,
                 None::<&()>,
                 None,
-                &[],
             )
         })
     }
@@ -2795,14 +2542,11 @@ mod tests {
             None,
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoHeader::new(
-                &[],
-                &RepoStatus {
-                    availability: RepoAvailability::Online,
-                    set_at: Utc::now(),
-                    limited_availability_reason: None,
-                },
-            ),
+            &StoredRepoStatus::new(&RepoStatus {
+                availability: RepoAvailability::Online,
+                set_at: Utc::now(),
+                limited_availability_reason: None,
+            }),
         )?;
 
         let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
@@ -2824,14 +2568,8 @@ mod tests {
             pruned_ancestor_tx_logs: vec![],
             merge_source: None,
         };
-        let repo = RepoInfo::initial(
-            SpecVersionBin::V2,
-            snap1.clone(),
-            100,
-            None::<&()>,
-            None,
-            &[],
-        );
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1.clone(), 100, None::<&()>, None);
         assert_eq!(repo.all_snapshots()?.next().unwrap().unwrap(), snap1);
 
         let id2 = SnapshotId::random();
@@ -2919,14 +2657,8 @@ mod tests {
             pruned_ancestor_tx_logs: vec![],
             merge_source: None,
         };
-        let repo = RepoInfo::initial(
-            SpecVersionBin::V2,
-            root.clone(),
-            100,
-            None::<&()>,
-            None,
-            &[],
-        );
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, root.clone(), 100, None::<&()>, None);
 
         // an edited snapshot carrying a non-empty list
         let pruned =
@@ -3017,7 +2749,6 @@ mod tests {
             100,
             None::<&()>,
             Some(at(1_000_000)),
-            &[],
         );
         let res = add_detached(
             &repo,
@@ -3049,7 +2780,7 @@ mod tests {
                 None,
                 None::<std::iter::Empty<u16>>,
                 None::<std::iter::Empty<u16>>,
-                &RepoHeader::new(&[], &read_only("r")),
+                &StoredRepoStatus::new(&read_only("r")),
             )
         };
         assert!(refused_for_version(&build(SpecVersionBin::V3), 3));
@@ -3089,7 +2820,7 @@ mod tests {
                 None,
                 None::<std::iter::Empty<u16>>,
                 None::<std::iter::Empty<u16>>,
-                &RepoHeader::new(&[], &read_only("r")),
+                &StoredRepoStatus::new(&read_only("r")),
             )
         };
         let built = build(snaps.to_vec())?;
@@ -3119,7 +2850,6 @@ mod tests {
             100,
             None::<&()>,
             Some(at(1_000_000)),
-            &[],
         );
         let c = info_at(0x30, Some(0x10), None, 2_000_000);
         let res = repo.add_snapshot(
@@ -3223,7 +2953,7 @@ mod tests {
             None,
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoHeader::new(&[], &read_only("r")),
+            &StoredRepoStatus::new(&read_only("r")),
         )?;
         Ok((repo, ids))
     }
@@ -3315,14 +3045,8 @@ mod tests {
             pruned_ancestor_tx_logs: vec![],
             merge_source: None,
         };
-        let repo = RepoInfo::initial(
-            SpecVersionBin::V2,
-            snap1.clone(),
-            100,
-            None::<&()>,
-            None,
-            &[],
-        );
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1.clone(), 100, None::<&()>, None);
         let repo = repo.add_branch(SpecVersionBin::V2, "foo", &id1, "foo", 100)?;
         let repo = repo.add_branch(SpecVersionBin::V2, "bar", &id1, "bar", 100)?;
         assert!(matches!(
@@ -3459,7 +3183,6 @@ mod tests {
             num_updates_per_file,
             None::<&()>,
             None,
-            &[],
         );
         assert_eq!(repo.latest_updates()?.count(), 1);
         let (last_update, _, file) = repo.latest_updates()?.next().unwrap()?;
@@ -3558,7 +3281,7 @@ mod tests {
             merge_source: None,
         };
         let mut repo =
-            RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, Some(t0), &[]);
+            RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, Some(t0));
 
         // An update not after the top of the ops log goes one microsecond after
         // it: a clock that did not advance (equal), one inside the same
@@ -3613,8 +3336,7 @@ mod tests {
             merge_source: None,
         };
 
-        let repo =
-            RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, None, &[]);
+        let repo = RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, None);
 
         // Add a branch to have more than one ops log entry
         let repo = repo.add_branch(SpecVersionBin::V2, "dev", &id1, "backup0", 100)?;
@@ -3673,10 +3395,6 @@ mod tests {
         Ok(())
     }
 
-    fn fs_layout() -> Vec<FeatureName> {
-        vec![FeatureName::from(WriterFeature::FilesystemLayoutV1)]
-    }
-
     fn read_only(reason: &str) -> RepoStatus {
         RepoStatus {
             availability: RepoAvailability::ReadOnly,
@@ -3685,19 +3403,12 @@ mod tests {
         }
     }
 
-    /// A repo info listing `filesystem-layout-v1`, with a branch `dev`, a tag
-    /// `t` and a `ReadOnly` status with a reason.
-    fn featured_repo() -> Result<(RepoInfo, SnapshotId), Box<dyn std::error::Error>> {
+    /// A repo info with a branch `dev`, a tag `t` and a `ReadOnly` status with a
+    /// reason.
+    fn read_only_repo() -> Result<(RepoInfo, SnapshotId), Box<dyn std::error::Error>> {
         let snap1 = a_snapshot_info("snap 1");
         let id1 = snap1.id.clone();
-        let repo = RepoInfo::initial(
-            SpecVersionBin::V2,
-            snap1,
-            100,
-            None::<&()>,
-            None,
-            &[WriterFeature::FilesystemLayoutV1],
-        );
+        let repo = RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, None);
         let repo = repo.add_branch(SpecVersionBin::V2, "dev", &id1, "b0", 100)?;
         let repo = repo.add_tag(SpecVersionBin::V2, "t", &id1, "b1", 100)?;
         let repo = repo.set_status(
@@ -3724,9 +3435,8 @@ mod tests {
     type Mutator = Box<dyn Fn(&RepoInfo) -> IcechunkResult<RepoInfo>>;
 
     #[test]
-    fn every_mutator_keeps_writer_features() -> Result<(), Box<dyn std::error::Error>> {
-        let (base, id1) = featured_repo()?;
-        assert_eq!(base.raw_writer_features()?, fs_layout());
+    fn every_mutator_keeps_the_stored_status() -> Result<(), Box<dyn std::error::Error>> {
+        let (base, id1) = read_only_repo()?;
         let v = SpecVersionBin::V2;
         let snap2 = SnapshotInfo { parent_id: Some(id1.clone()), ..a_snapshot_info("2") };
         let new_status = RepoStatus {
@@ -3803,12 +3513,11 @@ mod tests {
 
         for (name, mutate) in mutators {
             let after = RepoInfo::from_buffer(mutate(&base)?.bytes().to_vec())?;
-            assert_eq!(after.raw_writer_features()?, fs_layout(), "{name}");
             if name == "set_status" {
                 assert_eq!(after.status()?, new_status);
                 assert_eq!(status_entries(&after)?[0], after.raw_status()?);
             } else {
-                assert_eq!(after.header()?, base.header()?, "{name}");
+                assert_eq!(after.raw_status()?, base.raw_status()?, "{name}");
                 assert_eq!(after.status()?, read_only("maintenance"), "{name}");
             }
         }
@@ -3816,8 +3525,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_features_round_trip_with_a_plain_status()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn a_plain_status_round_trips() -> Result<(), Box<dyn std::error::Error>> {
         let at = DateTime::from_timestamp_micros(3_000_000).unwrap();
         let online = RepoStatus {
             availability: RepoAvailability::Online,
@@ -3830,232 +3538,20 @@ mod tests {
             100,
             None::<&()>,
             Some(at),
-            &[],
         );
-        assert!(plain.raw_writer_features()?.is_empty());
-        assert!(plain.root()?.writer_features().is_none(), "never an empty vector");
-
-        let layout = RepoInfo::initial(
-            SpecVersionBin::V2,
-            a_snapshot_info("1"),
-            100,
-            None::<&()>,
-            Some(at),
-            &[WriterFeature::FilesystemLayoutV1],
-        );
-        let layout = RepoInfo::from_buffer(layout.bytes().to_vec())?;
-        assert_eq!(layout.raw_writer_features()?, fs_layout());
-        assert_eq!(layout.writer_features()?, fs_layout().into_iter().collect());
-        let raw = layout.raw_status()?;
+        let plain = RepoInfo::from_buffer(plain.bytes().to_vec())?;
+        let raw = plain.raw_status()?;
         assert_eq!(raw.availability, generated::RepoAvailability::Online);
         assert_eq!(raw.limited_availability_reason, None);
         assert_eq!(raw.repo_status(), online);
-        assert_eq!(layout.status()?, online);
-        layout.check_writable_shape()?;
-        // creation is not a change of writer features
-        assert_eq!(layout.latest_updates()?.count(), 1);
+        assert_eq!(plain.status()?, online);
+        assert_eq!(plain.latest_updates()?.count(), 1);
 
-        let layout =
-            layout.set_status(SpecVersionBin::V2, &read_only("why"), Some(("b", 100)))?;
-        let layout = RepoInfo::from_buffer(layout.bytes().to_vec())?;
-        assert_eq!(layout.status()?, read_only("why"));
-        assert_eq!(layout.raw_status()?.repo_status(), read_only("why"));
-        Ok(())
-    }
-
-    #[test]
-    fn with_writer_features_add_then_remove() -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::V2;
-        let repo = RepoInfo::initial(
-            v,
-            a_snapshot_info("1"),
-            100,
-            None::<&()>,
-            Some(DateTime::from_timestamp_micros(1_000_000).unwrap()),
-            &[],
-        );
-        let repo = repo.set_status(v, &read_only("r"), Some(("b0", 100)))?;
-        let entries_before = repo.latest_updates()?.count();
-
-        // whole microseconds, as stored
-        let t1 =
-            DateTime::from_timestamp_micros(Utc::now().timestamp_micros() + 1_000_000)
-                .unwrap();
-        let added = repo.with_writer_features(
-            v,
-            &[WriterFeature::FilesystemLayoutV1],
-            &[],
-            "b-add",
-            t1,
-            100,
-        )?;
-        let added = RepoInfo::from_buffer(added.bytes().to_vec())?;
-        assert_eq!(added.raw_writer_features()?, fs_layout());
-        assert_eq!(added.status()?, read_only("r"));
-        assert_eq!(added.raw_status()?, repo.raw_status()?);
-        let updates: Vec<_> = added.latest_updates()?.try_collect()?;
-        assert_eq!(updates.len(), entries_before + 1);
-        let (entry, entry_time, entry_backup) = &updates[0];
-        assert_eq!(
-            entry,
-            &UpdateType::RepoStatusChangedUpdate { status: added.raw_status()? }
-        );
-        assert_eq!(*entry_time, t1);
-        assert_eq!(*entry_backup, None);
-        assert_eq!(updates[1].2, Some("b-add"));
-        // the entry's status equals the previous one: a change of writer features
-        let UpdateType::RepoStatusChangedUpdate { status } = entry else {
-            unreachable!()
-        };
-        assert_eq!(status.repo_status(), repo.status()?);
-
-        let t2 = t1 + chrono::Duration::seconds(1);
-        let removed = added.with_writer_features(
-            v,
-            &[],
-            &[WriterFeature::FilesystemLayoutV1],
-            "b-remove",
-            t2,
-            100,
-        )?;
-        let removed = RepoInfo::from_buffer(removed.bytes().to_vec())?;
-        assert!(removed.raw_writer_features()?.is_empty());
-        assert!(removed.root()?.writer_features().is_none());
-        assert_eq!(removed.status()?, read_only("r"));
-        let updates: Vec<_> = removed.latest_updates()?.try_collect()?;
-        assert_eq!(updates.len(), entries_before + 2);
-        assert_eq!(
-            updates[0].0,
-            UpdateType::RepoStatusChangedUpdate { status: removed.raw_status()? }
-        );
-        assert_eq!(updates[1].2, Some("b-remove"));
-        assert_eq!(updates[2].2, Some("b-add"));
-
-        let t3 = t2 + chrono::Duration::seconds(1);
-        let no_change = |r: IcechunkResult<RepoInfo>| {
-            matches!(
-                r,
-                Err(IcechunkFormatError {
-                    kind: IcechunkFormatErrorKind::InvalidWriterFeatureChange(_),
-                    ..
-                })
-            )
-        };
-        assert!(no_change(added.with_writer_features(
-            v,
-            &[WriterFeature::FilesystemLayoutV1],
-            &[],
-            "b",
-            t3,
-            100
-        )));
-        assert!(no_change(removed.with_writer_features(
-            v,
-            &[],
-            &[WriterFeature::FilesystemLayoutV1],
-            "b",
-            t3,
-            100
-        )));
-        assert!(no_change(removed.with_writer_features(v, &[], &[], "b", t3, 100)));
-        Ok(())
-    }
-
-    #[test]
-    fn raw_writer_features_are_copied_unchanged() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let v = SpecVersionBin::V2;
-        let snap = a_snapshot_info("1");
-        let id = snap.id.clone();
-        let raw = vec![
-            FeatureName::new("b-v1"),
-            FeatureName::new("a-v1"),
-            FeatureName::new("a-v1"),
-        ];
-        let header = RepoHeader {
-            status: StoredRepoStatus::new(&read_only("r")),
-            writer_features: raw.clone(),
-        };
-        let repo = RepoInfo::new(
-            v,
-            [],
-            [("main", id.clone())],
-            [],
-            [snap],
-            &Default::default(),
-            UpdateInfo {
-                update_type: UpdateType::RepoInitializedUpdate,
-                update_time: DateTime::from_timestamp_micros(1_000_000).unwrap(),
-                previous_updates: Vec::<UpdateTuple<'_>>::new(),
-            },
-            None,
-            100,
-            None,
-            None,
-            None::<std::iter::Empty<u16>>,
-            None::<std::iter::Empty<u16>>,
-            &header,
-        )?;
-        let fb_names = |r: &RepoInfo| -> Vec<Vec<u8>> {
-            r.root()
-                .unwrap()
-                .writer_features()
-                .unwrap()
-                .iter()
-                .map(|s| s.as_bytes().to_vec())
-                .collect()
-        };
-        let changed = repo.add_branch(v, "dev", &id, "bk", 100)?;
-        assert_eq!(fb_names(&changed), fb_names(&repo));
-        assert_eq!(changed.raw_writer_features()?, raw);
-        assert_eq!(changed.header()?, repo.header()?);
-        assert_eq!(
-            changed.writer_features()?,
-            [FeatureName::new("a-v1"), FeatureName::new("b-v1")].into()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn with_writer_features_for_tests_checks_the_grammar()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::V2;
-        let repo = RepoInfo::initial(
-            v,
-            a_snapshot_info("1"),
-            100,
-            None::<&()>,
-            Some(DateTime::from_timestamp_micros(1_000_000).unwrap()),
-            &[],
-        );
-        let now = Utc::now();
-        for bad in ["Test-Feature-v1", "org.example.feature-v1", "feature"] {
-            assert!(matches!(
-                repo.with_writer_features_for_tests(
-                    v,
-                    &[FeatureName::new(bad)],
-                    &[],
-                    "b",
-                    now,
-                    100
-                ),
-                Err(IcechunkFormatError {
-                    kind: IcechunkFormatErrorKind::InvalidWriterFeatureName { .. },
-                    ..
-                })
-            ));
-        }
-        let test_feature = FeatureName::parse("test-feature-v1")?;
-        let with_test = repo.with_writer_features_for_tests(
-            v,
-            std::slice::from_ref(&test_feature),
-            &[],
-            "b",
-            now,
-            100,
-        )?;
-        assert_eq!(with_test.raw_writer_features()?, vec![test_feature]);
-        assert_eq!(with_test.status()?, repo.status()?);
+        let plain =
+            plain.set_status(SpecVersionBin::V2, &read_only("why"), Some(("b", 100)))?;
+        let plain = RepoInfo::from_buffer(plain.bytes().to_vec())?;
+        assert_eq!(plain.status()?, read_only("why"));
+        assert_eq!(plain.raw_status()?.repo_status(), read_only("why"));
         Ok(())
     }
 
@@ -4082,7 +3578,6 @@ mod tests {
             100,
             None::<&()>,
             Some(at(1_000_000)),
-            &[],
         )
     }
 
@@ -4094,82 +3589,6 @@ mod tests {
                 ..
             })
         )
-    }
-
-    /// Readable, and read as not `Online`, with a one line reason without
-    /// double quotes.
-    fn assert_reads_as_malformed(
-        info: &RepoInfo,
-        name: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let status = info.status()?;
-        assert_eq!(status.availability, RepoAvailability::ReadOnly, "{name}");
-        assert_eq!(status.set_at, info.raw_status()?.repo_status().set_at, "{name}");
-        let reason = status.limited_availability_reason.unwrap_or_default();
-        assert!(reason.starts_with("malformed repo info: "), "{name}: {reason}");
-        assert!(!reason.contains(['"', '\n', '\r']), "{name}: {reason}");
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_shapes_are_readable_but_not_writable()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let set_at = at(5_000_000);
-        let online = stored(0, set_at, None);
-        let (a, b) = (FeatureName::new("a-v1"), FeatureName::new("b-v1"));
-        let rows = [
-            ("unsorted features", vec![b.clone(), a.clone()]),
-            ("duplicate features", vec![a.clone(), a.clone()]),
-        ];
-
-        for (name, features) in rows {
-            let info =
-                plain_repo().with_raw_header_for_tests(features, online.clone())?;
-            let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
-            assert_reads_as_malformed(&info, name)?;
-            info.raw_status()?;
-            info.latest_updates()?.try_collect::<_, Vec<_>, _>()?;
-            assert!(is_malformed(&info.check_writable_shape()), "{name}");
-        }
-
-        // the malformed reason comes first, then the Offline one, then the stored one
-        let unsorted_offline = plain_repo().with_raw_header_for_tests(
-            vec![b.clone(), a.clone()],
-            stored(2, set_at, Some("down")),
-        )?;
-        assert_eq!(
-            unsorted_offline.status()?,
-            RepoStatus {
-                availability: RepoAvailability::ReadOnly,
-                set_at,
-                limited_availability_reason: Some(
-                    "malformed repo info: writer_features is not sorted; availability \
-                     Offline (2) is reserved, read as ReadOnly; down"
-                        .to_string()
-                ),
-            }
-        );
-
-        let well_formed: Vec<(&str, Vec<FeatureName>, StoredRepoStatus)> = vec![
-            ("plain", vec![], online.clone()),
-            ("plain Offline", vec![], stored(2, set_at, None)),
-            ("plain undefined", vec![], stored(9, set_at, None)),
-            ("features", vec![a.clone(), b.clone()], online.clone()),
-            ("features Offline", fs_layout(), stored(2, set_at, None)),
-        ];
-        for (name, features, status) in well_formed {
-            let info = plain_repo().with_raw_header_for_tests(features, status)?;
-            let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
-            info.check_writable_shape().unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(
-                !info
-                    .status()?
-                    .limited_availability_reason
-                    .is_some_and(|r| r.starts_with("malformed")),
-                "{name}"
-            );
-        }
-        Ok(())
     }
 
     #[test]
@@ -4192,57 +3611,12 @@ mod tests {
                 set_at,
                 limited_availability_reason: Some(expected.to_string()),
             };
-            let info = plain_repo()
-                .with_raw_header_for_tests(vec![], stored(raw, set_at, reason))?;
+            let info =
+                plain_repo().with_raw_status_for_tests(&stored(raw, set_at, reason))?;
             let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
             assert_eq!(info.status()?, expected);
             assert_eq!(info.raw_status()?.availability.0, raw);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn writer_feature_change_persists_offline_as_read_only()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let v = SpecVersionBin::V2;
-        let set_at = at(5_000_000);
-        let offline = plain_repo()
-            .with_raw_header_for_tests(vec![], stored(2, set_at, Some("down")))?;
-        let mapped = offline.status()?;
-        assert_eq!(mapped.availability, RepoAvailability::ReadOnly);
-
-        let t1 = at(Utc::now().timestamp_micros() + 1_000_000);
-        let added = offline.with_writer_features(
-            v,
-            &[WriterFeature::FilesystemLayoutV1],
-            &[],
-            "b-add",
-            t1,
-            100,
-        )?;
-        let added = RepoInfo::from_buffer(added.bytes().to_vec())?;
-        let raw = added.raw_status()?;
-        assert_eq!(raw.availability, generated::RepoAvailability::ReadOnly);
-        assert_eq!(
-            raw.limited_availability_reason.as_deref(),
-            Some("availability Offline (2) is reserved, read as ReadOnly; down")
-        );
-        assert_eq!(raw.set_at, set_at);
-        assert_eq!(added.status()?, mapped);
-        assert_eq!(status_entries(&added)?[0], added.raw_status()?);
-        added.check_writable_shape()?;
-
-        let removed = added.with_writer_features(
-            v,
-            &[],
-            &[WriterFeature::FilesystemLayoutV1],
-            "b-remove",
-            t1 + chrono::Duration::seconds(1),
-            100,
-        )?;
-        let raw = removed.raw_status()?;
-        assert_eq!(raw.availability, generated::RepoAvailability::ReadOnly);
-        assert_eq!(removed.status()?, mapped);
         Ok(())
     }
 
@@ -4298,7 +3672,7 @@ mod tests {
             None,
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoHeader::new(&[], &read_only("r")),
+            &StoredRepoStatus::new(&read_only("r")),
         )
     }
 
@@ -4404,7 +3778,6 @@ mod tests {
             1000,
             None::<&()>,
             Some(at(1_000_000)),
-            &[WriterFeature::FilesystemLayoutV1],
         );
         for i in 0..999 {
             repo = repo.set_status(
@@ -4584,7 +3957,6 @@ mod tests {
             100,
             config,
             None,
-            &[],
         )
     }
 

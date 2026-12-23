@@ -2,7 +2,6 @@
 #![expect(clippy::unwrap_used)]
 
 use std::{
-    collections::BTreeSet,
     os::unix::fs::MetadataExt as _,
     path::Path,
     sync::{
@@ -13,20 +12,14 @@ use std::{
 };
 
 use futures::{StreamExt as _, TryStreamExt as _};
-use icechunk_format::writer_features::WriterFeature;
 use icechunk_fs::{FilesystemStorage, new_filesystem_storage};
 use icechunk_macros::tokio_test;
 use icechunk_storage::{
-    GetModifiedResult, ListInfo, PutCondition, Settings, Storage, StorageContext,
-    StorageErrorKind, StorageResult, VersionInfo, VersionedUpdateResult, WriteHint,
+    Confirmed, Confirmer, GetModifiedResult, ListInfo, PutCondition, Settings, Storage,
+    StorageContext, StorageErrorKind, StorageResult, VersionInfo, VersionedUpdateResult,
+    WriteHint,
 };
 use tokio::io::AsyncReadExt as _;
-
-#[path = "common/repo_infos.rs"]
-#[expect(dead_code, reason = "shared with tests that use every helper")]
-mod repo_infos;
-
-use repo_infos::repo_info;
 
 const CONTENT: &[u8] = b"hello world";
 const CONTENT_SHA256: &str =
@@ -328,6 +321,99 @@ async fn put_without_fsync() {
     assert_eq!(get(&st, "a/c", None).await, b"other");
 }
 
+/// The mtime of a new file in the key's directory; nothing is left behind.
+#[tokio_test]
+async fn server_time_is_the_mtime_of_a_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "catalog/created", CONTENT);
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    for key in ["catalog/created", "catalog/missing", "top"] {
+        let before = chrono::Utc::now() - chrono::TimeDelta::seconds(5);
+        let time = st.server_time(&ctx, key).await.unwrap().unwrap();
+        assert!(time > before && time <= chrono::Utc::now(), "{key}: {time}");
+    }
+    let names = |rel: &str| -> Vec<_> {
+        std::fs::read_dir(dir.path().join(rel))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    assert_eq!(names("catalog"), ["created"]);
+    assert_eq!(names(""), ["catalog"]);
+    let err = st.server_time(&ctx, "nowhere/created").await.unwrap_err();
+    assert!(matches!(err.kind, StorageErrorKind::IOError(_)), "{err}");
+}
+
+#[tokio_test]
+async fn confirm_reads_present_and_absent_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a/b/obj", CONTENT);
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    for fsync in [true, false] {
+        let st = storage(dir.path()).with_fsync(fsync);
+        for who in [Confirmer::Reader, Confirmer::Writer] {
+            let confirmed = st.confirm(&ctx, "a/b/obj", who, false).await.unwrap();
+            assert_eq!(confirmed, Confirmed::Present(CONTENT.to_vec().into()));
+            for missing in ["a/b/missing", "c/obj", "a/b/obj/below"] {
+                let confirmed = st.confirm(&ctx, missing, who, false).await.unwrap();
+                assert_eq!(confirmed, Confirmed::Absent, "{missing}");
+            }
+            assert!(st.confirm(&ctx, "../escape", who, false).await.is_err());
+        }
+    }
+}
+
+/// Readers without write permission confirm without the settle; writers can't.
+#[tokio_test]
+async fn confirm_in_a_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a/b/obj", CONTENT);
+    let locked = dir.path().join("a/b");
+    let mode = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    if std::fs::File::create(locked.join("probe")).is_ok() {
+        mode(0o755);
+        eprintln!("skipped: this user writes any directory");
+        return;
+    }
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    let read = st.confirm(&ctx, "a/b/obj", Confirmer::Reader, false).await;
+    let written = st.confirm(&ctx, "a/b/obj", Confirmer::Writer, false).await;
+    mode(0o755);
+
+    assert_eq!(read.unwrap(), Confirmed::Present(CONTENT.to_vec().into()));
+    let err = written.unwrap_err();
+    assert!(matches!(err.kind, StorageErrorKind::IOError(_)), "{err}");
+}
+
+#[tokio_test]
+async fn confirm_and_writes_leave_no_temporary_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    put(&st, "a/b/new", CONTENT, WriteHint::NewObject).await;
+    put(&st, "a/b/atomic", CONTENT, WriteHint::Atomic).await;
+    for who in [Confirmer::Reader, Confirmer::Writer] {
+        st.confirm(&ctx, "a/b/new", who, false).await.unwrap();
+    }
+    let mut names: Vec<_> = std::fs::read_dir(dir.path().join("a/b"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["atomic", "new"]);
+}
+
 async fn put_conditional(
     st: &FilesystemStorage,
     settings: &Settings,
@@ -463,12 +549,12 @@ async fn concurrent_creates_have_one_winner() {
         .map(|i| {
             let st = Arc::clone(&st);
             tokio::spawn(async move {
-                let content = repo_info(u32::from(i));
+                let content = vec![i; 4096];
                 let settings = Settings::default();
                 let result = put_conditional(
                     &st,
                     &settings,
-                    "repo",
+                    "a/b",
                     &content,
                     PutCondition::Create,
                 )
@@ -492,15 +578,11 @@ async fn concurrent_creates_have_one_winner() {
     assert_eq!(winners.len(), 1, "{results:?}");
     let (content, version) = winners[0];
     assert_eq!(
-        get_conditional(&st, "repo", None).await.unwrap(),
+        get_conditional(&st, "a/b", None).await.unwrap(),
         (content.clone(), version.clone())
     );
     assert_eq!(staging_leftovers(dir.path()), Vec::<std::path::PathBuf>::new());
-    let root: BTreeSet<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(root, BTreeSet::from(["repo.d".to_string()]));
+    assert_eq!(list(&st, "").await, vec![("a/b".to_string(), 4096)]);
 }
 
 async fn list_infos(st: &FilesystemStorage, prefix: &str) -> Vec<ListInfo<String>> {
@@ -525,13 +607,6 @@ async fn list_missing_root_is_empty() {
     let dir = tempfile::tempdir().unwrap();
     let st = storage(&dir.path().join("missing"));
     assert_eq!(list(&st, "").await, Vec::new());
-}
-
-#[tokio_test]
-async fn implements_and_requires_the_filesystem_layout() {
-    let dir = tempfile::tempdir().unwrap();
-    let features = storage(dir.path()).writer_features().await.unwrap();
-    assert_eq!(features, BTreeSet::from([WriterFeature::FilesystemLayoutV1]));
 }
 
 #[tokio_test]
@@ -633,41 +708,22 @@ async fn listing_skips_staging_files() {
 }
 
 #[tokio_test]
-async fn list_objects_hides_protocol_files() {
+async fn list_objects_hides_temporary_files_at_every_depth() {
     let dir = tempfile::tempdir().unwrap();
     let st = storage(dir.path());
     let id = uuid::Uuid::new_v4();
     for key in [
-        "repo".to_string(),
-        "chunks/ABC".to_string(),
-        format!("repo.d/0.{CONTENT_SHA256}"),
-        format!("repo.d/stage.{id}"),
-        format!("repo.d.tmp.{id}/0.{CONTENT_SHA256}"),
-        format!("repo.staging.{id}"),
-        format!("chunks/ABC.staging.{id}"),
-        // Root protocol names are only hidden at the root.
-        "chunks/repo.d/x".to_string(),
-        // Names that are no longer protocol names are ordinary names.
-        format!("repo.legacy.{id}"),
-        format!("repo.stub.{id}"),
+        "a/b/c".to_string(),
+        format!("a/b/c.staging.{id}"),
+        format!("x.staging.{id}"),
+        format!("a/b/.tmp.settle.{id}"),
+        format!(".tmp.time.{id}"),
     ] {
         write(dir.path(), &key, CONTENT);
     }
 
     let listed: Vec<String> = list(&st, "").await.into_iter().map(|(id, _)| id).collect();
-    assert_eq!(
-        listed,
-        vec![
-            "chunks/ABC".to_string(),
-            "chunks/repo.d/x".to_string(),
-            "repo".to_string(),
-            format!("repo.legacy.{id}"),
-            format!("repo.stub.{id}"),
-        ]
-    );
-    let listed: Vec<String> =
-        list(&st, "chunks").await.into_iter().map(|(id, _)| id).collect();
-    assert_eq!(listed, vec!["ABC".to_string(), "repo.d/x".to_string()]);
+    assert_eq!(listed, vec!["a/b/c".to_string()]);
 }
 
 #[tokio_test]
@@ -677,15 +733,58 @@ async fn root_with_only_leftovers_is_clean() {
     let settings = Settings::default();
     let ctx = StorageContext::unattributed(&settings);
     let id = uuid::Uuid::new_v4();
-    write(dir.path(), &format!("repo.d/stage.{id}"), b"");
-    write(dir.path(), &format!("repo.d.tmp.{id}/0.{CONTENT_SHA256}"), b"");
     write(dir.path(), &format!("repo.staging.{id}"), b"");
+    write(dir.path(), &format!("a/b.staging.{id}"), b"");
 
     assert!(st.root_is_clean(&ctx).await.unwrap());
 
-    // Names that are no longer protocol names are objects.
-    write(dir.path(), &format!("repo.stub.{id}"), b"");
+    write(dir.path(), "a/b", b"");
     assert!(!st.root_is_clean(&ctx).await.unwrap());
+}
+
+#[tokio_test]
+async fn repo_is_an_ordinary_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+
+    put(&st, "repo", CONTENT, WriteHint::Atomic).await;
+    assert_eq!(get(&st, "repo", None).await, CONTENT);
+    let result = st
+        .delete_batch(&ctx, "", vec![("repo".to_string(), CONTENT.len() as u64)])
+        .await
+        .unwrap();
+    assert_eq!(result.deleted_objects, 1);
+    assert!(!dir.path().join("repo").exists());
+    let err = st.get_object(&ctx, "repo", None).await.err().unwrap();
+    assert!(matches!(err.kind, StorageErrorKind::ObjectNotFound), "{err}");
+}
+
+#[tokio_test]
+async fn if_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let VersionedUpdateResult::Updated { new_version } =
+        put_conditional(&st, &settings, "a", CONTENT, PutCondition::Create)
+            .await
+            .unwrap()
+    else {
+        panic!("first create must succeed")
+    };
+
+    let err = put_conditional(
+        &st,
+        &settings,
+        "a",
+        b"other",
+        PutCondition::IfVersion(&new_version),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("no conditional updates"), "{err}");
+    assert_eq!(get(&st, "a", None).await, CONTENT);
 }
 
 // APFS rejects non-UTF-8 names
@@ -846,4 +945,63 @@ async fn delete_batch_failures_are_not_counted() {
     assert_eq!(result.deleted_objects, 1);
     assert_eq!(result.deleted_bytes, 3);
     assert!(dir.path().join("p/dir").is_dir());
+}
+
+fn set_mtime(path: &Path, mtime: std::time::SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+}
+
+struct Leftovers {
+    old: [std::path::PathBuf; 4],
+    young: std::path::PathBuf,
+    object: std::path::PathBuf,
+}
+
+/// Temporary files older than `SWEEP_MIN_AGE`: staging files in the root and
+/// next to a chunk, a settle file next to a root and a time file; a young
+/// staging file elsewhere, and the chunk.
+fn plant_leftovers(dir: &Path) -> Leftovers {
+    let old = [
+        dir.join("x.staging.6f9619ff-8b86-d011-b42d-00cf4fc964ff"),
+        dir.join("chunks/ab/cd/k.staging.7f9619ff-8b86-d011-b42d-00cf4fc964ff"),
+        dir.join("catalog/roots/00/01/.tmp.settle.9f9619ff-8b86-d011-b42d-00cf4fc964ff"),
+        dir.join("catalog/.tmp.time.af9619ff-8b86-d011-b42d-00cf4fc964ff"),
+    ];
+    let young = dir.join("nodes/ab/cd/n.staging.8f9619ff-8b86-d011-b42d-00cf4fc964ff");
+    let object = dir.join("chunks/ab/cd/k");
+    for path in old.iter().chain([&young, &object]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+    for path in &old {
+        set_mtime(path, std::time::SystemTime::now() - Duration::from_secs(48 * 3600));
+    }
+    Leftovers { old, young, object }
+}
+
+#[tokio_test]
+async fn sweep_deletes_old_temporary_files_at_every_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    let Leftovers { old, young, object } = plant_leftovers(dir.path());
+    let swept = st.sweep_leftovers(&ctx, chrono::Utc::now(), false).await.unwrap();
+    assert_eq!(swept.deleted_objects, 4);
+    assert!(old.iter().all(|p| !p.exists()));
+    assert!(young.exists() && object.exists());
+}
+
+#[tokio_test]
+async fn sweep_dry_run_counts_the_same_files_and_deletes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = storage(dir.path());
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    let Leftovers { old, young, object } = plant_leftovers(dir.path());
+    let dry = st.sweep_leftovers(&ctx, chrono::Utc::now(), true).await.unwrap();
+    assert_eq!(dry.deleted_objects, 4);
+    assert_eq!(dry.deleted_bytes, 4);
+    assert!(old.iter().chain([&young, &object]).all(|p| p.exists()));
+    assert_eq!(st.sweep_leftovers(&ctx, chrono::Utc::now(), false).await.unwrap(), dry);
 }

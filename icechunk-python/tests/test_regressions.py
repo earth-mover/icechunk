@@ -210,6 +210,7 @@ async def test_list_missing_array(any_spec_version: int | None) -> None:
 
     repo = Repository.create(
         storage=in_memory_storage(),
+        spec_version=any_spec_version,
     )
     session = repo.writable_session("main")
 

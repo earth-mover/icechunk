@@ -22,9 +22,9 @@ use icechunk::{
     },
     repository::VersionInfo as RepoVersionInfo,
     storage::{
-        DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-        PutCondition, RepositoryCreation, Settings, StorageContext, StorageError,
-        StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+        Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult,
+        GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, Settings,
+        StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
         VersionedUpdateResult, WriteHint,
     },
 };
@@ -97,8 +97,22 @@ impl Storage for CreatorStorage {
         self.backend.can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.backend.writer_features().await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+        held: bool,
+    ) -> StorageResult<Confirmed> {
+        self.backend.confirm(ctx, path, who, held).await
     }
 
     async fn create_location_if_needed(&self) -> StorageResult<()> {
@@ -225,6 +239,14 @@ impl Storage for CreatorStorage {
         path: &str,
     ) -> StorageResult<DateTime<Utc>> {
         self.backend.get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.backend.server_time(ctx, path).await
     }
 
     async fn get_object_conditional(

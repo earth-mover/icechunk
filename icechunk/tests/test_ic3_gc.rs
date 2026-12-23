@@ -408,7 +408,21 @@ async fn unreachable_snapshots_are_deleted_by_age() -> TestResult {
 
 #[tokio_test]
 async fn shared_pages_survive_and_overwritten_chunks_go() -> TestResult {
-    let storage = new_in_memory_storage().await?;
+    shared_pages_survive_and_overwritten_chunks_go_in(new_in_memory_storage().await?)
+        .await
+}
+
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn shared_pages_survive_and_overwritten_chunks_go_in_filesystem() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
+    shared_pages_survive_and_overwritten_chunks_go_in(storage).await
+}
+
+async fn shared_pages_survive_and_overwritten_chunks_go_in(
+    storage: Arc<dyn Storage + Send + Sync>,
+) -> TestResult {
     let repo = create_v3_with(&storage, &history_config()).await?;
     let a = commit(&repo, "main", async |s| {
         add_array(s, "/a", &[60, 20]).await?;
@@ -696,7 +710,21 @@ async fn an_index_answers_after_gc() -> TestResult {
 
 #[tokio_test]
 async fn the_design_doc_repository_after_expiration_and_gc() -> TestResult {
-    let storage = new_in_memory_storage().await?;
+    the_design_doc_repository_after_expiration_and_gc_in(new_in_memory_storage().await?)
+        .await
+}
+
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn the_design_doc_repository_after_expiration_and_gc_in_filesystem() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
+    the_design_doc_repository_after_expiration_and_gc_in(storage).await
+}
+
+async fn the_design_doc_repository_after_expiration_and_gc_in(
+    storage: Arc<dyn Storage + Send + Sync>,
+) -> TestResult {
     let repo = create_v3(&storage).await?;
     let (cutoff, c) = design_doc_repo(&repo).await?;
     let names = ["main", "develop", "test", "qa"];

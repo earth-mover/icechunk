@@ -26,10 +26,31 @@ mod unsupported_index_tests;
 
 use std::fmt::Display;
 
+use icechunk_types::ICResultExt as _;
+use thiserror::Error;
+
 use crate::{
-    format::{IcechunkFormatErrorKind, v3::V3Error},
+    format::{IcechunkFormatErrorKind, Path, v3::V3Error},
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
+    session::{SessionErrorKind, SessionResult},
 };
+
+/// Spec version 3 errors in what the caller passed in, not in stored data.
+#[derive(Debug, Error)]
+pub enum InvalidInput {
+    #[error("invalid metadata of {path}: {message}")]
+    Metadata { path: Path, message: String },
+    #[error("invalid query: {0}")]
+    Query(String),
+    #[error("invalid index operation: {0}")]
+    IndexOperation(String),
+    #[error("strict index violation: {0}")]
+    StrictIndex(String),
+}
+
+pub(crate) fn invalid_input<T>(input: InvalidInput) -> SessionResult<T> {
+    Err(SessionErrorKind::InvalidInput(input)).capture()
+}
 
 pub(crate) fn v3_error(e: V3Error) -> RepositoryError {
     RepositoryError::capture(RepositoryErrorKind::FormatError(
@@ -91,8 +112,8 @@ pub(crate) mod test_utils {
         },
         new_in_memory_storage,
         storage::{
-            self, DeleteObjectsResult, GetModifiedResult, ListInfo, PutCondition,
-            Settings, StorageContext, StorageErrorKind, StorageResult,
+            self, Confirmed, Confirmer, DeleteObjectsResult, GetModifiedResult, ListInfo,
+            PutCondition, Settings, StorageContext, StorageErrorKind, StorageResult,
             VersionedUpdateResult, WriteHint,
             intercepting::{Intercept, InterceptingStorage},
             metering::MeteringStorage,
@@ -129,8 +150,9 @@ pub(crate) mod test_utils {
     pub(crate) struct Recorder {
         repo_info: Mutex<Vec<&'static str>>,
         requests: Mutex<Vec<(Req, String)>>,
-        /// With whether a request matching `after` came since the last match.
-        faults: Mutex<Vec<(Fault, bool)>>,
+        /// With whether a request matching `after` came since the last match, and
+        /// whether it stays until [`Self::disarm`].
+        faults: Mutex<Vec<(Fault, bool, bool)>>,
         /// Paths whose next GET answers not found.
         hidden: Mutex<Vec<String>>,
         read_only: AtomicBool,
@@ -171,7 +193,17 @@ pub(crate) mod test_utils {
         }
 
         pub(crate) fn arm(&self, fault: Fault) {
-            self.faults.lock().expect("poison lock").push((fault, false));
+            self.faults.lock().expect("poison lock").push((fault, false, false));
+        }
+
+        /// Fails every request `fault` matches until [`Self::disarm`], as if the
+        /// process crashed before them.
+        pub(crate) fn crash(&self, fault: Fault) {
+            self.faults.lock().expect("poison lock").push((fault, false, true));
+        }
+
+        pub(crate) fn disarm(&self) {
+            self.faults.lock().expect("poison lock").clear();
         }
 
         /// The next GET of `path` answers not found.
@@ -199,7 +231,7 @@ pub(crate) mod test_utils {
             self.requests.lock().expect("poison lock").push((req, path.to_string()));
             let mut faults = self.faults.lock().expect("poison lock");
             let mut failed = None;
-            for (i, (fault, preceded)) in faults.iter_mut().enumerate() {
+            for (i, (fault, preceded, _)) in faults.iter_mut().enumerate() {
                 if fault.after.is_some_and(|(r, p)| r == req && path.starts_with(p)) {
                     *preceded = true;
                 }
@@ -214,7 +246,9 @@ pub(crate) mod test_utils {
             }
             match failed {
                 Some(i) => {
-                    faults.remove(i);
+                    if !faults[i].2 {
+                        faults.remove(i);
+                    }
                     Err(StorageError::capture(StorageErrorKind::Other(format!(
                         "injected failure of {req:?} {path}"
                     ))))
@@ -258,6 +292,25 @@ pub(crate) mod test_utils {
                 return Err(StorageError::capture(StorageErrorKind::ObjectNotFound));
             }
             backend.get_object_conditional(ctx, path, previous_version).await
+        }
+
+        /// A confirm of a root that read, as `GET confirm`: the backend's own GET
+        /// doesn't come through here.
+        async fn confirm(
+            &self,
+            backend: Backend<'_>,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            who: Confirmer,
+            held: bool,
+        ) -> StorageResult<Confirmed> {
+            let confirmed = backend.confirm(ctx, path, who, held).await;
+            if !matches!(confirmed, Ok(Confirmed::AsHeld))
+                && path.starts_with(&format!("{CATALOG_ROOTS_DIR}/"))
+            {
+                self.record("GET confirm");
+            }
+            confirmed
         }
 
         async fn put_object(

@@ -24,6 +24,7 @@ use super::{
     snapshot::{SnapshotV3, TreeSel},
     tree::{TreeReader, one_range},
 };
+use crate::ic3::{InvalidInput, invalid_input};
 use crate::{
     format::{
         Path,
@@ -166,7 +167,7 @@ enum Pred {
 }
 
 fn invalid_query<T>(m: impl std::fmt::Display) -> SessionResult<T> {
-    Err(invalid(format!("query: {m}"))).inject()
+    invalid_input(InvalidInput::Query(m.to_string()))
 }
 
 pub async fn run_query(

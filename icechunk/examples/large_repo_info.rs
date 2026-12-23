@@ -8,7 +8,8 @@ use icechunk::{
         IcechunkFormatError, REPO_INFO_FILE_PATH, SnapshotId,
         format_constants::SpecVersionBin,
         repo_info::{
-            RepoAvailability, RepoHeader, RepoInfo, RepoStatus, UpdateInfo, UpdateType,
+            RepoAvailability, RepoInfo, RepoStatus, StoredRepoStatus, UpdateInfo,
+            UpdateType,
         },
         snapshot::SnapshotInfo,
     },
@@ -80,7 +81,7 @@ async fn measure_size(
         None,
         None::<std::iter::Empty<u16>>,
         None::<std::iter::Empty<u16>>,
-        &RepoHeader::new(&[], status),
+        &StoredRepoStatus::new(status),
     )?;
     let raw_size = repo_info.bytes().len();
 

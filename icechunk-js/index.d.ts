@@ -222,6 +222,94 @@ export declare class Repository {
    */
   compactIndexes(branch: string, options?: CompactIndexesOptions | undefined | null): Promise<string | null>
   /**
+   * The contents of a snapshot, as stored. On spec version 3: `nodes_tree`,
+   * `chunk_refs_tree` and each index's `tree` and `deltas` are tree roots, an
+   * embedded leaf or an internal root whose `children` give the page ids for
+   * the `inspect*Page` methods. For people to read: the shape may change in any
+   * release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectSnapshot(snapshotId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * The top-level repository metadata, as stored: branches, tags, snapshots and
+   * the latest updates. On spec version 3, `version` picks an older repo info
+   * version, and `snapshot_tree` and `ops_tree` give the page ids for
+   * `inspectCatalogSnapshotsPage` and `inspectCatalogOpsPage`. Every inspect
+   * result but `catalog/created` has a `header` describing the binary header of
+   * the file it read. For people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectRepoInfo(options?: InspectRepoInfoOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * The contents of a manifest, as stored. Spec version 2 only. For people to
+   * read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectManifest(manifestId: string): Promise<Record<string, unknown>>
+  /**
+   * The contents of a snapshot's transaction log, as stored. Spec version 2
+   * only. For people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectTransactionLog(snapshotId: string): Promise<Record<string, unknown>>
+  /**
+   * The contents of the `recent` copy of the repo info, as stored, with the
+   * shape of `inspectRepoInfo`. Spec version 3 only. For people to read: the
+   * shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectRecent(options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * The contents of `catalog/created`, the repository's creation marker:
+   * `path`, `stored_bytes`, `first_version` and `token`. Spec version 3 only.
+   * For people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectCatalogCreated(): Promise<Record<string, unknown>>
+  /**
+   * One page of a snapshot's node tree, as stored: `page_id`, `tree`, `path`,
+   * `stored_bytes`, `header` and `leaf` or `internal`. Spec version 3 only. For
+   * people to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectNodePage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of a snapshot's chunk-refs tree, as stored, shaped like
+   * `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectChunkRefsPage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of an index's base tree, as stored, shaped like `inspectNodePage`.
+   * Spec version 3 only. Pass both `snapshotId` and `indexName` to show keys as
+   * values and paths, or neither for hex. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectIndexPage(pageId: string, options?: InspectIndexPageOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of an index delta's tree, as stored, like `inspectIndexPage`; its
+   * leaves also count `puts` and `tombstones`. Spec version 3 only. For people
+   * to read: the shape may change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectIndexDeltaPage(pageId: string, options?: InspectIndexPageOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of the repo info's snapshot tree, as stored, shaped like
+   * `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectCatalogSnapshotsPage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
+   * One page of the repo info's ops tree, as stored, shaped like
+   * `inspectNodePage`. Spec version 3 only. For people to read: the shape may
+   * change in any release.
+   * Integers beyond `Number.MAX_SAFE_INTEGER` are returned as decimal strings.
+   */
+  inspectCatalogOpsPage(pageId: string, options?: InspectOptions | undefined | null): Promise<Record<string, unknown>>
+  /**
    * The changes from version `from` to version `to`. On spec version 3
    * repositories `from` and `to` can be any two versions, and chunk coordinates
    * are read only when asked for, with `Diff.updatedChunksOf`; on earlier ones
@@ -304,56 +392,22 @@ export declare class Storage {
    */
   static newCustom(backend: { canWrite: () => Promise<boolean>; getObjectRange: (args: StorageGetObjectRangeArgs) => Promise<StorageGetObjectResponse>; putObject: (args: StoragePutObjectArgs) => Promise<StorageVersionedUpdateResult>; copyObject: (args: StorageCopyObjectArgs) => Promise<StorageVersionedUpdateResult>; listObjects: (prefix: string) => Promise<Array<StorageListInfo>>; deleteBatch: (args: StorageDeleteBatchArgs) => Promise<StorageDeleteObjectsResult>; getObjectLastModified: (path: string) => Promise<Date>; getObjectConditional: (args: StorageGetObjectConditionalArgs) => Promise<StorageGetModifiedResult> }): Storage
   /**
-   * Storage on the local filesystem. Not safe for concurrent commits: a commit
-   * can be lost. Use `newFilesystem` when several writers may commit.
+   * Storage on the local filesystem, for repositories of every spec version.
+   * Concurrent commits are safe for Icechunk 3 repositories on a local disk,
+   * and can be lost for Icechunk 1 and 2 repositories (with a warning). Writes
+   * are not fsynced. Use `newFilesystem` for shared and network filesystems.
    */
   static newLocalFilesystem(path: string): Promise<Storage>
   /**
-   * Storage on a filesystem, safe for concurrent writers on filesystems that
-   * meet the requirements in the Icechunk storage guide (hard links, atomic
-   * rename by name, exclusive directory rename).
-   * It stores the repository info in the filesystem layout: `repo.d/` holds
-   * its versions, and there is no `repo` file. Other backends and Icechunk
-   * before 2.4.0 can't open it; to use it with them, convert it
-   * with `convertToObjectStoreLayout` first.
-   * Repositories in the object store layout, as `newLocalFilesystem` and Icechunk
-   * before 2.4.0 write them, are refused until converted, once, with
-   * `convertToFilesystemLayout`. Experimental. Unix only.
+   * Storage on a filesystem for Icechunk 3 repositories only, for shared and
+   * network filesystems. Concurrent commits are safe on filesystems that meet
+   * the requirements in the Icechunk storage guide (hard links, with `link`
+   * failing when the target exists, and atomic rename over an existing file).
+   * Writes are fsynced. Objects are ordinary files under `path`. Refuses
+   * Icechunk 1 and 2 repositories: upgrade them to Icechunk 3 first.
+   * Experimental. Unix only.
    */
   static newFilesystem(path: string): Promise<Storage>
-  /**
-   * Converts a repository in the object store layout, as `newLocalFilesystem` and
-   * Icechunk before 2.4.0 write it, to the filesystem layout of
-   * `newFilesystem`, which refuses to open it until then. It changes only the
-   * writer features and the update log, and keeps the repository's status,
-   * except that a stored offline or undefined status is written as read-only.
-   * Administrative: run it with nothing else using the repository, no writer
-   * in any process and no other administrative operation; anything else is
-   * undefined behavior. If it is interrupted, run it again under the same
-   * condition: the rerun completes the conversion. Resolves to true if this
-   * call converted the repository, including when it completed an
-   * interrupted conversion; false if it was in the filesystem layout
-   * already. Rejects if there is no repository.
-   */
-  convertToFilesystemLayout(): Promise<boolean>
-  /**
-   * Converts a repository in the filesystem layout of `newFilesystem` back to
-   * the object store layout that `newLocalFilesystem`, other backends and
-   * Icechunk before 2.4.0 write. It changes only the writer features and the
-   * update log, and keeps the repository's status, except that a stored
-   * offline or undefined status is written as read-only.
-   * Administrative: run it with nothing else using the repository, no writer
-   * in any process and no other administrative operation; anything else is
-   * undefined behavior. If it is interrupted, run it again under the same
-   * condition: the rerun completes the conversion. Until then, every write
-   * and garbage collection through `newFilesystem` fails, saying that a
-   * conversion to the object store layout is in progress and to rerun it.
-   * To copy a filesystem-layout repository to other storage, convert it to
-   * the object store layout first.
-   * Resolves to true if this call converted the repository, false if it was
-   * in the object store layout already; rejects if there is no repository.
-   */
-  convertToObjectStoreLayout(): Promise<boolean>
   static newS3(bucket: string, prefix?: string | undefined | null, credentials?: S3Credentials | undefined | null, options?: S3Options | undefined | null): Storage
   static newR2(bucket?: string | undefined | null, prefix?: string | undefined | null, accountId?: string | undefined | null, credentials?: S3Credentials | undefined | null, options?: S3Options | undefined | null): Storage
   static newTigris(bucket: string, prefix?: string | undefined | null, credentials?: S3Credentials | undefined | null, options?: S3Options | undefined | null, useWeakConsistency?: boolean | undefined | null): Storage
@@ -561,6 +615,37 @@ export interface HttpVirtualChunkResponse {
   etag?: string
   /** Unix timestamp in seconds from the response Last-Modified header. */
   lastModified?: number
+}
+
+/** Options of `Repository.inspectIndexPage` and `Repository.inspectIndexDeltaPage`. */
+export interface InspectIndexPageOptions {
+  /**
+   * A snapshot that holds the index. With `indexName`, keys are shown as values
+   * and paths; without, as hex. Pass both or neither.
+   */
+  snapshotId?: string
+  /** The index's name in `snapshotId`. */
+  indexName?: string
+  /** As in `InspectOptions`. */
+  full?: boolean
+}
+
+/** Options of the `Repository.inspect*` methods that list entries. */
+export interface InspectOptions {
+  /**
+   * List every entry. By default only the first 20 entries of each list are
+   * shown; the summary (`num_entries`, `first_key`, `last_key`) always covers
+   * all of them. Spec version 2 always lists everything.
+   */
+  full?: boolean
+}
+
+/** Options of `Repository.inspectRepoInfo`. */
+export interface InspectRepoInfoOptions {
+  /** Spec version 3 only: the repo info version to inspect, the latest by default. */
+  version?: number
+  /** As in `InspectOptions`. */
+  full?: boolean
 }
 
 export interface ManifestFileInfo {

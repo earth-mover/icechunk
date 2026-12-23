@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     future::ready,
     num::NonZeroU16,
-    ops::RangeBounds as _,
+    ops::{Bound, RangeBounds as _},
     sync::Arc,
 };
 
@@ -33,7 +33,7 @@ use tracing::{Instrument as _, debug, error, instrument, trace, warn};
 
 use crate::{
     Storage,
-    asset_manager::{AssetManager, Modification, array_label},
+    asset_manager::{AssetManager, Modification, array_label, check_modifiable},
     config::{
         Credentials, DEFAULT_MAX_CONCURRENT_REQUESTS, Freshness,
         ManifestPreloadCondition, RepositoryConfig, UndecodableConfig,
@@ -57,12 +57,12 @@ use crate::{
             ManifestFileInfo, NodeData, NodeType, Snapshot, SnapshotInfo,
             SnapshotProperties,
         },
-        writer_features::WriterFeature,
+        v3::ids::{CATALOG_CREATED, RECENT, catalog_root_path},
     },
     ic3::{
         self,
         catalog::{
-            RepoInfoV3, ops,
+            StoredVersion, ops,
             snapshots::{self, SnapshotTable},
             store::{self, ReplacedRepo, replaced_repo},
         },
@@ -183,7 +183,7 @@ pub enum DetectedSpecVersion {
         repo_info: Arc<RepoInfo>,
     },
     /// The latest repo info, which seeds the opened repository's cache.
-    V3(Arc<RepoInfoV3>),
+    V3(StoredVersion),
 }
 
 impl DetectedSpecVersion {
@@ -194,6 +194,22 @@ impl DetectedSpecVersion {
             Self::V3(_) => SpecVersionBin::V3,
         }
     }
+}
+
+/// Why [`RepositoryErrorKind::CatalogUnavailable`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum CatalogUnavailable {
+    /// Roots kept appearing or changing during every search.
+    #[error("its newest versions kept changing while they were read; try again later")]
+    KeptChanging,
+    /// The root of the version in `recent`, which exists, read as absent each time.
+    #[error(
+        "version {n}, which the repository's `{}` file holds, stayed missing for {waited_secs} s: a network filesystem's client cache may be hiding it; try again later. If that version was removed by hand, delete the repository's `{}` file",
+        RECENT,
+        RECENT
+    )]
+    KnownVersionMissing { n: u64, waited_secs: u64 },
 }
 
 #[derive(Debug, Error)]
@@ -207,6 +223,10 @@ pub enum RepositoryErrorKind {
     Ref(#[from] RefErrorKind),
     #[error("snapshot not found: `{id}`")]
     SnapshotNotFound { id: SnapshotId },
+    #[error(
+        "the machine's clock has drifted from the object store's, please fix it: local clock: `{local}`, object store clock: `{storage}`"
+    )]
+    ClockDrift { local: DateTime<Utc>, storage: DateTime<Utc> },
     #[error("branch {branch} does not have a snapshots before or at {at}")]
     InvalidAsOfSpec { branch: String, at: DateTime<Utc> },
     #[error("invalid snapshot id: `{0}`")]
@@ -257,14 +277,42 @@ pub enum RepositoryErrorKind {
         "the repository changed during this update in each of its {0} attempt(s): too many concurrent changes"
     )]
     RepoUpdateAttemptsLimit(u64),
+    /// A catalog update whose root may have landed: a create-only write of it failed
+    /// in a way that may still take effect, or it couldn't be confirmed.
+    #[error("the update may have been applied; check the history before retrying")]
+    UpdateOutcomeUnknown {
+        #[source]
+        cause: Option<Box<RepositoryErrorKind>>,
+    },
+    /// A catalog update that didn't land and won't.
+    #[error("the update was not applied: {reason}")]
+    UpdateNotApplied { reason: String },
+    /// Root `n` was confirmed not to carry the token of the root below it, or, for the
+    /// first root, the token in `catalog/created`.
+    #[error(
+        "version {n} isn't built on {}: the history forks there. Repair: remove the stray root at {} and any roots above it by hand, then delete the repository's `{}` file, which Icechunk writes again. Create from one process",
+        if *first { CATALOG_CREATED.to_string() } else { format!("version {}", n.saturating_sub(1)) },
+        catalog_root_path(*n),
+        RECENT
+    )]
+    CatalogCorrupted { n: u64, first: bool },
+    /// `catalog/created` holds a reservation, and its first root doesn't exist.
+    #[error("the repository's creation didn't finish; run create again")]
+    CreationUnfinished,
+    /// The search for the current version gave up for now. Transient: retrying later
+    /// is safe.
+    #[error("can't find the repository's current version right now: {0}")]
+    CatalogUnavailable(CatalogUnavailable),
     #[error(
         "repository version error, this operation requires a repository that is at least version {minimum_spec_version}, please upgrade your on-disk format before executing this operation"
     )]
     BadRepoVersion { minimum_spec_version: SpecVersionBin },
     #[error(
-        "this storage backend doesn't support Icechunk 1 repositories; migrate the repository to Icechunk 2 with the local filesystem storage (`local_filesystem_storage` in Python) first"
+        "this storage holds only repositories of spec version {} or later, and this repository is spec version {}. Upgrade it first with a storage that can open it, such as the local filesystem storage (`local_filesystem_storage` in Python), with `no_other_writers`",
+        *minimum as u8,
+        *found as u8
     )]
-    StorageRefusesIc1,
+    SpecVersionBelowStorageMinimum { found: SpecVersionBin, minimum: SpecVersionBin },
     #[error(
         "an upgrade of this repository to Icechunk 3 stopped half way: its `repo` object was replaced and the Icechunk 3 repo info was not written. No data is lost, but no Icechunk version can open the repository until the upgrade finishes. Run the upgrade again, giving it the storage instead of a repository (`upgrade_icechunk_repository(storage)` in Python, `finish_upgrade` in Rust, `icechunk repo upgrade` on the command line)"
     )]
@@ -275,6 +323,12 @@ pub enum RepositoryErrorKind {
     Other(String),
     #[error("{0} is not supported in ic3")]
     Unsupported(String),
+    #[error(
+        "{operation} needs a spec version 3 repository, this one is spec version {version}"
+    )]
+    RequiresSpecVersion3 { operation: String, version: u8 },
+    #[error(transparent)]
+    InvalidInput(ic3::InvalidInput),
     #[error(
         "index {name:?} (kind {kind:?}, version {kind_version}) is not supported by this client: {reason}"
     )]
@@ -373,6 +427,8 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::ConflictingPathNotFound(_)
         | K::Other(_)
         | K::Unsupported(_)
+        | K::RequiresSpecVersion3 { .. }
+        | K::InvalidInput(_)
         | K::UnsupportedIndex { .. }
         | K::MergeFailed { .. }
         | K::MergeIndexConflict { .. }
@@ -381,6 +437,7 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         K::AcquireError(_)
         | K::IOError(_)
         | K::PoisonLock
+        | K::ClockDrift { .. }
         | K::Ref(_)
         | K::InvalidAsOfSpec { .. }
         | K::InvalidSnapshotId(_)
@@ -397,9 +454,14 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::ReadonlyRepository(_)
         | K::NoAmendForInitialCommit
         | K::RepoUpdateAttemptsLimit(_)
+        | K::UpdateOutcomeUnknown { .. }
+        | K::UpdateNotApplied { .. }
+        | K::CatalogCorrupted { .. }
         | K::BadRepoVersion { .. }
-        | K::StorageRefusesIc1
+        | K::SpecVersionBelowStorageMinimum { .. }
         | K::UpgradeUnfinished
+        | K::CreationUnfinished
+        | K::CatalogUnavailable(_)
         | K::MergeAttemptsExhausted { .. }
         | K::MergeBaseAmbiguous { .. }
         | K::MergeHistoryMissing { .. }
@@ -460,6 +522,16 @@ pub(crate) fn unsupported_in_ic3<T>(operation: &str) -> RepositoryResult<T> {
     Err(ic3_unsupported_error(operation))
 }
 
+pub(crate) fn requires_spec_version_3<T>(
+    operation: &str,
+    version: SpecVersionBin,
+) -> RepositoryResult<T> {
+    Err(RepositoryError::capture(RepositoryErrorKind::RequiresSpecVersion3 {
+        operation: operation.to_string(),
+        version: version as u8,
+    }))
+}
+
 /// A session-level error of a repository operation; kinds without a repository
 /// counterpart become `Other`.
 pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError {
@@ -472,22 +544,16 @@ pub(crate) fn session_to_repository_error(err: SessionError) -> RepositoryError 
         SessionErrorKind::Unsupported(operation) => {
             RepositoryErrorKind::Unsupported(operation)
         }
+        SessionErrorKind::RequiresSpecVersion3 { operation, version } => {
+            RepositoryErrorKind::RequiresSpecVersion3 { operation, version }
+        }
+        SessionErrorKind::InvalidInput(input) => RepositoryErrorKind::InvalidInput(input),
         SessionErrorKind::UnsupportedIndex { name, kind, kind_version, reason } => {
             RepositoryErrorKind::UnsupportedIndex { name, kind, kind_version, reason }
         }
         other => RepositoryErrorKind::Other(other.to_string()),
     };
     ICError { kind, context }
-}
-
-/// Storage that uses the filesystem layout can't hold spec version 3
-/// repositories. FIXME(ic3): the filesystem column of `repo.d/` (N§10.1).
-pub(crate) async fn refuses_ic3(storage: &dyn Storage) -> RepositoryResult<bool> {
-    Ok(storage
-        .writer_features()
-        .await
-        .inject()?
-        .contains(&WriterFeature::FilesystemLayoutV1))
 }
 
 /// Whether reading `repo` as Icechunk 2 failed because its header says spec version
@@ -628,14 +694,22 @@ impl Repository {
         storage: Arc<dyn Storage + Send + Sync>,
         settings: Option<storage::Settings>,
     ) -> RepositoryResult<bool> {
-        Ok(Self::fetch_spec_version_labelled(
+        match Self::fetch_spec_version_labelled(
             storage,
             settings,
             Attribution::default(),
             Freshness::Recent,
         )
-        .await?
-        .is_some())
+        .await
+        {
+            Ok(found) => Ok(found.is_some()),
+            // `create` resumes it
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::CreationUnfinished,
+                ..
+            }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     #[instrument(skip_all)]
@@ -669,32 +743,35 @@ impl Repository {
         // first, with one round trip; an older repository costs that round trip. A
         // failed read (credentials without list permission answer 403 for a missing
         // object) is reported only if no older repository is found either.
-        let mut v3_error = None;
-        let v3_am = if refuses_ic3(storage.as_ref()).await? {
-            None
-        } else {
-            Some(
-                AssetManager::new_no_cache(
-                    Arc::clone(&storage),
-                    settings.clone(),
-                    SpecVersionBin::V3,
-                    1, // we are only reading, compression doesn't matter
-                    DEFAULT_MAX_CONCURRENT_REQUESTS,
-                )
-                .with_attribution(attribution.clone())
-                .with_freshness(freshness),
-            )
-        };
-        if let Some(v3_am) = &v3_am {
-            match v3_am.fetch_repo_info_v3().await {
-                Ok(latest) => return Ok(Some(DetectedSpecVersion::V3(latest))),
-                Err(RepositoryError {
-                    kind: RepositoryErrorKind::RepositoryDoesntExist,
+        let v3_am = AssetManager::new_no_cache(
+            Arc::clone(&storage),
+            settings.clone(),
+            SpecVersionBin::V3,
+            1, // we are only reading, compression doesn't matter
+            DEFAULT_MAX_CONCURRENT_REQUESTS,
+        )
+        .with_attribution(attribution.clone())
+        .with_freshness(freshness);
+        // an unfinished creation is reported only if no older repository is found: a
+        // half-done upgrade also leaves `catalog/created` without a root
+        let mut unfinished = None;
+        let v3_error = match v3_am.fetch_stored_repo_info_v3().await {
+            Ok(latest) => return Ok(Some(DetectedSpecVersion::V3(latest))),
+            Err(RepositoryError {
+                kind: RepositoryErrorKind::RepositoryDoesntExist,
+                ..
+            }) => None,
+            Err(
+                err @ RepositoryError {
+                    kind: RepositoryErrorKind::CreationUnfinished,
                     ..
-                }) => {}
-                Err(err) => v3_error = Some(err),
+                },
+            ) => {
+                unfinished = Some(err);
+                None
             }
-        }
+            Err(err) => Some(err),
+        };
 
         let storage_c = Arc::clone(&storage);
         let settings_c = settings.clone();
@@ -743,10 +820,7 @@ impl Repository {
         // No Icechunk 3 repository, and `repo` is the object the switch of an upgrade
         // writes. The switch creates the first root after it, so it is looked for
         // once more.
-        if v3_error.is_none()
-            && older.as_ref().is_err_and(found_replaced_repo_object)
-            && let Some(v3_am) = &v3_am
-        {
+        if v3_error.is_none() && older.as_ref().is_err_and(found_replaced_repo_object) {
             let ctx = v3_am.storage_context();
             let cap = v3_am.ic3_decoded_cap();
             return match replaced_repo(v3_am.storage().as_ref(), &ctx, cap).await? {
@@ -754,15 +828,17 @@ impl Repository {
                     Err(RepositoryErrorKind::UpgradeUnfinished).capture()
                 }
                 ReplacedRepo::Switched => {
-                    Ok(Some(DetectedSpecVersion::V3(v3_am.fetch_repo_info_v3().await?)))
+                    let latest = v3_am.fetch_stored_repo_info_v3().await?;
+                    Ok(Some(DetectedSpecVersion::V3(latest)))
                 }
             };
         }
 
-        match (older, v3_error) {
-            (Ok(Some(older)), _) => Ok(Some(older)),
-            (_, Some(err)) => Err(err),
-            (older, None) => older,
+        match (older, v3_error, unfinished) {
+            (Ok(Some(older)), _, _) => Ok(Some(older)),
+            (_, Some(err), _) => Err(err),
+            (Ok(None), None, Some(unfinished)) => Err(unfinished),
+            (older, None, _) => older,
         }
     }
 
@@ -2305,11 +2381,7 @@ impl Repository {
         to: &VersionInfo,
     ) -> SessionResult<LazyDiff> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "diff_lazy on a spec version {} repository",
-                self.spec_version as u8
-            ))
-            .inject();
+            return requires_spec_version_3("diff_lazy", self.spec_version).inject();
         }
         let info = self.repo_info_v3().await.inject()?;
         let (from, to) = futures::try_join!(
@@ -2352,7 +2424,7 @@ impl Repository {
     }
 
     /// Refuses unless the repository can be modified (see
-    /// [`AssetManager::ensure_modifiable`]). Returns the repo info it checked,
+    /// [`check_modifiable`]). Returns the repo info it checked,
     /// `None` for spec version 1.
     async fn fail_unless_modifiable(
         &self,
@@ -2362,9 +2434,7 @@ impl Repository {
             return Ok(None);
         }
         let (repo_info, _) = self.asset_manager().fetch_repo_info().await?;
-        self.asset_manager()
-            .ensure_modifiable(&*repo_info, Modification::Any, Some(error_msg))
-            .await?;
+        check_modifiable(&*repo_info, Modification::Any, Some(error_msg))?;
         Ok(Some(repo_info))
     }
 
@@ -2415,10 +2485,7 @@ impl Repository {
         snapshot_id: &SnapshotId,
     ) -> RepositoryResult<Session> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "detached sessions on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("detached sessions", self.spec_version);
         }
         self.raise_if_cant_write("Cannot create detached session").await?;
         let info =
@@ -2460,10 +2527,7 @@ impl Repository {
         indexes: Option<&[&str]>,
     ) -> RepositoryResult<Option<SnapshotId>> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "compact_indexes on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("compact_indexes", self.spec_version);
         }
         self.raise_if_cant_write("Cannot compact indexes").await?;
         let info = self.fail_unless_modifiable_v3("Cannot compact indexes").await?;
@@ -2516,10 +2580,7 @@ impl Repository {
         options: MergeOptions,
     ) -> RepositoryResult<MergeOutcome> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "merge on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("merge", self.spec_version);
         }
         self.raise_if_cant_write("Cannot merge").await?;
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
@@ -2757,10 +2818,7 @@ impl Repository {
         strategy: BatchStrategy,
     ) -> RepositoryResult<BatchOutcome> {
         if self.spec_version < SpecVersionBin::V3 {
-            return unsupported_in_ic3(&format!(
-                "merge_batch on a spec version {} repository",
-                self.spec_version as u8
-            ));
+            return requires_spec_version_3("merge_batch", self.spec_version);
         }
         self.raise_if_cant_write("Cannot merge").await?;
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
@@ -3223,6 +3281,7 @@ impl Repository {
         {
             return;
         }
+        let preload_if = preload_config.preload_if().compile();
         crate::rt::spawn(async move {
             let mut loaded_manifests: HashSet<ManifestId> = HashSet::new();
             let mut loaded_refs: u32 = 0;
@@ -3251,8 +3310,7 @@ impl Repository {
                                             .flatten()
                                             && loaded_refs + manifest_info.num_chunk_refs
                                                 <= preload_config.max_total_refs()
-                                            && preload_config
-                                                .preload_if()
+                                            && preload_if
                                                 .matches(&node.path, &manifest_info)
                                         {
                                             let size_bytes = manifest_info.size_bytes;
@@ -3345,30 +3403,60 @@ impl AncestryIteratorV2 {
 
 impl ManifestPreloadCondition {
     pub fn matches(&self, path: &Path, info: &ManifestFileInfo) -> bool {
+        self.compile().matches(path, info)
+    }
+
+    pub fn compile(&self) -> PreloadMatcher {
         match self {
             ManifestPreloadCondition::Or(vec) => {
-                vec.iter().any(|c| c.matches(path, info))
+                PreloadMatcher::Or(vec.iter().map(Self::compile).collect())
             }
             ManifestPreloadCondition::And(vec) => {
-                vec.iter().all(|c| c.matches(path, info))
+                PreloadMatcher::And(vec.iter().map(Self::compile).collect())
             }
-            // TODO: precompile the regex
-            ManifestPreloadCondition::PathMatches { regex } => Regex::new(regex)
-                .map(|regex| regex.is_match(path.to_string().as_bytes()))
-                .unwrap_or(false),
-            // TODO: precompile the regex
-            ManifestPreloadCondition::NameMatches { regex } => Regex::new(regex)
-                .map(|regex| {
-                    path.name()
-                        .map(|name| regex.is_match(name.as_bytes()))
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false),
+            ManifestPreloadCondition::PathMatches { regex } => {
+                PreloadMatcher::PathMatches(Regex::new(regex).ok())
+            }
+            ManifestPreloadCondition::NameMatches { regex } => {
+                PreloadMatcher::NameMatches(Regex::new(regex).ok())
+            }
             ManifestPreloadCondition::NumRefs { from, to } => {
+                PreloadMatcher::NumRefs(*from, *to)
+            }
+            ManifestPreloadCondition::True => PreloadMatcher::Constant(true),
+            ManifestPreloadCondition::False => PreloadMatcher::Constant(false),
+        }
+    }
+}
+
+/// Preload checks every manifest of up to `max_arrays_to_scan` arrays. A regex compile
+/// for each check blocks the runtime for about a second on a repo with split manifests.
+#[derive(Debug)]
+pub enum PreloadMatcher {
+    Or(Vec<PreloadMatcher>),
+    And(Vec<PreloadMatcher>),
+    PathMatches(Option<Regex>),
+    NameMatches(Option<Regex>),
+    NumRefs(Bound<u32>, Bound<u32>),
+    Constant(bool),
+}
+
+impl PreloadMatcher {
+    pub fn matches(&self, path: &Path, info: &ManifestFileInfo) -> bool {
+        match self {
+            PreloadMatcher::Or(vec) => vec.iter().any(|m| m.matches(path, info)),
+            PreloadMatcher::And(vec) => vec.iter().all(|m| m.matches(path, info)),
+            PreloadMatcher::PathMatches(regex) => regex
+                .as_ref()
+                .is_some_and(|regex| regex.is_match(path.to_string().as_bytes())),
+            PreloadMatcher::NameMatches(regex) => regex
+                .as_ref()
+                .zip(path.name())
+                .is_some_and(|(regex, name)| regex.is_match(name.as_bytes())),
+            PreloadMatcher::NumRefs(from, to) => {
                 (*from, *to).contains(&info.num_chunk_refs)
             }
-            ManifestPreloadCondition::True => true,
-            ManifestPreloadCondition::False => false,
+            PreloadMatcher::Constant(value) => *value,
         }
     }
 }
@@ -3504,8 +3592,13 @@ mod tests {
         migrations::migrate_1_to_2,
         ops::manifests::rewrite_manifests,
         session::{CommitMethod, SessionError, get_chunk},
-        storage::new_in_memory_storage,
-        test_utils::spec_version_cases,
+        storage::{
+            intercepting::{Intercept, InterceptingStorage},
+            new_in_memory_storage,
+        },
+        test_utils::{
+            group_zarr_json, ic2_spec_version_cases, spec_version_cases, v2_and_v3,
+        },
     };
 
     use super::*;
@@ -3832,7 +3925,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_resize_rewrites_manifests(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -3846,7 +3939,7 @@ mod tests {
             .execute()
             .await?;
         let mut session = repo.writable_session("main").await?;
-        session.add_group(Path::root(), Bytes::copy_from_slice(b"")).await?;
+        session.add_group(Path::root(), group_zarr_json()).await?;
 
         let array_path: Path = "/array".to_string().try_into().unwrap();
         let shape = ArrayShape::new(vec![(4, 4)]).unwrap();
@@ -4019,7 +4112,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn tests_manifest_rewriting_simple(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4163,7 +4256,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn tests_manifest_splitting_simple(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4439,7 +4532,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_manifest_splitting_complex_writes(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4864,7 +4957,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     async fn test_commits_with_conflicting_manifest_splits(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
@@ -4984,7 +5077,7 @@ mod tests {
     }
 
     #[tokio_test]
-    #[apply(spec_version_cases)]
+    #[apply(ic2_spec_version_cases)]
     /// Writes four arrays to a repo, checks preloading of the manifests
     ///
     /// Three of the arrays have a preload name. But on of them (time) is larger
@@ -5182,8 +5275,11 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn creation_in_non_empty_directory_fails() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn creation_in_non_empty_directory_fails(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
@@ -5193,8 +5289,17 @@ mod tests {
                 .await
                 .expect("Creating local storage failed");
 
-        Repository::create(Arc::clone(&storage)).execute().await?;
-        assert!(Repository::create(Arc::clone(&storage)).execute().await.is_err());
+        Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
+        assert!(
+            Repository::create(Arc::clone(&storage))
+                .spec_version(spec_version)
+                .execute()
+                .await
+                .is_err()
+        );
 
         let inner_path: PathBuf =
             [repo_dir.path().to_string_lossy().into_owned().as_str(), "snapshots"]
@@ -5205,7 +5310,13 @@ mod tests {
                 .await
                 .expect("Creating local storage failed");
 
-        assert!(Repository::create(Arc::clone(&storage)).execute().await.is_err());
+        assert!(
+            Repository::create(Arc::clone(&storage))
+                .spec_version(spec_version)
+                .execute()
+                .await
+                .is_err()
+        );
 
         Ok(())
     }
@@ -5235,8 +5346,11 @@ mod tests {
     }
 
     #[cfg(feature = "object-store-fs")]
-    #[tokio::test]
-    async fn open_doesnt_create_dir() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn open_doesnt_create_dir(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
@@ -5259,16 +5373,25 @@ mod tests {
             new_local_filesystem_storage(&present)
                 .await
                 .expect("Creating local storage failed");
-        Repository::create(Arc::clone(&storage)).execute().await?;
+        Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         assert!(present.exists());
 
         Ok(())
     }
 
-    #[tokio::test]
-    async fn set_metadata() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn set_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
         assert_eq!(repo.get_metadata().await?, Default::default());
 
         let meta =
@@ -5278,10 +5401,16 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn update_metadata() -> Result<(), Box<dyn Error>> {
+    #[tokio_test]
+    #[apply(v2_and_v3)]
+    async fn update_metadata(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::create(Arc::clone(&storage))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
 
         let meta =
             [("foo".to_string(), "bar".into()), ("number".to_string(), 42.into())].into();
@@ -5557,15 +5686,17 @@ mod tests {
 
     #[cfg(feature = "object-store-fs")]
     #[tokio_test]
-    async fn test_concurrent_distributer_writers_with_base_state()
-    -> Result<(), Box<dyn Error>> {
+    #[apply(v2_and_v3)]
+    async fn test_concurrent_distributer_writers_with_base_state(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
         use crate::new_local_filesystem_storage;
 
         let repo_dir = TempDir::new()?;
         let storage: Arc<dyn Storage + Send + Sync> =
             new_local_filesystem_storage(repo_dir.path()).await?;
         let repo = Repository::create(Arc::clone(&storage))
-            .spec_version(SpecVersionBin::current())
+            .spec_version(spec_version)
             .execute()
             .await?;
 
@@ -6490,7 +6621,6 @@ mod tests {
             100,
             None::<&()>,
             None,
-            &[],
         ));
 
         // The real constructor works and yields the initial snapshot.
@@ -6569,20 +6699,227 @@ mod tests {
         let dir = TempDir::new()?;
         let storage = crate::new_local_filesystem_storage(dir.path()).await?;
         stale_recent_repo(&storage).await?;
-        for (freshness, sees_later) in
-            [(Freshness::Recent, false), (Freshness::Current, true)]
-        {
+        // without conditional updates `recent` can lag, so both read the current
+        // version from this storage
+        for freshness in [Freshness::Recent, Freshness::Current] {
             let repo = Repository::open(Arc::clone(&storage))
                 .freshness(freshness)
                 .execute()
                 .await?;
             let repo = Repository::from_bytes(&repo.as_bytes()?)?;
-            assert_eq!(
-                repo.list_tags().await?.contains("later"),
-                sees_later,
-                "{freshness:?}"
+            assert_eq!(repo.asset_manager().freshness(), freshness);
+            assert!(repo.list_tags().await?.contains("later"), "{freshness:?}");
+        }
+        Ok(())
+    }
+
+    /// The messages of the events logged on the thread it is the default of.
+    #[derive(Debug, Clone, Default)]
+    struct Messages(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Messages {
+        fn containing(&self, text: &str) -> usize {
+            self.0.lock().unwrap().iter().filter(|m| m.contains(text)).count()
+        }
+    }
+
+    impl tracing::Subscriber for Messages {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message<'a>(&'a mut String);
+            impl tracing::field::Visit for Message<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        *self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = String::new();
+            event.record(&mut Message(&mut message));
+            self.0.lock().unwrap().push(message);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Answers the capability calls, forwards everything else.
+    #[derive(Debug)]
+    struct Capabilities {
+        minimum: SpecVersionBin,
+        conditional_updates: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Intercept for Capabilities {
+        async fn minimum_spec_version(
+            &self,
+            _: &(dyn Storage + Send + Sync),
+        ) -> storage::StorageResult<SpecVersionBin> {
+            Ok(self.minimum)
+        }
+
+        async fn supports_conditional_updates(
+            &self,
+            _: &(dyn Storage + Send + Sync),
+        ) -> storage::StorageResult<bool> {
+            Ok(self.conditional_updates)
+        }
+    }
+
+    fn capability_storage_over(
+        backend: Arc<dyn Storage + Send + Sync>,
+        minimum: SpecVersionBin,
+        conditional_updates: bool,
+    ) -> Arc<dyn Storage + Send + Sync> {
+        InterceptingStorage::new(
+            backend,
+            Arc::new(Capabilities { minimum, conditional_updates }),
+        )
+    }
+
+    async fn capability_storage(
+        minimum: SpecVersionBin,
+        conditional_updates: bool,
+    ) -> Result<Arc<dyn Storage + Send + Sync>, Box<dyn Error>> {
+        Ok(capability_storage_over(
+            new_in_memory_storage().await?,
+            minimum,
+            conditional_updates,
+        ))
+    }
+
+    #[tokio_test]
+    async fn storage_refuses_spec_versions_below_its_minimum()
+    -> Result<(), Box<dyn Error>> {
+        let storage = capability_storage(SpecVersionBin::V3, false).await?;
+        for version in [SpecVersionBin::V1, SpecVersionBin::V2] {
+            let err = Repository::create(Arc::clone(&storage))
+                .spec_version(version)
+                .execute()
+                .await
+                .expect_err("below the minimum");
+            assert!(
+                matches!(
+                    err.kind,
+                    RepositoryErrorKind::SpecVersionBelowStorageMinimum {
+                        found,
+                        minimum: SpecVersionBin::V3,
+                    } if found == version
+                ),
+                "{err}"
+            );
+            assert!(
+                err.kind.to_string().starts_with(&format!(
+                    "this storage holds only repositories of spec version 3 or later, and this repository is spec version {}. Upgrade it first",
+                    version as u8
+                )),
+                "{err}"
             );
         }
+        Repository::create(storage).spec_version(SpecVersionBin::V3).execute().await?;
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn open_refuses_existing_repositories_below_the_minimum()
+    -> Result<(), Box<dyn Error>> {
+        for version in [SpecVersionBin::V1, SpecVersionBin::V2] {
+            let backend = new_in_memory_storage().await?;
+            Repository::create(Arc::clone(&backend))
+                .spec_version(version)
+                .execute()
+                .await?;
+            let storage = capability_storage_over(backend, SpecVersionBin::V3, false);
+            let err = Repository::open(Arc::clone(&storage))
+                .execute()
+                .await
+                .expect_err("below the minimum");
+            assert!(
+                matches!(
+                    err.kind,
+                    RepositoryErrorKind::SpecVersionBelowStorageMinimum {
+                        found,
+                        minimum: SpecVersionBin::V3,
+                    } if found == version
+                ),
+                "{err}"
+            );
+            let err = Repository::open_or_create(storage)
+                .execute()
+                .await
+                .expect_err("below the minimum");
+            assert!(
+                matches!(
+                    err.kind,
+                    RepositoryErrorKind::SpecVersionBelowStorageMinimum { .. }
+                ),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn no_conditional_updates_warns_once_per_open_or_create_below_spec_version_3()
+    -> Result<(), Box<dyn Error>> {
+        const LOST: &str = "repository can be lost";
+        for version in [SpecVersionBin::V1, SpecVersionBin::V2] {
+            let messages = Messages::default();
+            let _guard = tracing::subscriber::set_default(messages.clone());
+            let warning = format!(
+                "concurrent commits to this spec version {} repository can be lost",
+                version as u8
+            );
+            let storage = capability_storage(SpecVersionBin::V1, false).await?;
+            Repository::create(Arc::clone(&storage))
+                .spec_version(version)
+                .execute()
+                .await?;
+            assert_eq!(messages.containing(&warning), 1, "create {version:?}");
+            Repository::open(Arc::clone(&storage)).execute().await?;
+            assert_eq!(messages.containing(&warning), 2, "open {version:?}");
+            Repository::open_or_create(storage).execute().await?;
+            assert_eq!(messages.containing(&warning), 3, "open_or_create {version:?}");
+            assert_eq!(messages.containing(LOST), 3, "{version:?}");
+        }
+
+        let messages = Messages::default();
+        let _guard = tracing::subscriber::set_default(messages.clone());
+        let storage = capability_storage(SpecVersionBin::V1, false).await?;
+        Repository::create(Arc::clone(&storage))
+            .spec_version(SpecVersionBin::V3)
+            .execute()
+            .await?;
+        Repository::open(storage).execute().await?;
+        assert_eq!(messages.containing(LOST), 0, "spec version 3");
+
+        // Only the capability decides, not the setting.
+        let unconditional = RepositoryConfig {
+            storage: Some(storage::Settings {
+                unsafe_use_conditional_update: Some(false),
+                ..storage::Settings::default()
+            }),
+            ..RepositoryConfig::default()
+        };
+        let storage = capability_storage(SpecVersionBin::V1, true).await?;
+        Repository::create(Arc::clone(&storage))
+            .config(unconditional.clone())
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await?;
+        Repository::open(storage).config(unconditional).execute().await?;
+        assert_eq!(messages.containing(LOST), 0, "with conditional updates");
         Ok(())
     }
 }

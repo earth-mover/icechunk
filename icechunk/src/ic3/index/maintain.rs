@@ -7,6 +7,7 @@ use futures::{TryStreamExt as _, future::try_join_all};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use super::{Extracted, IndexDefinition, IndexKind, IndexOp, invalid_def};
+use crate::ic3::{InvalidInput, invalid_input};
 use crate::{
     asset_manager::AssetManager,
     format::{
@@ -60,11 +61,10 @@ pub(crate) fn def_entries(
     }
     let Extracted { values, skipped } = b.pipeline.extract(b.value_type, rec)?;
     if enforce_strict && b.strict && skipped > 0 {
-        return Err(invalid(format!(
-            "strict index {:?}: {skipped} value(s) of node {path} don't convert to {:?}",
+        return invalid_input(InvalidInput::StrictIndex(format!(
+            "index {:?}: {skipped} value(s) of node {path} don't convert to {:?}",
             def.name, b.value_type
-        )))
-        .inject();
+        )));
     }
     values.iter().for_each(|v| out(index_key(Some(v), &rec.key)));
     if b.index_missing && values.is_empty() {

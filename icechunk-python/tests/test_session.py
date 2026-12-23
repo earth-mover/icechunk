@@ -1,3 +1,4 @@
+import asyncio
 import pickle
 import tempfile
 import time
@@ -156,6 +157,24 @@ async def test_fork_chain(any_spec_version: int | None, fs_backend: str) -> None
         assert groups == {"starter", "coordinator", "worker0", "worker1"}
 
 
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_merge_reads_other_before_locking_self(use_async: bool) -> None:
+    # A session merged into itself shares one lock with other, so a merge that locks
+    # self before it reads other never returns. No workflow merges a session into itself.
+    repo = Repository.create(in_memory_storage())
+    session = repo.writable_session("main")
+    zarr.create_group(session.store)
+    session.commit("init")
+    fork = repo.writable_session("main").fork()
+    zarr.create_group(fork.store, path="/foo")
+
+    if use_async:
+        await asyncio.wait_for(fork.merge_async(fork), timeout=10)
+    else:
+        fork.merge(fork)
+    assert "foo" in dict(zarr.open_group(fork.store, mode="r").groups())
+
+
 @pytest.mark.parametrize(
     "inline_threshold,chunk_type",
     [(10_000, ChunkType.inline), (1, ChunkType.native)],
@@ -209,8 +228,8 @@ async def test_chunk_type(
     assert await session.chunk_type_async("/air_temp", [0, 3]) == ChunkType.uninitialized
 
 
-def test_session_mode() -> None:
-    repo = Repository.create(storage=in_memory_storage())
+def test_session_mode(spec_version: int | None) -> None:
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
 
     # writable session
     writable = repo.writable_session("main")
@@ -549,7 +568,7 @@ async def test_repo_status_readonly_blocks_rearrange_session_async(
     await repo.garbage_collect_async(datetime.now(UTC))
 
 
-def test_open_doesnt_create_dir(fs_backend: str) -> None:
+def test_open_doesnt_create_dir(fs_backend: str, spec_version: int | None) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         missing = Path(tmpdir) / "should_not_exist"
         present = Path(tmpdir) / "present"
@@ -558,8 +577,6 @@ def test_open_doesnt_create_dir(fs_backend: str) -> None:
             Repository.open(fs_storage(fs_backend, str(missing)))
         assert not missing.exists()
 
-        # FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
-        spec_version = 2 if fs_backend == "filesystem" else None
         Repository.create(
             fs_storage(fs_backend, str(present), spec_version), spec_version=spec_version
         )

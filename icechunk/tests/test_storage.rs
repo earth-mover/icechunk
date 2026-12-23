@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use icechunk::{
     ObjectStorage, Repository, RepositoryConfig, Storage,
@@ -25,7 +25,7 @@ use icechunk::{
     },
     new_local_filesystem_storage,
     refs::{RefData, RefErrorKind},
-    repository::{RepositoryError, RepositoryErrorKind},
+    repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
     storage::{
         self, Attribution, AttributionLabels, ConcurrencySettings, ETag, Generation,
         PutCondition, RepositoryCreation, RequestAttribution, S3Storage, StorageContext,
@@ -78,7 +78,14 @@ fn attributed(settings: &storage::Settings) -> StorageContext<'_> {
 #[rstest]
 #[case::v1(SpecVersionBin::V1)]
 #[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
 fn spec_version_cases(#[case] spec_version: SpecVersionBin) {}
+
+#[template]
+#[rstest]
+#[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
+fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
 
 #[expect(clippy::expect_used)]
 async fn mk_s3_storage(
@@ -159,7 +166,6 @@ async fn mk_azure_blob_storage(
     Ok(storage)
 }
 
-#[expect(clippy::expect_used)]
 async fn with_storage<F, Fut>(
     permission: Permission,
     f: F,
@@ -168,6 +174,22 @@ where
     F: Fn(&'static str, Arc<dyn Storage + Send + Sync>) -> Fut,
     Fut: Future<Output = Result<(), Box<dyn std::error::Error>>>,
 {
+    with_storage_for(None, permission, f).await
+}
+
+/// Like [`with_storage`], leaving out the storages that can't hold repositories of
+/// `spec_version`.
+#[expect(clippy::expect_used)]
+async fn with_storage_for<F, Fut>(
+    spec_version: impl Into<Option<SpecVersionBin>>,
+    permission: Permission,
+    f: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: Fn(&'static str, Arc<dyn Storage + Send + Sync>) -> Fut,
+    Fut: Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
+    let spec_version = spec_version.into();
     let s1 =
         mk_s3_storage(common::get_random_prefix("with_storage").as_str(), &permission)
             .await?;
@@ -213,9 +235,14 @@ where
 
     #[cfg(all(feature = "fs", unix))]
     let fs_dir = tempdir().expect("cannot create temp dir");
+    // FilesystemStorage holds only spec version 3
     #[cfg(all(feature = "fs", unix))]
-    storages
-        .insert(2, ("filesystem", storage::new_filesystem_storage(fs_dir.path()).await?));
+    if spec_version.is_none_or(|v| v >= SpecVersionBin::V3) {
+        storages.insert(
+            2,
+            ("filesystem", storage::new_filesystem_storage(fs_dir.path()).await?),
+        );
+    }
 
     if let Ok(e) = env::var("AWS_BUCKET")
         && !e.is_empty()
@@ -306,6 +333,37 @@ async fn async_read_to_bytes(
 }
 
 #[tokio_test]
+async fn test_server_time() -> Result<(), Box<dyn std::error::Error>> {
+    with_storage(Permission::Modify, |name, storage| async move {
+        let settings = with_storage_settings(&storage).await?;
+        let ctx = attributed(&settings);
+        storage
+            .put_object(&ctx, "present", Bytes::new(), None, vec![], WriteHint::NewObject)
+            .await?;
+        // a 404 carries the time too
+        for path in ["present", "missing"] {
+            let before = Utc::now();
+            let time = storage.server_time(&ctx, path).await?;
+            let after = Utc::now();
+            match name {
+                "in_memory" | "local_filesystem" => assert_eq!(time, None),
+                _ => {
+                    let time =
+                        time.ok_or(format!("{name} reported no time for {path}"))?;
+                    let slack = TimeDelta::minutes(1);
+                    assert!(
+                        time > before - slack && time < after + slack,
+                        "{name} {path}: {time}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio_test]
 async fn test_object_write_read() -> Result<(), Box<dyn std::error::Error>> {
     with_storage(Permission::Modify, |_, storage| async move {
         let storage_settings = with_storage_settings(&storage).await?;
@@ -360,11 +418,7 @@ async fn test_object_write_read() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_tag_write_get(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
-        // FilesystemStorage refuses IC1 repos
-        if name == "filesystem" && spec_version == SpecVersionBin::V1 {
-            return Ok(());
-        }
+    with_storage_for(spec_version, Permission::Modify, |_, storage| async move {
         let config = with_storage_repo_config(&storage).await?;
         let repo = Repository::create(storage)
             .config(config)
@@ -385,11 +439,7 @@ async fn test_tag_write_get(
 async fn test_fetch_non_existing_tag(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
-        // FilesystemStorage refuses IC1 repos
-        if name == "filesystem" && spec_version == SpecVersionBin::V1 {
-            return Ok(());
-        }
+    with_storage_for(spec_version, Permission::Modify, |_, storage| async move {
         let config = with_storage_repo_config(&storage).await?;
         let repo = Repository::create(storage)
             .config(config)
@@ -416,11 +466,7 @@ async fn test_fetch_non_existing_tag(
 async fn test_create_existing_tag(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
-        // FilesystemStorage refuses IC1 repos
-        if name == "filesystem" && spec_version == SpecVersionBin::V1 {
-            return Ok(());
-        }
+    with_storage_for(spec_version, Permission::Modify, |_, storage| async move {
         let config = with_storage_repo_config(&storage).await?;
         let repo = Repository::create(storage)
             .config(config)
@@ -442,14 +488,11 @@ async fn test_create_existing_tag(
 }
 
 #[tokio_test]
-async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
-        // FIXME(ic3): spec version 2 on filesystem storage, which ic3 doesn't support
-        let spec_version = if name == "filesystem" {
-            SpecVersionBin::V2
-        } else {
-            SpecVersionBin::current()
-        };
+#[apply(v2_and_v3)]
+async fn check_clean_repo(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
+    with_storage_for(spec_version, Permission::Modify, |_, storage| async move {
         let config = with_storage_repo_config(&storage).await?;
         let _repo = Repository::create(Arc::clone(&storage))
             .spec_version(spec_version)
@@ -496,8 +539,10 @@ async fn check_clean_repo() -> Result<(), Box<dyn std::error::Error>> {
 /// the test-only escape hatch. The gate runs before any network I/O, so this needs
 /// no live servers (constructing each backend is lazy and does not connect).
 #[tokio_test]
-async fn create_refuses_empty_prefix_on_object_store()
--> Result<(), Box<dyn std::error::Error>> {
+#[apply(v2_and_v3)]
+async fn create_refuses_empty_prefix_on_object_store(
+    #[case] spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn std::error::Error>> {
     fn s3_creds() -> S3Credentials {
         S3Credentials::Static(S3StaticCredentials {
             access_key_id: "key".into(),
@@ -545,7 +590,7 @@ async fn create_refuses_empty_prefix_on_object_store()
         );
         assert!(
             matches!(
-                Repository::create(storage).execute().await,
+                Repository::create(storage).spec_version(spec_version).execute().await,
                 Err(ICError { kind: RepositoryErrorKind::EmptyPrefixCreation, .. })
             ),
             "{name}: Repository::create should fail with EmptyPrefixCreation",
@@ -1266,11 +1311,7 @@ async fn test_delete_objects() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_fetch_non_existing_branch(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
-        // FilesystemStorage refuses IC1 repos
-        if name == "filesystem" && spec_version == SpecVersionBin::V1 {
-            return Ok(());
-        }
+    with_storage_for(spec_version, Permission::Modify, |_, storage| async move {
         let config = with_storage_repo_config(&storage).await?;
         let repo = Repository::create(storage)
             .config(config)
@@ -1332,8 +1373,8 @@ async fn test_write_config_on_existing(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
     with_storage(Permission::Modify, |name, storage| async move {
-        // `try_update_config` is the IC1 config path, which FilesystemStorage
-        // refuses: it updates only `repo` conditionally.
+        // `try_update_config` is the IC1 config path, which needs conditional
+        // updates: FilesystemStorage has none.
         if name == "filesystem" {
             return Ok(());
         }
@@ -1478,7 +1519,7 @@ async fn test_write_config_can_overwrite_with_unsafe_config(
             Some(new_version) => new_version,
             None => panic!(),
         };
-        // FilesystemStorage ignores the unsafe settings: updates stay conditional
+        // FilesystemStorage ignores the unsafe settings: creates and backup copies stay checked
         let ignores_unsafe_settings = name == "filesystem";
         let config2 = RepositoryConfig {
             inline_chunk_threshold_bytes: Some(0),
@@ -1836,11 +1877,11 @@ async fn test_conditional_write_contract() -> Result<(), Box<dyn std::error::Err
     with_storage(Permission::Modify, |name, storage| async move {
         let settings = with_storage_settings(&storage).await?;
         let ctx = attributed(&settings);
-        let empty_root = tempdir()?;
-        let (key, missing, missing_storage) =
-            conditional_write_contract_keys(name, &storage, empty_root.path()).await?;
-        let [first, second, third, fourth, never] =
-            conditional_write_contract_contents(name)?;
+        let (key, missing) =
+            ("conditional-write-contract", "conditional-write-contract-missing");
+        let contents: [&'static [u8]; 5] =
+            [b"first", b"second", b"third", b"fourth", b"never"];
+        let [first, second, third, fourth, never] = contents.map(Bytes::from_static);
         let put = |bytes: &Bytes, condition| {
             storage.put_object_conditional(
                 &ctx,
@@ -1887,12 +1928,26 @@ async fn test_conditional_write_contract() -> Result<(), Box<dyn std::error::Err
         };
         assert_eq!(async_read_to_bytes(data).await?, first, "{name}");
 
+        if name == "filesystem" {
+            let res = put(&third, PutCondition::IfVersion(&g1)).await;
+            assert!(
+                res.as_ref()
+                    .is_err_and(|err| err.to_string().contains("no conditional updates")),
+                "{name}: an update isn't refused: {res:?}"
+            );
+            let storage::GetModifiedResult::Modified { data, .. } = get(None).await?
+            else {
+                panic!("{name}: unconditional get returned no data");
+            };
+            assert_eq!(async_read_to_bytes(data).await?, first, "{name}");
+            return Ok(());
+        }
         // local_filesystem defaults to unsafe_use_conditional_update: Some(false)
         if name == "local_filesystem" {
             return Ok(());
         }
 
-        let res = missing_storage
+        let res = storage
             .put_object_conditional(
                 &ctx,
                 missing,
@@ -1906,7 +1961,7 @@ async fn test_conditional_write_contract() -> Result<(), Box<dyn std::error::Err
             matches!(res, VersionedUpdateResult::NotOnLatestVersion),
             "{name}: update on a missing key: {res:?}"
         );
-        let res = missing_storage.get_object_conditional(&ctx, missing, None).await;
+        let res = storage.get_object_conditional(&ctx, missing, None).await;
         assert!(
             matches!(res, Err(ICError { kind: StorageErrorKind::ObjectNotFound, .. })),
             "{name}: update on a missing key created it"
@@ -1938,77 +1993,6 @@ async fn test_conditional_write_contract() -> Result<(), Box<dyn std::error::Err
         Ok(())
     })
     .await
-}
-
-/// The contents `test_conditional_write_contract` writes, all different.
-/// `FilesystemStorage` writes only repo infos that list `filesystem-layout-v1`
-/// to `repo`.
-fn conditional_write_contract_contents(
-    name: &str,
-) -> Result<[Bytes; 5], Box<dyn std::error::Error>> {
-    #[cfg(all(feature = "fs", unix))]
-    if name == "filesystem" {
-        use icechunk::format::{
-            repo_info::{DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE, RepoInfo},
-            repo_info_file,
-            snapshot::SnapshotInfo,
-            writer_features::WriterFeature,
-        };
-        let repo_info = |seq: i64| -> Result<Bytes, Box<dyn std::error::Error>> {
-            let time = chrono::DateTime::from_timestamp(1_700_000_000 + seq, 0)
-                .ok_or("bad time")?;
-            let info = RepoInfo::initial(
-                SpecVersionBin::V2,
-                SnapshotInfo {
-                    id: SnapshotId::random(),
-                    parent_id: None,
-                    flushed_at: time,
-                    message: "initial".to_string(),
-                    metadata: Default::default(),
-                    pruned_ancestor_tx_logs: vec![],
-                    merge_source: None,
-                },
-                DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE,
-                None::<&()>,
-                Some(time),
-                &[WriterFeature::FilesystemLayoutV1],
-            );
-            Ok(repo_info_file::encode(&info, SpecVersionBin::V2, 3)?.into())
-        };
-        return Ok([
-            repo_info(1)?,
-            repo_info(2)?,
-            repo_info(3)?,
-            repo_info(4)?,
-            repo_info(5)?,
-        ]);
-    }
-    #[cfg(not(all(feature = "fs", unix)))]
-    let _ = name;
-    let contents: [&'static [u8]; 5] =
-        [b"first", b"second", b"third", b"fourth", b"never"];
-    Ok(contents.map(Bytes::from_static))
-}
-
-/// The key `test_conditional_write_contract` updates, and its missing key with
-/// the storage that lacks it. `FilesystemStorage` updates only `repo`
-/// conditionally, and `repo` is missing only from another, empty root.
-async fn conditional_write_contract_keys(
-    name: &str,
-    storage: &Arc<dyn Storage + Send + Sync>,
-    empty_root: &std::path::Path,
-) -> StorageResult<(&'static str, &'static str, Arc<dyn Storage + Send + Sync>)> {
-    #[cfg(all(feature = "fs", unix))]
-    if name == "filesystem" {
-        return Ok(("repo", "repo", storage::new_filesystem_storage(empty_root).await?));
-    }
-    #[cfg(not(all(feature = "fs", unix)))]
-    let _ = (name, empty_root);
-    Ok((
-        "conditional-write-contract",
-        "conditional-write-contract-missing",
-        Arc::clone(storage),
-    ))
 }
 
 #[tokio::test]
@@ -2064,6 +2048,7 @@ async fn test_http_storage() -> Result<(), Box<dyn std::error::Error>> {
 
         let lm = storage.get_object_last_modified(&ctx, "repo").await?;
         assert!(lm < Utc::now());
+        assert!(storage.server_time(&ctx, "repo").await?.is_some());
     }
 
     // stop the server
@@ -2192,28 +2177,7 @@ async fn test_redirect_storage() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_basic_repo_ops(
     #[case] spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    with_storage(Permission::Modify, |name, storage| async move {
-        if name == "filesystem" && spec_version == SpecVersionBin::V1 {
-            let res = Repository::create(Arc::clone(&storage))
-                .spec_version(spec_version)
-                .execute()
-                .await;
-            assert!(
-                matches!(
-                    res,
-                    Err(ICError { kind: RepositoryErrorKind::StorageRefusesIc1, .. })
-                ),
-                "{:?}",
-                res.err()
-            );
-            assert!(
-                res.is_err_and(|e| e
-                    .kind
-                    .to_string()
-                    .contains("local_filesystem_storage"))
-            );
-            return Ok(());
-        }
+    with_storage_for(spec_version, Permission::Modify, |_, storage| async move {
         let config = with_storage_repo_config(&storage).await?;
         let repo = Repository::create(Arc::clone(&storage))
             .config(config.clone())
@@ -2250,125 +2214,64 @@ async fn test_basic_repo_ops(
     Ok(())
 }
 
+/// Whether `res` is the refusal of `found` by a storage of minimum spec version 3,
+/// naming the storage to upgrade with.
 #[cfg(all(feature = "fs", unix))]
-#[tokio_test]
-async fn filesystem_storage_refuses_ic1_open() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempdir()?;
-    let options = fs_extra::dir::CopyOptions::new().content_only(true);
-    fs_extra::dir::copy(
-        env::current_dir()?.join("../icechunk-python/tests/data/test-repo-v1"),
-        dir.path(),
-        &options,
-    )?;
-
-    let res = Repository::open(storage::new_filesystem_storage(dir.path()).await?)
-        .execute()
-        .await;
-    assert!(
-        matches!(res, Err(ICError { kind: RepositoryErrorKind::StorageRefusesIc1, .. })),
-        "{:?}",
-        res.err()
-    );
-    assert!(res.is_err_and(|e| e.kind.to_string().contains("local_filesystem_storage")));
-
-    let repo = Repository::open(new_local_filesystem_storage(dir.path()).await?)
-        .execute()
-        .await?;
-    assert_eq!(repo.spec_version(), SpecVersionBin::V1);
-    Ok(())
+fn refused_below_v3<T>(res: &RepositoryResult<T>, found: SpecVersionBin) -> bool {
+    matches!(
+        res,
+        Err(ICError {
+            kind: kind @ RepositoryErrorKind::SpecVersionBelowStorageMinimum {
+                found: f,
+                minimum: SpecVersionBin::V3,
+            },
+            ..
+        }) if *f == found && kind.to_string().contains("local_filesystem_storage")
+    )
 }
 
 #[cfg(all(feature = "fs", unix))]
 #[tokio_test]
-async fn filesystem_storage_refuses_ic1_create() -> Result<(), Box<dyn std::error::Error>>
-{
-    let dir = tempdir()?;
-    let root = dir.path().join("repo");
-    let res = Repository::create(storage::new_filesystem_storage(&root).await?)
-        .spec_version(SpecVersionBin::V1)
-        .execute()
-        .await;
-    assert!(
-        matches!(res, Err(ICError { kind: RepositoryErrorKind::StorageRefusesIc1, .. })),
-        "{:?}",
-        res.err()
-    );
-    assert!(res.is_err_and(|e| e.kind.to_string().contains("local_filesystem_storage")));
-    assert!(!root.try_exists()?);
-    Ok(())
-}
-
-#[cfg(all(feature = "fs", unix))]
-#[tokio_test]
-async fn filesystem_storage_creates_and_reopens_v2()
+async fn filesystem_storage_refuses_ic1_and_ic2_open()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempdir()?;
-    let created = Repository::create(storage::new_filesystem_storage(dir.path()).await?)
-        .spec_version(SpecVersionBin::V2)
-        .execute()
-        .await?;
-    assert_eq!(created.spec_version(), SpecVersionBin::V2);
+    for (fixture, version) in
+        [("test-repo-v1", SpecVersionBin::V1), ("test-repo-v2", SpecVersionBin::V2)]
+    {
+        let dir = tempdir()?;
+        let options = fs_extra::dir::CopyOptions::new().content_only(true);
+        fs_extra::dir::copy(
+            env::current_dir()?.join("../icechunk-python/tests/data").join(fixture),
+            dir.path(),
+            &options,
+        )?;
 
-    let opened = Repository::open(storage::new_filesystem_storage(dir.path()).await?)
-        .execute()
-        .await?;
-    assert_eq!(opened.spec_version(), SpecVersionBin::V2);
-    assert!(opened.list_branches().await?.contains("main"));
+        let res = Repository::open(storage::new_filesystem_storage(dir.path()).await?)
+            .execute()
+            .await;
+        assert!(refused_below_v3(&res, version), "{fixture}: {:?}", res.err());
+
+        let repo = Repository::open(new_local_filesystem_storage(dir.path()).await?)
+            .execute()
+            .await?;
+        assert_eq!(repo.spec_version(), version);
+    }
     Ok(())
 }
 
-/// A repository created by `new_local_filesystem_storage` must be converted
-/// first; then its unsafe settings are ignored: writes stay conditional, and
-/// the repository takes changes.
 #[cfg(all(feature = "fs", unix))]
 #[tokio_test]
-async fn filesystem_storage_ignores_unsafe_settings_of_local_filesystem_repos()
+async fn filesystem_storage_refuses_ic1_and_ic2_create()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempdir()?;
-    let config =
-        RepositoryConfig { inline_chunk_threshold_bytes: Some(42), ..Default::default() };
-    Repository::create(new_local_filesystem_storage(dir.path()).await?)
-        .spec_version(SpecVersionBin::V2)
-        .config(config)
-        .execute()
-        .await?;
-
-    let res = Repository::open(storage::new_filesystem_storage(dir.path()).await?)
-        .execute()
-        .await;
-    assert!(
-        res.as_ref()
-            .is_err_and(|err| err.to_string().contains("convert_to_filesystem_layout()")),
-        "{:?}",
-        res.err()
-    );
-    storage::FilesystemStorage::new(dir.path())?.convert_to_filesystem_layout().await?;
-
-    let repo = Repository::open(storage::new_filesystem_storage(dir.path()).await?)
-        .execute()
-        .await?;
-    let settings = repo.storage_settings();
-    assert_eq!(settings.unsafe_use_conditional_update, Some(false));
-
-    let ctx = attributed(settings);
-    let put = |bytes: &'static [u8]| {
-        repo.storage().put_object_conditional(
-            &ctx,
-            "unsafe-settings-check",
-            Bytes::from_static(bytes),
-            None,
-            Vec::new(),
-            PutCondition::Create,
-        )
-    };
-    let res = put(b"first").await?;
-    assert!(matches!(res, VersionedUpdateResult::Updated { .. }), "{res:?}");
-    let res = put(b"second").await?;
-    assert!(matches!(res, VersionedUpdateResult::NotOnLatestVersion), "{res:?}");
-
-    let mut session = repo.writable_session("main").await?;
-    session.add_group(Path::from_trusted("/converted"), Bytes::new()).await?;
-    session.commit("after the conversion").execute().await?;
+    for version in [SpecVersionBin::V1, SpecVersionBin::V2] {
+        let dir = tempdir()?;
+        let root = dir.path().join("repo");
+        let res = Repository::create(storage::new_filesystem_storage(&root).await?)
+            .spec_version(version)
+            .execute()
+            .await;
+        assert!(refused_below_v3(&res, version), "{version:?}: {:?}", res.err());
+        assert!(!root.try_exists()?, "{version:?}");
+    }
     Ok(())
 }
 

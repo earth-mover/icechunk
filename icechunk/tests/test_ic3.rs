@@ -23,8 +23,8 @@ use icechunk::{
         },
         v3::{
             ids::{
-                CATALOG_ROOTS_DIR, IndexId, RECENT, catalog_root_path, chunk_name,
-                is_handle, node_generation, snapshot_path,
+                CATALOG_ROOTS_DIR, IndexId, RECENT, STAMP_LEN, catalog_root_path,
+                chunk_name, is_handle, node_generation, snapshot_path, stamp_bytes,
             },
             keys::node_key,
             page::{
@@ -284,20 +284,6 @@ async fn unsupported_operations() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(all(feature = "fs", unix))]
-#[tokio_test]
-async fn filesystem_storage_is_refused() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
-    let err = Repository::create(storage)
-        .spec_version(SpecVersionBin::V3)
-        .execute()
-        .await
-        .expect_err("ic3 refuses filesystem storage");
-    assert_eq!(err.kind.to_string(), "filesystem storage is not supported in ic3");
-    Ok(())
-}
-
 pub(crate) fn path(p: &str) -> Path {
     Path::new(p).expect("valid path")
 }
@@ -429,8 +415,8 @@ async fn metadata_commits() -> Result<(), Box<dyn std::error::Error>> {
     committed.sort_by_key(|n| node_key(&n.path));
     for (i, node) in committed.iter().enumerate() {
         assert_eq!(node_generation(&node.id), base_generation);
-        assert_eq!(node.id.0[..12], committed[0].id.0[..12]);
-        assert_eq!(node.id.0[12..], (i as u32).to_be_bytes());
+        assert_eq!(stamp_bytes(&node.id), stamp_bytes(&committed[0].id));
+        assert_eq!(node.id.0[STAMP_LEN..], (i as u32).to_be_bytes());
     }
     assert_nodes(&reader, &committed).await?;
     assert_eq!(
@@ -2150,7 +2136,7 @@ async fn index_operations_are_validated() -> Result<(), Box<dyn std::error::Erro
     ] {
         assert!(matches!(
             result.map_err(|e| e.kind),
-            Err(SessionErrorKind::Unsupported(_))
+            Err(SessionErrorKind::RequiresSpecVersion3 { version: 2, .. })
         ));
     }
     Ok(())
@@ -2667,7 +2653,10 @@ async fn compaction_keeps_answers() -> Result<(), Box<dyn std::error::Error>> {
         .execute()
         .await?;
     let err = v2.compact_indexes("main", ALL, None).await.expect_err("unsupported");
-    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err.kind, RepositoryErrorKind::RequiresSpecVersion3 { version: 2, .. }),
+        "{err}"
+    );
     Ok(())
 }
 
@@ -3618,7 +3607,10 @@ async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
         .index_table_source("tile", None, &[], FilterMode::Exact)
         .await
         .unwrap_err();
-    assert!(matches!(err.kind, SessionErrorKind::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err.kind, SessionErrorKind::RequiresSpecVersion3 { version: 2, .. }),
+        "{err}"
+    );
     Ok(())
 }
 

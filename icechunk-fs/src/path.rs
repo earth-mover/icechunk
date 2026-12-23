@@ -6,9 +6,9 @@ use std::{
 use icechunk_storage::{StorageResult, other_error};
 use uuid::Uuid;
 
-use crate::names::parse_root_name;
-
 const STAGING_INFIX: &str = ".staging.";
+const SETTLE_PREFIX: &str = ".tmp.settle.";
+const TIME_PREFIX: &str = ".tmp.time.";
 
 fn valid_component(component: &str) -> bool {
     !component.is_empty()
@@ -18,10 +18,8 @@ fn valid_component(component: &str) -> bool {
 }
 
 /// Maps a `/`-separated object key to a path under `root`. Rejects any key
-/// that could escape `root`, that doesn't name a file, or that is under a
-/// protocol name of the root other than `repo`.
+/// that could escape `root` or that doesn't name a file.
 pub(crate) fn key_path(root: &Path, key: &str) -> StorageResult<PathBuf> {
-    let protocol = key.split('/').next().and_then(parse_root_name).is_some();
     key.split('/')
         .try_fold(root.to_path_buf(), |mut path, component| {
             valid_component(component).then(|| {
@@ -29,7 +27,6 @@ pub(crate) fn key_path(root: &Path, key: &str) -> StorageResult<PathBuf> {
                 path
             })
         })
-        .filter(|_| !protocol)
         .ok_or_else(|| {
             other_error(format!("invalid object key for FilesystemStorage: {key:?}"))
         })
@@ -48,6 +45,27 @@ pub(crate) fn staging_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+/// A unique file in `dir` for a settle.
+pub(crate) fn settle_path(dir: &Path) -> PathBuf {
+    dir.join(format!("{SETTLE_PREFIX}{}", Uuid::new_v4()))
+}
+
+/// A unique file in `dir` whose mtime reads the storage's clock.
+pub(crate) fn time_path(dir: &Path) -> PathBuf {
+    dir.join(format!("{TIME_PREFIX}{}", Uuid::new_v4()))
+}
+
+/// Files of the storage's own, never objects: staging, settle and time files.
+/// Listings hide them and the sweep deletes them.
+pub(crate) fn is_temporary_name(file_name: &OsStr) -> bool {
+    is_staging_name(file_name)
+        || file_name.to_str().is_some_and(|name| {
+            [SETTLE_PREFIX, TIME_PREFIX].iter().any(|prefix| {
+                name.strip_prefix(prefix).and_then(parse_hyphenated_uuid).is_some()
+            })
+        })
+}
+
 pub(crate) fn is_staging_name(file_name: &OsStr) -> bool {
     file_name
         .to_str()
@@ -58,7 +76,7 @@ pub(crate) fn is_staging_name(file_name: &OsStr) -> bool {
 
 /// Parses `s` only if it is exactly a lowercase hyphenated UUID, the form
 /// `Uuid`'s `Display` writes.
-pub(crate) fn parse_hyphenated_uuid(s: &str) -> Option<Uuid> {
+fn parse_hyphenated_uuid(s: &str) -> Option<Uuid> {
     Uuid::try_parse(s).ok().filter(|uuid| uuid.hyphenated().to_string() == s)
 }
 
@@ -74,6 +92,10 @@ mod tests {
             PathBuf::from("/data/repo/chunks/ABC")
         );
         assert_eq!(key_path(root, "repo").unwrap(), PathBuf::from("/data/repo/repo"));
+        assert_eq!(
+            key_path(root, "repo.d/x").unwrap(),
+            PathBuf::from("/data/repo/repo.d/x")
+        );
     }
 
     #[test]
@@ -92,28 +114,6 @@ mod tests {
             "a\0b",
         ] {
             assert!(key_path(root, key).is_err(), "{key:?}");
-        }
-    }
-
-    #[test]
-    fn root_protocol_names_are_rejected_only_at_the_root() {
-        let root = Path::new("/data/repo");
-        let id = Uuid::new_v4();
-        for name in ["repo.d".to_string(), format!("repo.d.tmp.{id}")] {
-            assert!(key_path(root, &name).is_err(), "{name}");
-            assert!(key_path(root, &format!("{name}/x")).is_err(), "{name}");
-            assert!(prefix_path(root, &name).is_err(), "{name}");
-            assert!(key_path(root, &format!("a/{name}")).is_ok(), "{name}");
-        }
-        // Removed names are unknown names, ordinary keys.
-        for key in [
-            "repo",
-            "repo.dx",
-            &format!("repo.staging.{id}"),
-            &format!("repo.legacy.{id}"),
-            &format!("repo.stub.{id}"),
-        ] {
-            assert!(key_path(root, key).is_ok(), "{key}");
         }
     }
 
@@ -149,5 +149,26 @@ mod tests {
         {
             assert!(!is_staging_name(OsStr::new(&format!("x.staging.{id}"))), "{id}");
         }
+    }
+
+    #[test]
+    fn temporary_names() {
+        let dir = Path::new("/data/repo/catalog");
+        for path in [settle_path(dir), time_path(dir), staging_path(&dir.join("x"))] {
+            assert_eq!(path.parent(), Some(dir));
+            assert!(is_temporary_name(path.file_name().unwrap()), "{path:?}");
+        }
+        assert_ne!(settle_path(dir), settle_path(dir));
+        let uuid = Uuid::new_v4();
+        for name in [
+            "created".to_string(),
+            ".tmp.settle.notauuid".to_string(),
+            format!(".tmp.settle.{}", uuid.simple()),
+            format!(".tmp.other.{uuid}"),
+            format!("x.tmp.settle.{uuid}"),
+        ] {
+            assert!(!is_temporary_name(OsStr::new(&name)), "{name}");
+        }
+        assert!(!is_staging_name(settle_path(dir).file_name().unwrap()));
     }
 }

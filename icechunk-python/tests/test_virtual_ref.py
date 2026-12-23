@@ -560,9 +560,9 @@ def test_cannot_write_invalid_urls(any_spec_version: int | None) -> None:
         )
 
 
-def test_set_virtual_refs_arr_skips_empty_paths() -> None:
+def test_set_virtual_refs_arr_skips_empty_paths(spec_version: int | None) -> None:
     """Empty paths represent missing chunks and should be silently skipped."""
-    repo = Repository.create(storage=in_memory_storage())
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     store = session.store
 
@@ -587,7 +587,7 @@ def test_set_virtual_refs_arr_skips_empty_paths() -> None:
     assert sorted(locations) == ["s3://bucket/a.nc", "s3://bucket/c.nc"]
 
 
-def test_set_virtual_refs_preserves_url_parts() -> None:
+def test_set_virtual_refs_preserves_url_parts(spec_version: int | None) -> None:
     """Regression test for https://github.com/earth-mover/icechunk/issues/2218
 
     Virtual chunk locations used to drop userinfo, port, query and fragment from
@@ -599,7 +599,7 @@ def test_set_virtual_refs_preserves_url_parts() -> None:
     location = "https://user:pass@host.com:8443/a//b/../c.bin?versionId=42#frag"
     expected = location
 
-    repo = Repository.create(storage=in_memory_storage())
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     store = session.store
 

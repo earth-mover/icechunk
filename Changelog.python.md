@@ -4,14 +4,27 @@
 
 ### Features
 
-- New experimental `icechunk.filesystem_storage`: filesystem storage that is safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename and exclusive directory rename). It is opt-in; `local_filesystem_storage` is unchanged and still not safe for concurrent commits. `FilesystemStorage.convert_to_filesystem_layout()` converts a repository created with `local_filesystem_storage` or another backend, which `filesystem_storage` requires before opening it, and `FilesystemStorage.convert_to_object_store_layout()` converts back. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) in the storage guide.
-- Spec 2.2: repositories can list *writer features*, format features that a library must implement to modify them. A library refuses to modify a repository that lists a writer feature it doesn't implement. See the [version policy](https://icechunk.io/en/stable/reference/version-policy/).
+- New experimental `icechunk.filesystem_storage` for Icechunk 3 repositories: safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename), including shared and network filesystems, and crash consistent with `fsync`. `local_filesystem_storage` is unchanged, and now warns about concurrent commits only for Icechunk 1 and 2 repositories. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) for the requirements and limits per filesystem.
 
 ### Fixes
 
 - Icechunk opens repositories whose configuration holds settings it doesn't know or can't decode, such as keys added by later versions or virtual chunk containers for storage it doesn't support, ignores them, and keeps them unchanged when it changes the configuration.
 - Garbage collection deletes only files whose names are exactly the encoding of an object id of the right size; other files in `snapshots/`, `manifests/`, `transactions/` and `chunks/` are kept.
 - Reading a malformed repo info file, such as one whose snapshot parents are out of range or form a cycle, raises an error instead of crashing or hanging.
+
+## Python Icechunk Library 2.4.2
+
+### Fixes
+
+- Two hangs are fixed ([#2624](https://github.com/earth-mover/icechunk/pull/2624)):
+  - A pickle of an `IcechunkStore` while another thread lists a group.
+  - A pickle of an `IcechunkStore` inside a `Session.chunk_coordinates` loop.
+- `icechunk-js`: back-to-back commits, branch updates and tag updates no longer fail in the browser build ([#2596](https://github.com/earth-mover/icechunk/pull/2596)).
+- A latent memory-safety bug in `Repository.ancestry` on spec version 2 repositories is fixed ([#2606](https://github.com/earth-mover/icechunk/pull/2606)).
+
+### Performance
+
+- Manifest preload compiles the regular expressions of its condition once, instead of once for each manifest ([#2626](https://github.com/earth-mover/icechunk/pull/2626)).
 
 ## Python Icechunk Library 2.4.1
 

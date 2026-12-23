@@ -20,6 +20,7 @@ use super::{
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
 };
+use crate::ic3::{InvalidInput, invalid_input};
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
@@ -64,8 +65,9 @@ pub async fn compact(
     if let Some(unknown) =
         indexes.into_iter().flatten().find(|name| tip.index_by_name(name).is_none())
     {
-        return Err(invalid(format!("compaction of an unknown index: {unknown:?}")))
-            .inject();
+        return invalid_input(InvalidInput::IndexOperation(format!(
+            "unknown index {unknown:?} to compact"
+        )));
     }
     let selected = |name: &str| indexes.is_none_or(|names| names.contains(&name));
     // per index: its deltas, and how many of them, from the oldest, are folded

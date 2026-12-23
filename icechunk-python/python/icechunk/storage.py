@@ -77,9 +77,15 @@ def local_filesystem_storage(path: str) -> Storage:
 
     This Storage instance is not recommended for production data.
 
-    It is not safe for concurrent commits: two sessions committing at once can
-    both succeed, losing one of the commits. Use `filesystem_storage` when
-    several writers may commit to the repository.
+    It holds repositories of every spec version, on every platform.
+
+    - Icechunk 3 repositories: concurrent commits are safe on a local disk.
+      Writes are not fsynced.
+    - Icechunk 1 and 2 repositories: concurrent commits can be lost, and
+      Icechunk warns when it opens or creates one. Upgrade them to Icechunk 3
+      with `no_other_writers=True`.
+
+    Use `filesystem_storage` for shared and network filesystems.
     """
     return Storage.new_local_filesystem(path)
 
@@ -87,36 +93,27 @@ def local_filesystem_storage(path: str) -> Storage:
 def filesystem_storage(path: str, *, fsync: bool = True) -> FilesystemStorage:
     """Create a Storage instance that saves data in a filesystem, safe for concurrent writers.
 
-    This storage is experimental. Unlike `local_filesystem_storage`, it is safe
-    for concurrent writers on filesystems that meet the requirements in the
-    storage guide: hard links, atomic rename by name and exclusive directory
-    rename.
+    This storage is experimental and holds Icechunk 3 repositories only. It is
+    meant for shared and network filesystems and HPC clusters. Concurrent
+    commits are safe on filesystems that meet the requirements in the storage
+    guide: hard links, with `link` failing when the target exists, and atomic
+    rename over an existing file. Objects are ordinary files under `path`.
 
-    It stores the repository info in the filesystem layout: `repo.d/` holds
-    its versions, and the root has no `repo` object. The repository lists the
-    writer feature `filesystem-layout-v1`. Other storage backends and Icechunk
-    before 2.4.0 can't open it: to use it with them, convert it to
-    the object store layout with
-    `FilesystemStorage.convert_to_object_store_layout`, in place or on a copy.
-    Everything else is the same as in `local_filesystem_storage`.
-
-    Repositories in the object store layout are refused until converted with
-    `FilesystemStorage.convert_to_filesystem_layout`.
+    It refuses Icechunk 1 and 2 repositories. Upgrade them to Icechunk 3 first:
+    open them with `local_filesystem_storage` and upgrade with
+    `no_other_writers=True`.
 
     It is only available on Unix platforms; elsewhere it raises an error.
-    Icechunk 1 repositories are refused: migrate them to Icechunk 2 with
-    `local_filesystem_storage` first.
 
     Parameters
     ----------
     path: str
         The path to the root of the repository.
     fsync: bool
-        Whether to fsync data files after writes, and their directories before
-        each change. Turning it off risks losing writes after an OS crash or
-        power loss; it never affects safety between concurrent writers. The
-        fsyncs of the change itself always run: those of the repository info
-        and a conversion's backup.
+        Whether every write returns only once it is on disk. Turning it off
+        risks losing recent writes, or leaving references to missing objects,
+        after an OS crash or power loss; it never affects safety between
+        concurrent writers.
     """
     return Storage.new_filesystem(path, fsync=fsync)
 

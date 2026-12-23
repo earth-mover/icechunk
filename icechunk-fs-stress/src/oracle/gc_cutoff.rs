@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::{
-    log::{Op, OpResult, Record},
-    oracle::{History, Verdict, Warning, clock_allowance_ms, layout::died_by_ms},
+    layout::SUPERVISOR_SLOT,
+    log::{LogName, Op, OpResult, Record},
+    oracle::{History, Verdict, Warning, clock_allowance_ms},
 };
 
 /// A GC that may have landed: not a conflict, which is its change running
@@ -34,9 +35,7 @@ pub fn check_gc_cutoffs(history: &History, verdict: &mut Verdict) {
         })
         .collect();
     let may_have_landed = |id: &Uuid| {
-        outcomes.get(id).is_none_or(|(_, result)| {
-            !(matches!(result, OpResult::Conflict) || result.is_refusal())
-        })
+        outcomes.get(id).is_none_or(|(_, result)| !result.is_definite_failure())
     };
     let mut gcs = Vec::new();
     let mut commits = Vec::new();
@@ -108,6 +107,44 @@ pub fn missing_after_gc_cutoff(
         missing.push(key.to_owned());
     }
     true
+}
+
+/// A time by which the process of the worker log `name` had died, on its
+/// host's clock: its supervisor's external kill of it, logged once it was
+/// reaped, or the first start of a later incarnation of its slot, spawned
+/// once it was. `None` if neither was logged, as for a straggler killed at
+/// the end.
+pub fn died_by_ms(history: &History, name: &LogName) -> Option<i64> {
+    let incarnation = name.incarnation?;
+    let supervisor = LogName {
+        tag: name.tag.clone(),
+        slot: SUPERVISOR_SLOT.to_owned(),
+        incarnation: None,
+    };
+    let killed =
+        history.logs.get(&supervisor).into_iter().flatten().find_map(
+            |record| match record {
+                Record::ExternalKill { t_ms, slot, incarnation: killed }
+                    if *slot == name.slot && *killed == incarnation =>
+                {
+                    Some(*t_ms)
+                }
+                _ => None,
+            },
+        );
+    killed.or_else(|| {
+        let next =
+            LogName { incarnation: Some(incarnation.checked_add(1)?), ..name.clone() };
+        history
+            .logs
+            .range(next..)
+            .take_while(|(later, _)| later.tag == name.tag && later.slot == name.slot)
+            .filter_map(|(_, records)| match records.first()? {
+                Record::Start { t_ms, .. } => Some(*t_ms),
+                _ => None,
+            })
+            .min()
+    })
 }
 
 #[cfg(test)]
@@ -305,5 +342,50 @@ pub(crate) mod tests {
             panic!("{warned:?}")
         };
         assert_eq!(missing, &["transactions/XBD15"]);
+    }
+
+    #[test]
+    fn a_process_died_by_its_kill_or_its_next_incarnations_start() {
+        let log = |tag: &str, slot: &str, incarnation| LogName {
+            tag: tag.to_owned(),
+            slot: slot.to_owned(),
+            incarnation,
+        };
+        let killed = |t_ms, slot: &str, incarnation| Record::ExternalKill {
+            t_ms,
+            slot: slot.to_owned(),
+            incarnation,
+        };
+        let start = |t_ms| Record::Start {
+            t_ms,
+            host: "h".to_owned(),
+            slot: "1".to_owned(),
+            incarnation: 0,
+            pid: 1,
+        };
+        // Other slots', incarnations' and hosts' kills don't count.
+        let decoys = vec![killed(100, "2", 3), killed(110, "1", 2)];
+        let died = |kills: Vec<Record>, later_starts: bool| {
+            let mut logs = vec![
+                (log("h", "1", Some(3)), vec![start(5)]),
+                (log("h", SUPERVISOR_SLOT, None), kills),
+                (log("g", SUPERVISOR_SLOT, None), vec![killed(120, "1", 3)]),
+                (log("h", "2", Some(4)), vec![start(200)]),
+            ];
+            if later_starts {
+                logs.extend([
+                    (log("h", "1", Some(4)), vec![]),
+                    (log("h", "1", Some(5)), vec![start(400)]),
+                    (log("h", "1", Some(6)), vec![start(300)]),
+                ]);
+            }
+            let history =
+                History { logs: logs.into_iter().collect(), ..History::default() };
+            died_by_ms(&history, &log("h", "1", Some(3)))
+        };
+        assert_eq!(died(decoys.clone(), true), Some(300));
+        let kill = [decoys.clone(), vec![killed(250, "1", 3)]].concat();
+        assert_eq!(died(kill, true), Some(250));
+        assert_eq!(died(decoys, false), None);
     }
 }

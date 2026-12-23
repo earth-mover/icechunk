@@ -247,7 +247,10 @@ async fn merge_needs_spec_version_3() -> TestResult {
         .execute()
         .await?;
     let err = merge(&repo, "main", "main").await.expect_err("spec version 2");
-    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err.kind, RepositoryErrorKind::RequiresSpecVersion3 { version: 2, .. }),
+        "{err}"
+    );
     assert!(err.to_string().contains("spec version 2"), "{err}");
     Ok(())
 }

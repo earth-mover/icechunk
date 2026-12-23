@@ -61,12 +61,6 @@ fn check_fault_floor(history: &History, config: &RunConfig, verdict: &mut Verdic
     let mut at_point: BTreeMap<PointName, u64> = BTreeMap::new();
     for record in history.logs.values().flatten() {
         match record {
-            // The conversion scenario's converters, not the run's faults.
-            Record::Fault {
-                point,
-                action: FaultAction::Kill | FaultAction::Pause,
-                ..
-            } if point.is_conversion_step() => {}
             Record::Fault { action: FaultAction::Kill, point, .. } => {
                 kills += 1;
                 *at_point.entry(*point).or_default() += 1;
@@ -195,19 +189,9 @@ fn gaps(acks: impl Iterator<Item = i64>, start: i64, end: i64) -> Vec<(i64, i64)
 fn point_name(point: PointName) -> &'static str {
     match point {
         PointName::Staged => "staged",
-        PointName::Linked => "linked",
-        PointName::BeforeRename => "before_rename",
-        PointName::Renamed => "renamed",
-        PointName::BeforeTidyUp => "before_tidy_up",
-        PointName::FromObjectStoreBackup => "from_object_store_backup",
-        PointName::FromObjectStoreBuild => "from_object_store_build",
-        PointName::FromObjectStoreRenameDir => "from_object_store_rename_dir",
-        PointName::FromObjectStoreRepoUnlinked => "from_object_store_repo_unlinked",
-        PointName::ToObjectStoreBeforeChange => "to_object_store_before_change",
-        PointName::ToObjectStoreChange => "to_object_store_change",
-        PointName::ToObjectStoreRepoWritten => "to_object_store_repo_written",
-        PointName::ToObjectStoreRenameDir => "to_object_store_rename_dir",
-        PointName::ToObjectStoreDeleteDir => "to_object_store_delete_dir",
+        PointName::Placed => "placed",
+        PointName::NamesSynced => "names_synced",
+        PointName::Confirmed => "confirmed",
     }
 }
 
@@ -231,7 +215,7 @@ mod tests {
     fn quiet_config() -> RunConfig {
         let mut config = RunConfig::defaults(Mode::Storage, 1);
         config.faults.points =
-            vec![PointName::Linked, PointName::BeforeRename, PointName::BeforeTidyUp];
+            vec![PointName::Placed, PointName::NamesSynced, PointName::Confirmed];
         config.faults.kill_probability = 0.0;
         config.faults.pause_probability = 0.0;
         config.external_kill_every = None;
@@ -372,13 +356,13 @@ mod tests {
     #[test]
     fn fault_floor_shortfall_per_kind() {
         use FaultAction::{Kill, Pause, Sabotage};
-        use PointName::{BeforeRename, BeforeTidyUp, Linked};
+        use PointName::{Confirmed, NamesSynced, Placed};
         let enough = || {
             vec![
-                (worker("h", "0"), faults(Kill, &[Linked, BeforeRename, BeforeTidyUp])),
-                (worker("h", "1"), faults(Pause, &[Linked, BeforeRename, BeforeTidyUp])),
+                (worker("h", "0"), faults(Kill, &[Placed, NamesSynced, Confirmed])),
+                (worker("h", "1"), faults(Pause, &[Placed, NamesSynced, Confirmed])),
                 (supervisor("h"), external_kills(10)),
-                (worker("h", "2"), faults(Sabotage, &[BeforeRename, BeforeRename])),
+                (worker("h", "2"), faults(Sabotage, &[NamesSynced, NamesSynced])),
             ]
         };
         let verdict = check(&busy(enough()), &faulty_config(), false);
@@ -389,8 +373,8 @@ mod tests {
         assert_eq!(verdict.stats.faults["sabotage"], 2);
 
         let short = [
-            ("in_window_kill", worker("h", "0"), faults(Kill, &[Linked, BeforeRename])),
-            ("pause", worker("h", "1"), faults(Pause, &[Linked, BeforeTidyUp])),
+            ("in_window_kill", worker("h", "0"), faults(Kill, &[Placed, NamesSynced])),
+            ("pause", worker("h", "1"), faults(Pause, &[Placed, Confirmed])),
             ("external_kill", supervisor("h"), external_kills(9)),
         ];
         for (kind, name, records) in short {
@@ -409,39 +393,22 @@ mod tests {
                 "{kind}"
             );
         }
-
-        // The conversion scenario's kills of its converters don't count.
-        let mut logs = enough();
-        logs[0].1 = faults(Kill, &[Linked, BeforeRename]);
-        logs.push((
-            worker("scenario", "to-object-store"),
-            faults(Kill, &[PointName::ToObjectStoreChange]),
-        ));
-        let verdict = check(&busy(logs), &faulty_config(), false);
-        assert_eq!(
-            verdict.violations,
-            [Violation::FaultFloor {
-                kind: "in_window_kill".to_owned(),
-                fired: 2,
-                required: 3
-            }]
-        );
     }
 
     #[test]
     fn fault_floor_shortfall_per_point() {
         use FaultAction::{Kill, Pause};
-        use PointName::{BeforeRename, Linked};
+        use PointName::{NamesSynced, Placed};
         let logs = vec![
-            (worker("h", "0"), faults(Kill, &[Linked, Linked, BeforeRename])),
-            (worker("h", "1"), faults(Pause, &[Linked, Linked, BeforeRename])),
+            (worker("h", "0"), faults(Kill, &[Placed, Placed, NamesSynced])),
+            (worker("h", "1"), faults(Pause, &[Placed, Placed, NamesSynced])),
             (supervisor("h"), external_kills(10)),
         ];
         let verdict = check(&busy(logs), &faulty_config(), false);
         assert_eq!(
             verdict.violations,
             [Violation::FaultFloor {
-                kind: "per_point.before_tidy_up".to_owned(),
+                kind: "per_point.confirmed".to_owned(),
                 fired: 0,
                 required: 1
             }]
@@ -451,28 +418,24 @@ mod tests {
     #[test]
     fn fault_floor_ignores_disabled_kinds() {
         use FaultAction::Pause;
-        use PointName::{BeforeRename, BeforeTidyUp, Linked};
+        use PointName::{Confirmed, NamesSynced, Placed};
         let verdict = check(&busy(vec![]), &quiet_config(), false);
         assert_eq!(verdict.violations, []);
 
         // Pauses alone still need every point.
         let mut config = quiet_config();
         config.faults.pause_probability = 0.01;
-        let logs = vec![(
-            worker("h", "0"),
-            faults(Pause, &[Linked, BeforeRename, BeforeTidyUp]),
-        )];
+        let logs =
+            vec![(worker("h", "0"), faults(Pause, &[Placed, NamesSynced, Confirmed]))];
         let verdict = check(&busy(logs), &config, false);
         assert_eq!(verdict.violations, []);
-        let logs = vec![(
-            worker("h", "0"),
-            faults(Pause, &[Linked, BeforeRename, BeforeRename]),
-        )];
+        let logs =
+            vec![(worker("h", "0"), faults(Pause, &[Placed, NamesSynced, NamesSynced]))];
         let verdict = check(&busy(logs), &config, false);
         assert_eq!(
             verdict.violations,
             [Violation::FaultFloor {
-                kind: "per_point.before_tidy_up".to_owned(),
+                kind: "per_point.confirmed".to_owned(),
                 fired: 0,
                 required: 1
             }]

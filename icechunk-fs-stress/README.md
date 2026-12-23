@@ -4,8 +4,8 @@ A stress test for Icechunk's filesystem storage (`filesystem_storage` in
 Python, `FilesystemStorage` in Rust), the experimental backend designed to make
 concurrent commits safe on local and network filesystems.
 
-Many processes, on one or more hosts, update one repository at the same time,
-while the tool kills and pauses them in the middle of the commit protocol.
+Many processes, on one or more hosts, update one Icechunk 3 repository at the
+same time, while the tool kills and pauses them in the middle of their writes.
 Afterwards it checks that no acknowledged update was lost and that the
 repository recovers and cleans up.
 
@@ -21,35 +21,26 @@ shorter [testing guide](TESTING.md) instead of this README.
   must be in the final history, after the version it was based on, and the
   history may contain nothing that no worker attempted.
 - **Crash and pause recovery.** Workers are killed with `SIGKILL` and paused
-  at points inside the protocol, and each host also kills one of its workers
-  from outside every few seconds. No writer holds anything across protocol
-  steps, so the remaining writers must keep making progress whatever the dead
-  and paused ones left behind. After the run, a fresh writer must succeed
-  within 10 s.
+  at points inside each write, and each host also kills one of its workers
+  from outside every few seconds. No writer holds anything across writes, so
+  the remaining writers must keep making progress whatever the dead and
+  paused ones left behind. After the run, a fresh writer must succeed within
+  10 s.
 - **Modes**. Storage mode uses the filesystem storage directly, for high
   concurrency; repository mode uses the full Icechunk API, a higher level
   check at the price of less concurrency. See [Modes](#modes).
-- **The writer feature.** Every version that was current lists
-  `filesystem-layout-v1`, and its status is one the run sets. The first
-  version's number is its creation time in milliseconds.
 - **Status holds**, in repository mode with `--readonly-every`: no change
   lands while the status is `ReadOnly`.
 - **References.** In repository mode, every object the current version
-  references exists after the run.
-- **Conversions**, with `convert-scenario`: both conversions between the
-  object store layout and the filesystem layout, killed at every step and rerun, keep
-  every acknowledged change and leave only the target layout. See
-  [Conversion scenario](#conversion-scenario).
+  reaches exists after the run: snapshot objects, pages and chunks.
 - **Sweeping.** After the run, `verify` plants entries the sweep and GC must
-  never delete (canaries), sets the modification time of the protocol's
-  leftovers 25 hours into the past and sweeps them: with the storage's own
-  sweep in storage mode, with garbage collection in repository mode. Then
-  only `repo.d/` holding the marker and the one version it names, and the
-  data directories (`overwritten/`, `snapshots/`, `manifests/`,
-  `transactions/`, `chunks/`) may be left, and every canary must still be
-  there.
-
-Even with a passing run, remember the backend is experimental.
+  never delete (canaries), sets the modification time of every staging file
+  25 hours into the past and sweeps them: with the storage's own sweep in
+  storage mode, with garbage collection in repository mode. Then the storage
+  root may hold only Icechunk 3's directories (`catalog/`, `snapshots/`,
+  `nodes/`, `chunk-refs/`, `indexes/`, `chunks/`) and `recent`, no staging
+  file anywhere, and every canary must still be there. With `--gc` the GC
+  worker also checks the sweep during the run, see [Modes](#modes).
 
 ## Requirements
 
@@ -57,8 +48,8 @@ Even with a passing run, remember the backend is experimental.
   results are informative only (see below).
 - **One filesystem, mounted on every host.** The mount path may differ from
   host to host: every command takes the run root's path as this host sees it
-  (`--root`). The filesystem needs hard links, atomic rename by name and
-  exclusive directory rename; the backend doesn't check for them.
+  (`--root`). The filesystem needs hard links whose `EEXIST` the server
+  decides, and atomic rename over a file; the backend doesn't check for them.
 - **Synchronised clocks** (NTP) for runs on several hosts: the stall and
   start-skew checks compare timestamps from different hosts.
 - **The Rust toolchain** ([rustup](https://rustup.rs)), on every host or on a
@@ -142,11 +133,10 @@ an error of the tool itself or its setup.
    srun -N 3 --ntasks-per-node=1 /path/fs-stress workers --root /path/on/fs/stress-1
    ```
 
-   Each host registers and waits. Once `--hosts` hosts have registered, the all
-   start working at once. Every host
-   runs for `--duration` from the moment it sees the go, then waits for its
-   workers and writes its `done/` entry. `workers` and `verify` print progress
-   to stderr, like `run`.
+   Each host registers and waits. Once `--hosts` hosts have registered, they
+   all start working at once. Every host runs for `--duration` from the moment
+   it sees the go, then waits for its workers and writes its `done/` entry.
+   `workers` and `verify` print progress to stderr, like `run`.
 
 3. **On one host**, once the others finished, check the run:
 
@@ -216,9 +206,8 @@ Every other setting keeps its default. Only `--hosts` (`init`), `--workers`
 (workers per host, default 8) and `--max-backoff` (default 100ms) can change.
 
 The whole qualification needs up to about 10 GB of free space on the
-filesystem under test, whatever the number of hosts and workers; usually
-under 1 GB on network filesystems. Most of it is the backup of the repo info
-that Icechunk keeps in `storage/overwritten/` for every change.
+filesystem under test, whatever the number of hosts and workers: mostly the
+catalog roots, one file per change, which GC keeps.
 
 `qualify verify` (and `qualify run`) verifies each run as `verify` does, then
 writes the combined summary to `R/summary.txt`: the overall result and the
@@ -238,8 +227,8 @@ host was too late for either run, else 0. `qualify verify` and `qualify run`:
 
 ```
 R/qualify.json      the preset, hosts, workers, max back-off, the build
-R/storage-mode/     the storage-mode run's run root, with progress/ and stderr/
-R/repository-mode/  the repository-mode run's run root, with progress/ and stderr/
+R/storage-mode/     the storage-mode run root, with progress/ and stderr/
+R/repository-mode/  the repository-mode run root, with progress/ and stderr/
 R/summary.txt       the combined summary
 ```
 
@@ -249,8 +238,8 @@ R/summary.txt       the combined summary
 that doesn't need the filesystem: it copies the binary, checks the hosts,
 creates the run root, starts `workers` on every host, verifies, and copies
 the results back. It can also inject network faults on one host during the
-run. `scripts/remote.sh --help` summarises its options and commands. To try it on
-Lustre, BeeGFS, CephFS, NFS and GPFS without a cluster, the
+run. `scripts/remote.sh --help` summarises its options and commands. To try it
+on Lustre, BeeGFS, CephFS, NFS and GPFS without a cluster, the
 [VM lab](vms/README.md) creates servers and client hosts on one Linux machine
 and runs `remote.sh` on them.
 
@@ -298,9 +287,10 @@ r matrix /mnt/nfs /mnt/lustre -- --duration 2m
   down fails the preflight instead of hanging it. When `run` or `matrix`
   preflights with network faults on, it also checks the fault host's tools
   and removes leftover faults.
-- **`run [NET…] MOUNT MODE [ARGS…]`** runs `preflight`, then `init` on the first host
-  with `--hosts` set to the number of hosts and `ARGS`, then `workers` on
-  every host in parallel, then `verify` on the first host. It fetches the
+- **`run [NET…] MOUNT MODE [ARGS…]`** runs `preflight`, then `init` on the
+  first host with `--hosts` set to the number of hosts and `ARGS`, then
+  `workers` on every host in parallel, then `verify` on the first host. It
+  fetches the
   results, then deletes the run root if both the workers and `verify`
   succeeded, and keeps it otherwise. The run root is
   `MOUNT/fs-stress/<mount name>-<mode>-<timestamp>`. Progress goes to stderr,
@@ -381,12 +371,10 @@ scripts/remote.sh --hosts "…" --results … run --net-reset-every 15 /mnt/nfs 
 Start with resets every 15 s and nothing else. Kernel clients back off for
 seconds after a refused reconnect, so frequent resets, an outage or packet
 loss can keep the fault host from committing at all; the report then shows it
-as `Starved`. Check the `observed:` line of the summary (see
-[Reading the report](#reading-the-report)): `link_existed` or
-`rename_enoent.landed` means a lost reply reached the protocol. The file
-servers often hide lost replies: an NFS server's duplicate-request cache
-answers a resent request with the reply it already sent, and Lustre and
-CephFS reconstruct replies on resend.
+as `Starved`. A `LostReplyConflict` warning means a lost reply reached a
+create. The file servers often hide lost replies: an NFS server's
+duplicate-request cache answers a resent request with the reply it already
+sent, and Lustre and CephFS reconstruct replies on resend.
 
 ## Knobs
 
@@ -403,9 +391,9 @@ or `1h`.
 | `--kill-p` | `0.005` | probability of a kill at each fault point an attempt passes |
 | `--pause-p` | `0.005` | probability of a pause at each fault point |
 | `--pause` | `2s` | length of a pause |
-| `--fault-points` | `Linked,BeforeRename,BeforeTidyUp` | where kills and pauses happen; also `Staged`, `Renamed` |
+| `--fault-points` | `Staged,Placed,Confirmed` | where kills and pauses happen; also `NamesSynced` |
 | `--external-kill-every` | `3s` | how often each host kills one of its workers (never the status toggler), or `off` |
-| `--payload-bytes` | `1024` | storage mode: random padding per update |
+| `--payload-bytes` | `1024` | storage mode: random padding per root |
 | `--chunk-bytes` | `1024` | repository mode: chunk size |
 | `--gc` | off | repository mode: run expiration and garbage collection during the run |
 | `--gc-every` | `5s` | how often expiration and GC run |
@@ -415,19 +403,19 @@ or `1h`.
 | `--readonly-every` | off | repository mode: how often the status toggler sets the status `ReadOnly` |
 | `--readonly-hold` | `3s` | how long the status toggler holds `ReadOnly`; shorter than `--readonly-every` and the 30 s stall threshold |
 
-The fault points are steps of a change of the repository, described in
-[design doc 020](../design-docs/020-filesystem-storage.md#algorithm-overview).
-A change writes the new version to a staging file in `repo.d/` (`Staged`),
-links it as the next version (`Linked`), renames the marker that names the
-current version to name the new one (`BeforeRename`, then `Renamed` once it
-succeeded), and deletes the versions it made obsolete (`BeforeTidyUp`). Only
-the rename decides whether the change lands.
+The fault points are steps of a storage write or confirm:
+
+| Point | After |
+| --- | --- |
+| `Staged` | the object is written to a staging file next to its key |
+| `Placed` | the object is in place: linked, renamed or created |
+| `NamesSynced` | the directories on its path are fsynced |
+| `Confirmed` | a writer's confirm found the object present and durable, before the writer acknowledges its update or builds on another's |
 
 **`--pause`.** A paused writer holds nothing, so the others keep committing
 and the paused one comes back on a stale base: that is the race the pauses
-are for. A worker killed at `Linked` or `BeforeRename` leaves its next
-version in `repo.d/` until a later commit or the sweep deletes it. The stall
-threshold is 30 s.
+are for. A worker killed after `Staged` leaves its staging file until the
+sweep deletes it. The stall threshold is 30 s.
 
 **`--duration`.** Each kind of fault must fire a minimum number of times,
 otherwise the run fails with `FaultFloor`: 3 in-window kills, 3 pauses, 10
@@ -450,13 +438,20 @@ that lost a race waits a random 1 to 10 ms before its next attempt.
 
 ## Modes
 
-- **`storage`** exercises the backend's conditional update directly. Every
-  worker updates the same key, `repo`, with a real repo info whose metadata
-  holds the worker's payload, naming the version it replaces, and random
-  padding. Before each attempt it copies the current version to
-  `storage/overwritten/repo.<14 digits>.<id>`, the name the attempt's new
-  repo info gives its predecessor, as Icechunk does, so `verify` can rebuild
-  the whole chain of versions from these backups.
+- **`storage`** exercises the backend's create-only writes directly, with
+  Icechunk 3's commit protocol. Every worker races to create the next
+  catalog root, `catalog/roots/<xx>/<yy>/<n>`, with a create-only write. A
+  root names its writer, the attempt and the root it builds on, `n - 1`,
+  carries a fresh token and the token of the root below, and random padding.
+  Before each attempt the worker probes above the root it found before, or
+  above `recent` if that is newer, and confirms the newest root. After each
+  create it confirms the root: its own is acknowledged and copied to
+  `recent`, best effort; another's is a conflict; none is created again,
+  then "not applied". Each host also runs a reader, which finds the current
+  root the same way every 20 ms and logs it. `verify` checks that the roots
+  form one chain from `catalog/created`'s first one, each held by the
+  attempt acknowledged for it, that every root a reader saw is unchanged,
+  and that readers never went back.
 - **`repository`** goes through Icechunk's repository API. Workers commit to
   their own branch (55 %), commit to `main` with rebase (30 %), tag a
   snapshot of their branch (9 %), delete one of their tags (4 %), or delete
@@ -475,9 +470,18 @@ status toggler:
   before GC's cutoff and lands after it can reference what GC deleted, so the
   margin must exceed the longest commit: on a shared filesystem under load,
   over a minute. `init` refuses a `--duration` not longer than the margin,
-  since GC would delete nothing.
+  since GC would delete nothing. Before each GC the worker also plants, next
+  to `recent` and in a directory at the bottom of `chunks/` and of each
+  `catalog/` tree, a staging file aged past the sweep's and GC's cutoffs, a
+  young one and, below the top, a canary, then lists those directories
+  through the storage. The aged plants must be gone once a later GC is
+  acknowledged, the young ones must survive every GC that ends within 23
+  hours of them (the sweep's 24-hour floor, less an hour for the file
+  server's clock; a killed GC ends by the next GC worker's start or the
+  host's wind-down), the canaries also `verify`'s sweep, and no listing may
+  show a staging file.
 - **`--readonly-every`** (repository mode only: storage-mode workers write
-  repo infos below Icechunk's status check): the status toggler, which sets
+  catalog roots below Icechunk's status check): the status toggler, which sets
   the status `ReadOnly`, holds it for `--readonly-hold`, logs the current
   version and sets it `Online` again. Writers are refused meanwhile, and the
   current version at the end of the hold must be the `ReadOnly` change's.
@@ -497,32 +501,23 @@ filesystem type, local or network; the operation counts and faults fired;
 violations; warnings; how long the recovery write took; and notes. Last comes
 what to do next.
 
-Conflicts are normal: all workers race for the same key or branch, and most
+Conflicts are normal: all workers race for the same root or branch, and most
 attempts lose. The counts are in the stats. "Refused" counts operations the
-repository's status or layout refused: writers during a `ReadOnly` hold, and
-writers during an interrupted conversion. An attempt without an outcome ("unresolved")
-belongs to a killed worker. "Failed before intent" counts storage-mode
-attempts that couldn't read or back up `repo`, so they never tried to update
-it; see `AttemptFailures` below.
+repository's status refused: writers during a `ReadOnly` hold. An attempt
+without an outcome ("unresolved") belongs to a killed worker. "Failed before
+intent" counts storage-mode attempts that couldn't find the current root, so
+they never tried to create one; see `AttemptFailures` below. "Roots or
+commits" counts the catalog roots in storage mode and the commits that
+landed in repository mode.
 
-The `status toggler:` line counts the status toggler's `ReadOnly` holds.
+More lines, when they apply:
 
-The `observed:` line counts how commits of `repo` resolved a step whose
-outcome was in doubt:
-
-- `rename_enoent.lost_race`, `rename_enoent.superseded`: the commit rename
-  failed because another writer committed first. Most conflicts end here.
-- `rename_enoent.unproven`: the listing after a failed rename didn't yet show
-  the winner, so the attempt reported a conflict. A few per minute on network
-  filesystems are listing lag.
-- `rename_enoent.landed`: the rename failed, but our own marker is there, so
-  our rename landed and its reply was lost. The commit is acknowledged.
-- `link_existed`: linking our new version found the name taken. The name is
-  the hash of the content, so it holds our bytes: our own link, resent after a
-  lost reply.
-
-`landed` and `link_existed` only happen after lost replies. They show that a
-run exercised that path; they aren't failures.
+- `contention:` repository mode: the commits in `main`'s ancestry that
+  rebased before landing, and how many workers committed to `main`.
+- `GC sweep:` repository mode with `--gc`: the leftovers the acknowledged GCs
+  swept, and how many planted staging files were checked: aged ones, which
+  must be gone, and young ones, which must be kept.
+- `status toggler:` the status toggler's `ReadOnly` holds.
 
 A filesystem counts as a network filesystem unless its type is a known local
 one: ext2/3/4, XFS, Btrfs, ZFS, tmpfs, F2FS, bcachefs, overlay, vfat, exFAT,
@@ -534,15 +529,33 @@ any host is on a network filesystem, the whole run is judged as one.
 - **`LostUpdate`**: an acknowledged update is missing from the final history
   or follows a version other than its base, or an acknowledged deletion
   didn't remove what it deleted. This is what the tool exists to find.
-- **`Phantom`**: the history contains a version, snapshot or tag that no
-  worker attempted.
+- **`DoubleAck`**: storage mode: two attempts were acknowledged for one root.
+- **`Phantom`**: the history contains a root, snapshot or tag that no worker
+  attempted.
 - **`FalseConflict`**: on a local filesystem, an update that reported a
   conflict landed anyway, or a commit to `main` landed twice because its
   rebase ran into its own first landing.
-- **`BrokenHistory`**: the history can't be rebuilt: a missing backup, a
-  cycle, an unparsable payload or commit message, a current version that
-  can't be read, a `repo.d/` without exactly one marker and its version, or,
-  on the legacy-local backend, a missing `repo`.
+- **`BrokenChain`**: storage mode: `catalog/created` is missing or
+  malformed, the roots aren't contiguous from its first one, a root isn't
+  built on the one before it, on its token or on its change, doesn't decode
+  or isn't at its path, or a root a reader saw changed or vanished.
+- **`NotAppliedLanded`**: an update that reported "not applied" landed.
+- **`CatalogCorrupted`**: a writer, or the recovery write, found the
+  catalog's history forked: a root not built on the token of the confirmed
+  root below it.
+- **`ReaderWentBack`**: storage mode: a reader found an older root than one
+  it found before, without dropping that one as no longer in the history.
+- **`StaleRead`**: storage mode, on a local filesystem: a reader's search
+  found a root older than one acknowledged, by more than the clock
+  allowance, before the search began.
+- **`MisreportedCreate`**: storage mode, on a local filesystem: the storage
+  answered that a create-only write created a root that holds another
+  attempt, or that the root existed when it holds the attempt's own. The
+  writer's confirm hides both from every other check.
+- **`RecentNamesNoRoot`**: storage mode: `recent` doesn't hold exactly the
+  bytes of the root it names.
+- **`BrokenHistory`**: repository mode: the history can't be rebuilt: a
+  missing snapshot object, a cycle, an unparsable commit message.
 - **`Stall`**: on a local filesystem, no worker got an update acknowledged for
   longer than the stall threshold.
 - **`FaultFloor`**: a kind of fault fired fewer times than required, so the
@@ -550,31 +563,29 @@ any host is on a network filesystem, the whole run is judged as one.
 - **`Recovery`**: after the run, a fresh writer couldn't update within its
   deadline, setting the status `Online` failed, or aging or sweeping the
   repository failed.
-- **`Leftovers`**: after aging and sweeping, the storage root holds a
-  staging file (`<name>.staging.<id>`), `object_store`'s `repo#<n>`, a
-  `repo.d.tmp.<id>/` directory or, next to `repo.d/`, a `repo` file, or
-  `repo.d/` holds a version other than the marker's, a `stage.<id>` or a
-  staging file. `.nfs*` files, which an NFS client keeps for a while after a
-  deletion, are ignored.
+- **`Leftovers`**: after aging and sweeping, the storage root holds something
+  other than Icechunk 3's directories and `recent`, or a temporary file of
+  the storage anywhere: a staging file (`<name>.staging.<id>`), or a settle
+  or time file (`.tmp.settle.<id>`, `.tmp.time.<id>`). `.nfs*` files, which an NFS client keeps
+  for a while after a deletion, are ignored.
 - **`DataMismatch`**: repository mode: the chunk of an acknowledged commit,
   on a worker branch or on `main`, reads back with the wrong content or can't
   be read.
 - **`DeletedUnrecognized`**: the sweep or GC deleted a canary: an entry it
-  doesn't recognize, such as an unknown name or an object id that isn't
-  canonical.
+  doesn't recognize, such as an unknown name or an object id that isn't at
+  its canonical key.
+- **`UnsweptStaging`**: with `--gc`: a staging file planted aged past the
+  sweep's cutoff was still there after a later GC was acknowledged.
+- **`DeletedYoungStaging`**: with `--gc`: a GC deleted a planted staging file
+  younger than the sweep's cutoff, as it would delete a write in flight.
+- **`ListedStaging`**: with `--gc`: a listing through the storage showed a
+  staging file.
 - **`ChangeDuringReadOnlyHold`**: a change landed during a `ReadOnly` hold of
   the status toggler, or right after its `ReadOnly` change: the current
   version at the end of the hold wasn't the `ReadOnly` change's.
 - **`DanglingReference`**: repository mode: the current version references a
-  snapshot, manifest or transaction log that doesn't exist. See
+  snapshot object, page or chunk that doesn't exist. See
   `GcCutoffAfterSessionStart` for the one exception.
-- **`FeatureMissing`**: a version that was current doesn't list exactly
-  `filesystem-layout-v1`, or its status isn't one the run set.
-- **`InitialVersion`**: the first version's number isn't within the
-  milliseconds of its creation.
-- **`ConversionMismatch`**, **`ConversionEndState`**, **`OverwroteObjectStore`**,
-  **`DeletedHistory`**, **`WriterDuringConversion`**, **`ConversionRetried`**:
-  the conversion scenario's, see [Conversion scenario](#conversion-scenario).
 - **`Harness`**: the tool itself failed: malformed logs, a missing `done/`
   entry, a run that never started, a storage root that doesn't exist or holds
   no repository, or a run in which no operation of the workers landed (they
@@ -584,16 +595,17 @@ any host is on a network filesystem, the whole run is judged as one.
 ### Warnings
 
 - **`LostReplyConflict`**: on a network filesystem, an update that reported a
-  conflict landed anyway. This is the documented limitation of NFSv3 and
-  NFSv4.0, where a lost reply to the final rename can make a successful commit
-  report a conflict; see "Spurious conflicts" in the
-  [storage guide](../icechunk-python/docs/docs/guides/storage.md#requirements-and-limits-of-filesystem_storage)
-  and the
-  [design doc](../design-docs/020-filesystem-storage.md#accepted-limits).
-  Nothing is lost. On a local filesystem the same thing is a `FalseConflict`.
-- **`AmbiguousErrorLanded`**: an update that reported an error, rather than a
-  conflict, landed anyway. An error doesn't say whether the update happened,
-  so this is always a warning.
+  conflict landed anyway: a lost reply to its create, resent, found the
+  object it had already created. Nothing is lost. On a local filesystem the
+  same thing is a `FalseConflict`.
+- **`AmbiguousErrorLanded`**: an update that reported an error, such as
+  "outcome unknown", rather than a conflict or "not applied", landed anyway.
+  An error doesn't say whether the update happened, so this is always a
+  warning.
+- **`StaleRead`**, **`MisreportedCreate`**: the violations, on a network
+  filesystem. A lookup can miss a new root while the client caches the
+  directory, a resent create can answer that its own root existed, and a
+  server crash can lose a created root.
 - **`Stall`**: on a network filesystem, no worker got an update acknowledged
   for longer than the stall threshold. Network filesystems can freeze for a
   while, for example during a server failover.
@@ -601,188 +613,80 @@ any host is on a network filesystem, the whole run is judged as one.
   shared directory, or clocks out of sync.
 - **`Starved`**: one host went much longer without an acknowledged update than
   the run as a whole.
-- **`SubdirStaging`**: staging files below the top-level directory, such as in
-  `storage/overwritten/`. Killed writes leave them, and no sweep covers
-  subdirectories yet, so they are expected after a run with kills.
 - **`Stragglers`**: workers still running at their host's wind-down deadline,
   which were then killed.
-- **`AttemptFailures`**: storage mode: attempts that failed reading or
-  backing up `repo`, before logging their intent, with the first few messages.
-  They change nothing, so no other check sees them. A version whose bytes
-  don't hash to its name means a reader saw other bytes than the writer
-  wrote; send us the report.
-- **`UnknownEntries`**: names in the storage root or `repo.d/` that the layout
-  never creates and GC never deletes: someone else's, leftovers of removed
-  designs, or a bug.
-- **`ConversionRetried`**: the conversion scenario's, on a network
-  filesystem.
+- **`AttemptFailures`**: storage mode: attempts and reads that failed finding
+  the current root, before logging their intent, with the first few messages.
+  They change nothing, so no other check sees them.
+- **`NoRebases`**: repository mode: several workers committed to `main`, but
+  no commit in its ancestry rebased, so the run may not have exercised
+  contention.
 - **`GcCutoffAfterSessionStart`**: repository mode with `--gc`: a commit
   started before a GC's cutoff and was still running when that GC began, by
   more than the clock allowance on both counts, and the GC may have landed
   (its outcome isn't a conflict or a refusal). The run broke GC's
-  precondition: the spec requires the cutoff to be earlier than the start of
-  every session that may still commit. A storage stall longer than
-  `--gc-margin` does this. That GC may have deleted the commit's objects, so
-  the warning lists, and excuses, the missing snapshot file and transaction
-  log of the commit's acknowledged snapshot, which would otherwise be
-  `DanglingReference` or `BrokenHistory` violations. It also
-  lists the manifest or chunk, both written by the commit, that the
-  read-back of its chunk found missing, and excuses only that read-back's
-  `DataMismatch`: a missing manifest is still `DanglingReference`, the commit's
-  own as well as one a later commit inherited. Any other missing object, and
-  wrong bytes, are still violations. A larger `--gc-margin` avoids this
-  warning.
-- **`StaleRootListing`**: the conversion scenario's, on a network filesystem
-  only: a rerun of `convert_to_object_store_layout()` left `repo.d/`, whose
-  current version lacks the feature, because its listing of the storage root
-  missed `repo.d/`: it returned `NothingToConvert` next to the `repo` an
-  earlier run wrote, or failed with "the repository doesn't exist" before any
-  run wrote it. That is an
-  accepted limit (see "Rerun misses `repo.d`" in the
-  [design doc](../design-docs/020-filesystem-storage.md#accepted-limits));
-  the scenario runs the conversion again after the delay it names.
+  precondition: the cutoff must be earlier than the start of every session
+  that may still commit. A storage stall longer than `--gc-margin` does this.
+  That GC may have deleted the commit's objects, so the warning lists, and
+  excuses, the missing objects the commit wrote: its snapshot object, and the
+  pages and chunks it reaches that its parent doesn't (only the snapshot
+  object if the parent's own objects can't all be read). These would
+  otherwise be `DanglingReference`, `BrokenHistory` or `DataMismatch`
+  violations, in this commit or in a later one that inherited them. Any other
+  missing object, and wrong bytes, are still violations. A larger
+  `--gc-margin` avoids this warning.
 
 ## Selftest
 
-Optional. `selftest` shows that the checks would notice a broken protocol on
+Optional. `selftest` shows that the checks would notice a broken storage on
 your filesystem, rather than passing because they can't see anything:
 
 ```sh
 fs-stress selftest --root-parent /path/on/fs/selftest
 ```
 
-On this host only, it runs one case per broken protocol step and one on the
-old `local_filesystem_storage` backend, which overwrites `repo`
-unconditionally, in each mode (`--mode storage|repository|both`, default
-both) that can detect it. Each case names the violations that detect it:
+On this host only, it runs one case per sabotaged step, in each mode
+(`--mode storage|repository|both`, default both) that can detect it, and a
+control case that must pass:
 
-| Case | Modes | Detected by |
+| Case | Modes | Expected |
 | --- | --- | --- |
-| `skip-link`: commit without linking the new version's bytes | both | `LostUpdate`, `BrokenHistory` |
-| `rename-from-listed-marker`: rename the marker from wherever a listing shows it, not from the base, so there is no compare | both | `LostUpdate`, `BrokenHistory` |
-| `trust-rename-enoent`: treat a failed rename as a success without listing again | both | `LostUpdate`, `BrokenHistory` |
-| `ack-unproven`: treat a failed rename as a success whenever the listing after it doesn't prove the outcome | both | `LostUpdate`, `BrokenHistory` |
-| `tidy-up-deletes-current`: the tidy-up also deletes the version just committed | both | `LostUpdate`, `BrokenHistory` |
-| `delete-above-marker`: the tidy-up and the sweep also delete versions newer than the marker, which other writers are about to commit | both | `LostUpdate`, `BrokenHistory` |
-| `unlink-base-before-rename`: delete the base's version before the rename, with kills in between | both | `LostUpdate`, `BrokenHistory` |
-| `link-after-rename`: rename first and link the bytes after, with kills in between | both | `LostUpdate`, `BrokenHistory` |
-| `delete-winner-file`: a writer that lost a race deletes the winner's version instead of its own | both | `LostUpdate`, `BrokenHistory` |
-| `ack-superseded-without-proof`: acknowledge an attempt whose listing shows a marker past its own without the lost-reply check | both | `LostUpdate` |
-| `from-object-store-without-provenance`: the rerun of an interrupted conversion from the object store layout unlinks `repo` without the provenance check | repository | `ConversionEndState` |
-| `to-object-store-without-change`: the conversion to the object store layout writes the version it read, converted, as `repo` without its change | repository | `LostUpdate` |
-| `delete-dir-before-repo-write`: the conversion to the object store layout deletes `repo.d` before writing `repo` | repository | `ConversionEndState`, `DeletedHistory`, `LostUpdate` |
+| `create-overwrites`: a create-only write replaces an existing object | both | `LostUpdate`, `DoubleAck`, `BrokenChain`, `BrokenHistory`, `CatalogCorrupted` or `MisreportedCreate` |
+| `create-ignores-existing`: a create that finds the object reports success without comparing bytes | storage | `MisreportedCreate` |
+| `create-reports-exists`: a create that placed its object reports that it existed | storage | `MisreportedCreate` |
+| `sweep-ignores-cutoff`: GC's sweep deletes staging files of any age | repository | `DeletedYoungStaging` |
+| `listing-shows-staging`: listings include staging files | repository | `ListedStaging` |
+| `reader-no-probe`: readers take `recent`'s root without probing above it | storage | `ReaderWentBack` or `StaleRead` |
+| `kill-after-link`: no sabotage; writers are killed right after placing an object, with probability 0.02 | both | none: the run passes |
 
-Writers pause before the rename, so that others commit in between, and the
-supervisor restarts killed workers. A broken-protocol case is *detected* when
-the sabotage fired and the run failed with one of its violations, or the
-repository is too damaged to read; a legacy-backend case when it lost an
-update. Notes on some cases:
+The writer's confirm after each create finds the root that is there, so a
+misreported create changes nothing above the storage: only storage mode,
+which logs the storage's answers, sees it. These break crash durability or
+the protocol's crash recovery, which only an OS or server crash shows;
+`selftest` lists them as not run:
 
-- `delete-above-marker`: the self-test exercises only the tidy-up half, since
-  no sweep runs while writers are live; a unit test in icechunk-fs
-  `repo_d/sweep.rs` covers the sweep half.
-- `unlink-base-before-rename`: a writer killed after unlinking its base
-  leaves the marker without bytes only until another writer that read that
-  base renames past it. Under eight writers one almost always does, so the
-  case runs at most two and kills before the rename with probability 0.3.
-- The three conversion cases run the [conversion scenario](#conversion-scenario)
-  for one round without a stress phase or random kills, with what makes their
-  sabotage matter: `from-object-store-without-provenance` kills the first run
-  after its directory rename and replaces `repo` with a status change, as an
-  object-store-layout writer makes it, before the rerun, which must then stop
-  and keep it; `to-object-store-without-change` lands a commit right after
-  the conversion read the current version, as a stale listing would hide it
-  from the conversion on a network filesystem; `delete-dir-before-repo-write`
-  kills the first run of the conversion to the object store layout once it
-  deleted `repo.d`, which the sabotage does before writing `repo`.
+| Sabotage | What it breaks |
+| --- | --- |
+| `skip-settle` | writes and confirms skip the settle |
+| `skip-second-read` | a confirm takes its first read |
+| `skip-list-check` | a confirm skips the listing |
+| `skip-top-confirm` | storage mode: the search takes the newest root unconfirmed |
+| `fixed-token` | storage mode: a root's token depends only on its number, so roots of different changes at one number share it. A root a crash lost and another change replaced then passes the base-token check of the root built on the lost one: writers build on the fork instead of failing with `CatalogCorrupted`. After such a crash, `BrokenChain` shows it: the root above is built on a change the root below doesn't hold |
 
-Cases run for `--duration` (default `20s`); the legacy-backend cases run at
-most 10 s, with 64-byte payloads, and the conversion cases a few seconds. The
-run roots of detected cases are deleted; the others are kept and printed.
-The exit code is 0 if every case was detected, 1 if one was missed, 3 if a
-case couldn't be run.
+Writers pause after placing an object, and in the sabotage cases after a
+confirm found one, so that others race them on stale bases; the supervisor
+restarts killed workers. Under `reader-no-probe` they pause before placing
+an object instead, so that `recent` goes back. The two repository-only
+cases run with a GC every second whose margin outlasts the run, so it
+deletes only leftovers. A sabotage case is *detected* when the sabotage
+fired and the run failed with one of its violations, or the repository is
+too damaged to read. The control case *passes* when kills fired and the run
+passed.
 
-## Conversion scenario
-
-```sh
-fs-stress convert-scenario --root /path/on/fs/convert-1
-```
-
-On this host only, on one repository, in rounds (`--rounds`, default 2):
-
-1. In round 1, it creates a repository in the object store layout through
-   `local_filesystem_storage` and commits to it (`--object-store-commits`, default
-   3).
-2. It converts it to the filesystem layout with
-   `convert_to_filesystem_layout()`.
-3. A stress phase in repository mode with GC, `--workers` (default 8) for
-   `--duration` (default `1m`; `0s` for none), checked by `verify` as any
-   run, with every earlier round's operations.
-4. It converts it to the object store layout with `convert_to_object_store_layout()`.
-5. It commits to it in the object store layout again.
-
-Each run of a conversion is a child process (`fs-stress conversion`), run
-again after a kill until it finishes. In every round each conversion has one
-guaranteed kill with `SIGKILL`: from the object store layout at one of its steps,
-chosen at random; to the object store layout right after its change or its
-write of `repo`, chosen at random, so that C7 runs. Once that kill landed, every
-later run is killed at a random step with probability `--conversion-kill-p`
-(default `0.3`). The
-summary's notes list the steps runs were killed at and how many writers C7
-tried. A run can end before its guaranteed step (a rerun that fails as under
-stale listings); the next run of that conversion then gets the same step. A
-scenario that finished in which no conversion from the object store layout was
-killed or C7 never ran fails with a `Harness` violation; one that ended early
-on a violation says so in a note instead. Only the conversions run
-during a conversion, as they require. A stress phase's `run.json` names the
-shared `storage/`, so its workers and `verify`, which get only the phase's
-run root, use it. It checks:
-
-- **C1**: no acknowledged change is lost: the stress phase's `verify`, and the
-  repository oracle through `local_filesystem_storage` after each conversion
-  to the object store layout, over the logs of every round so far.
-- **C2** (`ConversionMismatch`): a conversion changes only the writer feature
-  and the ops log: the repo info it wrote (`repo`, or the current version of
-  `repo.d/`) is the one it backed up, named on its new ops-log entry, with the
-  feature added or removed and one status change on top.
-- **C3** (`ConversionEndState`): a finished conversion leaves the target
-  layout and nothing else: to the object store layout, a `repo` without writer
-  features, no `repo.d/` and no `repo.d.tmp.*`; from it, `repo.d/` with one
-  marker whose version lists the feature, no `repo` and no `repo.d.tmp.*`. A
-  conversion that can't finish is a `ConversionEndState` too, and ends the
-  scenario.
-- **C4** (`InitialVersion`): the first version a conversion from the object store
-  layout builds is numbered by the time of the conversion.
-- **C5** (`OverwroteObjectStore`): after the commits in the object store layout,
-  nothing has made `repo` list the feature again or created `repo.d/`.
-- **C6** (`DeletedHistory`): after every run of a conversion to the object store
-  layout, killed or not, `repo.d/` is gone only if `repo` holds that
-  conversion's version without the feature.
-- **C7** (`WriterDuringConversion`): after a run of the conversion to the
-  object store layout killed right after its change or its write of `repo`, while the
-  current version lacks the feature, a writer through `filesystem_storage`
-  must fail with the error that says to rerun `convert_to_object_store_layout()`.
-  Runs killed at later steps, once `repo.d/` is renamed aside, try no writer.
-- **Reruns** (`ConversionRetried`): a rerun that fails as only stale listings
-  make it fail (relisting ran out) is retried; that is a warning on a network
-  filesystem and a violation on a local one.
-- **Reruns that miss `repo.d/`** (`StaleRootListing`): on a network
-  filesystem, a rerun of the conversion to the object store layout whose listing
-  of the storage root misses `repo.d/` leaves it: it returns `NothingToConvert`
-  next to the `repo` an earlier run wrote, the conversion's version without
-  the feature, or, killed before that write, fails with "the repository doesn't
-  exist". That is an
-  accepted limit, cured by running the conversion again once the listing
-  refreshes, so the scenario warns and runs it again, up to 9 times, after
-  0.5, 1, 2, 4 and 8 s, then 16 s each: 79.5 s in all, chosen to exceed the
-  longest time NFS caches directory attributes (`acdirmax`, 60 s by default).
-  These reruns don't count toward the conversion's 12 runs. If `repo.d/` is
-  still missed after the last, that is a `ConversionEndState` saying so. On a
-  local filesystem the same end state is a `ConversionEndState` right away.
-
-It prints a summary and writes `report.json` and `summary.txt` in its root,
-with every violation of the stress phases too; each phase's `verify` report
-is in `phase-<k>/report.json`. The exit codes are `verify`'s.
+Cases run for `--duration` (default `20s`). The run roots of cases that
+behaved as expected are deleted; the others are kept and printed. The exit
+code is 0 if every case behaved as expected, 1 if a sabotage was missed or
+the control failed, 3 if a case couldn't be run.
 
 ## What to send us
 
@@ -793,8 +697,8 @@ fs-stress bundle --root /path/on/fs/stress-1
 This packs the results into one file,
 `fs-stress-<pass|fail>-<UTC time>.tar.gz` in the current directory, and
 prints its path and size. `--output FILE` names another file; `bundle` never
-overwrites one. It takes a run root, a qualification's root or a conversion
-scenario's root. Send the file in the #icechunk channel of the
+overwrites one. It takes a run root or a qualification's root. Send the file
+in the #icechunk channel of the
 [Earthmover community Slack](https://join.slack.com/t/earthmover-community/shared_invite/zt-2cwje92ir-xU3CfdG8BI~4CJOJy~sceQ)
 or in a direct message to an Icechunk developer there, or open an
 [issue](https://github.com/earth-mover/icechunk/issues) without attaching it,
@@ -802,14 +706,17 @@ and we'll contact you with a private way to send it. Tell us anything unusual
 about the setup (mount options, server, load).
 
 The file holds every file under the root (`run.json`, `control`, `go`,
-`hosts/`, `done/`, `logs/`, `progress/`, `stderr/`, `report.json`, `summary.txt`, `qualify.json`,
-`scenario.json`), but none of the repository's data under `storage/`, and no
-earlier bundles. If any run didn't pass or has no report, the file also holds
-every repository's `repo` (if it has one), `repo.d/` and a listing, `storage-listing.txt`:
-every entry under `storage/` with its size and modification time. `bundle.json` gives the fs-stress build, when and
-with which command the file was made, and the files left out: symbolic
-links, other files that aren't regular files, and files that vanished or
-failed to read.
+`hosts/`, `done/`, `logs/`, `progress/`, `stderr/`, `report.json`,
+`summary.txt`, `qualify.json`), but none of the repository's data under
+`storage/`, and no earlier bundles. If any run didn't pass or has no report,
+the file also holds every repository's `recent` and `catalog/`, but only the
+newest catalog roots, up to 64 MiB of them per repository, and a listing,
+`storage-listing.txt`: every entry under `storage/` with its size and
+modification time. A failed qualification's file is typically 100 to 170 MB.
+`bundle.json` gives the fs-stress build, when and with which command the file
+was made, the catalog roots left out with their sizes, and the files left out:
+symbolic links, other files that aren't regular files, and files that vanished
+or failed to read.
 
 **The file identifies your systems.** It contains hostnames, the
 filesystem's mount line (which includes the file server's name and the
@@ -831,15 +738,16 @@ only processes it started itself.
 
 - **Never point it at a real repository.** `init` and `run` refuse a run root
   that isn't empty, and create a new repository under `storage/`.
-- **Disk.** `init` prints an upper bound on the data volume, assuming 1000
-  operations per second per worker: per operation, in storage mode the
-  padding plus 4 KiB for the rest of a repo info, in repository mode the
-  chunk plus 8 KiB. In storage mode every update attempt first writes a
-  backup to `storage/overwritten/`. Repo info files are compressed, so the
-  random padding takes about three quarters of `--payload-bytes` on disk.
-- **Memory.** In storage mode, `verify` reads the backups one at a time and
-  keeps a few hundred bytes for each distinct backed-up version, never their
-  padding. It does hold every worker's log records in memory.
+- **Disk.** `init` prints an upper bound on the data volume. Every catalog
+  root stays, one per change:
+  - storage mode, at 1000 operations per second per worker: the padding plus
+    4 KiB per root;
+  - repository mode, at 20 changes per second per worker: the chunk plus
+    8 KiB per commit, and per root 96 KiB plus 64 bytes for each tag so far,
+    so the roots grow with the square of the run's length. A local 10-minute
+    run left 30,000 roots of 50 to 125 KB.
+- **Memory.** `verify` holds every worker's log records in memory, and in
+  storage mode every root, padding included.
 
 ## The run root
 
@@ -852,10 +760,9 @@ R/hosts/<tag>.json  each registered host: hostname, kernel, mount line, fs type,
 R/done/<tag>.json   each finished host
 R/logs/             logs, one JSON record per line:
   <tag>.<slot>.<n>.log   worker <slot>'s incarnation n: 0, 1, … for writers,
-                         gc and toggler for the GC worker and the status
-                         toggler
+                         reader for storage mode's reader, gc and toggler
+                         for the GC worker and the status toggler
   <tag>.supervisor.log   the host's supervisor: spawns and external kills
-  init.init.0.log        init: the first version's number
   verify.recovery.0.log  verify's recovery write
 R/stderr/<tag>.txt  the stderr of the host's workers: warnings and panics
 R/storage/          the repository
@@ -863,24 +770,8 @@ R/report.json       written by verify
 R/summary.txt       what verify printed
 ```
 
-The host tags `init`, `verify` and `scenario` are reserved, and so is the
-slot `supervisor`.
-
-The conversion scenario's root:
-
-```
-R/scenario.json     its configuration, which its converters read
-R/storage/          the repository, shared by every round
-R/phase-<k>/        round k: a run root on R/storage/ (run.json, control, go,
-                    hosts/, done/, report.json and summary.txt for its
-                    stress phase) whose logs/ also hold
-                    scenario.<slot>.<n>.log: the converters
-                    (from-object-store, to-object-store, n counting runs), the
-                    commits in the object store layout (object-store) and
-                    the writers during an interrupted conversion (writer)
-R/report.json       the scenario's report
-R/summary.txt       what the scenario printed
-```
+The host tags `init` and `verify` are reserved, and so is the slot
+`supervisor`.
 
 Nothing in the run root records where the filesystem is mounted on each host,
 apart from the mount line in `hosts/*.json`, which is informational.
@@ -894,9 +785,6 @@ From the repository root, with the dev profile:
   The run root is deleted if the run passes and kept, with its path printed,
   if it fails.
 - `just fs-stress-selftest [parent] [args…]`: `selftest` under `parent`.
-- `cargo run --release -p icechunk-fs-stress -- convert-scenario --root R`:
-  the conversion scenario (there is no `just` target); any `fs-stress` binary
-  runs it as `fs-stress convert-scenario --root R`.
 - `just fs-stress-process-tests`: the ignored tests that spawn stress
   processes. `just test` runs the others.
 - `just fs-stress-static`: the static binary for other hosts.

@@ -11,7 +11,7 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use icechunk_types::error::ICResultCtxExt as _;
 
 use crate::{
-    asset_manager::Modification,
+    asset_manager::{Modification, check_modifiable},
     compat::{MaybeSendBoxStream, maybe_send_boxed},
     feature_flags::{
         COMMIT_FLAG, FeatureFlag, MOVE_NODE_FLAG, feature_flags_of, find_feature_flag_id,
@@ -106,16 +106,14 @@ impl Repository {
     }
 
     /// Refuses unless the repository can be modified (see
-    /// [`crate::asset_manager::AssetManager::ensure_modifiable`]). Returns the repo info
+    /// [`crate::asset_manager::check_modifiable`]). Returns the repo info
     /// it checked.
     pub(super) async fn fail_unless_modifiable_v3(
         &self,
         error_msg: &str,
     ) -> RepositoryResult<Arc<RepoInfoV3>> {
         let info = self.repo_info_v3().await?;
-        self.asset_manager
-            .ensure_modifiable(&info.data, Modification::Any, Some(error_msg))
-            .await?;
+        check_modifiable(&info.data, Modification::Any, Some(error_msg))?;
         Ok(info)
     }
 

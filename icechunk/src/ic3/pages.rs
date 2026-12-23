@@ -172,7 +172,7 @@ mod tests {
     fn group(path: &str, id: u8) -> NodeRecord {
         NodeRecord {
             key: node_key(&Path::new(path).unwrap()),
-            id: crate::format::NodeId::new([id; 16]),
+            id: crate::format::NodeId::new([id; 20]),
             doc: split_doc(br#"{"zarr_format":3,"node_type":"group"}"#).unwrap(),
             body: RecordBody::Group,
         }

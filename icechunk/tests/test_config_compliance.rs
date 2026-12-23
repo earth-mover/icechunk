@@ -17,7 +17,7 @@ use icechunk::{
         v3::{
             ids::{RECENT, catalog_root_path},
             page::{ObjectKind, encode_object},
-            repo_info::{Op, encode_repo_info},
+            repo_info::{ChangeId, Op, RootToken, encode_repo_info},
         },
     },
     new_in_memory_storage,
@@ -112,7 +112,9 @@ async fn write_stored_config(repo: &Repository, config: &Value) -> TestResult {
     let n = latest.n + 1;
     let mut next = latest.data.clone();
     next.config = Some(flexbuffers::to_vec(config)?);
-    next.nonce = [n as u8; 12];
+    next.token = RootToken([n as u8; 12]);
+    next.change_id = ChangeId([n as u8; 12]);
+    next.base_token = latest.data.token;
     next.ops.insert(
         n,
         Op {

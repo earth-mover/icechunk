@@ -210,8 +210,8 @@ fn gets_under(requests: &[(Req, String)], prefix: &str) -> usize {
         .count()
 }
 
-fn is_injected(err: &dyn Error) -> bool {
-    err.to_string().contains("injected failure")
+fn is_unknown(err: &dyn Error) -> bool {
+    err.to_string().contains("the update may have been applied")
 }
 
 #[tokio_test]
@@ -349,11 +349,22 @@ async fn merge_base_of_a_long_fork() -> TestResult {
 }
 
 #[tokio_test]
-async fn a_crash_before_the_version() -> TestResult {
+async fn a_failed_root_create_is_sent_again() -> TestResult {
     let (repo, storage, recorder, ids) = repo_with(3).await?;
     recorder.arm(Fault { req: Req::Create, prefix: "catalog/roots/", after: None });
+    let next = commit(&repo, "main", "next").await?;
+    let reopened = reopen(&storage).await?;
+    assert_eq!(ancestry_ids(&reopened, &main_tip()).await?[..2], [next, ids[3].clone()]);
+    Ok(())
+}
+
+#[tokio_test]
+async fn a_crash_before_the_version() -> TestResult {
+    let (repo, storage, recorder, ids) = repo_with(3).await?;
+    recorder.crash(Fault { req: Req::Create, prefix: "catalog/roots/", after: None });
     let err = commit(&repo, "main", "lost").await.expect_err("the version PUT fails");
-    assert!(is_injected(err.as_ref()), "{err}");
+    assert!(is_unknown(err.as_ref()), "{err}");
+    recorder.disarm();
     assert_eq!(reopen(&storage).await?.lookup_branch("main").await?, ids[3]);
 
     let next = commit(&repo, "main", "next").await?;
@@ -383,7 +394,7 @@ async fn a_failed_recent_write_is_ignored() -> TestResult {
 #[tokio_test]
 async fn a_crash_after_a_flush() -> TestResult {
     let (repo, storage, recorder, mut ids) = repo_with(20).await?;
-    recorder.arm(Fault {
+    recorder.crash(Fault {
         req: Req::Create,
         prefix: "catalog/roots/",
         after: Some((Req::Put, "catalog/")),
@@ -394,9 +405,10 @@ async fn a_crash_after_a_flush() -> TestResult {
         match commit(&repo, "main", &format!("commit {}", ids.len())).await {
             Ok(id) => ids.push(id),
             Err(err) => {
-                assert!(is_injected(err.as_ref()), "{err}");
+                assert!(is_unknown(err.as_ref()), "{err}");
                 assert!(!crashed, "a second crash");
                 assert!(flushed(&recorder.take_requests()));
+                recorder.disarm();
                 crashed = true;
                 let id = commit(&repo, "main", &format!("commit {}", ids.len())).await?;
                 let requests = recorder.take_requests();
@@ -481,11 +493,12 @@ async fn a_late_creator_cannot_root_a_second_history() -> TestResult {
     // a rival creator whose check for a first root came before A's reservation
     let rival = reopen(&storage).await?;
     let first = rival.asset_manager().write_initial_snapshot_v3().await?;
+    recorder.hide_next_get("recent");
     recorder.hide_next_get("catalog/created");
     recorder.take_requests();
     let err = rival
         .asset_manager()
-        .create_repo_info_v3(&first, None, &[])
+        .create_repo_info_v3(&first, None)
         .await
         .expect_err("the repository exists");
     assert!(matches!(err.kind, RepositoryErrorKind::RepoInfoUpdated), "{err}");
@@ -495,7 +508,6 @@ async fn a_late_creator_cannot_root_a_second_history() -> TestResult {
         requests.contains(&(Req::Create, "catalog/created".to_string())),
         "{requests:?}"
     );
-    assert!(requests.contains(&(Req::Get, catalog_root_path(created))));
     let versions: Vec<_> = requests
         .iter()
         .filter(|(req, path)| *req == Req::Create && path.starts_with("catalog/roots/"))
@@ -520,9 +532,10 @@ async fn a_late_creator_cannot_root_a_second_history() -> TestResult {
 #[tokio_test]
 async fn a_creation_after_a_crash_uses_the_reserved_number() -> TestResult {
     let (storage, recorder) = recorded_storage().await;
-    recorder.arm(Fault { req: Req::Create, prefix: "catalog/roots/", after: None });
+    recorder.crash(Fault { req: Req::Create, prefix: "catalog/roots/", after: None });
     let err = create_v3(&storage, &tiny()).await.expect_err("the version create fails");
-    assert!(is_injected(err.as_ref()), "{err}");
+    assert!(is_unknown(err.as_ref()), "{err}");
+    recorder.disarm();
     let reserved: u64 = recorder
         .take_requests()
         .into_iter()
@@ -537,12 +550,19 @@ async fn a_creation_after_a_crash_uses_the_reserved_number() -> TestResult {
         })
         .ok_or("no version create")?;
     tokio::time::sleep(Duration::from_millis(3)).await;
+    let err = Repository::open(Arc::clone(&storage))
+        .execute()
+        .await
+        .err()
+        .ok_or("an unfinished creation opened")?;
+    assert!(matches!(err.kind, RepositoryErrorKind::CreationUnfinished), "{err}");
+    assert!(!Repository::exists(Arc::clone(&storage), None).await?);
 
+    // the root isn't clean, but holds only the creation's leftovers
     let config = RepositoryConfig { ic3: Some(tiny()), ..RepositoryConfig::default() };
     let repo = Repository::create(Arc::clone(&storage))
         .spec_version(SpecVersionBin::V3)
         .config(config)
-        .check_clean_root(false)
         .execute()
         .await?;
     let cached = repo.asset_manager().last_seen_repo_info_v3()?.ok_or("no version")?;
@@ -559,6 +579,91 @@ async fn a_creation_after_a_crash_uses_the_reserved_number() -> TestResult {
         .await?
         .ok_or("no version")?;
     assert_eq!(stored, cached);
+    Ok(())
+}
+
+/// A creation that crashed at its create-only writes under `prefix`, and the
+/// first version number it reserved, if it got that far.
+async fn crashed_creation(
+    prefix: &'static str,
+) -> Result<(Shared, Option<u64>), Box<dyn Error>> {
+    let (storage, recorder) = recorded_storage().await;
+    recorder.crash(Fault { req: Req::Create, prefix, after: None });
+    let err = create_v3(&storage, &tiny()).await.expect_err("the creation crashes");
+    assert!(is_unknown(err.as_ref()), "{err}");
+    recorder.disarm();
+    let reserved = recorder.take_requests().into_iter().find_map(|(req, path)| {
+        (req == Req::Create)
+            .then_some(path)?
+            .strip_prefix("catalog/roots/")?
+            .rsplit('/')
+            .next()?
+            .parse::<u64>()
+            .ok()
+    });
+    Ok((storage, reserved))
+}
+
+#[tokio_test]
+async fn create_and_open_or_create_resume_an_unfinished_creation() -> TestResult {
+    // after `catalog/created`, or after only the initial snapshot
+    for (prefix, reserves) in [("catalog/roots/", true), ("catalog/created", false)] {
+        for or_create in [false, true] {
+            let (storage, reserved) = crashed_creation(prefix).await?;
+            assert_eq!(reserved.is_some(), reserves, "{prefix}");
+            assert!(!Repository::exists(Arc::clone(&storage), None).await?, "{prefix}");
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let config =
+                RepositoryConfig { ic3: Some(tiny()), ..RepositoryConfig::default() };
+            let repo = if or_create {
+                Repository::open_or_create(Arc::clone(&storage))
+                    .spec_version(SpecVersionBin::V3)
+                    .config(config)
+                    .execute()
+                    .await?
+            } else {
+                Repository::create(Arc::clone(&storage))
+                    .spec_version(SpecVersionBin::V3)
+                    .config(config)
+                    .execute()
+                    .await?
+            };
+            let created = repo.asset_manager().last_seen_repo_info_v3()?.ok_or("none")?;
+            if let Some(reserved) = reserved {
+                assert_eq!(created.n, reserved, "{prefix} {or_create}");
+            }
+            let reopened = reopen(&storage).await?;
+            assert_eq!(reopened.asset_manager().fetch_repo_info_v3().await?.n, created.n);
+            assert_eq!(ops(&reopened).await?, [UpdateType::RepoInitializedUpdate]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio_test]
+async fn an_unfinished_creation_with_other_files_isnt_resumed() -> TestResult {
+    let (storage, _) = crashed_creation("catalog/roots/").await?;
+    let settings = Settings::default();
+    let ctx = StorageContext::unattributed(&settings);
+    storage
+        .put_object(
+            &ctx,
+            "other",
+            Bytes::from_static(b"x"),
+            None,
+            vec![],
+            WriteHint::Atomic,
+        )
+        .await?;
+    let config = RepositoryConfig { ic3: Some(tiny()), ..RepositoryConfig::default() };
+    let err = Repository::create(Arc::clone(&storage))
+        .spec_version(SpecVersionBin::V3)
+        .config(config)
+        .execute()
+        .await
+        .err()
+        .ok_or("created over another file")?;
+    assert!(matches!(err.kind, RepositoryErrorKind::ParentDirectoryNotClean), "{err}");
     Ok(())
 }
 
@@ -627,5 +732,23 @@ async fn a_read_only_storage_refuses_changes() -> TestResult {
         .collect();
     assert!(writes.is_empty(), "{writes:?}");
     assert_eq!(reopen(&storage).await?.lookup_branch("main").await?, ids[1]);
+    Ok(())
+}
+
+/// On the filesystem storage too: its listings show the leftovers under the same keys.
+#[cfg(all(feature = "fs", unix))]
+#[tokio_test]
+async fn create_resumes_an_unfinished_creation_on_the_filesystem() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let storage = crate::storage::new_filesystem_storage(dir.path()).await?;
+    let created = create_v3(&storage, &tiny()).await?;
+    let n = created.asset_manager().last_seen_repo_info_v3()?.ok_or("none")?.n;
+    // as if the creation crashed before its first root
+    std::fs::remove_file(dir.path().join(catalog_root_path(n)))?;
+    std::fs::remove_file(dir.path().join("recent"))?;
+    assert!(!Repository::exists(Arc::clone(&storage), None).await?);
+
+    let resumed = create_v3(&storage, &tiny()).await?;
+    assert_eq!(resumed.asset_manager().last_seen_repo_info_v3()?.ok_or("none")?.n, n);
     Ok(())
 }

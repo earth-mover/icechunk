@@ -18,15 +18,16 @@ use super::{
     index::{
         IndexDefinition, IndexOp, btree_data,
         delta::{DeltaEntry, delta_entries, merge_newest_wins, tier_plan, write_delta},
-        ensure_indexes_supported, invalid_def,
+        ensure_indexes_supported,
         maintain::{IndexOrigin, build_indexes_except, def_entries, plan_index_ops},
     },
-    invalid,
+    invalid, malformed,
     pack::TreePolicy,
     read::{self, in_grid, key_order_coords, record_refs},
     snapshot::{SnapshotV3, TreeSel},
     tree::TreeReader,
 };
+use crate::ic3::{InvalidInput, invalid_input};
 use crate::{
     RepositoryConfig,
     asset_manager::AssetManager,
@@ -73,6 +74,21 @@ pub struct CommitResult {
     pub assigned: HashMap<NodeId, NodeId>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The salt of every commit stamp `write_snapshot` draws in this task, so tests
+    /// can make two snapshots' stamps collide.
+    pub(crate) static FIXED_SALT: u128;
+}
+
+fn commit_stamp(generation: u64) -> RepositoryResult<CommitStamp> {
+    #[cfg(test)]
+    if let Ok(salt) = FIXED_SALT.try_with(|salt| *salt) {
+        return CommitStamp::new(generation, salt).or_repo();
+    }
+    CommitStamp::random(generation).or_repo()
+}
+
 /// Writes the pages and the snapshot of a commit on `req.base`; the repo info is
 /// left to the caller.
 pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResult> {
@@ -81,7 +97,7 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
 
     let base = am.fetch_snapshot_v3(base).await.inject()?;
     ensure_indexes_supported(&base)?;
-    let stamp = CommitStamp::random(base.data.generation).or_repo().inject()?;
+    let stamp = commit_stamp(base.data.generation).inject()?;
     let generation = base
         .data
         .generation
@@ -165,8 +181,6 @@ pub async fn write_snapshot(req: CommitRequest<'_>) -> SessionResult<CommitResul
 /// Now, truncated to µs, but strictly after every snapshot of `after`: see
 /// [`timestamp_after`].
 pub(super) fn flushed_after(after: &[&SnapshotV3]) -> DateTime<Utc> {
-    // FIXME(ic3): clock-drift check (IC2 fails beyond 600 s against the object
-    // store's clock) not implemented.
     let now = Utc::now().trunc_subsecs(6);
     after
         .iter()
@@ -246,13 +260,18 @@ impl IndexPlan {
                 IndexOrigin::Created(n) => Ok((IndexId::new(stamp, n), def, None)),
             })
             .collect::<SessionResult<Vec<_>>>()?;
+        // adopted definitions come from a stored snapshot, not from the caller
         for (id, def) in adopted {
-            def.validate()?;
+            if let Err(e) = def.validate() {
+                return Err(malformed(format!("the adopted index {:?}: {e}", def.name)))
+                    .inject();
+            }
             if defs.iter().any(|(i, d, _)| i == id || d.name == def.name) {
-                return invalid_def(format!(
+                return Err(invalid(format!(
                     "the adopted index {:?} ({id:?}) collides with an existing one",
                     def.name
-                ));
+                )))
+                .inject();
             }
             defs.push((*id, def.clone(), None));
         }
@@ -816,7 +835,12 @@ pub(super) fn in_key_order(
 }
 
 fn parse_doc(path: &Path, user_data: &[u8]) -> SessionResult<Doc> {
-    split_doc(user_data).map_err(|e| invalid(format!("metadata of {path}: {e}"))).inject()
+    split_doc(user_data).or_else(|e| {
+        invalid_input(InvalidInput::Metadata {
+            path: path.clone(),
+            message: e.to_string(),
+        })
+    })
 }
 
 /// An update of the record of node `id` at `path`; `replace` returns `None` when the

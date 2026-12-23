@@ -59,9 +59,7 @@ def test_error_kind_enum_in_sync_with_rust() -> None:
 
 
 @pytest.fixture
-def repo(request: pytest.FixtureRequest) -> ic.Repository:
-    # an indirect parameter pins the spec version
-    spec_version = getattr(request, "param", None)
+def repo(spec_version: int | None) -> ic.Repository:
     repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     root = zarr.group(store=session.store)
@@ -91,7 +89,7 @@ def test_commit_conflict(conflicted_session: ic.Session) -> None:
     assert err.actual_parent is not None
 
 
-@pytest.mark.parametrize("repo", [2, 3], indirect=True)
+@pytest.mark.parametrize("spec_version", [2, 3])
 def test_rebase_failed(repo: ic.Repository, conflicted_session: ic.Session) -> None:
     ic3 = repo.spec_version == ic.SpecVersion.v3
     solver = ic.MergeConflictResolver() if ic3 else ic.ConflictDetector()
@@ -115,7 +113,7 @@ def test_branch_update_conflict(repo: ic.Repository) -> None:
     assert "branch update conflict" in str(err)
 
 
-@pytest.mark.parametrize("repo", [2, 3], indirect=True)
+@pytest.mark.parametrize("spec_version", [2, 3])
 def test_node_not_found(repo: ic.Repository) -> None:
     session = repo.rearrange_session("main")
     with pytest.raises(KeyError) as excinfo:
@@ -275,7 +273,7 @@ def set_first_parent_offset(buf: bytearray, parent_offset: int) -> None:
 
 
 def test_repo_info_with_an_old_spec_version_is_a_format_error(tmp_path: Path) -> None:
-    # FIXME(ic3): pinned to spec version 2: edits the spec 2 `repo` object
+    # IC2 only: edits the spec 2 `repo` object
     ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=2)
     edit_repo_info(tmp_path / "repo", lambda buf: set_spec_version(buf, 1))
     with pytest.raises(ic.FormatError) as excinfo:
@@ -284,13 +282,53 @@ def test_repo_info_with_an_old_spec_version_is_a_format_error(tmp_path: Path) ->
 
 
 def test_malformed_repo_info_is_a_format_error(tmp_path: Path) -> None:
-    # FIXME(ic3): pinned to spec version 2: edits the spec 2 `repo` object
+    # IC2 only: edits the spec 2 `repo` object
     ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=2)
     # the only snapshot's parent is out of range
     edit_repo_info(tmp_path / "repo", lambda buf: set_first_parent_offset(buf, 7))
     with pytest.raises(ic.FormatError, match="malformed repo info") as excinfo:
         ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))
     assert excinfo.value.kind == ic.ErrorKind.INVALID_FILE_FORMAT
+
+
+def v3_repo_info_objects(root: Path) -> list[Path]:
+    """Every stored version of an Icechunk 3 repo info: the catalog roots and `recent`."""
+    roots = [p for p in (root / "catalog" / "roots").rglob("*") if p.is_file()]
+    assert roots
+    return [*roots, root / "recent"]
+
+
+SPEC_VERSION_OFFSET = 36
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [lambda data: b"garbage", lambda data: data[: len(data) // 2]],
+    ids=["garbage", "truncated"],
+)
+def test_malformed_v3_repo_info_is_a_format_error(
+    tmp_path: Path, corrupt: Callable[[bytes], bytes]
+) -> None:
+    ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=3)
+    for path in v3_repo_info_objects(tmp_path):
+        path.write_bytes(corrupt(path.read_bytes()))
+    with pytest.raises(ic.FormatError, match="malformed ic3 object") as excinfo:
+        ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))
+    assert excinfo.value.kind == ic.ErrorKind.INVALID_FILE_FORMAT
+
+
+@pytest.mark.parametrize("version", [2, 9])
+def test_v3_repo_info_with_another_spec_version_is_a_format_error(
+    tmp_path: Path, version: int
+) -> None:
+    ic.Repository.create(ic.local_filesystem_storage(str(tmp_path)), spec_version=3)
+    for path in v3_repo_info_objects(tmp_path):
+        data = bytearray(path.read_bytes())
+        data[SPEC_VERSION_OFFSET] = version
+        path.write_bytes(data)
+    with pytest.raises(ic.FormatError) as excinfo:
+        ic.Repository.open(ic.local_filesystem_storage(str(tmp_path)))
+    assert excinfo.value.kind == ic.ErrorKind.UNSUPPORTED_SPEC_VERSION
 
 
 @pytest.mark.parametrize(
@@ -349,3 +387,14 @@ def test_default_messages_preserved() -> None:
     )
     r = ic.RebaseFailedError("SNAP1", [])
     assert str(r) == "Rebase failed on snapshot SNAP1: 0 conflicts found"
+
+
+async def test_zarr_json_v3_cannot_store_is_invalid_input() -> None:
+    # valid JSON that ic3 can't store: a lone surrogate in an attribute
+    doc = b'{"node_type":"group","zarr_format":3,"attributes":{"a":"\\ud800"}}'
+    repo = ic.Repository.create(ic.in_memory_storage(), spec_version=3)
+    session = repo.writable_session("main")
+    buffer = zarr.core.buffer.default_buffer_prototype().buffer.from_bytes(doc)
+    with pytest.raises(ic.InvalidInputError, match="invalid metadata of /") as excinfo:
+        await session.store.set("zarr.json", buffer)
+    assert excinfo.value.kind == ic.ErrorKind.BAD_METADATA

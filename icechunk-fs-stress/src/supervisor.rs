@@ -12,105 +12,92 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
-use icechunk::storage::{GetModifiedResult, StorageContext};
 use rand::{RngExt as _, rngs::StdRng};
 
 use crate::{
-    config::{Backend, Mode, RunConfig, WorkerId, write_new_linked},
+    config::{Mode, RunConfig, write_new_linked},
     control::{
         BARRIER_POLL, Control, WaitOutcome, read_control, wait_for_go_reporting,
         write_control,
     },
     env_info::HostDone,
-    layout::{INIT_TAG, RunRoot, SCENARIO_TAG, VERIFY_TAG, is_valid_tag},
-    log::{
-        FaultAction, LogWriter, OpResult, Record, now_ms, read_appended, start_worker_log,
-    },
+    layout::{INIT_TAG, RunRoot, VERIFY_TAG, is_valid_tag},
+    log::{FaultAction, LogWriter, OpResult, Record, now_ms, read_appended},
     progress::{BRIEF_EVERY, Progress, RunLabel},
     repo_mode, storage_mode,
     toggler::TOGGLER_SLOT,
 };
 
 /// Creates the run root: the layout, `run.json`, the mode's initial state,
-/// and finally `control`, so no host can join a half-initialized run. On the
-/// filesystem backend it logs the first version's `N` to `init`'s log.
+/// and finally `control`, so no host can join a half-initialized run.
 pub async fn init(root: &RunRoot, config: &RunConfig) -> anyhow::Result<()> {
     config.validate()?;
     root.create_dirs()?;
     config.write_new(root)?;
-    let t_before_ms = now_ms();
     match config.mode {
         Mode::Storage => storage_mode::init(root, config).await?,
         Mode::Repository => repo_mode::init(root, config).await?,
     }
-    let t_after_ms = now_ms();
-    if config.backend == Backend::Filesystem {
-        log_init_version(root, config, t_before_ms, t_after_ms).await?;
-    }
     write_control(root, &Control::Wait).context("writing control")
 }
 
-/// The slot of `init`'s log.
-const INIT_SLOT: &str = "init";
-
-/// Logs [`Record::InitVersion`] with the `N` of the current version, which
-/// no worker has changed yet, to `logs/init.init.0.log`.
-pub async fn log_init_version(
-    root: &RunRoot,
-    config: &RunConfig,
-    t_before_ms: i64,
-    t_after_ms: i64,
-) -> anyhow::Result<()> {
-    let storage = storage_mode::storage(root, config, None).await?;
-    let settings = storage.default_settings().await?;
-    let ctx = StorageContext::unattributed(&settings);
-    let GetModifiedResult::Modified { new_version, .. } =
-        storage.get_object_conditional(&ctx, storage_mode::REPO_KEY, None).await?
-    else {
-        bail!("reading the first version returned no version");
-    };
-    let n = new_version
-        .generation()
-        .and_then(|generation| generation.parse().ok())
-        .with_context(|| format!("the first version {new_version:?} has no number"))?;
-    let who =
-        WorkerId { tag: INIT_TAG.to_owned(), slot: INIT_SLOT.to_owned(), incarnation: 0 };
-    start_worker_log(root, &who)?
-        .append(&Record::InitVersion { n, t_before_ms, t_after_ms })
-        .context("logging the first version")
+/// The operation rate [`data_volume_estimate`] assumes. A repository-mode
+/// operation is a whole change: a commit or a ref update.
+pub fn assumed_ops_per_second_per_worker(mode: Mode) -> u64 {
+    match mode {
+        Mode::Storage => 1000,
+        Mode::Repository => 20,
+    }
 }
 
-pub const ASSUMED_OPS_PER_SECOND_PER_WORKER: u64 = 1000;
-/// A repo info file around a payload's padding, its ops log full.
+/// A root's JSON around its padding, rounded up to a filesystem block.
 const PAYLOAD_OVERHEAD_BYTES: u64 = 4 * 1024;
-/// Snapshot, manifest, transaction log and `repo` rewrite.
+/// A commit's snapshot and node page, each rounded up to a filesystem block.
 const COMMIT_OVERHEAD_BYTES: u64 = 8 * 1024;
+/// A catalog root without its tags: the snapshot entries and ops it keeps up to
+/// their flush marks (64 and 16 KiB), the embedded tree tops and the branches.
+const CATALOG_ROOT_BASE_BYTES: u64 = 96 * 1024;
+/// What each tag adds to every later catalog root.
+const CATALOG_ROOT_TAG_BYTES: u64 = 64;
+/// The percentage of repository-mode operations that create a tag.
+const TAG_PERCENT: u64 = 9;
 
 /// An upper bound on the bytes a run leaves under `storage/`, assuming
-/// [`ASSUMED_OPS_PER_SECOND_PER_WORKER`] and the default worker count.
+/// [`assumed_ops_per_second_per_worker`] and the default worker count. Every
+/// root stays: in repository mode one per change, which grows with the tags.
 pub fn data_volume_estimate(config: &RunConfig) -> u64 {
     let workers = u64::from(config.hosts) * u64::from(config.workers_per_host_default);
     let duration_ms = u64::try_from(config.duration.as_millis()).unwrap_or(u64::MAX);
-    let ops = ASSUMED_OPS_PER_SECOND_PER_WORKER
+    let ops = assumed_ops_per_second_per_worker(config.mode)
         .saturating_mul(workers)
         .saturating_mul(duration_ms)
         / 1000;
+    let changes = ops.saturating_add(1);
     let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    let per_op = match config.mode {
-        // The backup of every update's base, plus `repo` itself.
-        Mode::Storage => bytes(config.payload_bytes) + PAYLOAD_OVERHEAD_BYTES,
-        Mode::Repository => bytes(config.chunk_bytes) + COMMIT_OVERHEAD_BYTES,
-    };
-    per_op.saturating_mul(ops.saturating_add(1))
+    match config.mode {
+        Mode::Storage => {
+            (bytes(config.payload_bytes) + PAYLOAD_OVERHEAD_BYTES).saturating_mul(changes)
+        }
+        Mode::Repository => {
+            let fixed = bytes(config.chunk_bytes)
+                + COMMIT_OVERHEAD_BYTES
+                + CATALOG_ROOT_BASE_BYTES;
+            // The k-th root holds at most k·TAG_PERCENT/100 tags.
+            let tags = (CATALOG_ROOT_TAG_BYTES * TAG_PERCENT)
+                .saturating_mul(changes)
+                .saturating_mul(changes)
+                / 200;
+            fixed.saturating_mul(changes).saturating_add(tags)
+        }
+    }
 }
 
-/// A host's tag must be valid and not one of verify's, init's or the
-/// scenario's.
+/// A host's tag must be valid and not verify's or init's.
 pub fn check_tag(tag: &str) -> anyhow::Result<()> {
     ensure!(is_valid_tag(tag), "invalid tag {tag:?}");
-    for reserved in [VERIFY_TAG, INIT_TAG, SCENARIO_TAG] {
+    for reserved in [VERIFY_TAG, INIT_TAG] {
         ensure!(tag != reserved, "the tag {reserved:?} is reserved");
     }
     Ok(())
@@ -153,7 +140,7 @@ pub const GC_SLOT: &str = "gc";
 
 const TICK: Duration = Duration::from_millis(100);
 const CONTROL_EVERY: Duration = Duration::from_secs(1);
-const WIND_DOWN_SLACK: Duration = Duration::from_secs(30);
+pub(crate) const WIND_DOWN_SLACK: Duration = Duration::from_secs(30);
 
 /// Registers this host, waits for the go, and runs `workers` worker processes
 /// (plus the GC worker and the status toggler on the first participant, if
@@ -211,6 +198,9 @@ pub async fn workers_with_go_after(
 
     let until = go_seen_at + config.duration;
     let mut slots: Vec<String> = (0..workers).map(|i| i.to_string()).collect();
+    if config.mode == Mode::Storage {
+        slots.push(storage_mode::READER_SLOT.to_owned());
+    }
     if participants.first() == Some(&tag) {
         if config.mode == Mode::Repository && config.gc.is_some() {
             slots.push(GC_SLOT.to_owned());
@@ -633,7 +623,14 @@ mod tests {
 
         config.mode = Mode::Repository;
         config.chunk_bytes = 1024;
-        assert_eq!(data_volume_estimate(&config), (1024 + 8192) * (ops + 1));
+        let changes = 20 * 2 * 3 * 10 + 1;
+        let roots = 96 * 1024 * changes + 64 * 9 * changes * changes / 200;
+        assert_eq!(data_volume_estimate(&config), (1024 + 8192) * changes + roots);
+        // the tags make a long run's roots grow faster than its operations
+        config.duration = Duration::from_secs(3600);
+        let hour = data_volume_estimate(&config);
+        config.duration = Duration::from_secs(360);
+        assert!(hour > 11 * data_volume_estimate(&config));
 
         config.duration = Duration::MAX;
         assert_eq!(data_volume_estimate(&config), u64::MAX);
@@ -657,7 +654,7 @@ mod tests {
         let fault = |action| Record::Fault {
             t_ms: 3,
             action,
-            point: crate::config::PointName::BeforeRename,
+            point: crate::config::PointName::Placed,
         };
         log.append(&fault(FaultAction::Pause)).unwrap();
         let expected = ProgressCounts {

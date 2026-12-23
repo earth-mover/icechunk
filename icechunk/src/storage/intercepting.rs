@@ -12,9 +12,9 @@ use futures::{Stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-    PutCondition, RepositoryCreation, Settings, Storage, StorageContext, StorageError,
-    StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
+    Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult,
+    ListInfo, PutCondition, RepositoryCreation, Settings, SpecVersionBin, Storage,
+    StorageContext, StorageError, StorageInfo, StorageResult, VersionInfo,
     VersionedUpdateResult, WriteHint,
 };
 
@@ -23,15 +23,42 @@ type Backend<'a> = &'a (dyn Storage + Send + Sync);
 /// The calls tests intercept. Each one defaults to forwarding to `backend`.
 #[async_trait]
 pub(crate) trait Intercept: fmt::Debug + Send + Sync {
+    async fn server_time(
+        &self,
+        backend: Backend<'_>,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        backend.server_time(ctx, path).await
+    }
+
     async fn can_write(&self, backend: Backend<'_>) -> StorageResult<bool> {
         backend.can_write().await
     }
 
-    async fn writer_features(
+    async fn minimum_spec_version(
         &self,
         backend: Backend<'_>,
-    ) -> StorageResult<StorageWriterFeatures> {
-        backend.writer_features().await
+    ) -> StorageResult<SpecVersionBin> {
+        backend.minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(
+        &self,
+        backend: Backend<'_>,
+    ) -> StorageResult<bool> {
+        backend.supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        backend: Backend<'_>,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+        held: bool,
+    ) -> StorageResult<Confirmed> {
+        backend.confirm(ctx, path, who, held).await
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -178,8 +205,22 @@ impl Storage for InterceptingStorage {
         self.intercept.can_write(self.backend.as_ref()).await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
-        self.intercept.writer_features(self.backend.as_ref()).await
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
+        self.intercept.minimum_spec_version(self.backend.as_ref()).await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        self.intercept.supports_conditional_updates(self.backend.as_ref()).await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+        held: bool,
+    ) -> StorageResult<Confirmed> {
+        self.intercept.confirm(self.backend.as_ref(), ctx, path, who, held).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
@@ -319,6 +360,14 @@ impl Storage for InterceptingStorage {
         path: &str,
     ) -> StorageResult<DateTime<Utc>> {
         self.backend.get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        self.intercept.server_time(self.backend.as_ref(), ctx, path).await
     }
 
     async fn get_object_conditional(

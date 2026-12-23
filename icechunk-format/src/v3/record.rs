@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use super::{
     V3Error, V3Result,
     fields::{Doc, reassemble},
-    ids::CommitStamp,
+    ids::{CommitStamp, STAMP_LEN},
     keys::path_from_node_key,
     varint::{get_uvarint, get_uvarint_usize, put_uvarint},
 };
@@ -315,8 +315,8 @@ pub(crate) fn get_array_meta(buf: &[u8]) -> V3Result<MetaEntry> {
     };
 
     let refs_stamp = if r.flag()? {
-        let b = r.bytes(12)?;
-        let mut stamp = [0u8; 12];
+        let b = r.bytes(STAMP_LEN)?;
+        let mut stamp = [0u8; STAMP_LEN];
         stamp.copy_from_slice(b);
         Some(CommitStamp(stamp))
     } else {

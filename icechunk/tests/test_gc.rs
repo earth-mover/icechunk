@@ -1,7 +1,7 @@
 // The Icechunk 2 suite: transaction logs, manifests and re-parenting are spec
 // version 2 results. Expiration and GC on spec version 3 are in `test_ic3_gc.rs`;
 // two tests here run on both versions.
-// FIXME(ic3): the diff, rebase and inspect tests here are pinned to spec version 2.
+// FIXME(ic3): the diff and rebase tests here are pinned to spec version 2.
 
 use std::{
     num::{NonZeroU16, NonZeroUsize},
@@ -48,14 +48,6 @@ async fn test_gc_in_minio_spec_v1() -> Result<(), Box<dyn std::error::Error>> {
 async fn test_gc_in_minio_spec_v2() -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("test_gc_v2_{}", Utc::now().timestamp_millis());
     let storage = common::make_minio_integration_storage(prefix, &Permission::Modify)?;
-    do_test_gc(storage, Some(SpecVersionBin::V2)).await
-}
-
-#[cfg(all(feature = "fs", unix))]
-#[tokio_test]
-async fn test_gc_in_filesystem() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
     do_test_gc(storage, Some(SpecVersionBin::V2)).await
 }
 
@@ -426,15 +418,6 @@ async fn test_expire_and_garbage_collect_in_minio()
         format!("test_expire_and_garbage_collect_{}", Utc::now().timestamp_millis());
     let storage: Arc<dyn Storage + Send + Sync> =
         common::make_minio_integration_storage(prefix, &Permission::Modify)?;
-    do_test_expire_and_garbage_collect(storage).await
-}
-
-#[cfg(all(feature = "fs", unix))]
-#[tokio_test]
-async fn test_expire_and_garbage_collect_in_filesystem()
--> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
-    let storage = icechunk::storage::new_filesystem_storage(dir.path()).await?;
     do_test_expire_and_garbage_collect(storage).await
 }
 

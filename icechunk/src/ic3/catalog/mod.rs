@@ -8,6 +8,7 @@ pub(crate) mod ops;
 pub(crate) mod snapshots;
 pub(crate) mod squash;
 pub(crate) mod store;
+pub use store::StoredVersion;
 #[cfg(test)]
 mod tests;
 

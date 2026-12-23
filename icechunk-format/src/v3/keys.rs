@@ -1,13 +1,12 @@
 //! Node keys (N§3.4) and chunk-refs keys (N§3.5). `•` is `00 01`, `›` is `00 02`,
 //! and a `00` byte of a name is stored as `00 FF`.
 
-use super::{V3Error, V3Result};
+use super::{V3Error, V3Result, ids::NODE_ID_LEN};
 use crate::{NodeId, Path};
 
 const CHILD: [u8; 2] = [0, 1];
 const GROUP: [u8; 2] = [0, 2];
 const ESCAPED_NUL: u8 = 0xFF;
-const ID_LEN: usize = 16;
 
 /// Appends `name` with every `00` byte stored as `00 FF`.
 pub(crate) fn escape_into(out: &mut Vec<u8>, name: &[u8]) {
@@ -153,7 +152,7 @@ pub fn chunk_refs_key(
     coords: &[u32],
     order: Option<&[u8]>,
 ) -> V3Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(ID_LEN + 4 * coords.len());
+    let mut out = Vec::with_capacity(NODE_ID_LEN + 4 * coords.len());
     out.extend_from_slice(&id.0);
     match order {
         None => out.extend(coords.iter().flat_map(|c| c.to_be_bytes())),
@@ -182,7 +181,7 @@ pub fn split_chunk_refs_key(
     let bad = || {
         V3Error::Malformed(format!("chunk-refs key of {} bytes, ndim {ndim}", key.len()))
     };
-    let (id, rest) = key.split_first_chunk::<ID_LEN>().ok_or_else(bad)?;
+    let (id, rest) = key.split_first_chunk::<NODE_ID_LEN>().ok_or_else(bad)?;
     if Some(rest.len()) != ndim.checked_mul(4) {
         return Err(bad());
     }
@@ -254,16 +253,16 @@ mod tests {
             (a, b, order) in (0usize..4).prop_flat_map(|n| {
                 let coord = prop_oneof![0u32..3, any::<u32>()];
                 let coords = proptest::collection::vec(coord, n);
-                let id = prop_oneof![Just([0u8; 16]), Just([1u8; 16]), any::<[u8; 16]>()];
+                let id = prop_oneof![Just([0u8; NODE_ID_LEN]), Just([1u8; NODE_ID_LEN]), any::<[u8; NODE_ID_LEN]>()];
                 let order = Just((0..n as u8).collect::<Vec<u8>>()).prop_shuffle();
                 ((id.clone(), coords.clone()), (id, coords), proptest::option::of(order))
             })
         ) {
             let order = order.as_deref();
-            let key = |(id, c): &([u8; 16], Vec<u32>)| {
+            let key = |(id, c): &([u8; NODE_ID_LEN], Vec<u32>)| {
                 chunk_refs_key(&NodeId::new(*id), c, order).unwrap()
             };
-            let permuted = |(id, c): &([u8; 16], Vec<u32>)| -> ([u8; 16], Vec<u32>) {
+            let permuted = |(id, c): &([u8; NODE_ID_LEN], Vec<u32>)| -> ([u8; NODE_ID_LEN], Vec<u32>) {
                 let c = match order {
                     None => c.clone(),
                     Some(o) => o.iter().map(|&d| c[d as usize]).collect(),
@@ -280,7 +279,7 @@ mod tests {
             prop_assert!(split_chunk_refs_key(&ka, ndim + 1, None).is_err());
             let (start, end) = chunk_refs_range(&NodeId::new(a.0));
             prop_assert!(ka >= start);
-            prop_assert_eq!(ka < end, a.0 != [0xFF; 16]);
+            prop_assert_eq!(ka < end, a.0 != [0xFF; NODE_ID_LEN]);
         }
     }
 
@@ -308,10 +307,16 @@ mod tests {
         ] {
             assert!(path_from_node_key(bad).is_err(), "{bad:?}");
         }
-        assert!(chunk_refs_key(&NodeId::new([0; 16]), &[1, 2], Some(&[0, 0])).is_err());
-        assert!(chunk_refs_key(&NodeId::new([0; 16]), &[1, 2], Some(&[0])).is_err());
+        assert!(
+            chunk_refs_key(&NodeId::new([0; NODE_ID_LEN]), &[1, 2], Some(&[0, 0]))
+                .is_err()
+        );
+        assert!(
+            chunk_refs_key(&NodeId::new([0; NODE_ID_LEN]), &[1, 2], Some(&[0])).is_err()
+        );
         assert_eq!(
-            chunk_refs_key(&NodeId::new([0; 16]), &[1, 2], Some(&[1, 0])).unwrap()[16..],
+            chunk_refs_key(&NodeId::new([0; NODE_ID_LEN]), &[1, 2], Some(&[1, 0]))
+                .unwrap()[NODE_ID_LEN..],
             [0, 0, 0, 2, 0, 0, 0, 1]
         );
     }

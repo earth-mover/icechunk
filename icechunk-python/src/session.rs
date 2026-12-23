@@ -22,6 +22,7 @@ use icechunk::{
         },
     },
     ic3::{
+        InvalidInput,
         index::{IndexDefinition, IndexKind, IndexListing},
         merge::resolver::MergeConflictResolver,
         query::{FilterMode, QueryExpr, QueryOutput, QueryResult},
@@ -594,8 +595,9 @@ impl PySession {
         let other = Arc::clone(&other.0);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut session = session.write().await;
+            // release the read lock before the write lock: other can be this session
             let other = other.read().await.deref().clone();
+            let mut session = session.write().await;
             session.merge(other).await.map_err(PyIcechunkStoreError::SessionError)?;
             Ok(())
         })
@@ -1074,6 +1076,12 @@ fn invalid_json(what: &str, e: serde_json::Error) -> PyIcechunkStoreError {
     ))
 }
 
+fn invalid_input(input: InvalidInput) -> PyIcechunkStoreError {
+    PyIcechunkStoreError::SessionError(SessionError::capture(
+        SessionErrorKind::InvalidInput(input),
+    ))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1244,7 +1252,7 @@ impl PySession {
         definition_json: String,
     ) -> PyResult<()> {
         let def: IndexDefinition = serde_json::from_str(&definition_json)
-            .map_err(|e| invalid_json("index definition", e))?;
+            .map_err(|e| invalid_input(InvalidInput::IndexOperation(e.to_string())))?;
         session
             .write()
             .await
@@ -1325,8 +1333,8 @@ impl PySession {
         output: QueryOutput,
         limit: Option<u64>,
     ) -> PyResult<QueryResult> {
-        let expr: QueryExpr =
-            serde_json::from_str(&query_json).map_err(|e| invalid_json("query", e))?;
+        let expr: QueryExpr = serde_json::from_str(&query_json)
+            .map_err(|e| invalid_input(InvalidInput::Query(e.to_string())))?;
         Ok(session
             .read()
             .await
@@ -1345,7 +1353,7 @@ impl PySession {
         let expr: Option<QueryExpr> = where_json
             .map(|w| serde_json::from_str(&w))
             .transpose()
-            .map_err(|e| invalid_json("where", e))?;
+            .map_err(|e| invalid_input(InvalidInput::Query(format!("where: {e}"))))?;
         let source = session
             .read()
             .await

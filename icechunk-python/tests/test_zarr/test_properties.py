@@ -53,8 +53,8 @@ def test_roundtrip(data: st.DataObject, nparray: Any, spec_version: int | None) 
             and "Non-regular chunk grids are not supported in icechunk" in e.message
         ):
             pass
-        # FIXME(ic3): ic3 rejects zarr.json with lone surrogates, which Python's
-        # json writes as `\ud800`-style escapes
+        # ic3 intentionally rejects zarr.json with lone surrogates, which
+        # Python's json writes as `\ud800`-style escapes
         elif spec_version is None and (
             "surrogate" in e.message or "hex escape" in e.message
         ):

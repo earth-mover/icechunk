@@ -20,10 +20,10 @@ use icechunk::{
     repository::VersionInfo as RepoVersion,
     rt,
     storage::{
-        DeleteObjectsResult, ETag, GetIfMatchResult, GetModifiedResult, ListInfo,
-        PutCondition, RepositoryCreation, Settings, StorageContext, StorageError,
-        StorageInfo, StorageResult, StorageWriterFeatures, VersionInfo,
-        VersionedUpdateResult, WriteHint,
+        Confirmed, Confirmer, DeleteObjectsResult, ETag, GetIfMatchResult,
+        GetModifiedResult, ListInfo, PutCondition, RepositoryCreation, Settings,
+        SpecVersionBin, StorageContext, StorageError, StorageInfo, StorageResult,
+        VersionInfo, VersionedUpdateResult, WriteHint,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -83,9 +83,25 @@ impl Storage for JsYieldStorage {
         self.backend().can_write().await
     }
 
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures> {
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin> {
         yield_to_js().await;
-        self.backend().writer_features().await
+        self.backend().minimum_spec_version().await
+    }
+
+    async fn supports_conditional_updates(&self) -> StorageResult<bool> {
+        yield_to_js().await;
+        self.backend().supports_conditional_updates().await
+    }
+
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+        held: bool,
+    ) -> StorageResult<Confirmed> {
+        yield_to_js().await;
+        self.backend().confirm(ctx, path, who, held).await
     }
 
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
@@ -215,6 +231,15 @@ impl Storage for JsYieldStorage {
     ) -> StorageResult<DateTime<Utc>> {
         yield_to_js().await;
         self.backend().get_object_last_modified(ctx, path).await
+    }
+
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>> {
+        yield_to_js().await;
+        self.backend().server_time(ctx, path).await
     }
 
     async fn get_object_conditional(

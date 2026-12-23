@@ -137,7 +137,7 @@ The switch replaces the repository's `repo` object with a conditional write, so 
 
 There, the conversion works as usual, but the switch requires `no_other_writers=True` (`--no-other-writers`): you state that no other process writes to the repository. The upgrade reads `repo` just before the switch and again a few seconds after it, and starts over if it changed.
 
-[`filesystem_storage`](./storage.md) repositories can't be upgraded yet: Icechunk 3 doesn't run on that storage.
+To upgrade a repository on a filesystem, open it with `local_filesystem_storage`. After the upgrade, use it with `local_filesystem_storage` or [`filesystem_storage`](../guides/storage.md#filesystem-storage), which holds Icechunk 3 repositories only.
 
 ## Errors and what to do
 
@@ -145,7 +145,6 @@ Every error says what happened, what state the repository is in, and what to do.
 
 | Error | `kind` | Repository | What to do |
 |---|---|---|---|
-| The repository is on `filesystem_storage` | `upgrade-unsupported-storage` | Unchanged | Not supported yet |
 | The repository is version 1 (command line only: in Python the call upgrades it to version 2) | `invalid-repository-migration` | Unchanged | Upgrade it to version 2 first with `upgrade_icechunk_repository` in Python (see [Migrate to 2.0](./migration-2.md)): the command line can't. Then run the upgrade again |
 | The repository is already Icechunk 3 | `upgrade-already-upgraded` | Icechunk 3 | Nothing to do |
 | The storage is read-only | `read-only-storage` | Unchanged | Open the repository with writable storage, run the upgrade again |
@@ -201,7 +200,6 @@ The upgraded repository keeps its chunks in the Icechunk 2 places. Expiration an
 
 ## Not supported
 
-- Repositories on `filesystem_storage`.
 - Upgrading a version 1 repository in one call.
 - Moving the chunks to the places Icechunk 3 gives new chunks.
 - Undoing the upgrade.

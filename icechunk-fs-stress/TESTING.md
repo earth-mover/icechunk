@@ -18,7 +18,7 @@ update was lost and that the repository recovers and cleans up.
 - **Time.** About 15 minutes of running, plus a few minutes to start and to
   check the result.
 - **Disk.** Up to about 10 GB of free space on the filesystem under test, for
-  the whole qualification; usually under 1 GB on network filesystems.
+  the whole qualification.
 - **Load on the file server.** Each host runs 8 processes that do many small
   metadata operations: creates, renames, hard links, fsyncs and directory
   listings. Use a scratch directory, never one that holds real data.
@@ -253,8 +253,10 @@ its name and size.
 The test's own files: its settings, logs and reports. It also contains your
 host names, kernel versions, the filesystem type, the path of `R`, and each
 host's mount line, which includes the file server's name and the export path.
-If the test didn't pass, it also has the test repository's small metadata
-files and a list of its files. It contains no other data of yours.
+If the test didn't pass, it also has the test repository's catalog (where its
+commits and branches are recorded, with only its newest versions) and a list
+of its files: the file is then typically 100 to 170 MB. It contains no other
+data of yours.
 
 ### Sending it
 

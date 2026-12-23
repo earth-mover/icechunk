@@ -7,12 +7,11 @@ use futures::{
     future::ready,
     stream::{self, BoxStream, FuturesOrdered},
 };
-use icechunk_format::writer_features::{FeatureName, MinVersion, WriterFeature};
+use icechunk_format::format_constants::SpecVersionBin;
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::{max, min},
-    collections::BTreeSet,
     ffi::OsString,
     fmt::Display,
     iter,
@@ -59,17 +58,12 @@ pub enum StorageErrorKind {
     /// The store asked us to slow down (S3 `SlowDown` / HTTP 503 / 429). Retry with backoff.
     #[error("storage throttled the request: {code}: {message}")]
     Throttled { code: String, message: String },
-    /// The current version doesn't list `filesystem-layout-v1`.
+    /// A [`Storage::confirm`] needs a directory fsync and the filesystem refuses it
+    /// (`EINVAL`, `ENOSYS`, `ENOTSUP`).
     #[error(
-        "a conversion to the object store layout was interrupted, rerun convert_to_object_store_layout(): {0}"
+        "this filesystem doesn't support directory fsync, so commits can't be made durable on it"
     )]
-    LayoutConversionInProgress(String),
-    /// The repository lists writer features this storage doesn't implement.
-    #[error(
-        "the repository lists writer features this storage doesn't implement ({}), first implemented in {min_version}; it can be read but not modified",
-        .missing.iter().join(", ")
-    )]
-    MissingWriterFeatures { missing: BTreeSet<FeatureName>, min_version: MinVersion },
+    DirectoryFsyncUnsupported,
     #[error("storage error: {0}")]
     Other(String),
 }
@@ -604,6 +598,59 @@ pub struct StorageInfo {
     pub fields: Vec<(&'static str, String)>,
 }
 
+/// Who a [`Storage::confirm`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Confirmer {
+    /// Uses what it reads, never builds on it.
+    Reader,
+    /// May build on what it reads, or acknowledge it.
+    Writer,
+}
+
+/// What a [`Storage::confirm`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirmed {
+    /// The object, as it survives an OS crash or power loss.
+    Present(Bytes),
+    /// The object as the caller holds it, without a read: only when asked with `held`.
+    AsHeld,
+    Absent,
+    /// The object's two reads, or its listing, disagreed.
+    Changed,
+}
+
+/// [`Storage::confirm`] for storages where reads and acknowledged writes are durable:
+/// [`Confirmed::AsHeld`] if `held`, else one GET. Without create-only writes
+/// ([`Settings::unsafe_use_conditional_create`]) a held object may have been replaced:
+/// one GET.
+pub async fn confirm_by_get(
+    storage: &(impl Storage + ?Sized),
+    ctx: &StorageContext<'_>,
+    path: &str,
+    held: bool,
+) -> StorageResult<Confirmed> {
+    use tokio::io::AsyncReadExt as _;
+    if held && ctx.settings.unsafe_use_conditional_create() {
+        return Ok(Confirmed::AsHeld);
+    }
+    match storage.get_object_conditional(ctx, path, None).await {
+        Ok(GetModifiedResult::Modified { mut data, .. }) => {
+            let mut bytes = Vec::new();
+            data.read_to_end(&mut bytes)
+                .await
+                .map_err(|err| StorageError::capture(StorageErrorKind::IOError(err)))?;
+            Ok(Confirmed::Present(bytes.into()))
+        }
+        Ok(GetModifiedResult::OnLatestVersion) => Err(other_error(format!(
+            "storage answered an unconditional read of {path} with no data"
+        ))),
+        Err(StorageError { kind: StorageErrorKind::ObjectNotFound, .. }) => {
+            Ok(Confirmed::Absent)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Whether a repository may be created at a storage location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepositoryCreation {
@@ -614,10 +661,6 @@ pub enum RepositoryCreation {
     /// pre-existing ones can still be opened and updated.
     RefusedEmptyPrefix,
 }
-
-/// The writer features a storage implements, all of which a repository it
-/// creates or modifies must list.
-pub type StorageWriterFeatures = BTreeSet<WriterFeature>;
 
 /// Keeps the listed objects whose id starts with one of `id_prefixes`.
 pub fn filter_ids_by_id_prefix<'a>(
@@ -676,10 +719,27 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
 
     async fn can_write(&self) -> StorageResult<bool>;
 
-    /// The writer features this storage implements; repositories it creates
-    /// or modifies must list all of them. A storage with any can't hold IC1
-    /// repositories, which can't list writer features.
-    async fn writer_features(&self) -> StorageResult<StorageWriterFeatures>;
+    /// The lowest spec version this storage can hold.
+    async fn minimum_spec_version(&self) -> StorageResult<SpecVersionBin>;
+
+    /// Whether this storage can replace an object only if it still holds a given
+    /// version (`PutCondition::IfVersion`).
+    async fn supports_conditional_updates(&self) -> StorageResult<bool>;
+
+    /// Reads `path` and makes what was read durable before returning it:
+    /// [`Confirmed::Present`] only if the object survives an OS crash or power loss as
+    /// read. `held`: the caller holds the object as stored, read at `path` or created
+    /// there with an acknowledged create-only write, and nothing deletes or replaces
+    /// it. Where reads and acknowledged writes are already durable, that is
+    /// [`Confirmed::AsHeld`] without a read, and otherwise one GET
+    /// ([`confirm_by_get`]). Other storages ignore `held` and never answer `AsHeld`.
+    async fn confirm(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+        who: Confirmer,
+        held: bool,
+    ) -> StorageResult<Confirmed>;
 
     /// Whether a repository may be created at this storage location.
     async fn can_create_repository(&self) -> StorageResult<RepositoryCreation>;
@@ -840,6 +900,16 @@ pub trait Storage: fmt::Debug + Display + sealed::Sealed + Sync + Send {
         ctx: &StorageContext<'_>,
         path: &str,
     ) -> StorageResult<DateTime<Utc>>;
+
+    /// The storage's clock, from the `Date` header of a HEAD of `path`, which
+    /// should exist (a 404 carries the time too, but shows as an error in the
+    /// storage's logs), or on a filesystem from a new file in `path`'s directory.
+    /// `None` if the storage doesn't report a time.
+    async fn server_time(
+        &self,
+        ctx: &StorageContext<'_>,
+        path: &str,
+    ) -> StorageResult<Option<DateTime<Utc>>>;
 
     /// Read the object at `path`, skipping the download if the caller already
     /// has its current version.
@@ -1013,6 +1083,11 @@ pub fn split_in_multiple_equal_requests(
     .map(|(_, range)| range)
 }
 
+/// The time in an HTTP `Date` header, or `None` if it isn't one.
+pub fn parse_http_date(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value).ok().map(|date| date.with_timezone(&Utc))
+}
+
 pub fn strip_quotes(s: &str) -> &str {
     s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s)
 }
@@ -1027,10 +1102,19 @@ pub fn etag_matches(expected: &ETag, actual: Option<&str>) -> StorageResult<bool
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use chrono::{TimeZone as _, Utc};
     use futures::executor::block_on;
 
     use super::*;
+
+    #[test]
+    fn parse_http_date_reads_imf_fixdate() {
+        assert_eq!(
+            parse_http_date("Thu, 10 Dec 2026 13:04:05 GMT"),
+            Some(Utc.with_ymd_and_hms(2026, 12, 10, 13, 4, 5).unwrap())
+        );
+        assert_eq!(parse_http_date("yesterday"), None);
+    }
 
     fn listing(ids: &[&str]) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
         let infos: Vec<_> = ids
@@ -1052,21 +1136,6 @@ mod tests {
         block_on(filter_ids_by_id_prefix(listing(ids), &id_prefixes).try_collect())
             .map(|infos: Vec<ListInfo<String>>| infos.into_iter().map(|i| i.id).collect())
             .expect("listing cannot fail")
-    }
-
-    #[test]
-    fn missing_writer_features_name_the_features_and_the_version() {
-        let kind = StorageErrorKind::MissingWriterFeatures {
-            missing: BTreeSet::from([
-                FeatureName::new("test-feature-v1"),
-                FeatureName::new("other-v2"),
-            ]),
-            min_version: MinVersion::Newer,
-        };
-        assert_eq!(
-            kind.to_string(),
-            "the repository lists writer features this storage doesn't implement (other-v2, test-feature-v1), first implemented in a newer Icechunk; it can be read but not modified"
-        );
     }
 
     /// Only a throttle is back-pressure; every other error is a real failure.

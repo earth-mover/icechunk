@@ -297,7 +297,7 @@ class ModifiedZarrHierarchyStateMachine(ZarrHierarchyStateMachine):
             self.repo.save_config()
         self.store = self.repo.writable_session("main").store
 
-    # FIXME(ic3): rewrite_manifests is not supported in ic3
+    # IC2 only: ic3 has no manifests to rewrite
     @precondition(lambda self: self.model.spec_version < 3)
     @precondition(lambda self: not self.store.session.has_uncommitted_changes)
     @rule(data=st.data())

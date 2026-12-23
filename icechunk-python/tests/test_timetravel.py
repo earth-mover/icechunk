@@ -147,7 +147,7 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
         "Repository initialized",
     ]
     assert parents[-1].id == "1CECHNKREP0F1RSTCMT0"
-    # FIXME(ic3): manifests are not supported in ic3
+    # IC2 only: ic3 has no manifests
     if repo.spec_version < 3:
         assert [len(repo.list_manifest_files(snap.id)) for snap in parents] == [
             1,
@@ -394,9 +394,10 @@ def test_empty_commit(any_spec_version: int | None) -> None:
     assert diff.is_empty()
 
 
-def test_set_metadata() -> None:
+def test_set_metadata(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -405,9 +406,10 @@ def test_set_metadata() -> None:
     assert repo.metadata == {"user": "test"}
 
 
-async def test_set_metadata_async() -> None:
+async def test_set_metadata_async(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -415,9 +417,10 @@ async def test_set_metadata_async() -> None:
     assert await repo.get_metadata_async() == {"user": "test"}
 
 
-async def test_update_metadata() -> None:
+async def test_update_metadata(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -429,9 +432,10 @@ async def test_update_metadata() -> None:
     assert repo.get_metadata() == {"user": "test", "foo": 43}
 
 
-async def test_update_metadata_async() -> None:
+async def test_update_metadata_async(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -567,7 +571,7 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
         "Repository initialized",
     ]
     assert parents[-1].id == "1CECHNKREP0F1RSTCMT0"
-    # FIXME(ic3): manifests are not supported in ic3
+    # IC2 only: ic3 has no manifests
     if repo.spec_version < 3:
         assert [len(repo.list_manifest_files(snap.id)) for snap in parents] == [
             1,
@@ -680,16 +684,21 @@ Arrays deleted:
         assert all(isinstance(o, e) for (o, e) in zip(ops, expected, strict=True))
 
 
-async def test_async_iterators_read_storage_on_first_anext(tmp_path: Path) -> None:
+async def test_async_iterators_read_storage_on_first_anext(
+    tmp_path: Path, spec_version: int | None
+) -> None:
     storage = ic.local_filesystem_storage(str(tmp_path))
-    repo = await ic.Repository.create_async(storage=storage)
-    # another writer's change, whose repo info root then fails to decode
-    other = await ic.Repository.open_async(storage=storage)
-    main = await other.lookup_branch_async("main")
-    await other.create_tag_async("t", snapshot_id=main)
-    roots = (tmp_path / "catalog" / "roots").glob("*/*/*")
-    newest = max(roots, key=lambda root: int(root.name))
-    newest.write_bytes(b"not a repo info")
+    repo = await ic.Repository.create_async(storage=storage, spec_version=spec_version)
+    if repo.spec_version < 3:
+        (tmp_path / "repo").unlink()
+    else:
+        # another writer's change, whose repo info root then fails to decode
+        other = await ic.Repository.open_async(storage=storage)
+        main = await other.lookup_branch_async("main")
+        await other.create_tag_async("t", snapshot_id=main)
+        roots = (tmp_path / "catalog" / "roots").glob("*/*/*")
+        newest = max(roots, key=lambda root: int(root.name))
+        newest.write_bytes(b"not a repo info")
 
     ops = repo.ops_log_async()
     ancestry = repo.async_ancestry(branch="main")
@@ -989,7 +998,7 @@ async def test_repository_lifecycle_async(any_spec_version: int | None) -> None:
 async def test_rewrite_manifests_async(any_spec_version: int | None) -> None:
     """Test Repository.rewrite_manifests_async method."""
     if any_spec_version is None:
-        pytest.skip("FIXME(ic3): rewrite_manifests is not supported in ic3")
+        pytest.skip("IC2 only: ic3 has no manifests to rewrite")
     repo = await ic.Repository.create_async(
         storage=ic.in_memory_storage(),
         config=ic.RepositoryConfig(inline_chunk_threshold_bytes=0),
@@ -1163,9 +1172,10 @@ async def test_long_ops_log(spec_version: int | None) -> None:
     # TODO: add check for next updates page path
 
 
-def test_ops_log_commit_snap_id() -> None:
+def test_ops_log_commit_snap_id(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")
@@ -1180,9 +1190,10 @@ def test_ops_log_commit_snap_id() -> None:
     assert change.kind.branch == "main"
 
 
-def test_ops_log_amend_snap_id() -> None:
+def test_ops_log_amend_snap_id(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")

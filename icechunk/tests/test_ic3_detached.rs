@@ -105,7 +105,10 @@ async fn detached_sessions_need_spec_version_3() -> TestResult {
         .await?;
     let tip = repo.lookup_branch("main").await?;
     let err = repo.detached_session(&tip).await.expect_err("spec version 2");
-    assert!(matches!(err.kind, RepositoryErrorKind::Unsupported(_)), "{err}");
+    assert!(
+        matches!(err.kind, RepositoryErrorKind::RequiresSpecVersion3 { version: 2, .. }),
+        "{err}"
+    );
     assert!(err.to_string().contains("spec version 2"), "{err}");
     Ok(())
 }

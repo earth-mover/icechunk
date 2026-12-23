@@ -9,6 +9,12 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use sha2::{Digest as _, Sha256};
+
+/// Lowercase hex sha256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 /// Reads `range` of the file, or all of it, through a newly opened file
 /// descriptor, without mmap: on NFS only a fresh `open` is guaranteed to see
@@ -25,18 +31,6 @@ pub(crate) fn read_range(path: &Path, range: Option<&Range<u64>>) -> io::Result<
     file.seek(SeekFrom::Start(range.start))?;
     file.read_exact(&mut buf)?;
     Ok(buf.into())
-}
-
-/// `range` of `bytes`, the content of `path`, with the errors of [`read_range`].
-pub(crate) fn slice_range(
-    bytes: &Bytes,
-    range: &Range<u64>,
-    path: &Path,
-) -> io::Result<Bytes> {
-    check_range(range, bytes.len() as u64, path)?;
-    let start = usize::try_from(range.start).map_err(io::Error::other)?;
-    let end = usize::try_from(range.end).map_err(io::Error::other)?;
-    Ok(bytes.slice(start..end))
 }
 
 fn check_range(range: &Range<u64>, size: u64, path: &Path) -> io::Result<()> {
@@ -74,24 +68,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slices_like_a_range_read() {
+    fn range_reads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x");
         std::fs::write(&path, b"0123456789").unwrap();
-        let bytes = read_all(&path).unwrap();
-        for range in [0..10, 2..5, 3..3, 10..10] {
-            assert_eq!(
-                slice_range(&bytes, &range, &path).unwrap(),
-                read_range(&path, Some(&range)).unwrap(),
-                "{range:?}"
-            );
+        for (range, expected) in
+            [(0..10, &b"0123456789"[..]), (2..5, b"234"), (3..3, b"")]
+        {
+            assert_eq!(read_range(&path, Some(&range)).unwrap(), expected, "{range:?}");
         }
         #[expect(clippy::reversed_empty_ranges)]
         for range in [5..11, 20..20, 5..4, 0..u64::MAX] {
-            let sliced = slice_range(&bytes, &range, &path).unwrap_err();
-            let read = read_range(&path, Some(&range)).unwrap_err();
-            assert_eq!(sliced.kind(), io::ErrorKind::InvalidInput, "{range:?}");
-            assert_eq!(sliced.to_string(), read.to_string(), "{range:?}");
+            let err = read_range(&path, Some(&range)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{range:?}");
         }
     }
 }
