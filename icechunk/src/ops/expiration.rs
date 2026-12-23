@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroU16,
     sync::Arc,
 };
 
@@ -29,7 +28,6 @@ use crate::{
     },
     refs::Ref,
     repository::{RepositoryError, RepositoryErrorKind},
-    storage,
 };
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -72,7 +70,7 @@ pub async fn expire(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
     ensure_repo_writable(asset_manager.as_ref(), "expire", EXPIRATION_FLAG, "expiration")
@@ -104,7 +102,7 @@ pub async fn expire_v2(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
     retry_on_repo_info_update(repo_update_retries, "expire", async || {
@@ -113,6 +111,7 @@ pub async fn expire_v2(
             older_than,
             expired_branches,
             expired_tags,
+            repo_update_retries,
             num_updates_per_repo_info_file,
         )
         .await
@@ -126,6 +125,7 @@ async fn expire_v2_one_attempt(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<ExpireResult> {
     info!("Expiration started");
@@ -375,16 +375,67 @@ async fn expire_v2_one_attempt(
         Ok(Arc::new(new_repo_info))
     };
 
-    let single_attempt = RepoUpdateRetryConfig {
-        default: Some(storage::RetriesSettings {
-            max_tries: Some(NonZeroU16::MIN),
-            ..Default::default()
-        }),
-    };
-    let _ = asset_manager.update_repo_info(&single_attempt, do_update).await?;
+    // A lost write retries the closure, which then fails with `RepoInfoUpdated`
+    // and `expire_v2` starts over.
+    let _ = asset_manager.update_repo_info(repo_update_retries, do_update).await?;
 
     deleted_tags.extend(deleted_branches);
 
     debug!("Expiration done");
     Ok(ExpireResult { released_snapshots, edited_snapshots, deleted_refs: deleted_tags })
+}
+
+#[cfg(test)]
+mod tests {
+    use icechunk_macros::tokio_test;
+
+    // `tokio_test` expands to nothing under shuttle, leaving the async tests
+    // and everything only they use unreferenced.
+    #[cfg(not(feature = "shuttle"))]
+    use super::*;
+    #[cfg(not(feature = "shuttle"))]
+    use crate::{
+        Storage,
+        ops::testing::{fast_repo_update_retries, rival_asset_manager, rival_commits},
+        storage::new_in_memory_storage,
+        test_utils::repo_with_converging_refs,
+    };
+    #[cfg(not(feature = "shuttle"))]
+    use std::sync::{Mutex, atomic::Ordering};
+
+    /// A commit that beats expiration's repo info write makes expiration start
+    /// over, and the commit survives it.
+    #[tokio_test]
+    async fn expire_starts_over_when_a_rival_wins_its_repo_info_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = Arc::new(repo_with_converging_refs(&backend).await?);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let (am, wrapper) = rival_asset_manager(
+            &repo,
+            &backend,
+            1,
+            rival_commits(Arc::clone(&repo), Arc::clone(&made)),
+        );
+
+        let res = expire_v2(
+            Arc::clone(&am),
+            Utc::now() + chrono::Duration::hours(1),
+            ExpiredRefAction::Ignore,
+            ExpiredRefAction::Ignore,
+            &fast_repo_update_retries(3),
+            10,
+        )
+        .await?;
+
+        // the losing attempt doesn't write again: its retried closure sees the
+        // rival's change and expiration starts over
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 2);
+        let rival_snap = made.lock().expect("poison lock")[0].clone();
+        assert!(!res.released_snapshots.contains(&rival_snap));
+        let repo_info = am.fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_branch("main")?, rival_snap);
+        assert!(repo_info.find_snapshot(&rival_snap).is_ok());
+        Ok(())
+    }
 }

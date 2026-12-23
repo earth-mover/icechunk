@@ -120,15 +120,14 @@ pub(crate) fn warn_on_low_fd_limit(peak_requests: u64, op_name: &str) {
 /// Run `op`, retrying with backoff while it fails because the repo info
 /// object changed under it. `op_name` names the operation in the retry log.
 pub(crate) async fn retry_on_repo_info_update<T, Fut>(
-    retries: Option<&RepoUpdateRetryConfig>,
+    retries: &RepoUpdateRetryConfig,
     op_name: &'static str,
     op: impl FnMut() -> Fut,
 ) -> GCResult<T>
 where
     Fut: Future<Output = GCResult<T>>,
 {
-    let default_retry_config = RepoUpdateRetryConfig::default();
-    let retry_config = retries.unwrap_or(&default_retry_config).retries();
+    let retry_config = retries.retries();
 
     let backoff = ExponentialBuilder::new()
         .with_min_delay(Duration::from_millis(retry_config.initial_backoff_ms() as u64))
@@ -241,7 +240,16 @@ pub fn pointed_snapshots_v2(
     let res = stream::iter(ids)
         .map(move |id| {
             let asset_manager = Arc::clone(&asset_manager);
-            async move { asset_manager.fetch_snapshot(&id).await }
+            // Spawn so the body is read while the consumer does not poll this stream:
+            // R2 resets a response that stays unread for about two minutes.
+            let mut fetch = AbortOnDrop(crate::rt::spawn(async move {
+                asset_manager.fetch_snapshot(&id).await
+            }));
+            async move {
+                (&mut fetch.0)
+                    .await
+                    .map_err(|err| RepositoryError::capture(err.into()))?
+            }
         })
         .buffer_unordered(max_concurrent_fetches.get() as usize);
     Ok(res)
@@ -385,18 +393,290 @@ pub async fn pointed_snapshots<'a>(
     }
 }
 
+/// A storage wrapper that lets a rival writer update the repo info right
+/// before a wrapped repo info write, so that write loses the race. Shared by
+/// the GC and expiration tests.
+#[cfg(all(test, not(feature = "shuttle")))]
+pub(crate) mod testing {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::{
+        fmt,
+        ops::Range,
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use bytes::Bytes;
+    use chrono::{DateTime, Utc};
+    use futures::{Stream, future::BoxFuture, stream::BoxStream};
+    use icechunk_storage::sealed::Sealed;
+    use serde::{Deserialize, Serialize};
+
+    use std::num::NonZeroU16;
+
+    use crate::{
+        Repository, Storage,
+        asset_manager::AssetManager,
+        config::RepoUpdateRetryConfig,
+        format::{
+            Path, REPO_INFO_FILE_PATH, SnapshotId, format_constants::SpecVersionBin,
+        },
+        storage::{
+            DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation,
+            RetriesSettings, Settings, StorageContext, StorageError, StorageInfo,
+            StorageResult, VersionInfo, VersionedUpdateResult,
+        },
+    };
+
+    /// Updates the repo info through the unwrapped backend.
+    pub(crate) type Rival = Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+    #[derive(Serialize, Deserialize)]
+    pub(crate) struct RivalRepoInfoWrites {
+        backend: Arc<dyn Storage + Send + Sync>,
+        #[serde(skip)]
+        rival: Option<Rival>,
+        /// how many more repo info writes the rival beats
+        #[serde(skip)]
+        rival_wins_left: AtomicUsize,
+        /// repo info writes, lost and won
+        #[serde(skip)]
+        pub(crate) repo_info_writes: AtomicUsize,
+        /// prefixes of every listing, in order
+        #[serde(skip)]
+        pub(crate) listings: Mutex<Vec<String>>,
+    }
+
+    impl RivalRepoInfoWrites {
+        pub(crate) fn listings_of(&self, prefix: &str) -> usize {
+            self.listings
+                .lock()
+                .expect("poison lock")
+                .iter()
+                .filter(|p| *p == prefix)
+                .count()
+        }
+
+        fn log_listing(&self, prefix: &str) {
+            self.listings.lock().expect("poison lock").push(prefix.to_string());
+        }
+    }
+
+    /// Repo update retries with millisecond backoff, so tests run fast.
+    pub(crate) fn fast_repo_update_retries(max_tries: u16) -> RepoUpdateRetryConfig {
+        RepoUpdateRetryConfig {
+            default: Some(RetriesSettings {
+                max_tries: NonZeroU16::new(max_tries),
+                initial_backoff_ms: Some(1),
+                max_backoff_ms: Some(1),
+            }),
+        }
+    }
+
+    /// A rival that commits a new group to `main` each time it runs, and
+    /// records the snapshots it made.
+    pub(crate) fn rival_commits(
+        repo: Arc<Repository>,
+        made: Arc<Mutex<Vec<SnapshotId>>>,
+    ) -> Rival {
+        Box::new(move || {
+            let repo = Arc::clone(&repo);
+            let made = Arc::clone(&made);
+            Box::pin(async move {
+                let n = made.lock().expect("poison lock").len();
+                let path: Path = format!("/rival{n}").as_str().try_into().unwrap();
+                let mut session =
+                    repo.writable_session("main").await.expect("a rival session");
+                session.add_group(path, Bytes::new()).await.expect("a rival group");
+                let snap = session
+                    .commit("rival")
+                    .max_concurrent_nodes(8)
+                    .execute()
+                    .await
+                    .expect("a rival commit");
+                made.lock().expect("poison lock").push(snap);
+            })
+        })
+    }
+
+    /// An uncached V2 asset manager whose first `rival_wins` repo info writes
+    /// lose to `rival`, and the wrapper, for its counters.
+    pub(crate) fn rival_asset_manager(
+        repo: &Repository,
+        backend: &Arc<dyn Storage + Send + Sync>,
+        rival_wins: usize,
+        rival: Rival,
+    ) -> (Arc<AssetManager>, Arc<RivalRepoInfoWrites>) {
+        let wrapper = Arc::new(RivalRepoInfoWrites {
+            backend: Arc::clone(backend),
+            rival: Some(rival),
+            rival_wins_left: AtomicUsize::new(rival_wins),
+            repo_info_writes: AtomicUsize::new(0),
+            listings: Mutex::new(Vec::new()),
+        });
+        let storage: Arc<dyn Storage + Send + Sync> = Arc::clone(&wrapper) as _;
+        let am = Arc::new(AssetManager::new_no_cache(
+            storage,
+            repo.storage_settings().clone(),
+            SpecVersionBin::V2,
+            1,
+            100,
+        ));
+        (am, wrapper)
+    }
+
+    impl fmt::Debug for RivalRepoInfoWrites {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RivalRepoInfoWrites({:?})", self.backend)
+        }
+    }
+
+    impl fmt::Display for RivalRepoInfoWrites {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RivalRepoInfoWrites({})", self.backend)
+        }
+    }
+
+    impl Sealed for RivalRepoInfoWrites {}
+
+    #[icechunk_storage::maybe_send_async_trait]
+    #[typetag::serde]
+    impl Storage for RivalRepoInfoWrites {
+        fn storage_info(&self) -> StorageInfo {
+            self.backend.storage_info()
+        }
+
+        async fn default_settings(&self) -> StorageResult<Settings> {
+            self.backend.default_settings().await
+        }
+
+        async fn can_write(&self) -> StorageResult<bool> {
+            self.backend.can_write().await
+        }
+
+        async fn can_create_repository(&self) -> StorageResult<RepositoryCreation> {
+            self.backend.can_create_repository().await
+        }
+
+        async fn put_object(
+            &self,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            bytes: Bytes,
+            content_type: Option<&str>,
+            metadata: Vec<(String, String)>,
+            previous_version: Option<&VersionInfo>,
+        ) -> StorageResult<VersionedUpdateResult> {
+            if path == REPO_INFO_FILE_PATH {
+                self.repo_info_writes.fetch_add(1, Ordering::SeqCst);
+                let rival_wins = self
+                    .rival_wins_left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        n.checked_sub(1)
+                    })
+                    .is_ok();
+                if rival_wins && let Some(rival) = &self.rival {
+                    rival().await;
+                }
+            }
+            self.backend
+                .put_object(ctx, path, bytes, content_type, metadata, previous_version)
+                .await
+        }
+
+        async fn copy_object(
+            &self,
+            ctx: &StorageContext<'_>,
+            from: &str,
+            to: &str,
+            content_type: Option<&str>,
+            version: &VersionInfo,
+        ) -> StorageResult<VersionedUpdateResult> {
+            self.backend.copy_object(ctx, from, to, content_type, version).await
+        }
+
+        async fn list_objects<'a>(
+            &'a self,
+            ctx: &StorageContext<'_>,
+            prefix: &str,
+        ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+            self.log_listing(prefix);
+            self.backend.list_objects(ctx, prefix).await
+        }
+
+        async fn list_objects_with_id_prefixes<'a>(
+            &'a self,
+            ctx: &StorageContext<'_>,
+            prefix: &str,
+            id_prefixes: &[String],
+        ) -> StorageResult<BoxStream<'a, StorageResult<ListInfo<String>>>> {
+            self.log_listing(prefix);
+            self.backend.list_objects_with_id_prefixes(ctx, prefix, id_prefixes).await
+        }
+
+        fn lists_id_prefixes_natively(&self) -> bool {
+            self.backend.lists_id_prefixes_natively()
+        }
+
+        async fn delete_batch(
+            &self,
+            ctx: &StorageContext<'_>,
+            prefix: &str,
+            batch: Vec<(String, u64)>,
+        ) -> StorageResult<DeleteObjectsResult> {
+            self.backend.delete_batch(ctx, prefix, batch).await
+        }
+
+        async fn get_object_last_modified(
+            &self,
+            ctx: &StorageContext<'_>,
+            path: &str,
+        ) -> StorageResult<DateTime<Utc>> {
+            self.backend.get_object_last_modified(ctx, path).await
+        }
+
+        async fn get_object_conditional(
+            &self,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            previous_version: Option<&VersionInfo>,
+        ) -> StorageResult<GetModifiedResult> {
+            self.backend.get_object_conditional(ctx, path, previous_version).await
+        }
+
+        async fn get_object_range(
+            &self,
+            ctx: &StorageContext<'_>,
+            path: &str,
+            range: Option<&Range<u64>>,
+        ) -> StorageResult<(
+            Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>,
+            VersionInfo,
+        )> {
+            self.backend.get_object_range(ctx, path, range).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use futures::TryStreamExt as _;
-    use std::{collections::HashSet, num::NonZeroU16, sync::Arc};
+    use std::{collections::HashSet, num::NonZeroU16, sync::Arc, time::Duration};
 
     use bytes::Bytes;
 
     use crate::{
         Repository, Storage,
-        format::{Path, SNAPSHOTS_FILE_PATH, format_constants::SpecVersionBin},
+        format::{
+            Path, SNAPSHOTS_FILE_PATH, SnapshotId, format_constants::SpecVersionBin,
+        },
         new_in_memory_storage,
         ops::pointed_snapshots,
+        storage::latency::LatencyStorage,
         test_utils::{logging_asset_manager, repo_with_converging_refs},
     };
 
@@ -419,16 +699,15 @@ mod tests {
             }),
         };
         let attempts = AtomicUsize::new(0);
-        let res: Result<(), _> =
-            retry_on_repo_info_update(Some(&retries), "test", || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                async {
-                    Err(GCError::Repository(RepositoryError::capture(
-                        RepositoryErrorKind::RepoInfoUpdated,
-                    )))
-                }
-            })
-            .await;
+        let res: Result<(), _> = retry_on_repo_info_update(&retries, "test", || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(GCError::Repository(RepositoryError::capture(
+                    RepositoryErrorKind::RepoInfoUpdated,
+                )))
+            }
+        })
+        .await;
         assert!(res.is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
@@ -493,6 +772,46 @@ mod tests {
             .filter(|(_, path)| path.starts_with(SNAPSHOTS_FILE_PATH))
             .count();
         assert_eq!(snapshot_reads, 6);
+        Ok(())
+    }
+
+    /// GC holds the stream unpolled while it walks one snapshot's manifests;
+    /// the other started fetches must still run to the end.
+    #[tokio::test]
+    async fn test_pointed_snapshots_v2_fetches_finish_while_unpolled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_converging_refs(&backend).await?;
+        let ids: Vec<SnapshotId> = pointed_snapshots(
+            Arc::clone(repo.asset_manager()),
+            None,
+            &HashSet::new(),
+            NonZeroU16::new(10).unwrap(),
+        )
+        .await?
+        .map_ok(|snap| snap.id())
+        .try_collect()
+        .await?;
+        assert_eq!(ids.len(), 6);
+
+        let slow: Arc<dyn Storage + Send + Sync> =
+            Arc::new(LatencyStorage::new(Arc::clone(&backend), 0, 10));
+        let slow_repo = Repository::open(slow).execute().await?;
+        let asset_manager = Arc::clone(slow_repo.asset_manager());
+        let no_extra_roots = HashSet::new();
+        let snaps = pointed_snapshots(
+            Arc::clone(&asset_manager),
+            None,
+            &no_extra_roots,
+            NonZeroU16::new(10).unwrap(),
+        )
+        .await?;
+        let mut snaps = std::pin::pin!(snaps);
+        assert!(snaps.try_next().await?.is_some());
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cached = ids.iter().filter(|id| asset_manager.is_snapshot_cached(id)).count();
+        assert_eq!(cached, ids.len());
         Ok(())
     }
 }

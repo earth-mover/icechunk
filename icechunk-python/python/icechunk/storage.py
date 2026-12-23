@@ -161,7 +161,12 @@ def s3_store(
     requester_pays: bool = False,
     checksum_algorithm: ChecksumAlgorithm | None = None,
 ) -> ObjectStoreConfig.S3Compatible | ObjectStoreConfig.S3:
-    """Build an ObjectStoreConfig instance for S3 or S3 compatible object stores."""
+    """Build an ObjectStoreConfig instance for S3 or S3 compatible object stores.
+
+    ``requester_pays`` declares a virtual chunk container's bucket requester pays.
+    Readers must then also agree to pay, with
+    ``s3_credentials(..., requester_pays=True)``. Either one alone is an error.
+    """
 
     options = S3Options(
         region=region,
@@ -248,7 +253,8 @@ def s3_storage(
         Timeout requests if no bytes can be transmitted during this period of time.
         If set to 0, timeout is disabled. Default: 60.
     requester_pays: bool
-        Enable requester pays for S3 buckets
+        Agree to pay to use a requester-pays bucket. You pay for every request and
+        all the data you download.
     checksum_algorithm: ChecksumAlgorithm | None
         Override the checksum algorithm used for write requests (PutObject,
         UploadPart, DeleteObjects). When ``None`` (default) the AWS SDK picks
@@ -269,6 +275,8 @@ def s3_storage(
         merged with ``read_headers``/``write_headers``, which take precedence per
         role on a key conflict.
     """
+    if anonymous and requester_pays:
+        raise ValueError("AWS refuses anonymous requests to requester-pays buckets")
 
     credentials = s3_credentials(
         access_key_id=access_key_id,
@@ -680,6 +688,7 @@ def hf_storage(
 
 def gcs_store(
     opts: dict[str, str] | None = None,
+    requester_pays: bool = False,
 ) -> ObjectStoreConfig.Gcs:
     """Build an ObjectStoreConfig instance for Google Cloud Storage object stores.
 
@@ -687,7 +696,13 @@ def gcs_store(
     ----------
     opts: dict[str, str] | None
         A dictionary of options for the Google Cloud Storage object store. See https://docs.rs/object_store/latest/object_store/gcp/enum.GoogleConfigKey.html#variants for a list of possible configuration keys.
+    requester_pays: bool
+        Declare a virtual chunk container's bucket requester pays. Readers must then
+        also agree to pay, with ``gcs_credentials(..., billing_project=...)``. Either
+        one alone is an error.
     """
+    if requester_pays:
+        opts = {**(opts or {}), "requester_pays": "true"}
     return ObjectStoreConfig.Gcs(opts)
 
 
@@ -707,6 +722,7 @@ def gcs_storage(
     read_headers: dict[str, str] | None = None,
     write_headers: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
+    billing_project: str | None = None,
 ) -> Storage:
     """Create a Storage instance that saves data in Google Cloud Storage object store.
 
@@ -751,6 +767,11 @@ def gcs_storage(
         Extra HTTP headers to attach to both read and write requests. They are
         merged with ``read_headers``/``write_headers``, which take precedence per
         role on a key conflict.
+    billing_project: str | None
+        Agree to pay to use a requester-pays bucket, billed to this Google Cloud
+        project. You pay for every request and all the data you download. Google bills
+        the project even if the bucket isn't requester pays, so only set it for buckets
+        that need it.
     """
     credentials = gcs_credentials(
         service_account_file=service_account_file,
@@ -762,6 +783,21 @@ def gcs_storage(
         get_credentials=get_credentials,
         scatter_initial_credentials=scatter_initial_credentials,
     )
+    if billing_project is not None:
+        if not billing_project:
+            raise ValueError("billing_project can't be empty")
+        if anonymous:
+            raise ValueError("GCS needs credentials to bill a requester-pays bucket")
+        if any(
+            name.lower() == "x-goog-user-project"
+            for role_headers in (headers, read_headers, write_headers)
+            for name in role_headers or {}
+        ):
+            raise ValueError(
+                "Set the billing project with billing_project or with the "
+                "x-goog-user-project header, not both"
+            )
+        headers = {**(headers or {}), "x-goog-user-project": billing_project}
     return Storage.new_gcs(
         bucket=bucket,
         prefix=prefix,

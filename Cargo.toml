@@ -20,13 +20,13 @@ readme = "README.md"
 
 [workspace.dependencies]
 # Internal crates
-icechunk = { path = "icechunk", version = "2.5.0" }
-icechunk-arrow-object-store = { path = "icechunk-arrow-object-store", version = "2.5.0", default-features = false }
-icechunk-format = { path = "icechunk-format", version = "2.5.0" }
-icechunk-macros = { path = "icechunk-macros", version = "2.5.0" }
-icechunk-s3 = { path = "icechunk-s3", version = "2.5.0" }
-icechunk-storage = { path = "icechunk-storage", version = "2.5.0" }
-icechunk-types = { path = "icechunk-types", version = "2.5.0" }
+icechunk = { path = "icechunk", version = "2.6.0" }
+icechunk-arrow-object-store = { path = "icechunk-arrow-object-store", version = "2.6.0", default-features = false }
+icechunk-format = { path = "icechunk-format", version = "2.6.0" }
+icechunk-macros = { path = "icechunk-macros", version = "2.6.0" }
+icechunk-s3 = { path = "icechunk-s3", version = "2.6.0" }
+icechunk-storage = { path = "icechunk-storage", version = "2.6.0" }
+icechunk-types = { path = "icechunk-types", version = "2.6.0" }
 
 # External dependencies
 anyhow = "1.0.102"
@@ -40,8 +40,9 @@ aws-credential-types = "1.2.14"
 aws-sdk-s3 = { version = "1.159.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 aws-smithy-http-client = { version = "1.5.0", default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-runtime = "1.11.3"
-# floor for BehaviorVersion::v2026_11_17, which aws-config 1.13.2 does not require
-aws-smithy-runtime-api = "1.22.0"
+# floor for BehaviorVersion::v2026_11_17 and its deprecation, which icechunk-s3 expects;
+# aws-config 1.13.2 does not require this version
+aws-smithy-runtime-api = "1.23.0"
 aws-smithy-types-convert = { version = "0.62.0", features = ["convert-chrono", "convert-streams"] }
 backon = "1.6.0"
 base32 = "0.5.1"
