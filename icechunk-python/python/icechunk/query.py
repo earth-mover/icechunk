@@ -23,22 +23,12 @@ type ValueType = Literal["int64", "float64", "timestamp", "bool", "string"]
 type IndexKind = Literal["btree"]
 
 
-@dataclass(frozen=True)
-class ArrowLiteral:
-    """Placeholder for an object with `__arrow_c_stream__`.
-
-    `to_wire` puts it in the literal list.
-    """
-
-    value: Any
-
-
 def query_value(value: Any) -> Any:
     """A query value as JSON: datetimes and dates as ISO 8601 strings (a naive
-    datetime stays naive), numpy scalars as Python numbers, an Arrow object as an
-    `ArrowLiteral`."""
+    datetime stays naive), numpy scalars as Python numbers. An Arrow object stays
+    as it is: `to_wire` puts it in the literal list."""
     if hasattr(value, "__arrow_c_stream__"):
-        return ArrowLiteral(value)
+        return value
     match value:
         case datetime.datetime() | datetime.date():
             return value.isoformat()
@@ -156,9 +146,7 @@ def to_wire(q: Query) -> tuple[str, list[object]]:
     literals: list[object] = []
 
     def arrow(v: object) -> dict[str, int]:
-        if not isinstance(v, ArrowLiteral):
-            raise TypeError(f"not JSON serializable: {type(v).__name__}")
-        literals.append(v.value)
+        literals.append(v)
         return {"arrow": len(literals) - 1}
 
     return json.dumps(q.to_json(), default=arrow), literals

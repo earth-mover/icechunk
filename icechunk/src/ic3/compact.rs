@@ -106,7 +106,7 @@ pub async fn compact(
                 } else {
                     let inputs = try_join_all((0..folded).map(|delta| {
                         let tree = TreeSel::Delta { index, delta };
-                        delta_entries(reader, tree, Vec::new(), None)
+                        delta_entries(reader, tree)
                     }))
                     .await?;
                     let muts = am

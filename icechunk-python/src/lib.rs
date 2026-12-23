@@ -45,7 +45,7 @@ use errors::{
     PyRebaseFailedError,
 };
 use icechunk::format::format_constants::SpecVersionBin;
-use index_table::{PyIndexBatch, PyIndexBatches, PyIndexTable};
+use index_table::{PyIndexBatch, PyIndexTable};
 use merge::{
     PyBatchConflictPolicy, PyCause, PyChunkResolution, PyChunksResolution,
     PyMetadataResolution, PyNodeResolution, PySide,
@@ -287,7 +287,6 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRepositoryConfig>()?;
     m.add_class::<PySession>()?;
     m.add_class::<PyIndexTable>()?;
-    m.add_class::<PyIndexBatches>()?;
     m.add_class::<PyIndexBatch>()?;
     m.add_class::<ChunkType>()?;
     m.add_class::<PySessionMode>()?;

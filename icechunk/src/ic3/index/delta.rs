@@ -216,14 +216,12 @@ pub async fn write_delta(
     }))
 }
 
-/// The entries of delta `tree` of the reader's snapshot in `[lo, hi)`.
+/// Every entry of delta `tree` of the reader's snapshot.
 pub(crate) async fn delta_entries(
     reader: &TreeReader<'_>,
     tree: TreeSel,
-    lo: Vec<u8>,
-    hi: Option<Vec<u8>>,
 ) -> SessionResult<Vec<DeltaEntry>> {
-    delta_stream(reader, tree, one_range(lo, hi)).try_collect().await
+    delta_stream(reader, tree, one_range(Vec::new(), None)).try_collect().await
 }
 
 /// The entries of delta `tree` in `ranges`, read lazily.

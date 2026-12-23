@@ -227,8 +227,7 @@ impl IndexTableSource {
             // The builder of a batch starts at its first row, after the previous batch yields.
             let mut rows: Option<RowBuilder> = None;
             // disjoint ranges in key order keep rows in key order, each once
-            let ranges = range.ranges.ranges().into();
-            let mut keys = pin!(visible_entries(&reader, range.pos, ranges));
+            let mut keys = pin!(visible_entries(&reader, range.pos, Arc::clone(&range.ranges)));
             while let Some(key) = keys.try_next().await? {
                 let (value, node_key) =
                     split_index_key(range.vt, &key).or_repo().inject()?;

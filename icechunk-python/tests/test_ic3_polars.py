@@ -24,7 +24,6 @@ v = pl.col("value")
 # 2025-07-01T00:00:00Z plus sub-microsecond digits
 NS = 1_751_328_000_000_000_000
 # Enum order differs from string order
-DAY_NS = int(datetime.datetime(2025, 7, 10, tzinfo=UTC).timestamp()) * 10**9
 ENUM = pl.Enum(["zz", "b", "a", "0"])
 
 
@@ -342,7 +341,9 @@ def test_scan_index_head_pulls_one_batch(granules: Granules) -> None:  # noqa: F
             return Table()
 
     session._session = Inner(real)  # type: ignore[assignment]
-    assert scan_index(session, "tile").head(3).collect().height == 3
+    df = scan_index(session, "tile").select("path").head(3).collect()
+    assert df.shape == (3, 1)
+    assert df.columns == ["path"]
     assert counter.pulled == 1
 
 
@@ -424,13 +425,6 @@ def test_scan_index_collect_twice(granules: Granules) -> None:  # noqa: F811
     first = lf.collect()
     assert first.height > 0
     assert_frame_equal(lf.collect(), first)
-
-
-def test_scan_index_head_and_select(granules: Granules) -> None:  # noqa: F811
-    lf = scan_index(granules.repo.readonly_session("main"), "tile")
-    df = lf.select("path").head(3).collect()
-    assert df.shape == (3, 1)
-    assert df.columns == ["path"]
 
 
 def test_scan_index_errors(granules: Granules) -> None:  # noqa: F811

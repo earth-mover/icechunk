@@ -979,11 +979,14 @@ impl PySession {
         literals: Vec<Bound<'_, PyAny>>,
         superset: bool,
     ) -> PyResult<PyIndexTable> {
-        let filter = table_filter(where_json, &literals, superset)?;
+        let literals =
+            literals.iter().map(import_literal).collect::<PyResult<Vec<_>>>()?;
+        let mode = if superset { FilterMode::Superset } else { FilterMode::Exact };
         let session = Arc::clone(&self.0);
         py.detach(move || {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(Self::index_table_inner(session, name, filter))
+            pyo3_async_runtimes::tokio::get_runtime().block_on(Self::index_table_inner(
+                session, name, where_json, literals, mode,
+            ))
         })
     }
 
@@ -1032,22 +1035,6 @@ impl PySession {
             Self::resolve_chunk_refs_inner(session, array_path, coords),
         )
     }
-}
-
-/// A table filter: `where` JSON, its Arrow literals, and the mode.
-type TableFilter = (String, Vec<ArrayRef>, FilterMode);
-
-fn table_filter(
-    where_json: Option<String>,
-    literals: &[Bound<'_, PyAny>],
-    superset: bool,
-) -> PyResult<Option<TableFilter>> {
-    let mode = if superset { FilterMode::Superset } else { FilterMode::Exact };
-    where_json.map(|w| Ok((w, import_literals(literals)?, mode))).transpose()
-}
-
-fn import_literals(literals: &[Bound<'_, PyAny>]) -> PyResult<Vec<ArrayRef>> {
-    literals.iter().map(import_literal).collect()
 }
 
 /// The array of an object with `__arrow_c_stream__`. A stream with no row, or with more
@@ -1351,16 +1338,14 @@ impl PySession {
     async fn index_table_inner(
         session: Arc<RwLock<Session>>,
         name: String,
-        filter: Option<TableFilter>,
+        where_json: Option<String>,
+        literals: Vec<ArrayRef>,
+        mode: FilterMode,
     ) -> PyResult<PyIndexTable> {
-        let (expr, literals, mode) = match filter {
-            None => (None, Vec::new(), FilterMode::Exact),
-            Some((where_json, literals, mode)) => {
-                let expr: QueryExpr = serde_json::from_str(&where_json)
-                    .map_err(|e| invalid_json("where", e))?;
-                (Some(expr), literals, mode)
-            }
-        };
+        let expr: Option<QueryExpr> = where_json
+            .map(|w| serde_json::from_str(&w))
+            .transpose()
+            .map_err(|e| invalid_json("where", e))?;
         let source = session
             .read()
             .await

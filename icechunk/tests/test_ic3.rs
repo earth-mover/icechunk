@@ -3622,33 +3622,8 @@ async fn index_table_errors() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A source outlives its session and streams on another task. It and its clone give the
-/// same rows as a direct read.
-#[cfg(feature = "arrow")]
-#[tokio_test]
-async fn index_table_source_restarts() -> Result<(), Box<dyn std::error::Error>> {
-    let (session, _) = granules_tip().await?;
-    let source = session
-        .index_table_source("tile", None, &[], FilterMode::Exact)
-        .await?
-        .with_batch_rows(7);
-    let (schema, direct) = read_table(
-        session
-            .index_table_source("tile", None, &[], FilterMode::Exact)
-            .await?
-            .with_batch_rows(7),
-    )
-    .await?;
-    drop(session);
-    let first: Vec<arrow_array::RecordBatch> =
-        tokio::spawn(source.stream().try_collect::<Vec<_>>()).await??;
-    let second: Vec<_> = source.clone().stream().try_collect().await?;
-    assert_eq!(source.schema(), schema);
-    assert_eq!(table_rows(&first, 7), table_rows(&second, 7));
-    assert_eq!(table_rows(&first, 7), table_rows(&direct, 7));
-    Ok(())
-}
-
+/// A source outlives its session and streams on another task. Its clone gives the same
+/// rows after a later commit.
 #[cfg(feature = "arrow")]
 #[tokio_test]
 async fn index_table_source_ignores_later_commits()
@@ -3661,7 +3636,9 @@ async fn index_table_source_ignores_later_commits()
         .index_table_source("tile", None, &[], FilterMode::Exact)
         .await?
         .with_batch_rows(7);
-    let before: Vec<_> = source.stream().try_collect().await?;
+    drop(session);
+    let before: Vec<arrow_array::RecordBatch> =
+        tokio::spawn(source.stream().try_collect::<Vec<_>>()).await??;
 
     let mut writer = repo.writable_session("main").await?;
     writer
@@ -3676,7 +3653,7 @@ async fn index_table_source_ignores_later_commits()
         .await?;
     writer.commit("later").execute().await?;
 
-    let after: Vec<_> = source.stream().try_collect().await?;
+    let after: Vec<_> = source.clone().stream().try_collect().await?;
     let rows = table_rows(&after, 7);
     assert_eq!(table_rows(&before, 7), rows);
     let added = granule_path(9999).to_string();

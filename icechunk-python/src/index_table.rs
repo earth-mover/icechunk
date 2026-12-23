@@ -1,20 +1,19 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::errors::PyIcechunkStoreError;
+use crate::{errors::PyIcechunkStoreError, streams::PyAsyncCloseableIterator};
 use arrow_array::{
     RecordBatch, RecordBatchIterator, RecordBatchReader, ffi_stream::FFI_ArrowArrayStream,
 };
-use arrow_schema::{ArrowError, SchemaRef, ffi::FFI_ArrowSchema};
+use arrow_schema::{ArrowError, ffi::FFI_ArrowSchema};
 use futures::{StreamExt as _, stream::BoxStream};
 use icechunk::{
     ic3::index::table::IndexTableSource,
     session::{SessionError, SessionErrorKind, SessionResult},
 };
 use pyo3::{
-    exceptions::{PyStopIteration, PyValueError},
-    prelude::*,
-    types::PyCapsule,
+    IntoPyObjectExt as _, exceptions::PyValueError, prelude::*, types::PyCapsule,
 };
+use tokio::sync::Mutex;
 
 /// An index as an Arrow table with the columns `value` and `path`.
 /// It exports through the Arrow `PyCapsule` stream interface.
@@ -42,43 +41,24 @@ impl PyIndexTable {
         requested_schema: Option<Bound<'py, PyCapsule>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let _ = requested_schema;
-        let reader =
-            IndexBatchReader { schema: self.0.schema(), stream: self.0.stream() };
-        stream_capsule(py, reader)
-    }
-
-    /// Each call starts a new scan.
-    fn batches(&self) -> PyIndexBatches {
-        PyIndexBatches(Mutex::new(self.0.stream()))
-    }
-}
-
-/// An iterator over the record batches of one scan.
-/// The `Mutex` lets a frozen class advance its stream.
-#[pyclass(name = "IndexBatches", module = "icechunk", frozen)]
-pub(crate) struct PyIndexBatches(Mutex<BoxStream<'static, SessionResult<RecordBatch>>>);
-
-#[pymethods]
-impl PyIndexBatches {
-    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __next__(&self, py: Python<'_>) -> PyResult<PyIndexBatch> {
-        let next = py.detach(|| {
-            // A panic left the stream in an unknown state.
-            let Ok(mut stream) = self.0.lock() else {
-                return Some(Err(SessionError::capture(SessionErrorKind::Other(
-                    "index batch iterator is poisoned by an earlier panic".into(),
-                ))));
-            };
-            next_batch(&mut stream)
+        let mut stream = self.0.stream();
+        let batches = std::iter::from_fn(move || {
+            // A consumer can hold the GIL here, and the scan can call Python for credentials.
+            // `try_attach` gives `None` at interpreter shutdown. The read then keeps its state.
+            Python::try_attach(|py| py.detach(|| next_batch(&mut stream)))
+                .unwrap_or_else(|| next_batch(&mut stream))
+                .map(|r| r.map_err(|e| ArrowError::ExternalError(Box::new(e))))
         });
-        match next {
-            Some(Ok(batch)) => Ok(PyIndexBatch(batch)),
-            Some(Err(e)) => Err(PyIcechunkStoreError::SessionError(e).into()),
-            None => Err(PyStopIteration::new_err(())),
-        }
+        stream_capsule(py, RecordBatchIterator::new(batches, self.0.schema()))
+    }
+
+    /// Each call starts a new scan. The iterator gives one `IndexBatch` for each batch.
+    fn batches(&self) -> PyAsyncCloseableIterator {
+        let batches = self.0.stream().map(|batch| {
+            let batch = PyIndexBatch(batch.map_err(PyIcechunkStoreError::SessionError)?);
+            Python::attach(|py| batch.into_py_any(py))
+        });
+        PyAsyncCloseableIterator::new(Arc::new(Mutex::new(batches.boxed())))
     }
 }
 
@@ -122,29 +102,5 @@ fn next_batch(
         ))))
     } else {
         pyo3_async_runtimes::tokio::get_runtime().block_on(stream.next())
-    }
-}
-
-/// Reads the batches of one scan through `next_batch`.
-struct IndexBatchReader {
-    schema: SchemaRef,
-    stream: BoxStream<'static, SessionResult<RecordBatch>>,
-}
-
-impl Iterator for IndexBatchReader {
-    type Item = Result<RecordBatch, ArrowError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // A consumer can hold the GIL here, and the scan can call Python for credentials.
-        // `try_attach` gives `None` at interpreter shutdown. The read then keeps its state.
-        Python::try_attach(|py| py.detach(|| next_batch(&mut self.stream)))
-            .unwrap_or_else(|| next_batch(&mut self.stream))
-            .map(|r| r.map_err(|e| ArrowError::ExternalError(Box::new(e))))
-    }
-}
-
-impl RecordBatchReader for IndexBatchReader {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
     }
 }

@@ -360,7 +360,7 @@ impl IndexPlan {
                         .ok_or_else(|| invalid("a created index consumes a delta"))
                         .inject()?;
                     let tree = TreeSel::Delta { index, delta };
-                    delta_entries(reader, tree, Vec::new(), None).await
+                    delta_entries(reader, tree).await
                 });
                 // oldest first, then the commit's own entries
                 let mut inputs = try_join_all(reads).await?;

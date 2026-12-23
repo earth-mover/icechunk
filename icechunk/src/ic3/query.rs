@@ -94,10 +94,9 @@ pub type ArrowLiteral = std::convert::Infallible;
 
 /// What a leaf that doesn't apply to its index gives: an Arrow literal of another type,
 /// an Arrow NaN, or a JSON value the pipeline can't convert.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterMode {
     /// An error that names the leaf.
-    #[default]
     Exact,
     /// All rows, or no row for a null Arrow literal. With no negation in `QueryExpr`,
     /// the result is a superset.
@@ -236,11 +235,6 @@ fn resolve_index(
     }
 }
 
-fn not_converted(def: &IndexDefinition, v: &Value) -> String {
-    let IndexKind::BTree(b) = &def.kind;
-    format!("value {v} doesn't convert to {:?} for index {:?}", b.value_type, def.name)
-}
-
 #[cfg(feature = "arrow")]
 /// A named index with the key ranges of a scan.
 #[derive(Clone, Debug)]
@@ -250,7 +244,7 @@ pub(crate) struct IndexRange {
     pub(crate) vt: ValueType,
     /// The index can hold missing entries: rows with a null value.
     pub(crate) index_missing: bool,
-    pub(crate) ranges: KeyRanges,
+    pub(crate) ranges: std::sync::Arc<[super::tree::KeyRange]>,
 }
 
 #[cfg(feature = "arrow")]
@@ -282,11 +276,6 @@ impl KeyRanges {
             return Self::empty();
         }
         Self(vec![(lo, hi)])
-    }
-
-    /// The ranges in key order.
-    pub(crate) fn ranges(&self) -> &[(Vec<u8>, Option<Vec<u8>>)] {
-        &self.0
     }
 
     /// The keys in both.
@@ -373,7 +362,7 @@ pub(crate) fn index_ranges(
         index_missing: b.index_missing,
         name: def.name,
         pos,
-        ranges,
+        ranges: ranges.0.into(),
     })
 }
 
@@ -588,7 +577,9 @@ fn stored_values(
             return Ok(LeafValues::All);
         }
         let reason = match lit {
-            Literal::Json(v) => not_converted(def, v),
+            Literal::Json(v) => {
+                format!("value {v} doesn't convert to {vt:?} for index {:?}", def.name)
+            }
             #[cfg(feature = "arrow")]
             Literal::Arrow(a) => format!(
                 "an Arrow literal of type {} with {} doesn't give one {vt:?} value \
@@ -1153,7 +1144,7 @@ mod tests {
         assert_eq!(KeyRanges::union([r("b", d), r("a", c)]), r("a", d));
         assert_eq!(KeyRanges::union([r("a", b), r("b", c)]), r("a", c));
         let gap = KeyRanges::union([r("a", b), r("c", d)]);
-        assert_eq!(gap.ranges().len(), 2);
+        assert_eq!(gap.0.len(), 2);
         assert_eq!(KeyRanges::union([gap.clone(), r("b", c)]), r("a", d));
         assert_eq!(r("a", b).intersect(&r("c", d)), KeyRanges::empty());
         assert_eq!(r("a", b).intersect(&r("b", c)), KeyRanges::empty());
