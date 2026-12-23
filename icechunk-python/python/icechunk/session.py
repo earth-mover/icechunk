@@ -988,10 +988,11 @@ class Session:
             An Arrow table with the columns ``value`` and ``path``. It implements the
             Arrow PyCapsule interface. For a table ``t``, ``polars.DataFrame(t)`` and
             ``duckdb.sql("SELECT * FROM t")`` read it without ``pyarrow``. A timestamp
-            index has nanosecond values. A read fails at a timestamp outside the
-            nanosecond range (years 1677 to 2262). An index with ``index_missing``
-            has one row with a null ``value`` for each node without a value. These
-            rows come first. `Missing` keeps them. `Eq` and `Range` never keep them.
+            index has UTC values, rounded down to the microsecond. In ``where``, an
+            Arrow literal compares with the rounded value, and any other literal with
+            the stored value. An index with ``index_missing`` has one row with a null
+            ``value`` for each node without a value. These rows come first. `Missing`
+            keeps them. `Eq` and `Range` never keep them.
         """
         return self._session.index_table(index, *table_filter(where))
 

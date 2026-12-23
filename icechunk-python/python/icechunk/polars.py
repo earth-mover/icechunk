@@ -99,7 +99,20 @@ def _node_query(node: Any, index: str) -> Query | None:
         case {"BinaryExpr": {"left": left, "op": "Or", "right": right}}:
             a, b = _node_query(left, index), _node_query(right, index)
             return None if a is None or b is None else a | b
-        case {"BinaryExpr": {"left": {"Column": "value"}, "op": op, "right": lit}}:
+        # DuckDB casts a timestamp column to the unit that it already has
+        case {
+            "BinaryExpr": {
+                "left": {"Column": "value"}
+                | {
+                    "Function": {
+                        "input": [{"Column": "value"}],
+                        "function": {"TemporalExpr": {"CastTimeUnit": "Microseconds"}},
+                    }
+                },
+                "op": op,
+                "right": lit,
+            }
+        }:
             return _compare(op, _evaluate(lit), index)
         case {
             "Function": {

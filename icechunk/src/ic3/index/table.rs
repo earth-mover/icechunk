@@ -7,7 +7,7 @@ use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{
         ArrayBuilder as _, BooleanBuilder, Float64Builder, Int64Builder,
-        StringViewBuilder, TimestampNanosecondBuilder,
+        StringViewBuilder, TimestampMicrosecondBuilder,
     },
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -33,11 +33,9 @@ use crate::{
 #[doc(hidden)]
 pub const BATCH_ROWS: usize = 8192;
 
-const NANOS_PER_SEC: i128 = 1_000_000_000;
-
-/// Nanoseconds since the epoch; `None` outside the `i64` range.
-fn timestamp_nanos(secs: i64, nanos: u32) -> Option<i64> {
-    i64::try_from(i128::from(secs) * NANOS_PER_SEC + i128::from(nanos)).ok()
+/// Microseconds since the epoch, rounded down; `None` outside the `i64` range.
+fn timestamp_micros(secs: i64, nanos: u32) -> Option<i64> {
+    i64::try_from(i128::from(secs) * 1_000_000 + i128::from(nanos / 1000)).ok()
 }
 
 fn value_type(vt: ValueType) -> DataType {
@@ -45,7 +43,7 @@ fn value_type(vt: ValueType) -> DataType {
         ValueType::Int64 => DataType::Int64,
         ValueType::Float64 => DataType::Float64,
         ValueType::Timestamp => {
-            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         }
         ValueType::Bool => DataType::Boolean,
         ValueType::String => DataType::Utf8View,
@@ -64,7 +62,7 @@ fn index_schema(vt: ValueType, index_missing: bool) -> SchemaRef {
 enum ValueColumn {
     Int64(Int64Builder),
     Float64(Float64Builder),
-    Timestamp(TimestampNanosecondBuilder),
+    Timestamp(TimestampMicrosecondBuilder),
     Bool(BooleanBuilder),
     String(StringRuns),
 }
@@ -103,7 +101,7 @@ impl ValueColumn {
                 Self::Float64(Float64Builder::with_capacity(batch_rows))
             }
             ValueType::Timestamp => Self::Timestamp(
-                TimestampNanosecondBuilder::with_capacity(batch_rows)
+                TimestampMicrosecondBuilder::with_capacity(batch_rows)
                     .with_timezone("UTC"),
             ),
             ValueType::Bool => Self::Bool(BooleanBuilder::with_capacity(batch_rows)),
@@ -138,14 +136,14 @@ impl ValueColumn {
             (Self::Int64(b), IndexValue::Int64(v)) => b.append_value(v),
             (Self::Float64(b), IndexValue::Float64(v)) => b.append_value(v),
             (Self::Timestamp(b), IndexValue::Timestamp { secs, nanos }) => {
-                let nanos = timestamp_nanos(secs, nanos)
+                let micros = timestamp_micros(secs, nanos)
                     .ok_or_else(|| {
                         invalid(format!(
-                            "index {index:?}: timestamp at {path} is outside the nanosecond range"
+                            "index {index:?}: timestamp at {path} is outside the microsecond range"
                         ))
                     })
                     .inject()?;
-                b.append_value(nanos);
+                b.append_value(micros);
             }
             (Self::Bool(b), IndexValue::Bool(v)) => b.append_value(v),
             (Self::String(b), IndexValue::String(v)) => b.push(v)?,
@@ -251,14 +249,14 @@ impl IndexTableSource {
 
 #[cfg(test)]
 mod tests {
-    use super::timestamp_nanos;
+    use super::timestamp_micros;
 
     #[test]
-    fn timestamp_nanos_range_edges() {
-        assert_eq!(timestamp_nanos(-9_223_372_037, 145_224_192), Some(i64::MIN));
-        assert_eq!(timestamp_nanos(-9_223_372_037, 145_224_191), None);
-        assert_eq!(timestamp_nanos(9_223_372_036, 854_775_807), Some(i64::MAX));
-        assert_eq!(timestamp_nanos(9_223_372_036, 854_775_808), None);
-        assert_eq!(timestamp_nanos(0, 0), Some(0));
+    fn timestamp_micros_range_edges() {
+        assert_eq!(timestamp_micros(-9_223_372_036_855, 224_192_000), Some(i64::MIN));
+        assert_eq!(timestamp_micros(-9_223_372_036_855, 224_191_999), None);
+        assert_eq!(timestamp_micros(9_223_372_036_854, 775_807_999), Some(i64::MAX));
+        assert_eq!(timestamp_micros(9_223_372_036_854, 775_808_000), None);
+        assert_eq!(timestamp_micros(-1, 999_999_999), Some(-1));
     }
 }

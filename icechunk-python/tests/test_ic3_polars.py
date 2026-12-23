@@ -27,6 +27,9 @@ NS = 1_751_328_000_000_000_000
 ENUM = pl.Enum(["zz", "b", "a", "0"])
 
 
+UTC_1, UTC_5, UTC_20 = (datetime.datetime(2025, 7, d, tzinfo=UTC) for d in (1, 5, 20))
+
+
 def ns_lit(ns: int) -> Any:
     return pl.lit(ns, dtype=pl.Int64).cast(pl.Datetime("ns", "UTC"))
 
@@ -154,6 +157,12 @@ def granule_predicates(name: str) -> list[Any]:
 def test_scan_index_matches_filter(granules: Granules, name: str) -> None:  # noqa: F811
     session = granules.repo.readonly_session("main")
     assert_scan_matches(session, name, granule_predicates(name))
+
+
+def test_index_table_joins_datetimes(granules: Granules) -> None:  # noqa: F811
+    table = pl.DataFrame(granules.repo.readonly_session("main").index_table("datetime"))
+    joined = pl.DataFrame({"value": [UTC_1]}).join(table, on="value")
+    assert joined.height == table.filter(v == UTC_1).height > 0
 
 
 def test_scan_index_float() -> None:
@@ -373,6 +382,13 @@ def test_scan_index_join(granules: Granules) -> None:  # noqa: F811
         ("tile", "value >= 'T02' AND value < 'T03'", (v >= "T02") & (v < "T03")),
         ("tile", "value IN ('T02', 'T05')", v.is_in(["T02", "T05"])),
         ("cloud", "value IN (3, 90)", v.is_in([3, 90])),
+        (
+            "datetime",
+            "value >= TIMESTAMPTZ '2025-07-05 00:00:00+00'"
+            " AND value < TIMESTAMPTZ '2025-07-20 00:00:00+00'",
+            (v >= pl.lit(UTC_5)) & (v < pl.lit(UTC_20)),
+        ),
+        ("datetime", "value IN (TIMESTAMPTZ '2025-07-01 00:00:00+00')", v == UTC_1),
         (
             "cloud",
             "value = 3 OR value BETWEEN 90 AND 95",

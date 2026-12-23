@@ -3300,7 +3300,7 @@ fn table_rows(
 ) -> Vec<(Cell, String)> {
     use arrow_array::{
         Array as _, BooleanArray, Float64Array, Int64Array, StringViewArray,
-        TimestampNanosecondArray, cast::AsArray as _,
+        TimestampMicrosecondArray, cast::AsArray as _,
     };
     let mut rows = Vec::new();
     for batch in batches {
@@ -3320,7 +3320,7 @@ fn table_rows(
             } else if let Some(a) = value.as_any().downcast_ref::<BooleanArray>() {
                 Cell::Bool(a.value(i))
             } else if let Some(a) =
-                value.as_any().downcast_ref::<TimestampNanosecondArray>()
+                value.as_any().downcast_ref::<TimestampMicrosecondArray>()
             {
                 Cell::Int(a.value(i))
             } else {
@@ -3395,12 +3395,11 @@ async fn index_table_value_types() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     assert_eq!(
         schema.field_with_name("value")?.data_type(),
-        &DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()))
+        &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
     );
     assert_eq!(schema.field_with_name("path")?.data_type(), &DataType::Utf8View);
-    let expected = chrono::DateTime::parse_from_rfc3339(&granule_datetime(0))?
-        .timestamp_nanos_opt()
-        .expect("in range");
+    let expected =
+        chrono::DateTime::parse_from_rfc3339(&granule_datetime(0))?.timestamp_micros();
     let wanted = granule_path(0).to_string();
     assert!(wanted.starts_with('/'));
     let found: Vec<_> = table_rows(&batches, BATCH_ROWS)
@@ -3567,20 +3566,97 @@ async fn index_table_float_and_bool() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// A table shows a stored timestamp rounded down to the microsecond, for any year. A
+/// microsecond literal keeps the rows that show a matching value.
 #[cfg(feature = "arrow")]
 #[tokio_test]
-async fn index_table_timestamp_out_of_range() -> Result<(), Box<dyn std::error::Error>> {
-    let groups = [
-        ("/", serde_json::json!({})),
-        ("/old", serde_json::json!({"t": "1500-01-01T00:00:00Z"})),
+async fn index_table_timestamp_microseconds() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow_array::{ArrayRef, TimestampMicrosecondArray, TimestampNanosecondArray};
+
+    let stamps = [
+        ("/a", "1500-01-01T00:00:00Z"),
+        ("/b", "1969-12-31T23:59:59.999998999Z"),
+        ("/c", "1969-12-31T23:59:59.999999Z"),
+        ("/d", "1969-12-31T23:59:59.999999999Z"),
+        ("/e", "1970-01-01T00:00:00Z"),
+        ("/f", "1970-01-01T00:00:00.000000999Z"),
+        ("/g", "1970-01-01T00:00:00.000001Z"),
+        ("/h", "9999-12-31T23:59:59.999999999Z"),
     ];
+    let groups = stamps.map(|(p, t)| (p, serde_json::json!({"t": t})));
     let session = one_index_session("t", "timestamp", &groups).await?;
-    let err =
+    let (_, batches) =
         read_table(session.index_table_source("t", None, &[], FilterMode::Exact).await?)
-            .await
-            .unwrap_err()
-            .to_string();
-    assert!(err.contains(r#"index "t""#) && err.contains("/old"), "{err}");
+            .await?;
+    let rows = table_rows(&batches, 8);
+    let shown: Vec<i64> = rows
+        .iter()
+        .map(|(v, _)| match v {
+            Cell::Int(us) => *us,
+            _ => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(shown[1..7], [-2, -1, -1, 0, 0, 1]);
+    assert_eq!((shown[0], shown[7]), (-14_831_769_600_000_000, 253_402_300_799_999_999));
+
+    let arrow = |i: u8| Some(serde_json::json!({"arrow": i}));
+    let keep = |f: &dyn Fn(i64) -> bool| -> Vec<_> {
+        let kept = rows.iter().zip(&shown).filter(|(_, us)| f(**us));
+        kept.map(|(row, _)| row.clone()).collect()
+    };
+    for us in -3..=2 {
+        let micros: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![us]).with_timezone("UTC"));
+        let nanos: ArrayRef = Arc::new(
+            TimestampNanosecondArray::from(vec![us * 1000]).with_timezone("UTC"),
+        );
+        for literal in [[micros], [nanos]] {
+            let read = async |e: QueryExpr| {
+                table_where(&session, "t", &e, &literal, FilterMode::Exact).await
+            };
+            assert_eq!(
+                read(eq("t", serde_json::json!({"arrow": 0}))).await?,
+                keep(&|v| v == us)
+            );
+            for inclusive in [false, true] {
+                let lo = QueryExpr::Range {
+                    index: "t".into(),
+                    lo: arrow(0),
+                    hi: None,
+                    lo_inclusive: inclusive,
+                    hi_inclusive: false,
+                };
+                let hi = QueryExpr::Range {
+                    index: "t".into(),
+                    lo: None,
+                    hi: arrow(0),
+                    lo_inclusive: true,
+                    hi_inclusive: inclusive,
+                };
+                let at = |v| inclusive && v == us;
+                assert_eq!(
+                    read(lo).await?,
+                    keep(&|v| v > us || at(v)),
+                    "{us} {inclusive}"
+                );
+                assert_eq!(
+                    read(hi).await?,
+                    keep(&|v| v < us || at(v)),
+                    "{us} {inclusive}"
+                );
+            }
+        }
+    }
+
+    // a literal below the microsecond matches no shown value exactly
+    let fine: [ArrayRef; 1] =
+        [Arc::new(TimestampNanosecondArray::from(vec![1]).with_timezone("UTC"))];
+    let leaf = eq("t", serde_json::json!({"arrow": 0}));
+    assert!(table_where(&session, "t", &leaf, &fine, FilterMode::Exact).await.is_err());
+    assert_eq!(
+        table_where(&session, "t", &leaf, &fine, FilterMode::Superset).await?,
+        rows
+    );
     Ok(())
 }
 

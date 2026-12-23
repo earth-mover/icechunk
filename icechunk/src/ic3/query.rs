@@ -55,7 +55,7 @@ use crate::{
 /// index needs `index_missing`. `Eq` and `Range` never match those nodes.
 ///
 /// In a table filter, `{"arrow": i}` is entry `i` of a separate list of Arrow literals.
-/// It is a stored value with no pipeline and no NaN rule. A leaf can't mix JSON and
+/// It is a table value with no pipeline and no NaN rule. A leaf can't mix JSON and
 /// Arrow values. A query has no Arrow literals.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -454,6 +454,11 @@ fn compile_leaf(
         }
         LeafValues::Empty => return Ok(empty_leaf(pos, vt)),
     };
+    let (values, flags) = if arrow && vt == ValueType::Timestamp {
+        shown_as_micros(values, flags)
+    } else {
+        (values, flags)
+    };
     match (values.as_slice(), flags) {
         ([Some(v)], None) => {
             let enc = value_prefix(v);
@@ -480,6 +485,30 @@ fn compile_leaf(
         }
         _ => invalid_query(format!("{}: malformed leaf", leaf_json(e))),
     }
+}
+
+/// The `Range` over the stored timestamps that a table shows in the range of a leaf's
+/// microsecond literals: a table rounds down, so `L` stands for `[L, L + 1 µs)`.
+fn shown_as_micros(
+    mut values: Vec<Option<IndexValue>>,
+    flags: Option<(bool, bool)>,
+) -> (Vec<Option<IndexValue>>, Option<(bool, bool)>) {
+    let next = |v| match v {
+        IndexValue::Timestamp { secs, nanos: 999_999_000.. } => {
+            IndexValue::Timestamp { secs: secs + 1, nanos: 0 }
+        }
+        IndexValue::Timestamp { secs, nanos } => {
+            IndexValue::Timestamp { secs, nanos: nanos + 1000 }
+        }
+        v => v,
+    };
+    let hi = values.pop().flatten();
+    // an `Eq` has one literal
+    let lo = if flags.is_none() { hi.clone() } else { values.pop().flatten() };
+    let (lo_inclusive, hi_inclusive) = flags.unwrap_or((true, true));
+    let lo = if lo_inclusive { lo } else { lo.map(next) };
+    let hi = if hi_inclusive { hi.map(next) } else { hi };
+    (vec![lo, hi], Some((true, false)))
 }
 
 fn leaf_json(e: &QueryExpr) -> String {
@@ -634,13 +663,21 @@ fn arrow_value(vt: ValueType, literal: &dyn arrow_array::Array) -> Option<IndexV
         (ValueType::Float64, _) => arrow_int(literal)
             .filter(|n| n.unsigned_abs() <= 1 << 53)
             .map(|n| IndexValue::Float64(n as f64)),
-        (ValueType::Timestamp, DataType::Timestamp(TimeUnit::Nanosecond, Some(_))) => {
-            let ns = literal
-                .as_primitive::<arrow_array::types::TimestampNanosecondType>()
-                .value(0);
+        (ValueType::Timestamp, DataType::Timestamp(unit, Some(_))) => {
+            use arrow_array::types::{TimestampMicrosecondType, TimestampNanosecondType};
+            let us = match unit {
+                TimeUnit::Microsecond => {
+                    literal.as_primitive::<TimestampMicrosecondType>().value(0)
+                }
+                TimeUnit::Nanosecond => {
+                    let ns = literal.as_primitive::<TimestampNanosecondType>().value(0);
+                    (ns % 1000 == 0).then_some(ns / 1000)?
+                }
+                _ => return None,
+            };
             Some(IndexValue::Timestamp {
-                secs: ns.div_euclid(1_000_000_000),
-                nanos: u32::try_from(ns.rem_euclid(1_000_000_000)).ok()?,
+                secs: us.div_euclid(1_000_000),
+                nanos: u32::try_from(us.rem_euclid(1_000_000) * 1000).ok()?,
             })
         }
         (ValueType::Bool, DataType::Boolean) => {
@@ -1261,8 +1298,9 @@ mod tests {
             ArrayRef, ArrowNativeTypeOp, BooleanArray, Date32Array, DictionaryArray,
             Float16Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
             Int64Array, LargeStringArray, StringArray, StringViewArray,
-            TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
-            UInt32Array, UInt64Array, types::UInt32Type,
+            TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+            types::UInt32Type,
         };
 
         use ValueType::{Bool, Float64, Int64, String, Timestamp};
@@ -1316,19 +1354,20 @@ mod tests {
         assert_eq!(v(Float64, Arc::new(UInt64Array::from(vec![u64::MAX]))), None);
 
         // timestamp
-        let ns = TimestampNanosecondArray::from(vec![1]).with_timezone("UTC");
-        assert_eq!(
-            v(Timestamp, Arc::new(ns)),
-            Some(IndexValue::Timestamp { secs: 0, nanos: 1 })
-        );
-        let ns = TimestampNanosecondArray::from(vec![-1]).with_timezone("+01:00");
-        assert_eq!(
-            v(Timestamp, Arc::new(ns)),
-            Some(IndexValue::Timestamp { secs: -1, nanos: 999_999_999 })
-        );
-        assert_eq!(v(Timestamp, Arc::new(TimestampNanosecondArray::from(vec![1]))), None);
-        let us = TimestampMicrosecondArray::from(vec![1]).with_timezone("UTC");
-        assert_eq!(v(Timestamp, Arc::new(us)), None);
+        let us =
+            |us| Arc::new(TimestampMicrosecondArray::from(vec![us]).with_timezone("UTC"));
+        let ns = |ns| {
+            Arc::new(TimestampNanosecondArray::from(vec![ns]).with_timezone("+01:00"))
+        };
+        let stamp = |secs, nanos| Some(IndexValue::Timestamp { secs, nanos });
+        assert_eq!(v(Timestamp, us(1)), stamp(0, 1000));
+        assert_eq!(v(Timestamp, us(-1)), stamp(-1, 999_999_000));
+        assert_eq!(v(Timestamp, ns(-1000)), stamp(-1, 999_999_000));
+        assert_eq!(v(Timestamp, ns(-1)), None);
+        let naive = TimestampMicrosecondArray::from(vec![1]);
+        assert_eq!(v(Timestamp, Arc::new(naive)), None);
+        let ms = TimestampMillisecondArray::from(vec![1]).with_timezone("UTC");
+        assert_eq!(v(Timestamp, Arc::new(ms)), None);
         assert_eq!(v(Timestamp, Arc::new(Date32Array::from(vec![1]))), None);
         assert_eq!(v(Timestamp, Arc::new(Int64Array::from(vec![1]))), None);
 
