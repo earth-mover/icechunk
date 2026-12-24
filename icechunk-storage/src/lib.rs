@@ -1,4 +1,7 @@
 pub mod attribution;
+#[cfg(feature = "client-cache")]
+#[doc(hidden)]
+pub mod client_cache;
 pub mod maybe_send;
 pub mod readback;
 pub mod s3_config;

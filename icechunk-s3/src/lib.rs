@@ -45,10 +45,13 @@ pub use icechunk_storage::s3_config::{
     S3StaticCredentials,
 };
 use icechunk_storage::{
-    DeleteObjectsResult, GetModifiedResult, ListInfo, RepositoryCreation, Settings,
-    Storage, StorageContext, StorageError, StorageErrorKind, StorageInfo, StorageResult,
-    Timeout, VersionInfo, VersionedUpdateResult, filter_ids_by_id_prefix,
-    obj_not_found_res, obj_store_error, obj_store_error_res, other_error,
+    ClientSettingsKey, DeleteObjectsResult, GetModifiedResult, ListInfo,
+    RepositoryCreation, Settings, Storage, StorageContext, StorageError,
+    StorageErrorKind, StorageInfo, StorageResult, Timeout, VersionInfo,
+    VersionedUpdateResult,
+    client_cache::ClientCache,
+    filter_ids_by_id_prefix, obj_not_found_res, obj_store_error, obj_store_error_res,
+    other_error,
     readback::{
         ReadbackOutcome, WRITE_ID_METADATA_KEY, resolve_lost_response,
         resolve_precondition, write_id_for,
@@ -125,11 +128,17 @@ pub struct S3Storage {
     /// prefix.
     #[serde(skip)]
     allow_empty_prefix_creation: bool,
+    /// Base SDK configuration (`aws_config`, TLS roots, `SharedHttpClient`,
+    /// `IdentityCache`, interceptors) initialized lazily at most once per store.
     #[serde(skip)]
-    /// We need to use `OnceCell` to allow async initialization, because serde
-    /// does not support async function calls from deserialization. This gives
-    /// us a way to lazily initialize the client.
-    client: OnceCell<Arc<Client>>,
+    base_config: OnceCell<aws_sdk_s3::Config>,
+    /// Bounded cache of settings-specific SDK [`Client`]s derived synchronously
+    /// from [`Self::base_config`], sharing one connection pool and identity cache.
+    #[serde(skip)]
+    clients: ClientCache<Client>,
+    /// Legacy cell solely for deprecated [`Self::get_client`] (`&Arc<Client>`).
+    #[serde(skip)]
+    compat_client: OnceCell<Arc<Client>>,
 }
 
 impl fmt::Display for S3Storage {
@@ -313,14 +322,24 @@ fn behavior_version() -> BehaviorVersion {
     BehaviorVersion::v2026_11_17()
 }
 
+/// The SDK default HTTPS client using system roots so every derived `Client`
+/// shares a single underlying HTTP connector / connection pool.
+fn default_https_client() -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_smithy_http_client::{Builder, tls};
+    Builder::new()
+        .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
+        .build_https()
+}
+
+/// Build the invariant base [`aws_sdk_s3::Config`] shared across all
+/// [`ClientSettingsKey`] variants for a storage instance.
 #[instrument(skip(credentials))]
-pub async fn mk_client(
+async fn mk_base_config(
     config: &S3Options,
     credentials: S3Credentials,
     extra_read_headers: Vec<(String, String)>,
     extra_write_headers: Vec<(String, String)>,
-    settings: &Settings,
-) -> Client {
+) -> aws_sdk_s3::Config {
     let region = config
         .region
         .as_ref()
@@ -387,58 +406,23 @@ pub async fn mk_client(
         }
     }
 
-    let retry_config = RetryConfig::standard()
-        .with_max_attempts(settings.retries().max_tries().get() as u32)
-        .with_initial_backoff(Duration::from_millis(
-            settings.retries().initial_backoff_ms() as u64,
-        ))
-        .with_max_backoff(Duration::from_millis(
-            settings.retries().max_backoff_ms() as u64
-        ));
+    let sdk_config = aws_config.load().await;
+    let mut s3_builder =
+        Builder::from(&sdk_config).force_path_style(config.force_path_style);
 
-    let timeouts = settings.timeouts().copied().unwrap_or_default();
-    let attempt_timeout = match timeouts.operation_attempt_timeout() {
-        Timeout::Unset => Timeout::After(DEFAULT_OPERATION_ATTEMPT_TIMEOUT),
-        timeout => timeout,
-    };
-    let timeout_builder = TimeoutConfig::builder();
-    let timeout_builder = with_timeout(
-        timeout_builder,
-        timeouts.connect_timeout(),
-        TimeoutConfigBuilder::connect_timeout,
-        TimeoutConfigBuilder::disable_connect_timeout,
-    );
-    let timeout_builder = with_timeout(
-        timeout_builder,
-        timeouts.read_timeout(),
-        TimeoutConfigBuilder::read_timeout,
-        TimeoutConfigBuilder::disable_read_timeout,
-    );
-    let timeout_builder = with_timeout(
-        timeout_builder,
-        timeouts.operation_timeout(),
-        TimeoutConfigBuilder::operation_timeout,
-        TimeoutConfigBuilder::disable_operation_timeout,
-    );
-    let timeout_builder = with_timeout(
-        timeout_builder,
-        attempt_timeout,
-        TimeoutConfigBuilder::operation_attempt_timeout,
-        TimeoutConfigBuilder::disable_operation_attempt_timeout,
-    );
-    // Unset fields keep the SDK defaults.
-    aws_config = aws_config.timeout_config(timeout_builder.build());
+    // Ensure `http_client` is always explicitly populated on `base_config` so
+    // `to_builder()` clones share one HTTP connection pool.
+    if sdk_config.http_client().is_none() {
+        s3_builder = s3_builder.http_client(default_https_client());
+    }
 
-    let mut s3_builder = Builder::from(&aws_config.load().await)
-        .force_path_style(config.force_path_style)
-        .retry_config(retry_config);
-
-    // credentials may take a while to refresh, defaults are too strict
+    // Credentials may take a while to refresh, defaults are too strict.
+    // Attach the identity cache once to `base_config` so all derived clients
+    // share the same cached credentials.
     let id_cache = IdentityCache::lazy()
         .load_timeout(Duration::from_secs(120))
         .buffer_time(Duration::from_secs(120))
         .build();
-
     s3_builder = s3_builder.identity_cache(id_cache);
 
     // Add retry classifier for HTTP 408 (Request Timeout) and 429 (Too Many Requests).
@@ -473,9 +457,88 @@ pub async fn mk_client(
         s3_builder = s3_builder.interceptor(StripChecksumOn304Interceptor);
     }
 
-    let config = s3_builder.build();
+    s3_builder.build()
+}
 
-    Client::from_conf(config)
+fn apply_client_timeouts(
+    base: &aws_sdk_s3::Config,
+    key: &ClientSettingsKey,
+) -> TimeoutConfig {
+    let mut tb = base
+        .timeout_config()
+        .map(TimeoutConfig::to_builder)
+        .unwrap_or_else(TimeoutConfig::builder);
+
+    tb = with_timeout(
+        tb,
+        key.connect_timeout(),
+        TimeoutConfigBuilder::connect_timeout,
+        TimeoutConfigBuilder::disable_connect_timeout,
+    );
+    tb = with_timeout(
+        tb,
+        key.read_timeout(),
+        TimeoutConfigBuilder::read_timeout,
+        TimeoutConfigBuilder::disable_read_timeout,
+    );
+    tb = with_timeout(
+        tb,
+        key.operation_timeout(),
+        TimeoutConfigBuilder::operation_timeout,
+        TimeoutConfigBuilder::disable_operation_timeout,
+    );
+    let attempt_timeout = match key.operation_attempt_timeout() {
+        Timeout::Unset
+            if base
+                .timeout_config()
+                .and_then(|t| t.operation_attempt_timeout())
+                .is_none() =>
+        {
+            Timeout::After(DEFAULT_OPERATION_ATTEMPT_TIMEOUT)
+        }
+        other => other,
+    };
+    with_timeout(
+        tb,
+        attempt_timeout,
+        TimeoutConfigBuilder::operation_attempt_timeout,
+        TimeoutConfigBuilder::disable_operation_attempt_timeout,
+    )
+    .build()
+}
+
+/// Synchronously derive an SDK [`Client`] from `base` and `key`, sharing the
+/// underlying HTTP connection pool, identity cache, and interceptors.
+fn client_from_base(base: &aws_sdk_s3::Config, key: &ClientSettingsKey) -> Client {
+    let retry_config = RetryConfig::standard()
+        .with_max_attempts(key.max_tries().get() as u32)
+        .with_initial_backoff(Duration::from_millis(key.initial_backoff_ms() as u64))
+        .with_max_backoff(Duration::from_millis(key.max_backoff_ms() as u64));
+
+    let timeout_config = apply_client_timeouts(base, key);
+
+    let conf = base
+        .to_builder()
+        .retry_config(retry_config)
+        .timeout_config(timeout_config)
+        .build();
+
+    Client::from_conf(conf)
+}
+
+#[instrument(skip(credentials))]
+pub async fn mk_client(
+    config: &S3Options,
+    credentials: S3Credentials,
+    extra_read_headers: Vec<(String, String)>,
+    extra_write_headers: Vec<(String, String)>,
+    settings: &Settings,
+) -> Client {
+    let base =
+        mk_base_config(config, credentials, extra_read_headers, extra_write_headers)
+            .await;
+    let key = ClientSettingsKey::from_settings(settings);
+    client_from_base(&base, &key)
 }
 
 fn to_sdk_checksum(a: S3ChecksumAlgorithm) -> aws_sdk_s3::types::ChecksumAlgorithm {
@@ -614,7 +677,9 @@ impl S3Storage {
         legacy_rooted_keys: Option<bool>,
     ) -> Result<S3Storage, StorageError> {
         icechunk_storage::tls::tls_ca_bundle()?;
-        let client = OnceCell::new();
+        let base_config = OnceCell::new();
+        let clients = ClientCache::default();
+        let compat_client = OnceCell::new();
         let prefix = prefix.unwrap_or_default();
         let prefix = prefix.strip_suffix("/").unwrap_or(prefix.as_str()).to_string();
         // A known layout pre-seeds the cell so `probe_layout` is never reached;
@@ -632,7 +697,9 @@ impl S3Storage {
             None => OnceCell::new(),
         };
         Ok(S3Storage {
-            client,
+            base_config,
+            clients,
+            compat_client,
             config,
             bucket,
             prefix,
@@ -653,25 +720,35 @@ impl S3Storage {
         self
     }
 
-    /// Get the client, initializing it if it hasn't been initialized yet. This is necessary because the
-    /// client is not serializeable and must be initialized after deserialization. Under normal construction
-    /// the original client is returned immediately.
+    /// Return a client honoring the client-level settings in `settings`
+    /// (`TimeoutSettings`, `RetriesSettings`), initializing `base_config` at most
+    /// once so HTTP connection pools and `IdentityCache` stay shared across keys.
+    #[instrument(skip_all)]
+    pub async fn client_for(&self, settings: &Settings) -> Arc<Client> {
+        let base = self
+            .base_config
+            .get_or_init(|| async {
+                mk_base_config(
+                    &self.config,
+                    self.credentials.clone(),
+                    self.extra_read_headers.clone(),
+                    self.extra_write_headers.clone(),
+                )
+                .await
+            })
+            .await;
+
+        let key = ClientSettingsKey::from_settings(settings);
+        self.clients.get_or_insert_with(&key, || Arc::new(client_from_base(base, &key)))
+    }
+
+    /// Legacy compatibility accessor.
+    #[deprecated(
+        note = "freezes the first Settings passed (#2342); use `client_for` instead"
+    )]
     #[instrument(skip_all)]
     pub async fn get_client(&self, settings: &Settings) -> &Arc<Client> {
-        self.client
-            .get_or_init(|| async {
-                Arc::new(
-                    mk_client(
-                        &self.config,
-                        self.credentials.clone(),
-                        self.extra_read_headers.clone(),
-                        self.extra_write_headers.clone(),
-                        settings,
-                    )
-                    .await,
-                )
-            })
-            .await
+        self.compat_client.get_or_init(|| self.client_for(settings)).await
     }
 
     /// Build the object key for a repository-relative path under the given layout.
@@ -707,7 +784,7 @@ impl S3Storage {
         id_root: String,
     ) -> BoxStream<'static, StorageResult<ListInfo<String>>> {
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .list_objects_v2()
             .bucket(self.bucket.clone())
@@ -783,7 +860,7 @@ impl S3Storage {
         key: &str,
     ) -> StorageResult<Option<String>> {
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .head_object()
             .bucket(self.bucket.clone())
@@ -815,7 +892,7 @@ impl S3Storage {
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<VersionedUpdateResult> {
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .put_object()
             .bucket(self.bucket.clone())
@@ -906,7 +983,7 @@ impl S3Storage {
         previous_version: Option<&VersionInfo>,
     ) -> StorageResult<VersionedUpdateResult> {
         let mut multi = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .create_multipart_upload()
             // We would like this, but it fails in MinIO
@@ -968,7 +1045,7 @@ impl S3Storage {
                 let body = bytes.slice(range.start as usize..range.end as usize).into();
                 let idx = part_idx as i32 + 1;
                 let mut req = self
-                    .get_client(ctx.settings)
+                    .client_for(ctx.settings)
                     .await
                     .upload_part()
                     .upload_id(upload_id)
@@ -1009,7 +1086,7 @@ impl S3Storage {
             CompletedMultipartUpload::builder().set_parts(Some(completed_parts)).build();
 
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .complete_multipart_upload()
             .bucket(self.bucket.clone())
@@ -1110,7 +1187,7 @@ impl S3Storage {
     ) -> StorageResult<ReadbackOutcome> {
         let Some(write_id) = write_id else { return Ok(ReadbackOutcome::NotOurs) };
         let mut head = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .head_object()
             .bucket(self.bucket.clone())
@@ -1225,7 +1302,7 @@ impl Storage for S3Storage {
         let from = format!("{}/{}", self.bucket, self.key_for(layout, from));
         let to = self.key_for(layout, to);
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .copy_object()
             .bucket(self.bucket.clone())
@@ -1365,7 +1442,7 @@ impl Storage for S3Storage {
             .map_err(|e| other_error(e.to_string()))?;
 
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .delete_objects()
             .bucket(self.bucket.clone())
@@ -1454,7 +1531,7 @@ impl Storage for S3Storage {
         let layout = self.layout(ctx).await?;
         let key = self.key_for(layout, path);
         let mut req = self
-            .get_client(ctx.settings)
+            .client_for(ctx.settings)
             .await
             .head_object()
             .bucket(self.bucket.clone())
@@ -1531,7 +1608,7 @@ impl S3Storage {
         )>,
     > {
         let layout = self.layout(ctx).await?;
-        let client = self.get_client(ctx.settings).await;
+        let client = self.client_for(ctx.settings).await;
         let bucket = self.bucket.clone();
         let key = self.key_for(layout, path);
 
@@ -2566,7 +2643,7 @@ mod tests {
             .disable_s3_express_session_auth(true)
             .http_client(http)
             .build();
-        storage.client.set(Arc::new(Client::from_conf(config))).unwrap();
+        storage.base_config.set(config).unwrap();
         (storage, prefixes)
     }
 
@@ -2638,5 +2715,214 @@ mod tests {
         sent.sort();
         assert_eq!(sent, ["repo/snapshots", "repo/snapshots/0", "repo/snapshots/2"]);
         assert_eq!(ids, ["0AAA", "2CCC"]);
+    }
+
+    #[tokio_test]
+    async fn client_for_caches_shares_identity_cache_headers_and_respects_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use icechunk_storage::{ConcurrencySettings, RetriesSettings, TimeoutSettings};
+
+        #[derive(Debug)]
+        struct CountingCreds(Arc<AtomicUsize>);
+
+        impl ProvideCredentials for CountingCreds {
+            fn provide_credentials<'a>(
+                &'a self,
+            ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let count = Arc::clone(&self.0);
+                aws_credential_types::provider::future::ProvideCredentials::new(
+                    async move {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        Ok(aws_credential_types::Credentials::new(
+                            "ak", "sk", None, None, "counting",
+                        ))
+                    },
+                )
+            }
+        }
+
+        type RecordedHeaders =
+            Arc<std::sync::Mutex<Vec<(String, Vec<String>, Vec<String>)>>>;
+        let cred_calls = Arc::new(AtomicUsize::new(0));
+        let seen_headers: RecordedHeaders = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_headers_cb = Arc::clone(&seen_headers);
+        let http = aws_smithy_http_client::test_util::infallible_client_fn(move |req| {
+            let method = req.method().to_string();
+            let reads = req
+                .headers()
+                .get_all("x-read-hdr")
+                .iter()
+                .map(|v| v.to_str().unwrap_or_default().to_string())
+                .collect();
+            let writes = req
+                .headers()
+                .get_all("x-write-hdr")
+                .iter()
+                .map(|v| v.to_str().unwrap_or_default().to_string())
+                .collect();
+            seen_headers_cb.lock().unwrap().push((method, reads, writes));
+            http::Response::builder()
+                .status(200)
+                .header("ETag", "\"etag-1\"")
+                .body(Vec::<u8>::new())
+                .unwrap()
+        });
+
+        let storage = S3Storage::new(
+            S3Options::default(),
+            "bucket".to_string(),
+            Some("repo".to_string()),
+            S3Credentials::Anonymous,
+            true,
+            vec![("x-read-hdr".to_string(), "rval".to_string())],
+            vec![("x-write-hdr".to_string(), "wval".to_string())],
+            Some(false),
+        )
+        .unwrap();
+
+        let id_cache = IdentityCache::lazy()
+            .load_timeout(Duration::from_secs(120))
+            .buffer_time(Duration::from_secs(120))
+            .build();
+        let inherited_timeouts = TimeoutConfig::builder()
+            .connect_timeout(Duration::from_secs(7))
+            .operation_timeout(Duration::from_secs(19))
+            .build();
+        let base_conf = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(CountingCreds(Arc::clone(&cred_calls)))
+            .identity_cache(id_cache)
+            .timeout_config(inherited_timeouts)
+            .disable_s3_express_session_auth(true)
+            .http_client(http)
+            .interceptor(ExtraHeadersInterceptor {
+                extra_read_headers: vec![("x-read-hdr".to_string(), "rval".to_string())],
+                extra_write_headers: vec![(
+                    "x-write-hdr".to_string(),
+                    "wval".to_string(),
+                )],
+            })
+            .build();
+        storage.base_config.set(base_conf).unwrap();
+
+        let s_default = Settings::default();
+        let s_per_req = Settings {
+            concurrency: Some(ConcurrencySettings {
+                max_concurrent_requests_for_object: Some(
+                    std::num::NonZeroU16::new(3).unwrap(),
+                ),
+                ideal_concurrent_request_size: None,
+            }),
+            storage_class: Some("STANDARD_IA".to_string()),
+            ..Default::default()
+        };
+        let s_custom = Settings {
+            timeouts: Some(TimeoutSettings {
+                operation_timeout_ms: Some(250),
+                operation_attempt_timeout_ms: Some(150),
+                ..Default::default()
+            }),
+            retries: Some(RetriesSettings {
+                max_tries: std::num::NonZeroU16::new(2),
+                initial_backoff_ms: Some(1),
+                max_backoff_ms: Some(5),
+            }),
+            ..Default::default()
+        };
+        let s_disabled = Settings {
+            timeouts: Some(TimeoutSettings {
+                connect_timeout_ms: Some(0),
+                operation_timeout_ms: Some(0),
+                operation_attempt_timeout_ms: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let c_default = storage.client_for(&s_default).await;
+        let c_per_req = storage.client_for(&s_per_req).await;
+        let c_custom = storage.client_for(&s_custom).await;
+        let c_disabled = storage.client_for(&s_disabled).await;
+
+        assert!(Arc::ptr_eq(&c_default, &c_per_req));
+        assert!(!Arc::ptr_eq(&c_default, &c_custom));
+        assert!(!Arc::ptr_eq(&c_custom, &c_disabled));
+
+        // TimeoutConfig precedence: Unset preserves env/base, After overrides, Disabled clears.
+        let tc_default = c_default.config().timeout_config().unwrap();
+        assert_eq!(tc_default.connect_timeout(), Some(Duration::from_secs(7)));
+        assert_eq!(tc_default.operation_timeout(), Some(Duration::from_secs(19)));
+        assert_eq!(
+            tc_default.operation_attempt_timeout(),
+            Some(DEFAULT_OPERATION_ATTEMPT_TIMEOUT)
+        );
+
+        let tc_custom = c_custom.config().timeout_config().unwrap();
+        assert_eq!(tc_custom.connect_timeout(), Some(Duration::from_secs(7)));
+        assert_eq!(tc_custom.operation_timeout(), Some(Duration::from_millis(250)));
+        assert_eq!(
+            tc_custom.operation_attempt_timeout(),
+            Some(Duration::from_millis(150))
+        );
+
+        let tc_disabled = c_disabled.config().timeout_config().unwrap();
+        assert_eq!(tc_disabled.connect_timeout(), None);
+        assert_eq!(tc_disabled.operation_timeout(), None);
+        assert_eq!(tc_disabled.operation_attempt_timeout(), None);
+
+        // Execute real GET and PUT across two distinct cached clients:
+        // IdentityCache must invoke ProvideCredentials ONCE, and interceptors must NOT duplicate!
+        let _ =
+            c_default.head_object().bucket("bucket").key("repo/a").send().await.unwrap();
+        let _ = c_custom
+            .put_object()
+            .bucket("bucket")
+            .key("repo/b")
+            .body(Bytes::from_static(b"hi").into())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cred_calls.load(Ordering::Relaxed), 1);
+
+        {
+            let recorded = seen_headers.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[0],
+                ("HEAD".to_string(), vec!["rval".to_string()], vec![])
+            );
+            assert_eq!(
+                recorded[1],
+                ("PUT".to_string(), vec![], vec!["wval".to_string()])
+            );
+        }
+
+        // Concurrent 64-task stress test + serde round-trip.
+        let shared = Arc::new(storage);
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..64u32 {
+            let st = Arc::clone(&shared);
+            let s = if i % 2 == 0 { s_default.clone() } else { s_custom.clone() };
+            set.spawn(async move { st.client_for(&s).await });
+        }
+        let mut seen_ptrs = Vec::new();
+        while let Some(res) = set.join_next().await {
+            seen_ptrs.push(res.unwrap());
+        }
+        assert!(
+            seen_ptrs
+                .iter()
+                .all(|p| Arc::ptr_eq(p, &c_default) || Arc::ptr_eq(p, &c_custom))
+        );
+
+        let json = serde_json::to_string(&*shared).unwrap();
+        let restored: S3Storage = serde_json::from_str(&json).unwrap();
+        assert!(restored.base_config.get().is_none());
+        assert!(restored.clients.is_empty());
     }
 }
