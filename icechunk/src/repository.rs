@@ -104,6 +104,13 @@ pub enum VersionInfo {
     TagRef(String),
     BranchTipRef(String),
     AsOf { branch: String, at: DateTime<Utc> },
+    Relative { base: RefVersionInfo, offset: usize }, // e.g., 2 commits back
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnresolvedVersionInfo {
+    AsOf { branch: String, at: DateTime<Utc> },
+    Relative { base: RefVersionInfo, offset: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +121,7 @@ pub enum RefVersionInfo {
 }
 
 impl TryFrom<&VersionInfo> for RefVersionInfo {
-    type Error = (String, DateTime<Utc>);
+    type Error = UnresolvedVersionInfo;
 
     fn try_from(value: &VersionInfo) -> Result<Self, Self::Error> {
         match value {
@@ -123,7 +130,16 @@ impl TryFrom<&VersionInfo> for RefVersionInfo {
             VersionInfo::BranchTipRef(name) => {
                 Ok(RefVersionInfo::BranchTipRef(name.clone()))
             }
-            VersionInfo::AsOf { branch, at } => Err((branch.clone(), *at)),
+            VersionInfo::AsOf { branch, at } => Err(UnresolvedVersionInfo::AsOf{branch: branch.clone(), at: *at}),
+            VersionInfo::Relative { base, offset } => {
+                // offset zero means same as pure ref version info
+                if *offset == 0 {
+                    Ok(base.clone())
+                } else {
+                    Err(UnresolvedVersionInfo::Relative { base: base.clone(), offset: *offset })
+                }
+                
+            }
         }
     }
 }
@@ -231,6 +247,8 @@ pub enum RepositoryErrorKind {
     ClockDrift { local: DateTime<Utc>, storage: DateTime<Utc> },
     #[error("branch {branch} does not have a snapshots before or at {at}")]
     InvalidAsOfSpec { branch: String, at: DateTime<Utc> },
+    #[error("No ancestor at offset {offset} for snapshot id: {snapshot_id}")]
+    InvalidRelativeOffset { snapshot_id: String, offset: usize },
     #[error("invalid snapshot id: `{0}`")]
     InvalidSnapshotId(String),
     #[error("tag error: `{0}`")]
@@ -442,6 +460,7 @@ fn names_the_source(kind: &RepositoryErrorKind, source: &SnapshotId) -> bool {
         | K::ClockDrift { .. }
         | K::Ref(_)
         | K::InvalidAsOfSpec { .. }
+        | K::InvalidRelativeOffset { .. }
         | K::InvalidSnapshotId(_)
         | K::Tag(_)
         | K::ParentDirectoryNotClean
@@ -2193,7 +2212,7 @@ impl Repository {
     ) -> RepositoryResult<SnapshotId> {
         match version.try_into() {
             Ok(ref_version_info) => self.resolve_ref_version_v1(&ref_version_info).await,
-            Err((branch, at)) => {
+            Err(UnresolvedVersionInfo::AsOf{branch, at}) => {
                 let tip = RefVersionInfo::BranchTipRef(branch.clone());
                 let snap = self
                     .ancestry_ref_v1(&tip)
@@ -2211,7 +2230,8 @@ impl Repository {
                         },
                     )),
                 }
-            }
+            },
+            Err(UnresolvedVersionInfo::Relative { .. }) => {todo!()},
         }
     }
 
@@ -2225,7 +2245,7 @@ impl Repository {
             Ok(ref_version_info) => {
                 self.resolve_ref_version_v2(repo_info, &ref_version_info).await
             }
-            Err((branch, at)) => {
+            Err(UnresolvedVersionInfo::AsOf { branch, at }) => {
                 let snap_id = repo_info.resolve_branch(branch.as_str()).inject()?;
                 let ancestry = repo_info.ancestry(&snap_id).inject()?;
                 let snap: Vec<_> = ancestry
@@ -2249,7 +2269,26 @@ impl Repository {
                         },
                     )),
                 }
-            }
+            },
+            Err(UnresolvedVersionInfo::Relative { base, offset }) => {
+                let head_snapshot_id = self.resolve_ref_version_v2(
+                    repo_info, &base
+                ).await?;
+
+                let mut ancestry = repo_info.ancestry(&head_snapshot_id).inject()?.filter_map(|snap| snap.ok());
+                
+                match ancestry.nth(offset) {
+                    Some(relative_snapshot) => {
+                        Ok(relative_snapshot.id)
+                    },
+                    None => Err(RepositoryError::capture(
+                        RepositoryErrorKind::InvalidRelativeOffset {
+                            snapshot_id: head_snapshot_id.to_string(),
+                            offset,
+                        },
+                    ))
+                }
+            },
         }
     }
 
