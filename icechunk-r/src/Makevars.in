@@ -1,0 +1,22 @@
+# Template for src/Makevars, written by tools/config.R (run by `configure`).
+TARGET_DIR = ./rust/target
+LIBDIR = $(TARGET_DIR)/@PROFILE_DIR@
+STATLIB = $(LIBDIR)/libicechunk_r.a
+PKG_LIBS = -L$(LIBDIR) -licechunk_r @PKG_LIBS_EXTRA@
+
+all: $(SHLIB) rust_clean
+
+.PHONY: $(STATLIB)
+
+$(SHLIB): $(STATLIB)
+
+# --print=native-static-libs reports the system libraries the static library needs.
+$(STATLIB):
+	export PATH="$(PATH):$(HOME)/.cargo/bin" && \
+	@CARGO_ENV@RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build --lib @CARGO_ARGS@ --target-dir $(TARGET_DIR)
+
+rust_clean: $(SHLIB)
+	@CLEAN_TARGET@
+
+clean:
+	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR)
