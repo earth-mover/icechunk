@@ -1,0 +1,195 @@
+---
+title: "Getting started with icechunk"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Getting started with icechunk}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+> **Experimental.** The icechunk R package is a prototype. Its interface may change without
+> notice and it is not ready for production use.
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
+has_pizzarr <- requireNamespace("pizzarr", quietly = TRUE)
+has_zarr <- requireNamespace("zarr", quietly = TRUE)
+```
+
+Icechunk keeps a Zarr hierarchy in storage with a version history: every change is a
+*commit*, commits form *branches*, and *tags* name commits that should not move. This
+vignette creates a repository, writes an array with
+[pizzarr](https://github.com/zarr-developers/pizzarr), commits, branches, and reads earlier
+versions.
+
+```{r}
+library(icechunk)
+```
+
+## Create a repository
+
+Storage says where the bytes live. Here we use a temporary local directory. Use
+`s3_storage()` or `gcs_storage()` for cloud object storage, or `in_memory_storage()` for tests.
+
+```{r}
+path <- file.path(tempdir(), "weather")
+repo <- create_repository(local_filesystem_storage(path))
+repo
+```
+
+A new repository has one branch, `main`, with one empty commit.
+
+## Write data in a session
+
+To change a repository, open a writable session on a branch. Changes stay private to the
+session until you commit.
+
+```{r, eval = has_pizzarr}
+session <- repo$writable_session("main")
+store <- as_pizzarr_store(session)
+
+root <- pizzarr::zarr_create_group(store, zarr_format = 3L)
+root$get_attrs()$set_item("title", "A tiny weather dataset")
+
+temperature <- array(round(15 + rnorm(2 * 3 * 4), 1), dim = c(2, 3, 4))
+root$create_dataset(
+  "temperature",
+  data = temperature,
+  shape = dim(temperature), chunks = c(1L, 3L, 4L), dtype = "<f8",
+  dimension_names = c("time", "lat", "lon")
+)
+session$has_uncommitted_changes
+first <- session$commit("add temperature", metadata = list(author = "vignette"))
+first
+```
+
+Icechunk stores Zarr version 3 only, so pass `zarr_format = 3L` when creating groups and
+arrays with pizzarr.
+
+## Read it back
+
+A read-only session sees one fixed snapshot. (The writable session above became read-only
+when it committed; open a new writable session for further changes.)
+
+```{r, eval = has_pizzarr}
+reader <- repo$readonly_session(branch = "main")
+group <- pizzarr::zarr_open_group(as_pizzarr_store(reader), mode = "r")
+group$get_item("temperature")$get_item("...")$data[1, , ]
+```
+
+The [zarr](https://cran.r-project.org/package=zarr) package can read the same session
+through a read-only adapter:
+
+```{r, eval = has_pizzarr && has_zarr}
+z <- zarr::zarr$new(as_zarr_store(reader))
+z[["/temperature"]][1, , ]
+```
+
+The raw Zarr keys are also available, without decoding:
+
+```{r, eval = has_pizzarr}
+kv <- reader$store
+kv$list()
+substr(rawToChar(kv$get("temperature/zarr.json")), 1, 60)
+```
+
+## Branches, tags and history
+
+Branches and tags change immediately; there is nothing to commit.
+
+```{r, eval = has_pizzarr}
+repo$create_tag("v1", first)
+repo$create_branch("experiment", first)
+repo$list_branches()
+```
+
+Change the experiment branch without touching `main`:
+
+```{r, eval = has_pizzarr}
+session <- repo$writable_session("experiment")
+z <- pizzarr::zarr_open_array(as_pizzarr_store(session), path = "temperature", mode = "r+")
+z$set_item("...", temperature + 10)
+session$commit("warm everything by 10 degrees")
+
+warm <- pizzarr::zarr_open_array(
+  as_pizzarr_store(repo$readonly_session(branch = "experiment")),
+  path = "temperature", mode = "r"
+)
+cold <- pizzarr::zarr_open_array(
+  as_pizzarr_store(repo$readonly_session(tag = "v1")),
+  path = "temperature", mode = "r"
+)
+warm$get_item("...")$data[1, 1, 1] - cold$get_item("...")$data[1, 1, 1]
+```
+
+The history of a branch is a data frame, newest first:
+
+```{r, eval = has_pizzarr}
+repo$ancestry(branch = "experiment")[, c("id", "message", "written_at")]
+```
+
+## Conflicts
+
+Two sessions that start from the same commit and both commit to the same branch conflict.
+The second commit fails with an `icechunk_conflict_error`, and nothing is lost: open a new
+session and apply the change again.
+
+```{r}
+a <- repo$writable_session("main")
+b <- repo$writable_session("main")
+a$store$set("a/zarr.json", charToRaw('{"zarr_format":3,"node_type":"group"}'))
+b$store$set("b/zarr.json", charToRaw('{"zarr_format":3,"node_type":"group"}'))
+invisible(a$commit("first"))
+tryCatch(
+  b$commit("second"),
+  icechunk_conflict_error = function(e) cat("conflict:", conditionMessage(e), "\n")
+)
+```
+
+## Cloud storage
+
+Public data can be read anonymously:
+
+```{r, eval = FALSE}
+storage <- s3_storage(
+  bucket = "icechunk-public-data",
+  prefix = "v1/era5_weatherbench2",
+  region = "us-east-1",
+  anonymous = TRUE
+)
+repo <- open_repository(storage)
+```
+
+For private buckets, pass `access_key_id` and `secret_access_key` (and `session_token`), as
+in icechunk-python. Leaving them out uses the AWS environment variables and configuration
+files. S3-compatible services take `endpoint_url`, and usually `force_path_style = TRUE`.
+
+### Short-lived credentials
+
+When credentials expire (STS session tokens, OAuth2 bearer tokens, keys handed out by a
+data platform), give icechunk an R function that returns fresh ones. It is called the first
+time icechunk needs credentials and again shortly before the previous ones expire, always
+on the main R thread while an icechunk call is in progress:
+
+```{r}
+fetches <- new.env()
+fetches$n <- 0
+fetch_keys <- function() {
+  fetches$n <- fetches$n + 1
+  # in real use: call your token service here
+  s3_static_credentials(
+    access_key_id = "AKIAEXAMPLE",
+    secret_access_key = "example-secret",
+    expires_after = Sys.time() + 3600
+  )
+}
+storage <- s3_storage(
+  "my-bucket", prefix = "my-repo", region = "us-east-1",
+  get_credentials = fetch_keys
+)
+fetches$n # not called until icechunk first talks to the bucket
+```
+
+`gcs_storage(get_credentials = ...)` works the same way with a function returning
+`gcs_bearer_credential()`. See `?refreshable_credentials` for the rules such a function must
+follow.

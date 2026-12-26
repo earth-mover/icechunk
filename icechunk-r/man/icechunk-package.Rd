@@ -6,7 +6,7 @@
 \alias{icechunk-package}
 \title{icechunk: Read and Write 'Icechunk' Repositories (Experimental)}
 \description{
-Binds the 'Icechunk' Rust library, a transactional storage engine for 'Zarr' version 3 data with commits, branches and tags, on local disk, in memory, on 'Amazon S3' and S3-compatible services, and on 'Google Cloud Storage'. Repositories open as sessions, which read and write Zarr keys. This is an experimental prototype: its interface may change without notice and it is not ready for production use.
+Binds the 'Icechunk' Rust library, a transactional storage engine for 'Zarr' version 3 data with commits, branches and tags, on local disk, in memory, on 'Amazon S3' and S3-compatible services, and on 'Google Cloud Storage'. Repositories open as sessions, and a session can be used as a 'pizzarr' store or read with the 'zarr' package. This is an experimental prototype: its interface may change without notice and it is not ready for production use.
 }
 \details{
 \strong{This package is an experimental prototype.} Its interface may change without notice
@@ -15,8 +15,8 @@ and it is not ready for production use.
 Start with \code{\link[=create_repository]{create_repository()}} or \code{\link[=open_repository]{open_repository()}} on a storage backend
 (\code{\link[=local_filesystem_storage]{local_filesystem_storage()}}, \code{\link[=in_memory_storage]{in_memory_storage()}}, \code{\link[=s3_storage]{s3_storage()}}, \code{\link[=gcs_storage]{gcs_storage()}}),
 open a session with \code{repo$readonly_session()} or \code{repo$writable_session()}, and read or
-write through the raw key/value \link{IcechunkStore}. Names and arguments follow
-icechunk-python.
+write through \code{\link[=as_pizzarr_store]{as_pizzarr_store()}}, \code{\link[=as_zarr_store]{as_zarr_store()}} or the raw key/value
+\link{IcechunkStore}. See \code{vignette("icechunk")}. Names and arguments follow icechunk-python.
 
 Every call blocks until Icechunk has finished. Network I/O runs on background threads
 that never call into R. Errors are classed conditions, see \link{icechunk_conditions}.
