@@ -6,6 +6,7 @@ mod config;
 mod conflicts;
 mod display;
 mod errors;
+mod manifest;
 mod pickle;
 mod python_logs;
 mod repository;
@@ -39,6 +40,7 @@ use conflicts::{
 use display::PyAncestryGraph;
 use errors::{_all_error_kinds, IcechunkError, PyConflictError, PyRebaseFailedError};
 use icechunk::format::format_constants::SpecVersionBin;
+use manifest::{PyChunkRef, PyVirtualChunkRef};
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use pyo3::wrap_pyfunction;
@@ -204,6 +206,8 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRepositoryConfig>()?;
     m.add_class::<PySession>()?;
     m.add_class::<ChunkType>()?;
+    m.add_class::<PyChunkRef>()?;
+    m.add_class::<PyVirtualChunkRef>()?;
     m.add_class::<PySessionMode>()?;
     m.add_class::<PyStore>()?;
     m.add_class::<streams::PyAsyncCloseableIterator>()?;

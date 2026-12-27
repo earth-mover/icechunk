@@ -1,7 +1,13 @@
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from typing import Any
 
-from icechunk._icechunk_python import ChunkType, PySession, SessionMode
+from icechunk._icechunk_python import (
+    ChunkRef,
+    ChunkType,
+    PySession,
+    SessionMode,
+    VirtualChunkRef,
+)
 from icechunk.config import RepositoryConfig
 from icechunk.conflicts import ConflictSolver
 from icechunk.snapshots import Diff
@@ -383,6 +389,86 @@ class Session:
             One of the supported chunk types.
         """
         return await self._session.chunk_type_async(array_path, chunk_coordinates)
+
+    def get_chunk_payload(
+        self,
+        array_path: str,
+        chunk_coordinates: Sequence[int],
+    ) -> bytes | ChunkRef | VirtualChunkRef | None:
+        """
+        Return the stored representation of the chunk at the specified coordinates
+
+        This only reads the manifest: no chunk data is fetched from object storage.
+
+        Parameters
+        ----------
+        array_path : str
+            The path to the array inside the Zarr store. Example: "/groupA/groupB/outputs/my-array".
+        chunk_coordinates: Sequence[int]
+            A sequence of integers (list or tuple) used to locate the chunk. Example: [0, 1, 5].
+
+        Returns
+        -------
+        bytes | ChunkRef | VirtualChunkRef | None
+            The encoded chunk bytes if the chunk is stored inline in the manifest, a `ChunkRef`
+            if it is a native chunk stored in the repository, a `VirtualChunkRef` if it
+            is a virtual chunk, or `None` if the chunk has not been written or the
+            coordinates are outside the array's chunk grid. `None` is also returned
+            if the number of coordinates does not match the array's dimensions.
+
+        Raises
+        ------
+        KeyError
+            If nothing exists at `array_path`.
+        IcechunkError
+            If `array_path` is not an absolute, normalized path (for example
+            `/group/array`), or if the node at `array_path` is a group rather
+            than an array.
+        OverflowError
+            If any of `chunk_coordinates` is negative or does not fit in an
+            unsigned 32-bit integer.
+        """
+        return self._session.get_chunk_payload(array_path, chunk_coordinates)
+
+    async def get_chunk_payload_async(
+        self,
+        array_path: str,
+        chunk_coordinates: Sequence[int],
+    ) -> bytes | ChunkRef | VirtualChunkRef | None:
+        """
+        Asynchronously return the stored representation of the chunk at the specified coordinates
+
+        This only reads the manifest: no chunk data is fetched from object storage.
+
+        Parameters
+        ----------
+        array_path : str
+            The path to the array inside the Zarr store. Example: "/groupA/groupB/outputs/my-array".
+        chunk_coordinates: Sequence[int]
+            A sequence of integers (list or tuple) used to locate the chunk. Example: [0, 1, 5].
+
+        Returns
+        -------
+        bytes | ChunkRef | VirtualChunkRef | None
+            The encoded chunk bytes if the chunk is stored inline in the manifest, a `ChunkRef`
+            if it is a native chunk stored in the repository, a `VirtualChunkRef` if it
+            is a virtual chunk, or `None` if the chunk has not been written or the
+            coordinates are outside the array's chunk grid. `None` is also returned
+            if the number of coordinates does not match the array's dimensions.
+
+        Raises
+        ------
+        KeyError
+            If nothing exists at `array_path`.
+        IcechunkError
+            If `array_path` is not an absolute, normalized path (for example
+            `/group/array`), or if the node at `array_path` is a group rather
+            than an array.
+        OverflowError
+            If any of `chunk_coordinates` is negative or does not fit in an
+            unsigned 32-bit integer.
+        """
+        return await self._session.get_chunk_payload_async(array_path, chunk_coordinates)
 
     def merge(self, *others: "ForkSession") -> None:
         """

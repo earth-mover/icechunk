@@ -11,6 +11,7 @@ import pytest
 import zarr
 import zarr.core.array
 from icechunk import (
+    ChunkRef,
     ChunkType,
     ForkSession,
     IcechunkError,
@@ -18,14 +19,17 @@ from icechunk import (
     Repository,
     RepositoryConfig,
     RepoStatus,
+    Session,
     SessionMode,
     UpdateType,
     VirtualChunkContainer,
+    VirtualChunkRef,
     VirtualChunkSpec,
     in_memory_storage,
     local_filesystem_storage,
     local_filesystem_store,
     s3_storage,
+    s3_store,
     upgrade_icechunk_repository,
 )
 from icechunk.distributed import merge_sessions
@@ -175,6 +179,59 @@ async def test_merge_reads_other_before_locking_self(use_async: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    ("checksum", "checksum_repr"),
+    [
+        (None, "None"),
+        ("some-etag", '"some-etag"'),
+        (datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC), "2024-01-02T03:04:05+00:00"),
+    ],
+    ids=["none", "etag", "last-modified"],
+)
+async def test_virtual_chunk_roundtrip(
+    checksum: str | datetime | None, checksum_repr: str
+) -> None:
+    """Ensure that a virtual ref round-trips via get_chunk_payload,
+    and survives pickling."""
+    config = RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        VirtualChunkContainer("s3://bucket/", s3_store(region="us-east-1"))
+    )
+    repo = Repository.create(storage=in_memory_storage(), config=config)
+    session = repo.writable_session("main")
+    zarr.create_array(session.store, name="a", shape=(1,), chunks=(1,), dtype="i4")
+
+    location = "s3://bucket/data.nc"
+    session.store.set_virtual_ref(
+        "a/c/0",
+        location,
+        offset=8,
+        length=16,
+        checksum=checksum,
+        validate_container=False,
+    )
+
+    payload = session.get_chunk_payload("/a", [0])
+    assert payload == await session.get_chunk_payload_async("/a", [0])
+    assert isinstance(payload, VirtualChunkRef)
+    assert payload.location == location
+    assert payload.offset == 8
+    assert payload.length == 16
+    assert payload.checksum == checksum
+    assert repr(payload) == (
+        "<icechunk.VirtualChunkRef>\n"
+        f'location: "{location}"\n'
+        "offset: 8\n"
+        "length: 16\n"
+        f"checksum: {checksum_repr}\n"
+    )
+    assert str(payload) == repr(payload)
+
+    unpickled = pickle.loads(pickle.dumps(payload))
+    assert unpickled == payload
+    assert hash(unpickled) == hash(payload)
+
+
+@pytest.mark.parametrize(
     "inline_threshold,chunk_type",
     [(10_000, ChunkType.inline), (1, ChunkType.native)],
     ids=["inline", "native"],
@@ -197,21 +254,23 @@ async def test_chunk_type(
     session = repo.writable_session("main")
     store = session.store
     group = zarr.group(store=store, overwrite=True)
-    air_temp = group.create_array("air_temp", shape=(1, 4), chunks=(1, 1), dtype="i4")
+
+    # No bytes-bytes codecs (via compressors = ()) so we can predict encoded size of each chunk
+    # to be exactly 4 bytes
+    air_temp = group.create_array(
+        "air_temp", shape=(1, 4), chunks=(1, 1), dtype="i4", compressors=()
+    )
 
     # set index [0, 0] to be a virtual chunk
     # note: we can't ACCESS it, since the file `foo` is never instantiated
+    virtual_chunk_spec = VirtualChunkSpec(
+        index=[0, 0],
+        location="file:///foo",
+        offset=0,
+        length=1_000,
+    )
     store.set_virtual_refs(
-        array_path="/air_temp",
-        validate_containers=False,
-        chunks=[
-            VirtualChunkSpec(
-                index=[0, 0],
-                location="file:///foo",
-                offset=0,
-                length=1_000,
-            ),
-        ],
+        array_path="/air_temp", validate_containers=False, chunks=[virtual_chunk_spec]
     )
 
     # This forces the chunk to be initialized, either to inline or native chunks
@@ -219,12 +278,112 @@ async def test_chunk_type(
     assert air_temp[0, 2] == 42
 
     assert session.chunk_type("/air_temp", [0, 0]) == ChunkType.virtual
-    assert session.chunk_type("/air_temp", [0, 2]) == chunk_type
-    assert session.chunk_type("/air_temp", [0, 3]) == ChunkType.uninitialized
+    # ensure that the virtual chunk is observed as a VirtualChunkRef
+    virtual_chunk_payload = session.get_chunk_payload("/air_temp", [0, 0])
+    assert virtual_chunk_payload == await session.get_chunk_payload_async(
+        "/air_temp", [0, 0]
+    )
 
+    assert isinstance(virtual_chunk_payload, VirtualChunkRef)
+    assert (
+        virtual_chunk_payload.checksum
+        is virtual_chunk_spec.last_updated_at_checksum
+        is None
+    )
+    assert virtual_chunk_payload.length == virtual_chunk_spec.length == 1_000
+    assert virtual_chunk_payload.offset == virtual_chunk_spec.offset == 0
+
+    pickled_virtual_chunk_payload = pickle.loads(pickle.dumps(virtual_chunk_payload))
+    assert pickled_virtual_chunk_payload == virtual_chunk_payload
+    assert hash(pickled_virtual_chunk_payload) == hash(virtual_chunk_payload)
+
+    assert session.chunk_type("/air_temp", [0, 2]) == chunk_type
+
+    inline_or_native_payload = session.get_chunk_payload("/air_temp", [0, 2])
+    assert inline_or_native_payload == await session.get_chunk_payload_async(
+        "/air_temp", [0, 2]
+    )
+
+    match chunk_type:
+        case ChunkType.inline:
+            assert isinstance(inline_or_native_payload, bytes)
+            assert len(inline_or_native_payload) == 4
+        case ChunkType.native:
+            assert isinstance(inline_or_native_payload, ChunkRef)
+            reference_chunk_pickled = pickle.loads(pickle.dumps(inline_or_native_payload))
+            assert reference_chunk_pickled == inline_or_native_payload
+            assert hash(reference_chunk_pickled) == hash(inline_or_native_payload)
+            assert inline_or_native_payload.length == 4
+            assert inline_or_native_payload.offset == 0
+            assert len(inline_or_native_payload.id) == 20
+            assert repr(inline_or_native_payload) == (
+                "<icechunk.ChunkRef>\n"
+                f'id: "{inline_or_native_payload.id}"\n'
+                "offset: 0\n"
+                "length: 4\n"
+            )
+            assert str(inline_or_native_payload) == repr(inline_or_native_payload)
+        case _:
+            raise ValueError(f"Invalid chunk type: {inline_or_native_payload!r}")
+
+    assert session.chunk_type("/air_temp", [0, 3]) == ChunkType.uninitialized
     assert await session.chunk_type_async("/air_temp", [0, 0]) == ChunkType.virtual
     assert await session.chunk_type_async("/air_temp", [0, 2]) == chunk_type
     assert await session.chunk_type_async("/air_temp", [0, 3]) == ChunkType.uninitialized
+
+    # unwritten chunks, and chunks outside the chunk grid, have no payload
+    for coords in ([0, 3], [0, 4]):
+        assert session.get_chunk_payload("/air_temp", coords) is None
+        assert await session.get_chunk_payload_async("/air_temp", coords) is None
+
+
+async def _get_chunk_payload(
+    session: Session, use_async: bool, array_path: str, coords: list[int]
+) -> object:
+    if use_async:
+        return await session.get_chunk_payload_async(array_path, coords)
+    return session.get_chunk_payload(array_path, coords)
+
+
+@pytest.fixture
+def chunk_payload_session() -> Session:
+    """A writable session with a group at /group and a 1-D array at /group/array."""
+    session = Repository.create(storage=in_memory_storage()).writable_session("main")
+    group = zarr.group(session.store)
+    group.create_group("group").create_array("array", shape=(4,), chunks=(2,), dtype="i4")
+    return session
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_get_chunk_payload_missing_array(
+    chunk_payload_session: Session, use_async: bool
+) -> None:
+    with pytest.raises(KeyError, match="/missing"):
+        await _get_chunk_payload(chunk_payload_session, use_async, "/missing", [0])
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_get_chunk_payload_group_path(
+    chunk_payload_session: Session, use_async: bool
+) -> None:
+    with pytest.raises(IcechunkError, match="not an array"):
+        await _get_chunk_payload(chunk_payload_session, use_async, "/group", [0])
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_get_chunk_payload_relative_path(
+    chunk_payload_session: Session, use_async: bool
+) -> None:
+    with pytest.raises(IcechunkError, match="could not create path"):
+        await _get_chunk_payload(chunk_payload_session, use_async, "group/array", [0])
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_get_chunk_payload_negative_coordinate(
+    chunk_payload_session: Session, use_async: bool
+) -> None:
+    with pytest.raises(OverflowError, match="coords"):
+        await _get_chunk_payload(chunk_payload_session, use_async, "/group/array", [-1])
 
 
 def test_session_mode() -> None:

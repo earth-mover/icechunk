@@ -346,6 +346,40 @@ class VirtualChunkContainer:
 
     def _repr_html_(self) -> str: ...
 
+@final
+class ChunkRef:
+    """A reference to a chunk stored inside the repository."""
+    @property
+    def id(self) -> str:
+        """The chunk id"""
+    @property
+    def offset(self) -> int:
+        """The chunk offset within the pointed object, in bytes"""
+    @property
+    def length(self) -> int:
+        """The length of the chunk in bytes"""
+    def _repr_html_(self) -> str: ...
+
+@final
+class VirtualChunkRef:
+    """A reference to chunk data stored outside the repository."""
+    @property
+    def location(self) -> str:
+        """The URL to the virtual chunk data, something like 's3://bucket/foo.nc'.
+
+        This is the URL as it was written, except that the scheme is lowercased.
+        """
+    @property
+    def offset(self) -> int:
+        """The chunk offset within the pointed object, in bytes"""
+    @property
+    def length(self) -> int:
+        """The length of the chunk in bytes"""
+    @property
+    def checksum(self) -> str | datetime.datetime | None:
+        """The ETag, or the last-modified time, recorded for the object"""
+    def _repr_html_(self) -> str: ...
+
 class VirtualChunkSpec:
     """The specification for a virtual chunk reference."""
     @property
@@ -2740,6 +2774,12 @@ class PySession:
     async def chunk_type_async(
         self, array_path: str, coords: Sequence[int]
     ) -> ChunkType: ...
+    def get_chunk_payload(
+        self, array_path: str, coords: Sequence[int]
+    ) -> bytes | ChunkRef | VirtualChunkRef | None: ...
+    async def get_chunk_payload_async(
+        self, array_path: str, coords: Sequence[int]
+    ) -> bytes | ChunkRef | VirtualChunkRef | None: ...
     @property
     def store(self) -> PyStore: ...
     @property

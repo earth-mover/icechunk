@@ -126,7 +126,9 @@ from icechunk.storage import (
 from icechunk.store import IcechunkStore
 from icechunk.types import CommitMethod
 from icechunk.virtual import (
+    ChunkRef,
     VirtualChunkContainer,
+    VirtualChunkRef,
     VirtualChunkSpec,
 )
 
@@ -147,6 +149,7 @@ __all__ = [
     "BasicConflictSolver",
     "CachingConfig",
     "ChecksumAlgorithm",
+    "ChunkRef",
     "ChunkType",
     "CommitMethod",
     "CompressionAlgorithm",
@@ -208,6 +211,7 @@ __all__ = [
     "UpdateType",
     "VersionSelection",
     "VirtualChunkContainer",
+    "VirtualChunkRef",
     "VirtualChunkSpec",
     "__version__",
     "azure_anonymous_credentials",

@@ -1,4 +1,5 @@
-/// Makes a pyo3 class picklable.
+/// macros to implement the necessary methods to pickle and unpickle a python
+/// bound object in pyo3.
 ///
 /// Generates `__reduce__`, which pickles the struct's serde state together with a
 /// reference to the generated `_from_pickle` classmethod, and `_from_pickle`, which
@@ -92,6 +93,58 @@ macro_rules! impl_exception_pickle_state {
                 })?;
                 let bytes = pyo3::types::PyBytes::new(py, &state);
                 Ok(bytes)
+            }
+        }
+    };
+}
+
+/// This macro implements the `__reduce__` method for the given struct, which allows
+/// a Python-bound object to be pickled without mutating it in-place (unlike `__getstate__`
+/// and `__setstate__`). Avoiding in-place mutation allows structs
+/// bound to immutable Python objects to support pickling.
+/// In Python, `__reduce__` acts as a serializer by
+/// returning a `(callable, arguments)` tuple.
+/// Deserialization requires invoking `callable` with `arguments` to
+/// return the reconstructed object, which is what the `_from_pickle_state`
+/// method defined in this macro does.
+///
+/// This macro applies only to structs that implement the
+/// `Serialize` and `Deserialize` traits from `serde`. The format is an internal
+/// implementation detail and is subject to change.
+///
+#[macro_export]
+macro_rules! impl_pickle_reduce {
+    ($struct_name:ident) => {
+        #[pyo3::pymethods]
+        impl $struct_name {
+            #[classmethod]
+            fn _from_pickle_state(
+                _cls: &pyo3::Bound<'_, pyo3::types::PyType>,
+                state: &[u8],
+            ) -> pyo3::PyResult<Self> {
+                rmp_serde::from_slice(state).map_err(|e| {
+                    $crate::errors::PyIcechunkStoreError::PickleError(format!(
+                        "Failed to unpickle {}: {e}",
+                        <$struct_name as pyo3::PyClass>::NAME,
+                    ))
+                    .into()
+                })
+            }
+
+            fn __reduce__<'py>(
+                slf: &pyo3::Bound<'py, Self>,
+            ) -> pyo3::PyResult<(
+                pyo3::Bound<'py, pyo3::PyAny>,
+                (pyo3::Bound<'py, pyo3::types::PyBytes>,),
+            )> {
+                let state = rmp_serde::to_vec(slf.get()).map_err(|e| {
+                    $crate::errors::PyIcechunkStoreError::PickleError(format!(
+                        "Failed to pickle {}: {e}",
+                        <$struct_name as pyo3::PyClass>::NAME,
+                    ))
+                })?;
+                let rebuild = slf.get_type().getattr("_from_pickle_state")?;
+                Ok((rebuild, (pyo3::types::PyBytes::new(slf.py(), &state),)))
             }
         }
     };

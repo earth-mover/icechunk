@@ -29,6 +29,7 @@ use pyo3_bytes::PyBytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use crate::manifest::ChecksumArgument;
 use crate::{
     display::{PyRepr, ReprMode, py_bool},
     errors::{PyIcechunkStoreError, PyIcechunkStoreResult},
@@ -49,25 +50,6 @@ pub(crate) fn parse_array_path(path: String) -> PyResult<Path> {
     let path = if path.starts_with('/') { path } else { format!("/{path}") };
     Path::try_from(path)
         .map_err(|e| PyValueError::new_err(format!("Invalid array path: {e}")))
-}
-
-#[derive(FromPyObject, Clone, Debug)]
-enum ChecksumArgument {
-    #[pyo3(transparent, annotation = "str")]
-    String(String),
-    #[pyo3(transparent, annotation = "datetime.datetime")]
-    Datetime(chrono::DateTime<Utc>),
-}
-
-impl From<ChecksumArgument> for Checksum {
-    fn from(value: ChecksumArgument) -> Self {
-        match value {
-            ChecksumArgument::String(etag) => Checksum::ETag(ETag(etag)),
-            ChecksumArgument::Datetime(date_time) => {
-                Checksum::LastModified(SecondsSinceEpoch(date_time.timestamp() as u32))
-            }
-        }
-    }
 }
 
 #[pyclass(from_py_object, module = "icechunk")]
