@@ -10,6 +10,10 @@
   - `VirtualChunkRef`, for a reference to a chunk stored outside the repository.
   - `None`, when no chunk is stored for a given chunk index.
 
+### Fixes
+
+- Spec 1 repositories on local filesystem, GCS, Azure or `s3_object_store_storage` now handle branch and tag names with characters such as `é` or `%`. Such tags were not listed, and garbage collection could delete their snapshots ([#2582](https://github.com/earth-mover/icechunk/pull/2582)).
+
 ## Python Icechunk Library 2.6.0
 
 ### Features
