@@ -26,7 +26,7 @@ use crate::{
         repo_info::RepoInfo,
         snapshot::{Snapshot, SnapshotInfo},
     },
-    ic3::catalog::{StoredVersion, store},
+    ic3::catalog::store,
     private,
     refs::{self, Ref},
     storage::{self, Attribution, AttributionLabels, StorageContext, WriteHint},
@@ -590,11 +590,7 @@ async fn open(
     trace!(%spec_version, "Repository version found");
     check_storage_holds(storage.as_ref(), spec_version).await?;
 
-    let repo_info_v3_seed = match &detected {
-        DetectedSpecVersion::V3(latest) => Some(latest.clone()),
-        DetectedSpecVersion::V1 | DetectedSpecVersion::V2Plus { .. } => None,
-    };
-    let (persisted_config, undecodable_config, config_version) = match detected {
+    let (persisted_config, undecodable_config, config_version) = match &detected {
         DetectedSpecVersion::V2Plus { repo_info, .. } => {
             stored_config(repo_info.config_bytes_raw().inject()?.as_deref())
         }
@@ -621,12 +617,13 @@ async fn open(
         attribution,
         freshness,
         authorize_virtual_chunk_access,
-        repo_info_v3_seed,
+        Some(detected),
     )
 }
 
 /// The repository over `storage` once its spec version and its stored configuration
 /// are known. `settings` are the backend's defaults with the caller's on top.
+/// `detected`: what detection read, to seed the repo info cache.
 #[expect(clippy::too_many_arguments)]
 fn assemble(
     spec_version: SpecVersionBin,
@@ -637,7 +634,7 @@ fn assemble(
     attribution: Attribution,
     freshness: Freshness,
     authorize_virtual_chunk_access: HashMap<String, Option<Credentials>>,
-    repo_info_v3_seed: Option<StoredVersion>,
+    detected: Option<DetectedSpecVersion>,
 ) -> RepositoryResult<Repository> {
     let (persisted_config, undecodable_config, config_version) = stored;
     // Merge three layers of config (In order of preference):
@@ -677,8 +674,17 @@ fn assemble(
     .with_attribution(attribution)
     .with_ic3_config(*final_config.ic3())
     .with_freshness(freshness);
-    if let Some(latest) = repo_info_v3_seed {
-        asset_manager = asset_manager.with_repo_info_v3(latest);
+    // Reuse the repo info fetched during detection: the next fetch (e.g. from
+    // a readonly_session right after open) becomes a conditional request
+    // instead of a full download.
+    match detected {
+        Some(DetectedSpecVersion::V3(latest)) => {
+            asset_manager = asset_manager.with_repo_info_v3(latest);
+        }
+        Some(DetectedSpecVersion::V2Plus { repo_info, version_info, .. }) => {
+            asset_manager.seed_repo_info(repo_info, version_info)?;
+        }
+        Some(DetectedSpecVersion::V1) | None => {}
     }
     let asset_manager = Arc::new(asset_manager);
 

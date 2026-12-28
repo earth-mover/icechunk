@@ -494,6 +494,48 @@ While it should never be used for production data, Icechunk can also be used wit
 icechunk.in_memory_storage()
 ```
 
+### Requester-pays buckets
+
+!!! warning "You pay to use a requester-pays bucket"
+    These options make you pay for every request and all the data you download from the bucket.
+
+To open a repository in a requester-pays bucket, agree to pay:
+
+=== "S3"
+
+    ```python
+    icechunk.s3_storage(
+        bucket="icechunk-test",
+        prefix="quickstart-demo-1",
+        from_env=True,
+        requester_pays=True,
+    )
+    ```
+
+=== "Google Cloud Storage"
+
+    Name the Google Cloud project that pays. Google bills it even if the bucket isn't requester pays, so only set it for buckets that need it.
+
+    ```python
+    icechunk.gcs_storage(
+        bucket="icechunk-test",
+        prefix="quickstart-demo-1",
+        from_env=True,
+        billing_project="my-project",
+    )
+    ```
+
+To read virtual chunks from a requester-pays bucket, see [Virtual Datasets](virtual.md).
+
+### Permissions for read-only access
+
+The permissions needed to read a repository depend on its [spec version](../reference/migration-2.md):
+
+| Spec version | S3 | Google Cloud Storage |
+|---|---|---|
+| 2 | `s3:GetObject` | `storage.objects.get` |
+| 1 | `s3:GetObject` and `s3:ListBucket` | `storage.objects.get` and `storage.objects.list` |
+
 ### Custom request headers
 
 You can attach arbitrary HTTP headers to the object-store requests Icechunk makes.

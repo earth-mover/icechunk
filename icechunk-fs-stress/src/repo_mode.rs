@@ -617,7 +617,7 @@ pub async fn expire_snapshots(
         older_than,
         ExpiredRefAction::Ignore,
         ExpiredRefAction::Ignore,
-        Some(&repo_update_retries(config)),
+        &repo_update_retries(config),
         repo.config().num_updates_per_repo_info_file(),
     )
     .await
@@ -633,7 +633,7 @@ pub async fn collect_garbage(
     garbage_collect(
         Arc::clone(repo.asset_manager()),
         &gc_config(cutoff),
-        Some(&repo_update_retries(config)),
+        &repo_update_retries(config),
         repo.config().num_updates_per_repo_info_file(),
     )
     .await

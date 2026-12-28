@@ -392,7 +392,7 @@ mod tests {
             Utc::now(),
             ExpiredRefAction::Ignore,
             ExpiredRefAction::Ignore,
-            None,
+            &Default::default(),
             100,
         )
         .await?;

@@ -100,7 +100,6 @@ from icechunk.merge import (
     BatchConflictPolicy,
     Cause,
     ChunkCollision,
-    ChunkRef,
     ChunkResolution,
     ChunksConflict,
     ChunksResolution,
@@ -110,6 +109,7 @@ from icechunk.merge import (
     MetadataResolution,
     NodeConflict,
     NodeResolution,
+    ResolvedChunkRef,
     Side,
     SolverContext,
     UnresolvedMergeConflict,
@@ -171,8 +171,10 @@ from icechunk.storage import (
 from icechunk.store import IcechunkStore
 from icechunk.types import CommitMethod
 from icechunk.virtual import (
+    ChunkRef,
     NativeChunkSpec,
     VirtualChunkContainer,
+    VirtualChunkRef,
     VirtualChunkSpec,
 )
 
@@ -264,6 +266,7 @@ __all__ = [
     "Repository",
     "RepositoryConfig",
     "RepositoryNotFoundError",
+    "ResolvedChunkRef",
     "S3Credentials",
     "S3Options",
     "S3StaticCredentials",
@@ -288,6 +291,7 @@ __all__ = [
     "UpgradeProgress",
     "VersionSelection",
     "VirtualChunkContainer",
+    "VirtualChunkRef",
     "VirtualChunkSpec",
     "__version__",
     "azure_anonymous_credentials",

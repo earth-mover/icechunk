@@ -5,12 +5,46 @@
 ### Features
 
 - New experimental `icechunk.filesystem_storage` for Icechunk 3 repositories: safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename), including shared and network filesystems, and crash consistent with `fsync`. `local_filesystem_storage` is unchanged, and now warns about concurrent commits only for Icechunk 1 and 2 repositories. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) for the requirements and limits per filesystem.
+- `Session` gains `get_chunk_payload` and `get_chunk_payload_async` methods for retrieving the stored representation of a chunk at a particular chunk index ([#2723](https://github.com/earth-mover/icechunk/pull/2723)). The stored representation of a chunk takes one of the following values:
+  - `bytes`, for a chunk stored directly in the chunk manifest.
+  - `ChunkRef`, for a reference to a chunk stored in the repository.
+  - `VirtualChunkRef`, for a reference to a chunk stored outside the repository.
+  - `None`, when no chunk is stored for a given chunk index.
 
 ### Fixes
 
 - Icechunk opens repositories whose configuration holds settings it doesn't know or can't decode, such as keys added by later versions or virtual chunk containers for storage it doesn't support, ignores them, and keeps them unchanged when it changes the configuration.
 - Garbage collection deletes only files whose names are exactly the encoding of an object id of the right size; other files in `snapshots/`, `manifests/`, `transactions/` and `chunks/` are kept.
 - Reading a malformed repo info file, such as one whose snapshot parents are out of range or form a cycle, raises an error instead of crashing or hanging.
+- Spec 1 repositories on local filesystem, GCS, Azure or `s3_object_store_storage` now handle branch and tag names with characters such as `é` or `%`. Such tags were not listed, and garbage collection could delete their snapshots ([#2582](https://github.com/earth-mover/icechunk/pull/2582)).
+- S3 repositories work when their prefix contains characters that are special in URLs, such as `%`, `+` or `?`. Commits and other repository updates to them could fail with `NoSuchKey` or retry for a long time. ([#2730](https://github.com/earth-mover/icechunk/pull/2730))
+
+## Python Icechunk Library 2.6.0
+
+### Features
+
+- Requester pays works for virtual chunks on S3 and GCS. The container declares it with `s3_store(requester_pays=True)` or `gcs_store(requester_pays=True)`, and each reader agrees to pay with `s3_credentials(..., requester_pays=True)` or `gcs_credentials(..., billing_project=...)`. Either one without the other is an error when the repository is opened ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
+- `gcs_storage` takes `billing_project`, to use a requester-pays GCS bucket as a repository's storage ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
+
+### Fixes
+
+- S3 repositories with `requester_pays=True` send the requester-pays header on writes too. Single-part and multipart uploads used to leave it out ([#2711](https://github.com/earth-mover/icechunk/pull/2711)).
+
+## Python Icechunk Library 2.5.0
+
+### Features
+
+- `Repository.garbage_collect` takes a `timeout`. At the timeout, GC stops cleanly. `GCSummary.timed_out_phase` is the phase where GC stopped ([#2535](https://github.com/earth-mover/icechunk/pull/2535)).
+- `IcechunkStore.array_chunk_iterator` takes `include_checksums`. With it, each batch adds two columns: the ETag and the last-modified time of each virtual reference ([#2697](https://github.com/earth-mover/icechunk/pull/2697)).
+
+### Fixes
+
+- `Repository.garbage_collect` no longer fails on Cloudflare R2 with `Connection reset by peer` in `fetch_snapshot`. Snapshot downloads that GC starts now run to the end while GC walks another snapshot's manifests, so R2 does not reset them ([#2714](https://github.com/earth-mover/icechunk/issues/2714)).
+- `icechunk-js`: ranged reads in `createFetchStorage` require an HTTP 206 response. A server that ignores the `Range` header now fails with a clear error, instead of returning the wrong bytes for sharded arrays ([#2693](https://github.com/earth-mover/icechunk/pull/2693)).
+
+### Fixes
+
+- `Repository.garbage_collect` and `Repository.expire_snapshots` retry when another writer updates the repo info during their repo info write. They used to fail with `ConflictError` on the first such conflict ([#2700](https://github.com/earth-mover/icechunk/issues/2700)).
 
 ## Python Icechunk Library 2.4.2
 

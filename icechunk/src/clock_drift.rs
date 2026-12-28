@@ -274,7 +274,7 @@ mod repository_tests {
             let before = object_count(f.storage.as_ref()).await?;
             f.clock.set(Some(offset));
             let am = Arc::clone(f.repo.asset_manager());
-            let err = garbage_collect(am, &gc_everything(), None, 100)
+            let err = garbage_collect(am, &gc_everything(), &Default::default(), 100)
                 .await
                 .expect_err("drift");
             assert!(
@@ -298,7 +298,8 @@ mod repository_tests {
             f.repo.delete_branch("gone").await?;
             commit_group(&f.repo, "main", "m").await??;
             let am = Arc::clone(f.repo.asset_manager());
-            let summary = garbage_collect(am, &gc_everything(), None, 100).await?;
+            let summary =
+                garbage_collect(am, &gc_everything(), &Default::default(), 100).await?;
             assert!(summary.snapshots_deleted > 0, "{offset:?}");
             // two commits and a GC, each with an object every IC3 repository has
             assert_eq!(f.clock.paths(), vec![CATALOG_CREATED; 3]);

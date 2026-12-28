@@ -21,6 +21,8 @@ permissions:
 env:
   PYTHON_VERSION: "3.12"
   PIXI_VERSION: "v0.82.1"
+  # uv resolves the test venvs from PyPI with no lockfile; skip releases newer than a week
+  UV_EXCLUDE_NEWER: "7 days"
 
 jobs:
   build-wheels:
@@ -32,7 +34,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -40,7 +42,7 @@ jobs:
           manifest-path: icechunk-python/pyproject.toml
 
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # The rust cache includes a dep on the Python version (when building icechunk-python)
           # so we need to bump the version here whenever Python version is updated
@@ -83,7 +85,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -183,7 +185,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           # py315t builds some PyPI deps from source, so a restore beats a fresh install
@@ -194,7 +196,7 @@ jobs:
           environments: py315t
 
       - name: Cache Dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           prefix-key: "rust-py315t"
           shared-key: "wheels"
@@ -227,7 +229,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -309,7 +311,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -416,7 +418,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -458,7 +460,7 @@ jobs:
           persist-credentials: false
 
       # the default env, because install-ic-v1 needs third-wheel
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -519,7 +521,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -593,7 +595,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -620,7 +622,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false

@@ -1,7 +1,7 @@
 import pickle
 from collections.abc import Callable, Mapping
 from datetime import datetime
-from typing import cast
+from typing import Literal, cast, overload
 
 from icechunk._icechunk_python import (
     AzureCredentials,
@@ -92,6 +92,8 @@ AnyCredential = (
     | Credentials.Azure
     | Credentials.LocalFileSystemAccess
     | Credentials.HttpAccess
+    | Credentials.S3RequesterPays
+    | Credentials.GcsRequesterPays
 )
 
 #: Explicit sentinel authorizing access to a ``file://`` virtual chunk container,
@@ -166,6 +168,7 @@ def s3_from_env_credentials() -> S3Credentials.FromEnv:
     return S3Credentials.FromEnv()
 
 
+@overload
 def s3_credentials(
     *,
     access_key_id: str | None = None,
@@ -176,7 +179,52 @@ def s3_credentials(
     from_env: bool | None = None,
     get_credentials: Callable[[], S3StaticCredentials] | None = None,
     scatter_initial_credentials: bool = False,
-) -> AnyS3Credential:
+    requester_pays: Literal[False] = False,
+) -> AnyS3Credential: ...
+
+
+@overload
+def s3_credentials(
+    *,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    expires_after: datetime | None = None,
+    anonymous: bool | None = None,
+    from_env: bool | None = None,
+    get_credentials: Callable[[], S3StaticCredentials] | None = None,
+    scatter_initial_credentials: bool = False,
+    requester_pays: Literal[True],
+) -> Credentials.S3RequesterPays: ...
+
+
+@overload
+def s3_credentials(
+    *,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    expires_after: datetime | None = None,
+    anonymous: bool | None = None,
+    from_env: bool | None = None,
+    get_credentials: Callable[[], S3StaticCredentials] | None = None,
+    scatter_initial_credentials: bool = False,
+    requester_pays: bool,
+) -> AnyS3Credential | Credentials.S3RequesterPays: ...
+
+
+def s3_credentials(
+    *,
+    access_key_id: str | None = None,
+    secret_access_key: str | None = None,
+    session_token: str | None = None,
+    expires_after: datetime | None = None,
+    anonymous: bool | None = None,
+    from_env: bool | None = None,
+    get_credentials: Callable[[], S3StaticCredentials] | None = None,
+    scatter_initial_credentials: bool = False,
+    requester_pays: bool = False,
+) -> AnyS3Credential | Credentials.S3RequesterPays:
     """Create credentials for S3 and S3 compatible object stores.
 
     If all arguments are None, credentials are fetched from the environment.
@@ -203,7 +251,26 @@ def s3_credentials(
         ensure all those copies don't need to call get_credentials immediately. After the initial
         set of credentials has expired, the cached value is no longer used. Notice that credentials
         obtained are stored, and they can be sent over the network if you pickle the session/repo.
+    requester_pays: bool
+        Agree to pay to read a requester-pays bucket. You pay for every request and
+        all the data you download. Pass the result to ``containers_credentials``,
+        for a virtual chunk container declared with ``s3_store(requester_pays=True)``.
     """
+    if requester_pays:
+        if anonymous:
+            raise ValueError("AWS refuses anonymous requests to requester-pays buckets")
+        return Credentials.S3RequesterPays(
+            s3_credentials(
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                session_token=session_token,
+                expires_after=expires_after,
+                from_env=from_env,
+                get_credentials=get_credentials,
+                scatter_initial_credentials=scatter_initial_credentials,
+            )
+        )
+
     if (
         (from_env is None or from_env)
         and access_key_id is None
@@ -307,6 +374,7 @@ def gcs_from_env_credentials() -> GcsCredentials.FromEnv:
     return GcsCredentials.FromEnv()
 
 
+@overload
 def gcs_credentials(
     *,
     service_account_file: str | None = None,
@@ -317,11 +385,80 @@ def gcs_credentials(
     anonymous: bool | None = None,
     get_credentials: Callable[[], GcsBearerCredential] | None = None,
     scatter_initial_credentials: bool = False,
-) -> AnyGcsCredential:
+    billing_project: None = None,
+) -> AnyGcsCredential: ...
+
+
+@overload
+def gcs_credentials(
+    *,
+    service_account_file: str | None = None,
+    service_account_key: str | None = None,
+    application_credentials: str | None = None,
+    bearer_token: str | None = None,
+    from_env: bool | None = None,
+    anonymous: bool | None = None,
+    get_credentials: Callable[[], GcsBearerCredential] | None = None,
+    scatter_initial_credentials: bool = False,
+    billing_project: str,
+) -> Credentials.GcsRequesterPays: ...
+
+
+@overload
+def gcs_credentials(
+    *,
+    service_account_file: str | None = None,
+    service_account_key: str | None = None,
+    application_credentials: str | None = None,
+    bearer_token: str | None = None,
+    from_env: bool | None = None,
+    anonymous: bool | None = None,
+    get_credentials: Callable[[], GcsBearerCredential] | None = None,
+    scatter_initial_credentials: bool = False,
+    billing_project: str | None,
+) -> AnyGcsCredential | Credentials.GcsRequesterPays: ...
+
+
+def gcs_credentials(
+    *,
+    service_account_file: str | None = None,
+    service_account_key: str | None = None,
+    application_credentials: str | None = None,
+    bearer_token: str | None = None,
+    from_env: bool | None = None,
+    anonymous: bool | None = None,
+    get_credentials: Callable[[], GcsBearerCredential] | None = None,
+    scatter_initial_credentials: bool = False,
+    billing_project: str | None = None,
+) -> AnyGcsCredential | Credentials.GcsRequesterPays:
     """Create credentials Google Cloud Storage object store.
 
     If all arguments are None, credentials are fetched from the operative system environment.
+
+    Pass ``billing_project`` to read a requester-pays bucket. You agree to pay for every
+    request and all the data you download, billed to that Google Cloud project. Google
+    bills the project even if the bucket isn't requester pays, so only set it for
+    buckets that need it. Pass the result to ``containers_credentials``, for a virtual
+    chunk container declared with ``gcs_store(requester_pays=True)``.
     """
+    if billing_project is not None:
+        if not billing_project:
+            raise ValueError("billing_project can't be empty")
+        if anonymous:
+            raise ValueError("GCS needs credentials to bill a requester-pays read")
+        return Credentials.GcsRequesterPays(
+            gcs_credentials(
+                service_account_file=service_account_file,
+                service_account_key=service_account_key,
+                application_credentials=application_credentials,
+                bearer_token=bearer_token,
+                from_env=from_env,
+                get_credentials=get_credentials,
+                scatter_initial_credentials=scatter_initial_credentials,
+            ),
+            billing_project,
+        )
+
     if anonymous is not None and anonymous:
         return gcs_anonymous_credentials()
 
@@ -458,6 +595,8 @@ def containers_credentials(
         | AnyAzureCredential
         | Credentials.LocalFileSystemAccess
         | Credentials.HttpAccess
+        | Credentials.S3RequesterPays
+        | Credentials.GcsRequesterPays
         | None,
     ],
 ) -> dict[str, AnyCredential | None]:
@@ -465,13 +604,16 @@ def containers_credentials(
 
     Parameters
     ----------
-    m: Mapping[str, AnyS3Credential | AnyGcsCredential | AnyAzureCredential | Credentials.LocalFileSystemAccess | Credentials.HttpAccess | None]
+    m: Mapping[str, AnyS3Credential | AnyGcsCredential | AnyAzureCredential | Credentials.LocalFileSystemAccess | Credentials.HttpAccess | Credentials.S3RequesterPays | Credentials.GcsRequesterPays | None]
         A mapping from container url prefixes to credentials. Each key must equal a
         configured container's ``url_prefix`` exactly (trailing slash included).
         For backends that need no authentication, use the explicit
         ``LocalFileSystemAccess`` (``file://``) or ``HttpAccess`` (``http(s)://``)
         sentinels. Passing ``None`` is deprecated and will be unsupported in a
-        future release.
+        future release. For a requester-pays bucket,
+        ``s3_credentials(..., requester_pays=True)`` and
+        ``gcs_credentials(..., billing_project=...)`` agree to pay for reading it.
+        The container must be declared requester pays too.
 
     Examples
     --------
@@ -506,7 +648,13 @@ def containers_credentials(
     for name, cred in m.items():
         if cred is None:
             res[name] = None
-        elif isinstance(cred, Credentials.LocalFileSystemAccess | Credentials.HttpAccess):
+        elif isinstance(
+            cred,
+            Credentials.LocalFileSystemAccess
+            | Credentials.HttpAccess
+            | Credentials.S3RequesterPays
+            | Credentials.GcsRequesterPays,
+        ):
             res[name] = cred
         elif isinstance(cred, AnyS3Credential):
             res[name] = Credentials.S3(cred)

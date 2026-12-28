@@ -29,6 +29,7 @@ mod test_ic3_merge_moves;
 mod test_ic3_moves;
 mod test_ic3_rebase;
 mod test_key_layout;
+mod test_requester_pays;
 #[cfg(feature = "shuttle")]
 mod test_shuttle;
 mod test_stats;

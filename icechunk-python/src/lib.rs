@@ -6,6 +6,7 @@ mod config;
 mod conflicts;
 mod display;
 mod errors;
+mod manifest;
 mod merge;
 mod pickle;
 mod python_logs;
@@ -44,6 +45,7 @@ use errors::{
     PyRebaseFailedError,
 };
 use icechunk::format::format_constants::SpecVersionBin;
+use manifest::{PyChunkRef, PyVirtualChunkRef};
 use merge::{
     PyBatchConflictPolicy, PyCause, PyChunkResolution, PyChunksResolution,
     PyMetadataResolution, PyNodeResolution, PySide,
@@ -285,6 +287,8 @@ fn _icechunk_python(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRepositoryConfig>()?;
     m.add_class::<PySession>()?;
     m.add_class::<ChunkType>()?;
+    m.add_class::<PyChunkRef>()?;
+    m.add_class::<PyVirtualChunkRef>()?;
     m.add_class::<PySessionMode>()?;
     m.add_class::<PyStore>()?;
     m.add_class::<streams::PyAsyncCloseableIterator>()?;

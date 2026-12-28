@@ -173,14 +173,16 @@ impl Default for MergeOptions {
 
 /// Result of detecting a repository's spec version.
 ///
-/// For V2+ repos the repo info that was fetched during detection is
-/// kept so callers can reuse it without an extra round-trip.
+/// For V2+ repos the repo info that was fetched during detection, and its
+/// storage version, are kept so callers can seed their repo info cache and
+/// revalidate it with a conditional request instead of a full download.
 #[derive(Debug)]
 pub enum DetectedSpecVersion {
     V1,
     V2Plus {
         version: SpecVersionBin,
         repo_info: Arc<RepoInfo>,
+        version_info: storage::VersionInfo,
     },
     /// The latest repo info, which seeds the opened repository's cache.
     V3(StoredVersion),
@@ -804,9 +806,9 @@ impl Repository {
             );
 
             let res = temp_asset_manager.fetch_repo_info().await;
-            res.and_then(|(ri, _)| {
+            res.and_then(|(ri, version_info)| {
                 let version = ri.spec_version().inject()?;
-                Ok((version, ri))
+                Ok((version, ri, version_info))
             })
         }
         .in_current_span();
@@ -844,13 +846,13 @@ impl Repository {
 
     fn detected_older(
         is_v1: RefResult<bool>,
-        after_v1: RepositoryResult<(SpecVersionBin, Arc<RepoInfo>)>,
+        after_v1: RepositoryResult<(SpecVersionBin, Arc<RepoInfo>, storage::VersionInfo)>,
     ) -> RepositoryResult<Option<DetectedSpecVersion>> {
         match after_v1 {
             // if we have both configuration, this is an unfinished migration
             // but still a V2+ repo
-            Ok((version, repo_info)) => {
-                Ok(Some(DetectedSpecVersion::V2Plus { version, repo_info }))
+            Ok((version, repo_info, version_info)) => {
+                Ok(Some(DetectedSpecVersion::V2Plus { version, repo_info, version_info }))
             }
             Err(RepositoryError {
                 kind: RepositoryErrorKind::RepositoryDoesntExist,
@@ -5330,6 +5332,35 @@ mod tests {
             .await?;
         let repo = Repository::open(storage).execute().await?;
         assert_eq!(repo.spec_version(), SpecVersionBin::V2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_v2_repo_then_readonly_session_conditionally_revalidates_repo_info()
+    -> Result<(), Box<dyn Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let created = Repository::create(Arc::clone(&backend))
+            .spec_version(SpecVersionBin::V2)
+            .execute()
+            .await?;
+        drop(created);
+
+        let logging = Arc::new(LoggingStorage::new(Arc::clone(&backend)));
+        let storage: Arc<dyn Storage + Send + Sync> = Arc::clone(&logging) as _;
+        let repo = Repository::open(storage).execute().await?;
+        let _session =
+            repo.readonly_session(&VersionInfo::BranchTipRef("main".to_string())).await?;
+
+        let repo_reads: Vec<bool> = logging
+            .conditional_get_log()
+            .into_iter()
+            .filter(|(path, _)| path == "repo")
+            .map(|(_, conditional)| conditional)
+            .collect();
+        assert!(
+            repo_reads.contains(&true),
+            "readonly_session after open must revalidate repo info with a conditional request, saw conditional flags {repo_reads:?}"
+        );
         Ok(())
     }
 

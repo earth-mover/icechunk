@@ -43,8 +43,9 @@ aws-credential-types = "1.2.14"
 aws-sdk-s3 = { version = "1.159.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 aws-smithy-http-client = { version = "1.5.0", default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-runtime = "1.11.3"
-# floor for BehaviorVersion::v2026_11_17, which aws-config 1.13.2 does not require
-aws-smithy-runtime-api = "1.22.0"
+# floor for BehaviorVersion::v2026_11_17 and its deprecation, which icechunk-s3 expects;
+# aws-config 1.13.2 does not require this version
+aws-smithy-runtime-api = "1.23.0"
 aws-smithy-types-convert = { version = "0.62.0", features = ["convert-chrono", "convert-streams"] }
 backon = "1.6.0"
 base32 = "0.5.1"
@@ -55,13 +56,13 @@ criterion = { version = "0.8.2", features = ["async_tokio"] }
 dialoguer = "0.12.0"
 dirs = "7.0.0"
 flate2 = "1.1.10"
-flatbuffers = "25.12.19"
-flexbuffers = "25.12.19"
+flatbuffers = "26.12.11"
+flexbuffers = "26.12.11"
 fs_extra = "1.3.0"
 futures = "0.3.32"
 http = "1.4.0"
 indicatif = { version = "0.18.6", default-features = false, features = ["unicode-width"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 libc = "0.2.190"
 miette = { version = "7.6.0", features = ["fancy"] }
 numpy = "0.30.0"
@@ -77,7 +78,7 @@ proptest-state-machine = "0.9.0"
 pyo3 = { version = "0.30.1", features = ["chrono", "experimental-async", "multiple-pymethods"] }
 pyo3-async-runtimes = { version = "0.30.0", features = ["tokio-runtime"] }
 pyo3-bytes = "0.8.0"
-quick_cache = "0.7.0"
+quick_cache = "0.8.0"
 quote = "1.0"
 rand = "0.10.1"
 regex = "1.12.3"

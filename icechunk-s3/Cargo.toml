@@ -33,6 +33,7 @@ bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 http.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-util.workspace = true

@@ -26,7 +26,7 @@ use crate::{
     ops::{
         deleter::{
             self, DELETE_BATCH_SIZE, DeleteBackoff, DeleteConfig, DeleteError,
-            MAX_REPORTED_DELETE_ERRORS,
+            MAX_REPORTED_DELETE_ERRORS, deadline_passed, until_deadline,
         },
         ensure_repo_writable, pointed_snapshots, reachable_snapshots_v2,
         reparent_and_prune, retry_on_repo_info_update,
@@ -36,7 +36,7 @@ use crate::{
         warn_on_low_fd_limit,
     },
     repository::{RepositoryError, RepositoryErrorKind, RepositoryResult},
-    storage::{self, DeleteObjectsResult, ListInfo},
+    storage::{self, ListInfo},
 };
 use icechunk_types::error::ICResultCtxExt as _;
 
@@ -47,6 +47,33 @@ pub use crate::ops::{
 };
 
 mod v3;
+
+/// The steps of a GC run, in the order they run. A run has the steps of its spec
+/// version: `TransactionLogs` and `Manifests` on 1 and 2, `Pages` on 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GCRunPhase {
+    FindRetained,
+    StorageLeftovers,
+    Snapshots,
+    TransactionLogs,
+    Manifests,
+    Pages,
+    Chunks,
+}
+
+impl GCRunPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GCRunPhase::FindRetained => "find_retained",
+            GCRunPhase::StorageLeftovers => "storage_leftovers",
+            GCRunPhase::Snapshots => "snapshots",
+            GCRunPhase::TransactionLogs => "transaction_logs",
+            GCRunPhase::Manifests => "manifests",
+            GCRunPhase::Pages => "pages",
+            GCRunPhase::Chunks => "chunks",
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -83,6 +110,7 @@ pub struct GCConfig {
     max_consecutive_delete_failures: NonZeroU16,
     max_concurrent_listings: Option<NonZeroU16>,
     delete_backoff: DeleteBackoff,
+    timeout: Option<std::time::Duration>,
 
     dry_run: bool,
 }
@@ -122,8 +150,15 @@ impl GCConfig {
             max_consecutive_delete_failures,
             max_concurrent_listings,
             delete_backoff: DeleteBackoff::default(),
+            timeout: None,
             dry_run,
         }
+    }
+
+    /// Stop the run cleanly once `timeout` has passed; see
+    /// [`GCSummary::timed_out_phase`].
+    pub fn with_timeout(self, timeout: Option<std::time::Duration>) -> Self {
+        GCConfig { timeout, ..self }
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]
@@ -165,12 +200,16 @@ impl GCConfig {
         )
     }
 
-    pub(crate) fn delete_config(&self) -> DeleteConfig {
+    pub(crate) fn delete_config(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> DeleteConfig {
         DeleteConfig {
             max_in_flight: self.max_concurrent_deletes,
             max_consecutive_failures: self.max_consecutive_delete_failures,
             backoff: self.delete_backoff,
             dry_run: self.dry_run,
+            deadline,
         }
     }
 
@@ -295,6 +334,11 @@ pub struct GCSummary {
     /// Leftovers of crashed or abandoned writes the storage backend swept
     /// (see `Storage::sweep_leftovers`); their bytes are in `bytes_deleted`.
     pub storage_leftovers_deleted: u64,
+    /// The phase that ran, or was next, when the timeout passed. `FindRetained` means that GC
+    /// changed nothing. A later phase means that GC removed the expired snapshots from the
+    /// repo info. This is true when all counts are zero too. The counts show what GC deleted.
+    /// A rerun starts from the objects that remain.
+    pub timed_out_phase: Option<GCRunPhase>,
 }
 
 impl GCSummary {
@@ -318,6 +362,29 @@ impl GCSummary {
             }
         }
         report.failed_objects > 0
+    }
+
+    fn timed_out_finding_retained() -> Self {
+        GCSummary {
+            timed_out_phase: Some(GCRunPhase::FindRetained),
+            ..Default::default()
+        }
+    }
+
+    /// Whether the deadline has passed, recording `phase` as the next one if so. The
+    /// caller stops the run: skipping the later phases too means that nothing is
+    /// deleted before what references it.
+    fn out_of_time(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+        phase: GCRunPhase,
+    ) -> bool {
+        let passed = deadline_passed(deadline);
+        if passed {
+            info!(phase = phase.as_str(), "Timed out before starting the phase");
+            self.timed_out_phase = Some(phase);
+        }
+        passed
     }
 }
 
@@ -403,6 +470,10 @@ pub async fn find_retained(
 ///
 /// A dry run only reports what steps 4 and 5 would delete.
 ///
+/// Past [`GCConfig::with_timeout`]'s timeout GC stops cleanly: it abandons the search of
+/// step 2, starts neither the change of step 3 nor another step or phase, and waits
+/// for the delete requests in flight. Step 4 runs to its end once started.
+///
 /// On spec version 3 the garbage is: the snapshots no ref, extra root or too-new
 /// unreachable snapshot reaches over parents, merge sources and merged ancestors;
 /// the pages their trees alone reach; and the chunks those pages alone reference.
@@ -411,7 +482,7 @@ pub async fn find_retained(
 pub async fn garbage_collect(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
 ) -> GCResult<GCSummary> {
     ensure_repo_writable(
@@ -429,58 +500,69 @@ pub async fn garbage_collect(
     // cutoffs on the local clock
     asset_manager.check_clock_drift().await?;
     warn_on_low_fd_limit(config.peak_concurrent_requests(), "Garbage collection");
+    // one deadline for all attempts: a retry after a repo info conflict must
+    // not restart the clock
+    let deadline = config.timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     if asset_manager.spec_version() >= SpecVersionBin::V3 {
-        return v3::garbage_collect(&asset_manager, config, repo_update_retries).await;
+        return v3::garbage_collect(
+            &asset_manager,
+            config,
+            repo_update_retries,
+            deadline,
+        )
+        .await;
     }
     let plan = retry_on_repo_info_update(repo_update_retries, "GC", async || {
         garbage_collect_one_attempt(
             Arc::clone(&asset_manager),
             config,
+            repo_update_retries,
             num_updates_per_repo_info_file,
+            deadline,
         )
         .await
     })
     .await?;
-    sweep_and_delete(asset_manager.as_ref(), config, plan).await
-}
-
-async fn sweep_and_delete(
-    asset_manager: &AssetManager,
-    config: &GCConfig,
-    plan: GcPlan,
-) -> GCResult<GCSummary> {
-    let swept = sweep_storage_leftovers(asset_manager, config).await?;
-    let mut summary = delete_garbage(asset_manager, config, plan).await?;
-    summary.storage_leftovers_deleted = swept.deleted_objects;
-    summary.bytes_deleted += swept.deleted_bytes;
+    let Some(plan) = plan else {
+        return Ok(GCSummary::timed_out_finding_retained());
+    };
+    let mut summary = GCSummary::default();
+    sweep_storage_leftovers(asset_manager.as_ref(), config, deadline, &mut summary)
+        .await?;
+    if summary.timed_out_phase.is_none() {
+        delete_garbage(asset_manager.as_ref(), config, plan, deadline, &mut summary)
+            .await?;
+    }
     Ok(summary)
 }
 
+/// Not interrupted at the deadline: what it deletes would go uncounted.
 async fn sweep_storage_leftovers(
     asset_manager: &AssetManager,
     config: &GCConfig,
-) -> GCResult<DeleteObjectsResult> {
-    match config.storage_leftovers {
-        Action::Keep => Ok(DeleteObjectsResult::default()),
-        Action::DeleteIfCreatedBefore(older_than) => {
-            let swept = asset_manager
-                .storage()
-                .sweep_leftovers(
-                    &asset_manager.storage_context(),
-                    older_than,
-                    config.dry_run,
-                )
-                .await?;
-            // Logged now: a later GC failure loses the summary.
-            info!(
-                objects = swept.deleted_objects,
-                bytes = swept.deleted_bytes,
-                dry_run = config.dry_run,
-                "Storage leftovers swept"
-            );
-            Ok(swept)
-        }
+    deadline: Option<tokio::time::Instant>,
+    summary: &mut GCSummary,
+) -> GCResult<()> {
+    let Action::DeleteIfCreatedBefore(older_than) = config.storage_leftovers else {
+        return Ok(());
+    };
+    if summary.out_of_time(deadline, GCRunPhase::StorageLeftovers) {
+        return Ok(());
     }
+    let swept = asset_manager
+        .storage()
+        .sweep_leftovers(&asset_manager.storage_context(), older_than, config.dry_run)
+        .await?;
+    // Logged now: a later GC failure loses the summary.
+    info!(
+        objects = swept.deleted_objects,
+        bytes = swept.deleted_bytes,
+        dry_run = config.dry_run,
+        "Storage leftovers swept"
+    );
+    summary.storage_leftovers_deleted += swept.deleted_objects;
+    summary.bytes_deleted += swept.deleted_bytes;
+    Ok(())
 }
 
 /// What GC keeps, decided before its change, and the change's outcome.
@@ -501,35 +583,47 @@ struct GcPlan {
 }
 
 /// Finds what to keep and makes GC's change: the only step that conflicts
-/// with concurrent repo-info updates, so the only one retried.
+/// with concurrent repo-info updates, so the only one retried. `None` if the
+/// deadline passed first; then nothing was changed.
 #[instrument(skip_all)]
 async fn garbage_collect_one_attempt(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
-) -> GCResult<GcPlan> {
-    let (mut plan, drop_snapshots) = if config.deletes_objects() {
-        find_garbage(Arc::clone(&asset_manager), config).await?
-    } else {
-        let repo_info = if asset_manager.spec_version() > SpecVersionBin::V1 {
-            Some(asset_manager.fetch_repo_info().await?.0)
-        } else {
-            None
-        };
-        (GcPlan { repo_info, ..Default::default() }, HashSet::new())
+    deadline: Option<tokio::time::Instant>,
+) -> GCResult<Option<GcPlan>> {
+    // The search writes nothing, so dropping it at the deadline is safe.
+    // Box it: inline, it doubles the GC future and overflows the stack in unoptimized builds.
+    let found = Box::pin(find_garbage(Arc::clone(&asset_manager), config));
+    let Some(found) = until_deadline(deadline, found).await else {
+        info!("Timed out finding retained objects, nothing deleted");
+        return Ok(None);
     };
+    let (mut plan, drop_snapshots) = found?;
+    // Stop before the first write if the deadline passed. Then `FindRetained` means no change.
+    if deadline_passed(deadline) {
+        info!("Timed out before the repo info write, nothing changed");
+        return Ok(None);
+    }
 
     if !config.dry_run && plan.repo_info.is_some() && config.deletes_snapshots() {
         let written = delete_snapshots_from_repo_info(
             asset_manager.as_ref(),
             &mut plan.keep_snapshots,
             &drop_snapshots,
+            repo_update_retries,
             num_updates_per_repo_info_file,
+            deadline,
         )
         .await?;
-        plan.repo_info = Some(written);
+        if written.is_none() {
+            info!("Timed out retrying the repo info write, nothing changed");
+            return Ok(None);
+        }
+        plan.repo_info = written;
     }
-    Ok(plan)
+    Ok(Some(plan))
 }
 
 /// Roots, reachability and retention: what GC keeps, and the snapshots it
@@ -538,6 +632,14 @@ async fn find_garbage(
     asset_manager: Arc<AssetManager>,
     config: &GCConfig,
 ) -> GCResult<(GcPlan, HashSet<SnapshotId>)> {
+    if !config.deletes_objects() {
+        let repo_info = if asset_manager.spec_version() > SpecVersionBin::V1 {
+            Some(asset_manager.fetch_repo_info().await?.0)
+        } else {
+            None
+        };
+        return Ok((GcPlan { repo_info, ..Default::default() }, HashSet::new()));
+    }
     info!("Finding GC roots");
     let snap_deadline =
         if let Action::DeleteIfCreatedBefore(date_time) = config.dangling_snapshots {
@@ -630,7 +732,9 @@ async fn delete_garbage(
     asset_manager: &AssetManager,
     config: &GCConfig,
     plan: GcPlan,
-) -> GCResult<GCSummary> {
+    deadline: Option<tokio::time::Instant>,
+    summary: &mut GCSummary,
+) -> GCResult<()> {
     let GcPlan {
         keep_chunks,
         keep_manifests,
@@ -638,12 +742,14 @@ async fn delete_garbage(
         mut listed_snaps,
         repo_info,
     } = plan;
-    let mut summary = GCSummary::default();
     let mut earlier_phase_failed = false;
 
     info!("Starting deletes");
 
     if config.deletes_snapshots() {
+        if summary.out_of_time(deadline, GCRunPhase::Snapshots) {
+            return Ok(());
+        }
         debug!("Garbage collecting snapshots");
         let report = match listed_snaps.take() {
             Some(listed) => {
@@ -652,16 +758,23 @@ async fn delete_garbage(
                         Ok(ListInfo { id, created_at, size_bytes })
                     },
                 ));
-                gc_snapshots(asset_manager, config, &keep_snapshots, candidates).await?
+                gc_snapshots(asset_manager, config, deadline, &keep_snapshots, candidates)
+                    .await?
             }
             None => {
                 let candidates = asset_manager
                     .list_snapshots_with_concurrency(config.list_concurrency())
                     .await?;
-                gc_snapshots(asset_manager, config, &keep_snapshots, candidates).await?
+                gc_snapshots(asset_manager, config, deadline, &keep_snapshots, candidates)
+                    .await?
             }
         };
+        let timed_out = report.timed_out;
         earlier_phase_failed |= summary.absorb(report, |s| &mut s.snapshots_deleted);
+        if timed_out {
+            summary.timed_out_phase = Some(GCRunPhase::Snapshots);
+            return Ok(());
+        }
     }
 
     // FIXME: with `dangling_snapshots == Action::Keep` but manifests or tx logs set to
@@ -671,6 +784,8 @@ async fn delete_garbage(
     if config.deletes_transaction_logs() {
         if earlier_phase_failed {
             summary.skipped_phases.push("transaction_logs".to_string());
+        } else if summary.out_of_time(deadline, GCRunPhase::TransactionLogs) {
+            return Ok(());
         } else {
             // We need to retain tx logs of snapshots if any surviving
             // snapshot still references them in pruned_ancestor_tx_logs.
@@ -685,35 +800,55 @@ async fn delete_garbage(
                 itertools::process_results(pruned, |ids| keep_tx_logs.extend(ids))?;
             }
             let report =
-                gc_transaction_logs(asset_manager, config, &keep_tx_logs).await?;
+                gc_transaction_logs(asset_manager, config, deadline, &keep_tx_logs)
+                    .await?;
+            let timed_out = report.timed_out;
             earlier_phase_failed |=
                 summary.absorb(report, |s| &mut s.transaction_logs_deleted);
+            if timed_out {
+                summary.timed_out_phase = Some(GCRunPhase::TransactionLogs);
+                return Ok(());
+            }
         }
     }
     if config.deletes_manifests() {
         if earlier_phase_failed {
             summary.skipped_phases.push("manifests".to_string());
+        } else if summary.out_of_time(deadline, GCRunPhase::Manifests) {
+            return Ok(());
         } else {
-            let report = gc_manifests(asset_manager, config, &keep_manifests).await?;
+            let report =
+                gc_manifests(asset_manager, config, deadline, &keep_manifests).await?;
+            let timed_out = report.timed_out;
             earlier_phase_failed |= summary.absorb(report, |s| &mut s.manifests_deleted);
+            if timed_out {
+                summary.timed_out_phase = Some(GCRunPhase::Manifests);
+                return Ok(());
+            }
         }
     }
     if config.deletes_chunks() {
         if earlier_phase_failed {
             summary.skipped_phases.push("chunks".to_string());
+        } else if summary.out_of_time(deadline, GCRunPhase::Chunks) {
+            return Ok(());
         } else {
             asset_manager.clear_chunk_cache();
-            let report = gc_chunks(asset_manager, config, &keep_chunks).await?;
+            let report = gc_chunks(asset_manager, config, deadline, &keep_chunks).await?;
+            if report.timed_out {
+                summary.timed_out_phase = Some(GCRunPhase::Chunks);
+            }
             summary.absorb(report, |s| &mut s.chunks_deleted);
         }
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 /// Updates the repo object eliminating snapshots.
 ///
-/// On success, returns the `RepoInfo` that was written and its version.
+/// Returns the `RepoInfo` that was written. No write attempt starts after `deadline`:
+/// `None` if it passed before one landed, and then nothing was written.
 ///
 /// There are a few complex cases:
 ///
@@ -752,11 +887,20 @@ async fn delete_snapshots_from_repo_info(
     asset_manager: &AssetManager,
     keep_snapshots: &mut HashSet<SnapshotId>,
     drop_snapshots: &HashSet<SnapshotId>,
+    repo_update_retries: &RepoUpdateRetryConfig,
     num_updates_per_repo_info_file: u16,
-) -> GCResult<Arc<RepoInfo>> {
+    deadline: Option<tokio::time::Instant>,
+) -> GCResult<Option<Arc<RepoInfo>>> {
     trace!("deleting snapshots from repo info");
     let mut written_repo_info: Option<Arc<RepoInfo>> = None;
+    let mut timed_out = false;
     let do_update = |repo_info: Arc<RepoInfo>, backup_path: &str, _| {
+        if deadline_passed(deadline) {
+            timed_out = true;
+            return Err(RepositoryError::capture(RepositoryErrorKind::Other(
+                "GC timed out before its repo info write".to_string(),
+            )));
+        }
         raise_if_feature_flag_disabled(
             repo_info.as_ref(),
             GARBAGE_COLLECTION_FLAG,
@@ -865,26 +1009,24 @@ async fn delete_snapshots_from_repo_info(
         Ok(new_repo_info)
     };
 
-    let single_attempt = RepoUpdateRetryConfig {
-        default: Some(storage::RetriesSettings {
-            max_tries: Some(NonZeroU16::MIN),
-            ..Default::default()
-        }),
-    };
-    asset_manager.update_repo_info(&single_attempt, do_update).await?;
-    written_repo_info
-        .ok_or_else(|| {
+    // A lost write retries the closure against the newer repo info
+    match asset_manager.update_repo_info(repo_update_retries, do_update).await {
+        Err(_) if timed_out => Ok(None),
+        Err(err) => Err(GCError::Repository(err)),
+        Ok(_) if written_repo_info.is_none() => Err(GCError::Repository(
             RepositoryError::capture(RepositoryErrorKind::Other(
                 "GC's repo info update wrote no repo info".to_string(),
-            ))
-        })
-        .map_err(GCError::Repository)
+            )),
+        )),
+        Ok(_) => Ok(written_repo_info),
+    }
 }
 
-#[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]
+#[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
 pub async fn gc_chunks(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &ChunkIdSet,
 ) -> GCResult<DeleteReport> {
     info!("Deleting chunks");
@@ -892,7 +1034,7 @@ pub async fn gc_chunks(
         asset_manager.list_chunks_with_concurrency(config.list_concurrency()).await?;
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         CHUNKS_FILE_PATH,
         DELETE_BATCH_SIZE,
         candidates,
@@ -901,10 +1043,11 @@ pub async fn gc_chunks(
     .await?)
 }
 
-#[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]
+#[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
 pub async fn gc_manifests(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &HashSet<ManifestId>,
 ) -> GCResult<DeleteReport> {
     info!("Deleting manifests");
@@ -912,7 +1055,7 @@ pub async fn gc_manifests(
         asset_manager.list_manifests_with_concurrency(config.list_concurrency()).await?;
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         MANIFESTS_FILE_PATH,
         DELETE_BATCH_SIZE,
         candidates,
@@ -933,13 +1076,14 @@ pub async fn gc_manifests(
 pub async fn gc_snapshots(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &HashSet<SnapshotId>,
     snapshots: impl Stream<Item = RepositoryResult<ListInfo<SnapshotId>>> + Send,
 ) -> GCResult<DeleteReport> {
     info!("Deleting snapshots");
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         SNAPSHOTS_FILE_PATH,
         DELETE_BATCH_SIZE,
         snapshots,
@@ -955,10 +1099,11 @@ pub async fn gc_snapshots(
     .await?)
 }
 
-#[instrument(skip(asset_manager, config, keep_ids), fields(keep_ids.len = keep_ids.len()))]
+#[instrument(skip(asset_manager, config, deadline, keep_ids), fields(keep_ids.len = keep_ids.len()))]
 pub async fn gc_transaction_logs(
     asset_manager: &AssetManager,
     config: &GCConfig,
+    deadline: Option<tokio::time::Instant>,
     keep_ids: &HashSet<SnapshotId>,
 ) -> GCResult<DeleteReport> {
     info!("Deleting transaction logs");
@@ -967,7 +1112,7 @@ pub async fn gc_transaction_logs(
         .await?;
     Ok(deleter::delete_listed(
         asset_manager,
-        config.delete_config(),
+        config.delete_config(deadline),
         TRANSACTION_LOGS_FILE_PATH,
         DELETE_BATCH_SIZE,
         candidates,
@@ -996,8 +1141,13 @@ mod tests {
     use crate::{
         Storage,
         format::{CHUNKS_FILE_PATH, SNAPSHOTS_FILE_PATH},
-        ops::deleter::testing::{
-            FailMode, wrapped_asset_manager, wrapped_asset_manager_listing,
+        ops::{
+            deleter::testing::{
+                FailMode, wrapped_asset_manager, wrapped_asset_manager_listing,
+            },
+            testing::{
+                Rival, fast_repo_update_retries, rival_asset_manager, rival_commits,
+            },
         },
         storage::new_in_memory_storage,
         test_utils::{logging_asset_manager, repo_with_converging_refs},
@@ -1008,7 +1158,10 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     use chrono::Duration;
     #[cfg(not(feature = "shuttle"))]
-    use std::{collections::HashMap as StdHashMap, sync::atomic::Ordering};
+    use std::{
+        collections::HashMap as StdHashMap,
+        sync::{Mutex, atomic::Ordering},
+    };
 
     /// GC must read each snapshot at most once. Snapshots newer than the
     /// metadata cutoff used to be fetched twice: once walking the ref
@@ -1040,7 +1193,8 @@ mod tests {
             None,
             true,
         );
-        garbage_collect(Arc::clone(&asset_manager), &config, None, 10).await?;
+        garbage_collect(Arc::clone(&asset_manager), &config, &Default::default(), 10)
+            .await?;
 
         let snapshot_prefix = format!("{SNAPSHOTS_FILE_PATH}/");
         let mut reads_per_snapshot: StdHashMap<String, usize> = StdHashMap::new();
@@ -1100,7 +1254,7 @@ mod tests {
             repo.storage_settings().clone(),
             SpecVersionBin::V2,
         );
-        garbage_collect(asset_manager, config, None, 10).await?;
+        garbage_collect(asset_manager, config, &Default::default(), 10).await?;
         Ok(logging.fetch_operations())
     }
 
@@ -1289,7 +1443,9 @@ mod tests {
             FailMode::Alternate,
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let summary =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
         assert_eq!(summary.snapshots_deleted, 3);
         assert_eq!(summary.transaction_logs_deleted, 3);
         assert_eq!(summary.manifests_deleted, 1);
@@ -1300,7 +1456,9 @@ mod tests {
         assert!(summary.skipped_phases.is_empty());
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
 
-        let second = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let second =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
         assert_eq!(second.chunks_deleted, 4);
         assert_eq!(second.objects_failed_to_delete, 0);
         assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 0);
@@ -1322,7 +1480,9 @@ mod tests {
             FailMode::Always,
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let summary =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
 
         assert_eq!(summary.snapshots_deleted, 0);
         assert_eq!(summary.objects_failed_to_delete, 3);
@@ -1357,7 +1517,9 @@ mod tests {
         let repo = repo_with_garbage(&backend).await?;
         let (am, flaky) = wrapped_asset_manager(&repo, &backend, None, FailMode::Always);
         // threshold 1: the first failed batch aborts
-        let result = garbage_collect(Arc::clone(&am), &gc_config(1), None, 10).await;
+        let result =
+            garbage_collect(Arc::clone(&am), &gc_config(1), &Default::default(), 10)
+                .await;
         match result {
             Err(GCError::DeletesFailing { prefix, last_error }) => {
                 assert_eq!(prefix, SNAPSHOTS_FILE_PATH);
@@ -1385,7 +1547,9 @@ mod tests {
             FailMode::ShortByOne,
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await?;
+        let summary =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
 
         assert_eq!(summary.snapshots_deleted, 2); // backend reported 3 - 1
         assert_eq!(summary.objects_failed_to_delete, 1);
@@ -1421,9 +1585,14 @@ mod tests {
             FailMode::ThrottleFirst(3),
         );
 
-        let summary = garbage_collect(Arc::clone(&am), &gc_config_with(1, 4), None, 10)
-            .await
-            .map_err(|err| format!("GC should survive throttling: {err}"))?;
+        let summary = garbage_collect(
+            Arc::clone(&am),
+            &gc_config_with(1, 4),
+            &Default::default(),
+            10,
+        )
+        .await
+        .map_err(|err| format!("GC should survive throttling: {err}"))?;
 
         assert_eq!(summary.chunks_deleted, 4);
         assert_eq!(summary.throttled_batches, 3);
@@ -1454,9 +1623,14 @@ mod tests {
         // virtual time: the quiet periods do not depend on runner speed
         tokio::time::pause();
         let started = tokio::time::Instant::now();
-        let result = garbage_collect(Arc::clone(&am), &gc_config_with(2, 4), None, 10)
-            .await
-            .map(|summary| summary.chunks_deleted);
+        let result = garbage_collect(
+            Arc::clone(&am),
+            &gc_config_with(2, 4),
+            &Default::default(),
+            10,
+        )
+        .await
+        .map(|summary| summary.chunks_deleted);
         let elapsed = started.elapsed();
 
         match result {
@@ -1501,7 +1675,9 @@ mod tests {
             Some(fan_out),
         );
 
-        let result = garbage_collect(Arc::clone(&am), &gc_config(50), None, 10).await;
+        let result =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await;
         match result {
             Err(err) => {
                 assert!(err.to_string().contains("injected listing failure"), "{err}");
@@ -1595,8 +1771,13 @@ mod tests {
             None,
             false,
         );
-        let summary =
-            garbage_collect(Arc::clone(repo.asset_manager()), &config, None, 10).await?;
+        let summary = garbage_collect(
+            Arc::clone(repo.asset_manager()),
+            &config,
+            &Default::default(),
+            10,
+        )
+        .await?;
         assert_eq!(summary.chunks_deleted, 0, "{summary:?}");
         assert_eq!(summary.snapshots_deleted, 0, "{summary:?}");
         for path in aliases.iter().chain([&new_chunk]) {
@@ -1605,6 +1786,270 @@ mod tests {
                 .await
                 .map_err(|e| format!("{path} was deleted: {e}"))?;
         }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn timeout_while_finding_retained_deletes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_garbage(&backend).await?;
+        let snapshots_before = repo.asset_manager().list_snapshots().await?.count().await;
+        // the gate stays closed, so the snapshot listing never returns
+        let (am, _flaky) =
+            wrapped_asset_manager(&repo, &backend, None, FailMode::GatedListings);
+        let config =
+            gc_config(50).with_timeout(Some(std::time::Duration::from_millis(100)));
+
+        let summary = garbage_collect(am, &config, &Default::default(), 10).await?;
+
+        assert_eq!(
+            summary,
+            GCSummary {
+                timed_out_phase: Some(GCRunPhase::FindRetained),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            repo.asset_manager().list_snapshots().await?.count().await,
+            snapshots_before
+        );
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
+        Ok(())
+    }
+
+    /// The snapshot batch is held in flight past the deadline. It still
+    /// counts, the later phases do not start, and a rerun finishes them.
+    #[tokio_test]
+    async fn timeout_between_phases_keeps_progress_and_a_rerun_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = repo_with_garbage(&backend).await?;
+        let (am, flaky) = wrapped_asset_manager(&repo, &backend, None, FailMode::Gated);
+        let timeout = std::time::Duration::from_millis(300);
+        let config = gc_config(50).with_timeout(Some(timeout));
+
+        let started = std::time::Instant::now();
+        let am2 = Arc::clone(&am);
+        let run = tokio::spawn(async move {
+            garbage_collect(am2, &config, &Default::default(), 10).await
+        });
+        while flaky.running_deletes() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(timeout.saturating_sub(started.elapsed())).await;
+        flaky.gate.add_permits(100);
+        let summary = run.await??;
+
+        assert_eq!(summary.timed_out_phase, Some(GCRunPhase::TransactionLogs));
+        assert_eq!(summary.snapshots_deleted, 3);
+        assert_eq!(summary.transaction_logs_deleted, 0);
+        assert_eq!(summary.manifests_deleted, 0);
+        assert_eq!(summary.chunks_deleted, 0);
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 4);
+
+        let second =
+            garbage_collect(Arc::clone(&am), &gc_config(50), &Default::default(), 10)
+                .await?;
+        assert_eq!(second.timed_out_phase, None);
+        assert_eq!(second.transaction_logs_deleted, 3);
+        assert_eq!(second.manifests_deleted, 1);
+        assert_eq!(second.chunks_deleted, 4);
+        assert_eq!(repo.asset_manager().list_chunks().await?.count().await, 0);
+        Ok(())
+    }
+
+    /// `INITIAL -> c0 -> .. -> c4` with `main` reset to `c2`, and no ref left
+    /// at `c3` or `c4`, so GC drops those two. Returns `c4` too.
+    #[cfg(not(feature = "shuttle"))]
+    async fn repo_with_dropped_tip(
+        backend: &Arc<dyn Storage + Send + Sync>,
+    ) -> Result<(crate::Repository, SnapshotId), Box<dyn std::error::Error>> {
+        let repo = repo_with_converging_refs(backend).await?;
+        let tip = repo.lookup_tag("tip").await?;
+        let mid = repo.lookup_tag("mid").await?;
+        repo.delete_tag("tip").await?;
+        repo.delete_branch("other").await?;
+        repo.reset_branch("main", &mid, None).await?;
+        Ok((repo, tip))
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    fn uncached(
+        repo: &crate::Repository,
+        backend: &Arc<dyn Storage + Send + Sync>,
+    ) -> AssetManager {
+        AssetManager::new_no_cache(
+            Arc::clone(backend),
+            repo.storage_settings().clone(),
+            SpecVersionBin::V2,
+            1,
+            100,
+        )
+    }
+
+    /// A commit that beats GC's repo info write has a kept parent. GC's
+    /// retried write keeps it without starting over.
+    #[tokio_test]
+    async fn gc_keeps_a_commit_that_wins_its_repo_info_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, _) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let (am, wrapper) = rival_asset_manager(
+            &repo,
+            &backend,
+            1,
+            rival_commits(Arc::clone(&repo), Arc::clone(&made)),
+        );
+
+        let summary =
+            garbage_collect(am, &gc_config(10), &fast_repo_update_retries(3), 10).await?;
+
+        assert_eq!(summary.snapshots_deleted, 2);
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 2);
+        assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 1, "GC started over");
+        let rival_snap = made.lock().expect("poison lock")[0].clone();
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_branch("main")?, rival_snap);
+        uncached(&repo, &backend).fetch_snapshot(&rival_snap).await?;
+        Ok(())
+    }
+
+    /// A tag that beats GC's repo info write points to a snapshot GC drops.
+    /// GC starts over and keeps it.
+    #[tokio_test]
+    async fn gc_starts_over_when_a_rival_tags_a_dropped_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let rival: Rival = {
+            let (repo, tip) = (Arc::clone(&repo), tip.clone());
+            Box::new(move || {
+                let (repo, tip) = (Arc::clone(&repo), tip.clone());
+                Box::pin(async move {
+                    repo.create_tag("revived", &tip).await.expect("a rival tag");
+                })
+            })
+        };
+        let (am, wrapper) = rival_asset_manager(&repo, &backend, 1, rival);
+
+        let summary =
+            garbage_collect(am, &gc_config(10), &fast_repo_update_retries(3), 10).await?;
+
+        assert_eq!(summary.snapshots_deleted, 0);
+        assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 2, "GC did not start over");
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_tag("revived")?, tip);
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
+        Ok(())
+    }
+
+    /// GC gives up after `max_tries` lost repo info writes, before deleting
+    /// anything.
+    #[tokio_test]
+    async fn gc_gives_up_after_max_tries_lost_repo_info_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let (am, wrapper) = rival_asset_manager(
+            &repo,
+            &backend,
+            usize::MAX,
+            rival_commits(Arc::clone(&repo), Arc::clone(&made)),
+        );
+
+        let res =
+            garbage_collect(am, &gc_config(10), &fast_repo_update_retries(3), 10).await;
+
+        assert!(
+            matches!(
+                res,
+                Err(GCError::Repository(RepositoryError {
+                    kind: RepositoryErrorKind::RepoUpdateAttemptsLimit(3),
+                    ..
+                }))
+            ),
+            "{res:?}"
+        );
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 3);
+        assert_eq!(wrapper.listings_of(SNAPSHOTS_FILE_PATH), 1, "GC started over");
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
+        Ok(())
+    }
+
+    /// GC's repo info write lands after the deadline. GC changed the repository, so
+    /// it says that it stopped before the next step.
+    #[tokio_test]
+    async fn timeout_after_the_repo_info_write_is_not_find_retained()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let timeout = std::time::Duration::from_secs(1);
+        let slow: Rival = Box::new(move || Box::pin(tokio::time::sleep(timeout)));
+        let (am, wrapper) = rival_asset_manager(&repo, &backend, 1, slow);
+        let config = gc_config(10).with_timeout(Some(timeout));
+
+        let summary =
+            garbage_collect(am, &config, &fast_repo_update_retries(3), 10).await?;
+
+        assert_eq!(
+            summary,
+            GCSummary {
+                timed_out_phase: Some(GCRunPhase::StorageLeftovers),
+                ..Default::default()
+            }
+        );
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 1);
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert!(repo_info.find_snapshot(&tip).is_err());
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
+        Ok(())
+    }
+
+    /// The deadline passes while GC is about to retry a lost repo info write.
+    /// GC stops without writing, so it changed nothing.
+    #[tokio_test]
+    async fn timeout_while_retrying_the_repo_info_write_changes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let (repo, tip) = repo_with_dropped_tip(&backend).await?;
+        let repo = Arc::new(repo);
+        let timeout = std::time::Duration::from_secs(1);
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let rival: Rival = {
+            let commit = rival_commits(Arc::clone(&repo), Arc::clone(&made));
+            Box::new(move || {
+                let committed = commit();
+                Box::pin(async move {
+                    committed.await;
+                    // GC's deadline started before the rival ran
+                    tokio::time::sleep(timeout).await;
+                })
+            })
+        };
+        let (am, wrapper) = rival_asset_manager(&repo, &backend, 1, rival);
+        let config = gc_config(10).with_timeout(Some(timeout));
+
+        let summary =
+            garbage_collect(am, &config, &fast_repo_update_retries(3), 10).await?;
+
+        assert_eq!(
+            summary,
+            GCSummary {
+                timed_out_phase: Some(GCRunPhase::FindRetained),
+                ..Default::default()
+            }
+        );
+        assert_eq!(wrapper.repo_info_writes.load(Ordering::SeqCst), 1);
+        let rival_snap = made.lock().expect("poison lock")[0].clone();
+        let repo_info = uncached(&repo, &backend).fetch_repo_info().await?.0;
+        assert_eq!(repo_info.resolve_branch("main")?, rival_snap);
+        uncached(&repo, &backend).fetch_snapshot(&tip).await?;
         Ok(())
     }
 }

@@ -170,18 +170,21 @@ async fn run_every_op(fixture: &mut Fixture) -> Vec<(Op, Option<RepositoryErrorK
                 })
                 .await
                 .map_err(|e| e.kind),
-            Op::GarbageCollect => {
-                garbage_collect(Arc::clone(repo.asset_manager()), &gc_config(), None, 100)
-                    .await
-                    .map(|_| ())
-                    .map_err(gc_kind)
-            }
+            Op::GarbageCollect => garbage_collect(
+                Arc::clone(repo.asset_manager()),
+                &gc_config(),
+                &Default::default(),
+                100,
+            )
+            .await
+            .map(|_| ())
+            .map_err(gc_kind),
             Op::Expire => expire(
                 Arc::clone(repo.asset_manager()),
                 Utc::now(),
                 ExpiredRefAction::Ignore,
                 ExpiredRefAction::Ignore,
-                None,
+                &Default::default(),
                 100,
             )
             .await

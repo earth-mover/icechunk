@@ -30,7 +30,6 @@ __all__ = [
     "BatchConflictPolicy",
     "Cause",
     "ChunkCollision",
-    "ChunkRef",
     "ChunkResolution",
     "ChunksConflict",
     "ChunksResolution",
@@ -40,12 +39,13 @@ __all__ = [
     "MetadataResolution",
     "NodeConflict",
     "NodeResolution",
+    "ResolvedChunkRef",
     "Side",
     "SolverContext",
     "UnresolvedMergeConflict",
 ]
 
-ChunkRef = dict[str, Any]
+ResolvedChunkRef = dict[str, Any]
 """Where a chunk is stored, as `Session.resolve_chunk_refs` returns it; two
 different refs never compare equal."""
 
@@ -138,15 +138,15 @@ class ChunkCollision:
     ----------
     coords : tuple[int, ...]
         The chunk's coordinates.
-    base : ChunkRef | None
-    target : ChunkRef | None
-    source : ChunkRef | None
+    base : ResolvedChunkRef | None
+    target : ResolvedChunkRef | None
+    source : ResolvedChunkRef | None
     """
 
     coords: tuple[int, ...]
-    base: ChunkRef | None
-    target: ChunkRef | None
-    source: ChunkRef | None
+    base: ResolvedChunkRef | None
+    target: ResolvedChunkRef | None
+    source: ResolvedChunkRef | None
 
 
 @dataclass(frozen=True)
@@ -333,7 +333,12 @@ class BasicMergeConflictResolver(MergeConflictResolver):
 # raw values of a conflict, one call at a time.
 
 RawSessions = tuple[PySession, PySession, PySession]
-RawCollision = tuple[tuple[int, ...], ChunkRef | None, ChunkRef | None, ChunkRef | None]
+RawCollision = tuple[
+    tuple[int, ...],
+    ResolvedChunkRef | None,
+    ResolvedChunkRef | None,
+    ResolvedChunkRef | None,
+]
 
 
 def solver_context(sessions: RawSessions) -> SolverContext:

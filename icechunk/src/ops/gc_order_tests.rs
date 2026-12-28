@@ -240,7 +240,8 @@ fn clean_all(dry_run: bool) -> GCConfig {
 }
 
 async fn gc(repo: &Repository, config: &GCConfig) -> Result<GCSummary, GCError> {
-    garbage_collect(Arc::clone(repo.asset_manager()), config, None, 100).await
+    garbage_collect(Arc::clone(repo.asset_manager()), config, &Default::default(), 100)
+        .await
 }
 
 async fn latest_update(repo: &Repository) -> TestResult<UpdateType> {

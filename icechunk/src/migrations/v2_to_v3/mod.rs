@@ -1741,7 +1741,7 @@ mod tests {
             Utc::now(),
             ExpiredRefAction::Ignore,
             ExpiredRefAction::Ignore,
-            None,
+            &Default::default(),
             repo.config().num_updates_per_repo_info_file(),
         )
         .await?;

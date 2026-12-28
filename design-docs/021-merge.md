@@ -357,14 +357,14 @@ class ChunksConflict:
 
 
 # where a chunk is stored: the dict Session.resolve_chunk_refs returns
-ChunkRef = dict[str, Any]
+ResolvedChunkRef = dict[str, Any]
 
 
 class ChunkCollision:
     coords: tuple[int, ...]
-    base: ChunkRef | None
-    target: ChunkRef | None
-    source: ChunkRef | None
+    base: ResolvedChunkRef | None
+    target: ResolvedChunkRef | None
+    source: ResolvedChunkRef | None
 
 
 class ArrayRef:

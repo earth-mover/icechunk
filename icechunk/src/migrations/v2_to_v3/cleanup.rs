@@ -155,6 +155,7 @@ fn delete_config() -> DeleteConfig {
         max_consecutive_failures: CONSECUTIVE_DELETE_FAILURES,
         backoff: DeleteBackoff::default(),
         dry_run: false,
+        deadline: None,
     }
 }
 

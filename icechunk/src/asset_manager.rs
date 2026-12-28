@@ -43,6 +43,7 @@ use crate::clock_drift::{ClockDrift, check_clock_drift};
 use crate::compat::MaybeSend;
 use crate::format::repo_info::RepoAvailability;
 use crate::format::v3::ids::CATALOG_CREATED;
+use crate::ops::deleter::deadline_passed;
 use crate::rt::JoinError;
 use crate::storage::GetModifiedResult;
 use crate::{
@@ -467,6 +468,11 @@ impl AssetManager {
         self.snapshot_cache.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_snapshot_cached(&self, snapshot_id: &SnapshotId) -> bool {
+        self.snapshot_cache.get(snapshot_id).is_some()
+    }
+
     #[instrument(skip_all)]
     pub async fn fetch_config(
         &self,
@@ -888,6 +894,28 @@ impl AssetManager {
             }
             Err(e) => return Err(e),
         }
+    }
+
+    /// Seed the repo info cache with a value fetched earlier (for example,
+    /// during spec version detection in `Repository::open`).
+    ///
+    /// The next [`Self::fetch_repo_info`] call still revalidates against
+    /// storage, but with a conditional request using the seeded version, so an
+    /// unchanged repo info is not downloaded again.
+    pub fn seed_repo_info(
+        &self,
+        repo_info: Arc<RepoInfo>,
+        version_info: VersionInfo,
+    ) -> RepositoryResult<()> {
+        if self.use_repo_info_cache {
+            let mut repo_cache = self
+                .repo_cache
+                .write()
+                .map_err(|_| RepositoryErrorKind::PoisonLock)
+                .capture()?;
+            *repo_cache = Some((repo_info, version_info));
+        }
+        Ok(())
     }
 
     pub fn fail_unless_spec_at_least(
@@ -1388,6 +1416,23 @@ impl AssetManager {
         retries: &RepoUpdateRetryConfig,
         edit: &RepoEdit,
     ) -> RepositoryResult<Arc<RepoInfoV3>> {
+        match self.update_repo_info_v3_until(retries, edit, None).await? {
+            Some(version) => Ok(version),
+            None => Err(RepositoryError::capture(RepositoryErrorKind::Other(
+                "a repo info update without a deadline timed out".to_string(),
+            ))),
+        }
+    }
+
+    /// [`AssetManager::update_repo_info_v3`], but no attempt starts after `deadline`:
+    /// `None` if it passed first, and then nothing was written. An update whose root
+    /// may have landed unseen still makes the attempts that look for it.
+    pub(crate) async fn update_repo_info_v3_until(
+        self: &Arc<Self>,
+        retries: &RepoUpdateRetryConfig,
+        edit: &RepoEdit,
+        deadline: Option<tokio::time::Instant>,
+    ) -> RepositoryResult<Option<Arc<RepoInfoV3>>> {
         self.raise_if_cant_write_repo_info().await?;
         let (max_attempts, mut backoff) = repo_update_backoff(retries);
         let mut update = store::Update::new();
@@ -1396,11 +1441,14 @@ impl AssetManager {
         let mut unknown = None;
         let mut unknown_retries = 0;
         loop {
+            if !update.may_have_landed() && deadline_passed(deadline) {
+                return Ok(None);
+            }
             match self
                 .update_attempt_v3(&mut update, edit, &mut memo, &mut edit_memo)
                 .await
             {
-                Ok(Some(version)) => return Ok(version),
+                Ok(Some(version)) => return Ok(Some(version)),
                 Ok(None) => {}
                 Err(err)
                     if !update.may_have_landed()

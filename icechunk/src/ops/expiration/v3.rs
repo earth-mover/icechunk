@@ -38,7 +38,7 @@ pub(super) async fn expire(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
 ) -> GCResult<ExpireResult> {
     retry_on_repo_info_update(repo_update_retries, "expire", async || {
         one_attempt(
@@ -59,7 +59,7 @@ async fn one_attempt(
     older_than: DateTime<Utc>,
     expired_branches: ExpiredRefAction,
     expired_tags: ExpiredRefAction,
-    repo_update_retries: Option<&RepoUpdateRetryConfig>,
+    repo_update_retries: &RepoUpdateRetryConfig,
 ) -> GCResult<ExpireResult> {
     info!("Expiration started");
     let info = asset_manager.fetch_current_repo_info_v3().await?;
@@ -122,12 +122,8 @@ async fn one_attempt(
         delete_branches,
         delete_tags,
     };
-    let default_retries = RepoUpdateRetryConfig::default();
     asset_manager
-        .update_repo_info_v3(
-            repo_update_retries.unwrap_or(&default_retries),
-            &RepoEdit::Expire(Arc::new(plan)),
-        )
+        .update_repo_info_v3(repo_update_retries, &RepoEdit::Expire(Arc::new(plan)))
         .await?;
     info!(
         released = result.released_snapshots.len(),
@@ -198,7 +194,11 @@ fn refs_to_delete(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc, time::Duration};
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex, atomic::Ordering},
+        time::Duration,
+    };
 
     use bytes::Bytes;
     use chrono::{DateTime, SubsecRound as _, Utc};
@@ -223,6 +223,7 @@ mod tests {
         ops::{
             GCError,
             expiration::{ExpireResult, ExpiredRefAction, expire},
+            testing::{fast_repo_update_retries, rival_asset_manager, rival_commits},
         },
         refs::Ref,
         repository::{MergeOptions, MergeOutcome, RepositoryErrorKind, VersionInfo},
@@ -282,7 +283,7 @@ mod tests {
             older_than,
             branches,
             tags,
-            None,
+            &Default::default(),
             100,
         )
         .await?)
@@ -349,7 +350,8 @@ mod tests {
         // not through `ops::expiration`, whose checks read the current version first
         let ignore = ExpiredRefAction::Ignore;
         let am = Arc::clone(recent.asset_manager());
-        let result = super::expire(am, cutoff, ignore, ignore, None).await?;
+        let result =
+            super::expire(am, cutoff, ignore, ignore, &Default::default()).await?;
         assert_eq!(result.released_snapshots, set(&[&a, &b]));
         assert_eq!(result.edited_snapshots, set(&[&c]));
         let current = Repository::open(storage).execute().await?;
@@ -528,6 +530,55 @@ mod tests {
         Ok(())
     }
 
+    /// Expiration makes its change again on top of a commit that beat it, and gives up
+    /// after `max_tries` lost writes.
+    #[tokio_test]
+    async fn a_lost_repo_info_write_is_retried_as_configured() -> TestResult {
+        for rival_wins in [1, usize::MAX] {
+            let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+            let repo = Repository::create(Arc::clone(&storage))
+                .spec_version(SpecVersionBin::V3)
+                .execute()
+                .await?;
+            let a = commit_group(&repo, "main", "a").await?;
+            commit_group(&repo, "main", "b").await?;
+            let cutoff = now_between_commits().await;
+            let made = Arc::new(Mutex::new(Vec::new()));
+            let rival_repo =
+                Arc::new(Repository::open(Arc::clone(&storage)).execute().await?);
+            let (am, wrapper) = rival_asset_manager(
+                &repo,
+                &storage,
+                rival_wins,
+                rival_commits(rival_repo, Arc::clone(&made)),
+            );
+            let ignore = ExpiredRefAction::Ignore;
+            let retries = fast_repo_update_retries(3);
+            let res = expire(am, cutoff, ignore, ignore, &retries, 100).await;
+            let writes = wrapper.repo_info_writes.load(Ordering::SeqCst);
+            if rival_wins == 1 {
+                assert_eq!(writes, 2);
+                assert!(res?.released_snapshots.contains(&a));
+                let rival_snap = made.lock().expect("poison lock")[0].clone();
+                let current = Repository::open(Arc::clone(&storage)).execute().await?;
+                assert_eq!(current.lookup_branch("main").await?, rival_snap);
+                let main = VersionInfo::BranchTipRef("main".to_string());
+                assert!(!messages(&current, main).await?.contains(&"a".to_string()));
+            } else {
+                assert_eq!(writes, 3);
+                assert!(
+                    matches!(
+                        &res,
+                        Err(GCError::Repository(e))
+                            if matches!(e.kind, RepositoryErrorKind::RepoUpdateAttemptsLimit(3))
+                    ),
+                    "{res:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio_test]
     async fn ref_deletes_need_their_flags() -> TestResult {
         let repo = new_repo().await?;
@@ -539,9 +590,15 @@ mod tests {
         repo.set_feature_flag("delete_tag", Some(false)).await?;
 
         let (ignore, delete) = (ExpiredRefAction::Ignore, ExpiredRefAction::Delete);
-        let refused =
-            expire(Arc::clone(repo.asset_manager()), cutoff, delete, delete, None, 100)
-                .await;
+        let refused = expire(
+            Arc::clone(repo.asset_manager()),
+            cutoff,
+            delete,
+            delete,
+            &Default::default(),
+            100,
+        )
+        .await;
         assert!(matches!(
             refused,
             Err(GCError::Repository(e)) if matches!(

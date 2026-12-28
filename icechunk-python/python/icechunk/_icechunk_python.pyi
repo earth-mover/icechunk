@@ -99,7 +99,11 @@ class S3Options:
             If set to 0, timeout is disabled. When None, the AWS SDK default applies.
             Default: None
         requester_pays: bool
-            Enable requester pays for S3 buckets.
+            For a repository's storage, agree to pay to use a requester-pays
+            bucket. You pay for every request and all the data you download.
+            On a virtual chunk container it declares the bucket requester
+            pays, and readers must also agree to pay with
+            ``s3_credentials(..., requester_pays=True)``.
             Default: False
         checksum_algorithm: ChecksumAlgorithm | None
             Override the checksum algorithm used for write requests. When None,
@@ -344,6 +348,40 @@ class VirtualChunkContainer:
             locations instead of full absolute URLs.
         """
 
+    def _repr_html_(self) -> str: ...
+
+@final
+class ChunkRef:
+    """A reference to a chunk stored inside the repository."""
+    @property
+    def id(self) -> str:
+        """The chunk id"""
+    @property
+    def offset(self) -> int:
+        """The chunk offset within the pointed object, in bytes"""
+    @property
+    def length(self) -> int:
+        """The length of the chunk in bytes"""
+    def _repr_html_(self) -> str: ...
+
+@final
+class VirtualChunkRef:
+    """A reference to chunk data stored outside the repository."""
+    @property
+    def location(self) -> str:
+        """The URL to the virtual chunk data, something like 's3://bucket/foo.nc'.
+
+        This is the URL as it was written, except that the scheme is lowercased.
+        """
+    @property
+    def offset(self) -> int:
+        """The chunk offset within the pointed object, in bytes"""
+    @property
+    def length(self) -> int:
+        """The length of the chunk in bytes"""
+    @property
+    def checksum(self) -> str | datetime.datetime | None:
+        """The ETag, or the last-modified time, recorded for the object"""
     def _repr_html_(self) -> str: ...
 
 class VirtualChunkSpec:
@@ -2230,6 +2268,31 @@ class GCSummary:
         deleted. Their bytes are included in `bytes_deleted`. Only
         `filesystem_storage` has such leftovers.
         """
+    @property
+    def timed_out_phase(
+        self,
+    ) -> (
+        Literal[
+            "find_retained",
+            "storage_leftovers",
+            "snapshots",
+            "transaction_logs",
+            "manifests",
+            "pages",
+            "chunks",
+        ]
+        | None
+    ):
+        """
+        The phase running, or next to start, when the `timeout` passed. None
+        when the run finished. "find_retained" means that GC changed nothing.
+        A rerun with the same timeout repeats the same work. A later phase
+        means that GC removed the expired snapshots from the repository's
+        snapshot list. This is true when all deleted counts are zero too. The
+        deleted counts show what GC deleted. A rerun starts from the objects
+        that remain. "transaction_logs" and "manifests" are phases of spec
+        version 1 and 2 repositories, "pages" of spec version 3 ones.
+        """
     def _repr_html_(self) -> str: ...
 
 class UpgradeProgress:
@@ -2916,6 +2979,7 @@ class PyRepository:
         max_concurrent_deletes: int = 10,
         max_consecutive_delete_failures: int = 50,
         max_concurrent_listings: int | None = None,
+        timeout: datetime.timedelta | None = None,
     ) -> GCSummary: ...
     async def garbage_collect_async(
         self,
@@ -2929,6 +2993,7 @@ class PyRepository:
         max_concurrent_deletes: int = 10,
         max_consecutive_delete_failures: int = 50,
         max_concurrent_listings: int | None = None,
+        timeout: datetime.timedelta | None = None,
     ) -> GCSummary: ...
     def chunk_storage_stats(
         self,
@@ -3139,6 +3204,12 @@ class PySession:
     async def chunk_type_async(
         self, array_path: str, coords: Sequence[int]
     ) -> ChunkType: ...
+    def get_chunk_payload(
+        self, array_path: str, coords: Sequence[int]
+    ) -> bytes | ChunkRef | VirtualChunkRef | None: ...
+    async def get_chunk_payload_async(
+        self, array_path: str, coords: Sequence[int]
+    ) -> bytes | ChunkRef | VirtualChunkRef | None: ...
     @property
     def store(self) -> PyStore: ...
     @property
@@ -3261,6 +3332,7 @@ class PyStore:
         self,
         array_path: str,
         batch_size: int,
+        include_checksums: bool,
     ) -> AsyncCloseableIterator[
         tuple[
             np.ndarray[tuple[int, int], np.dtype[np.uint32]],  # coords (n, ndim)
@@ -3269,6 +3341,16 @@ class PyStore:
             np.ndarray[tuple[int], np.dtype[np.uint64]],  # offsets (n,)
             np.ndarray[tuple[int], np.dtype[np.uint64]],  # lengths (n,)
             dict[int, bytes],  # inlined
+        ]
+        | tuple[
+            np.ndarray[tuple[int, int], np.dtype[np.uint32]],  # coords (n, ndim)
+            np.ndarray[tuple[int], np.dtype[np.uint8]],  # kinds (n,)
+            list[str],  # paths
+            np.ndarray[tuple[int], np.dtype[np.uint64]],  # offsets (n,)
+            np.ndarray[tuple[int], np.dtype[np.uint64]],  # lengths (n,)
+            dict[int, bytes],  # inlined
+            list[str | None],  # etag_checksum
+            np.ndarray[tuple[int], np.dtype[np.uint32]],  # last_updated_at_checksum
         ]
     ]: ...
     async def set_virtual_ref_async(
@@ -3704,12 +3786,30 @@ class Credentials:
 
         def __new__(cls) -> Credentials.HttpAccess: ...
 
+    class S3RequesterPays:
+        """S3 credentials that agree to pay to read a requester-pays bucket: every
+        request and all the data downloaded."""
+
+        def __new__(
+            cls, credentials: _AnyS3Credential
+        ) -> Credentials.S3RequesterPays: ...
+
+    class GcsRequesterPays:
+        """GCS credentials that agree to pay to read a requester-pays bucket: every
+        request and all the data downloaded, billed to ``billing_project``."""
+
+        def __new__(
+            cls, credentials: _AnyGcsCredential, billing_project: str
+        ) -> Credentials.GcsRequesterPays: ...
+
 type _AnyCredential = (
     Credentials.S3
     | Credentials.Gcs
     | Credentials.Azure
     | Credentials.LocalFileSystemAccess
     | Credentials.HttpAccess
+    | Credentials.S3RequesterPays
+    | Credentials.GcsRequesterPays
 )
 
 @final

@@ -44,6 +44,7 @@ use crate::{
     conflicts::PyConflictSolver,
     display::{PyRepr, ReprMode, py_bool},
     errors::{PyIcechunkStoreError, PyIcechunkStoreResult},
+    manifest::PyChunkPayload,
     merge::{CustomResolver, PySide, RepositoryId, resolver_from_args},
     repository::{PyDiff, PySnapshotProperties},
     store::{PyStore, parse_array_path},
@@ -560,6 +561,34 @@ impl PySession {
         pyo3_async_runtimes::tokio::future_into_py::<_, ChunkType>(
             py,
             Self::chunk_type_inner(session, array_path, coords),
+        )
+    }
+
+    // Not `pub`: returns crate-private `PyChunkPayload`
+    fn get_chunk_payload(
+        &self,
+        py: Python<'_>,
+        array_path: String,
+        coords: Vec<u32>,
+    ) -> PyResult<Option<PyChunkPayload>> {
+        let session = Arc::clone(&self.0);
+        py.detach(move || {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(Self::get_chunk_payload_inner(session, array_path, coords))
+        })
+    }
+
+    // Not `pub`: returns crate-private `PyChunkPayload`
+    fn get_chunk_payload_async<'py>(
+        &self,
+        py: Python<'py>,
+        array_path: String,
+        coords: Vec<u32>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let session = Arc::clone(&self.0);
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            Self::get_chunk_payload_inner(session, array_path, coords),
         )
     }
 
@@ -1310,6 +1339,23 @@ impl PySession {
             .await
             .map_err(PyIcechunkStoreError::SessionError)?;
         Python::attach(|py| chunk_refs_to_py(py, &session, refs))
+    }
+
+    async fn get_chunk_payload_inner(
+        session: Arc<RwLock<Session>>,
+        array_path: String,
+        coords: Vec<u32>,
+    ) -> PyResult<Option<PyChunkPayload>> {
+        let session = session.read().await;
+        let array_path = Path::new(array_path.as_str())
+            .map_err(|e| StoreError::capture(StoreErrorKind::PathError(e)))
+            .map_err(PyIcechunkStoreError::StoreError)?;
+        let payload = session
+            .get_chunk_ref(&array_path, &ChunkIndices(coords))
+            .await
+            .map_err(PyIcechunkStoreError::from)?;
+
+        Ok(payload.map(PyChunkPayload::try_from).transpose()?)
     }
 
     async fn chunk_type_inner(

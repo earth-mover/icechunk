@@ -544,7 +544,15 @@ impl Builder {
 
 async fn expire_icechunk_2(repo: &Repository, cutoff: DateTime<Utc>) -> TestResult {
     let ignore = ExpiredRefAction::Ignore;
-    expire(Arc::clone(repo.asset_manager()), cutoff, ignore, ignore, None, 100).await?;
+    expire(
+        Arc::clone(repo.asset_manager()),
+        cutoff,
+        ignore,
+        ignore,
+        &Default::default(),
+        100,
+    )
+    .await?;
     Ok(())
 }
 

@@ -148,9 +148,12 @@ async fn write_one_chunk(
     let mut ds = repo.writable_session("main").await?;
     let array_path: Path = "/array".try_into().unwrap();
     if ds.get_node(&array_path).await.is_err() {
-        ds.add_group(Path::root(), Bytes::new()).await?;
+        // spec version 3 parses the metadata
+        let group = br#"{"zarr_format":3,"node_type":"group"}"#;
+        ds.add_group(Path::root(), Bytes::from_static(group)).await?;
         let shape = ArrayShape::new(vec![(2, 1)]).unwrap();
-        ds.add_array(array_path.clone(), shape, None, Bytes::new()).await?;
+        let array = br#"{"zarr_format":3,"node_type":"array","shape":[2],"data_type":"int8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"chunk_key_encoding":{"name":"default"},"fill_value":0,"codecs":[{"name":"bytes"}]}"#;
+        ds.add_array(array_path.clone(), shape, None, Bytes::from_static(array)).await?;
     }
     let payload = ds.get_chunk_writer(&array_path, &ChunkIndices(vec![0]))?(
         Bytes::copy_from_slice(&value.to_be_bytes()),
@@ -200,6 +203,33 @@ async fn empty_prefix_writes_clean_keys() -> Result<(), Box<dyn std::error::Erro
         assert!(
             keys.iter().any(|k| k.starts_with("chunks/")),
             "expected a clean `chunks/...` key, got {keys:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Every repo update backs up the `repo` object with a server-side copy, whose
+/// source the server URL-decodes.
+#[tokio_test]
+async fn prefix_with_url_special_characters_roundtrips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bucket = fresh_bucket().await;
+    for (prefix, value) in [("a%20b", 1), ("a+b", 2), ("a?versionId=x", 3), ("é", 4)] {
+        for spec_version in [SpecVersionBin::V2, SpecVersionBin::V3] {
+            let prefix = format!("{prefix}/{}", spec_version as u8);
+            let storage = root_storage(&bucket, Some(&prefix), false);
+            create_repo_with_one_chunk(Arc::clone(&storage), spec_version, value).await?;
+            let repo = Repository::open(storage).execute().await?;
+            assert_eq!(read_chunk0(&repo).await?, value, "prefix {prefix:?}");
+        }
+
+        // spec version 3 has no backups
+        let prefix = format!("{prefix}/2");
+        let backups = format!("{prefix}/overwritten/");
+        let keys = raw_keys(&bucket).await;
+        assert!(
+            keys.iter().any(|k| k.starts_with(&backups)),
+            "no backup under {backups:?}, got {keys:?}"
         );
     }
     Ok(())
@@ -330,8 +360,13 @@ async fn empty_prefix_gc_actually_deletes_chunks()
         None,
         false,
     );
-    let summary =
-        garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    let summary = garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     assert_eq!(summary.chunks_deleted, 1, "GC should report one deleted chunk");
 
     let chunks_after =
@@ -412,7 +447,13 @@ async fn rooted_roundtrip_body(
         None,
         false,
     );
-    garbage_collect(Arc::clone(repo.asset_manager()), &gc_config, None, 100).await?;
+    garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &gc_config,
+        &Default::default(),
+        100,
+    )
+    .await?;
     Ok(())
 }
 

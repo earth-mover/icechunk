@@ -80,8 +80,15 @@ pub(crate) async fn expire_before(
     branches: ExpiredRefAction,
     tags: ExpiredRefAction,
 ) -> TestResult<ExpireResult> {
-    Ok(expire(Arc::clone(repo.asset_manager()), older_than, branches, tags, None, 100)
-        .await?)
+    Ok(expire(
+        Arc::clone(repo.asset_manager()),
+        older_than,
+        branches,
+        tags,
+        &Default::default(),
+        100,
+    )
+    .await?)
 }
 
 pub(crate) fn ids(ids: &[&SnapshotId]) -> HashSet<SnapshotId> {
@@ -335,7 +342,13 @@ pub(crate) async fn collect(
         None,
         dry_run,
     );
-    Ok(garbage_collect(Arc::clone(repo.asset_manager()), &config, None, 100).await?)
+    Ok(garbage_collect(
+        Arc::clone(repo.asset_manager()),
+        &config,
+        &Default::default(),
+        100,
+    )
+    .await?)
 }
 
 /// The objects in the four page directories.

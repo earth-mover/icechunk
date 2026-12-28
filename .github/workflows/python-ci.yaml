@@ -183,6 +183,7 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@v1.51.0
         with:
+          maturin-version: v1.16.0
           working-directory: icechunk-python
           target: ${{ matrix.platform.target }}
           args: --release --out dist -i ${{ matrix.python }}
@@ -231,6 +232,7 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@v1.51.0
         with:
+          maturin-version: v1.16.0
           working-directory: icechunk-python
           target: ${{ matrix.platform.target }}
           args: --release --out dist -i ${{ matrix.python }}
@@ -286,6 +288,7 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@v1.51.0
         with:
+          maturin-version: v1.16.0
           working-directory: icechunk-python
           target: ${{ matrix.platform.target }}
           args: --release --out dist -i ${{ matrix.python }}
@@ -333,6 +336,7 @@ jobs:
       - name: Build wheels
         uses: PyO3/maturin-action@v1.51.0
         with:
+          maturin-version: v1.16.0
           working-directory: icechunk-python
           target: ${{ matrix.platform.target }}
           args: --release --out dist -i ${{ matrix.python }}
@@ -370,6 +374,7 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@v1.51.0
         with:
+          maturin-version: v1.16.0
           working-directory: icechunk-python
           command: sdist
           args: --out dist
@@ -392,6 +397,7 @@ jobs:
       - name: Publish to PyPI
         uses: PyO3/maturin-action@v1.51.0
         with:
+          maturin-version: v1.16.0
           command: upload
           args: --non-interactive --skip-existing wheels-*/*
 

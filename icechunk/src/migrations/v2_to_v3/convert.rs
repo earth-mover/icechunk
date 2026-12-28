@@ -937,6 +937,7 @@ pub(crate) async fn discard_converted(up: &Upgrade) -> MigrationResult<u64> {
         max_consecutive_failures: NonZeroU16::new(10).unwrap_or(NonZeroU16::MIN),
         backoff: DeleteBackoff::default(),
         dry_run: false,
+        deadline: None,
     };
     let discard_failed = |reason: String| {
         MigrationError::capture(MigrationErrorKind::DiscardFailed { reason })
@@ -1330,7 +1331,7 @@ mod tests {
             Utc::now(),
             ExpiredRefAction::Ignore,
             ExpiredRefAction::Ignore,
-            None,
+            &Default::default(),
             100,
         )
         .await?;
@@ -1736,7 +1737,7 @@ mod tests {
             Utc::now(),
             ExpiredRefAction::Ignore,
             ExpiredRefAction::Ignore,
-            None,
+            &Default::default(),
             100,
         )
         .await?;
