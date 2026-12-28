@@ -74,6 +74,7 @@ use crate::storage::Role;
 use crate::storage::S3ObjectStoreBackend;
 use crate::{
     ObjectStoreConfig,
+    asset_manager::get_or_fill,
     config::Credentials,
     format::{
         ChunkOffset,
@@ -84,8 +85,8 @@ use crate::{
     },
     private,
     storage::{
-        self, AttributionLabels, RequestAttribution, Storage, StorageContext,
-        split_in_multiple_requests, strip_quotes,
+        self, AttributionLabels, GetIfMatchResult, RequestAttribution, Storage,
+        StorageContext, split_in_multiple_requests, strip_quotes,
     },
 };
 #[cfg(feature = "s3")]
@@ -96,16 +97,37 @@ pub type ContainerName = String;
 /// Configuration for an external data source that virtual chunks can reference.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VirtualChunkContainer {
-    // name is no longer needed, but we keep it for compatibility with
-    // old serialized configurations
-    // We use default because for a while after 1.0 we were skipping
-    // serialization if None. Then we learned rmp_serde doesn't really
-    // support optional fields, so serialization was broken
+    // Relative virtual chunk locations (`vcc://<name>/<path>`) resolve by
+    // this name (spec 2.2). We use default because for a while after 1.0 we
+    // were skipping serialization if None, and old configurations lack it.
     #[serde(default)]
     pub name: Option<ContainerName>,
 
     url_prefix: String,
     pub store: ObjectStoreConfig,
+}
+
+/// A virtual chunk container of a stored repository configuration whose
+/// store settings we can't decode (they may come from a future version).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndecodableVirtualChunkContainer {
+    name: Option<ContainerName>,
+    /// `None` when the entry's `url_prefix` doesn't decode either
+    url_prefix: Option<String>,
+}
+
+impl UndecodableVirtualChunkContainer {
+    pub(crate) fn new(name: Option<ContainerName>, url_prefix: Option<String>) -> Self {
+        Self { name, url_prefix }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn url_prefix(&self) -> Option<&str> {
+        self.url_prefix.as_deref()
+    }
 }
 
 pub type VirtualChunkCredentialsError = String;
@@ -379,7 +401,7 @@ pub(crate) fn sort_containers(containers: &mut [VirtualChunkContainer]) {
 type BucketName = String;
 type CacheKey = (ContainerName, Option<BucketName>);
 
-type ChunkFetcherCache = Cache<CacheKey, Arc<dyn ChunkFetcher>>;
+type ChunkFetcherCache = Arc<Cache<CacheKey, Arc<dyn ChunkFetcher>>>;
 
 /// Result of a custom HTTP virtual-chunk read.
 ///
@@ -437,11 +459,13 @@ pub struct VirtualChunkResolver {
     container_fetchers: HashMap<String, Arc<dyn ChunkFetcher>>,
     #[serde(default)]
     attribution_labels: AttributionLabels,
+    #[serde(default)]
+    undecodable_containers: Vec<UndecodableVirtualChunkContainer>,
 }
 
 fn new_cache() -> ChunkFetcherCache {
     // TODO: configurable
-    ChunkFetcherCache::new(50)
+    Arc::new(Cache::new(50))
 }
 
 impl VirtualChunkResolver {
@@ -486,7 +510,21 @@ impl VirtualChunkResolver {
             fetchers: new_cache(),
             container_fetchers: HashMap::new(),
             attribution_labels: AttributionLabels::default(),
+            undecodable_containers: Vec::new(),
         }
+    }
+
+    /// Containers whose store settings don't decode: locations under them
+    /// resolve, and reading them fails with a clear error.
+    pub fn with_undecodable_containers(
+        mut self,
+        containers: impl Iterator<Item = UndecodableVirtualChunkContainer>,
+    ) -> Self {
+        let mut containers: Vec<_> =
+            containers.filter(|cont| cont.url_prefix.is_some()).collect();
+        containers.sort_by_key(|cont| std::cmp::Reverse(cont.url_prefix().map(str::len)));
+        self.undecodable_containers = containers;
+        self
     }
 
     pub fn with_attribution(mut self, labels: AttributionLabels) -> Self {
@@ -562,6 +600,7 @@ impl VirtualChunkResolver {
             fetchers: new_cache(),
             container_fetchers,
             attribution_labels: self.attribution_labels.clone(),
+            undecodable_containers: self.undecodable_containers.clone(),
         }
     }
 
@@ -589,6 +628,31 @@ impl VirtualChunkResolver {
         self.containers.iter().find(|c| c.name.as_deref() == Some(name))
     }
 
+    /// Fails when the container with the longest prefix matching the absolute
+    /// `location` is one whose store settings don't decode.
+    fn fail_if_undecodable(&self, location: &str) -> Result<(), VirtualReferenceError> {
+        let Some((cont, url_prefix)) =
+            self.undecodable_containers.iter().find_map(|cont| {
+                let url_prefix = cont.url_prefix()?;
+                location.starts_with(url_prefix).then_some((cont, url_prefix))
+            })
+        else {
+            return Ok(());
+        };
+        if self
+            .matching_container_by_url(location)
+            .is_some_and(|decodable| decodable.url_prefix.len() >= url_prefix.len())
+        {
+            return Ok(());
+        }
+        Err(VirtualReferenceError::capture(
+            VirtualReferenceErrorKind::UndecodableVirtualChunkContainer {
+                url_prefix: url_prefix.to_string(),
+                name: cont.name.clone(),
+            },
+        ))
+    }
+
     /// Expand a chunk location to an absolute URL. For `vcc://name/path` locations,
     /// resolves the name to a container's `url_prefix`. For absolute URLs, returns as-is.
     pub fn expand_location(
@@ -608,13 +672,20 @@ impl VirtualChunkResolver {
         };
         let name = &rest[..slash];
         let relative_path = &rest[slash + 1..];
-        let cont = self
+        let url_prefix = self
             .matching_container_by_name(name)
+            .map(VirtualChunkContainer::url_prefix)
+            .or_else(|| {
+                self.undecodable_containers
+                    .iter()
+                    .find(|cont| cont.name() == Some(name))
+                    .and_then(UndecodableVirtualChunkContainer::url_prefix)
+            })
             .ok_or_else(|| {
                 VirtualReferenceErrorKind::NoContainerForName(name.to_string())
             })
             .capture()?;
-        Ok(format!("{}{}", cont.url_prefix(), relative_path))
+        Ok(format!("{url_prefix}{relative_path}"))
     }
 
     async fn get_fetcher(
@@ -631,16 +702,35 @@ impl VirtualChunkResolver {
             })
             .capture()?;
 
+        if let Some(fetcher) = self.container_fetchers.get(&cont.url_prefix) {
+            // runtime-supplied transport and credentials, but the container
+            // must still be authorized like any other
+            if !self.credentials.contains_key(&cont.url_prefix) {
+                return Err(
+                    VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix.clone(),
+                        name: cont.name.clone(),
+                    },
+                )
+                .capture();
+            }
+            return Ok((Arc::clone(fetcher), cont));
+        }
+
         let cache_key = fetcher_cache_key(cont, chunk_location)?;
         // TODO: we shouldn't need to clone the container name
-        match self.fetchers.get_value_or_guard_async(&cache_key).await {
-            Ok(fetcher) => Ok((Arc::clone(&fetcher), cont)),
-            Err(guard) => {
-                let fetcher = self.mk_fetcher_for(cont, chunk_location).await?;
-                let _fail_is_ok = guard.insert(Arc::clone(&fetcher));
-                Ok((fetcher, cont))
+        let fetcher = get_or_fill(&self.fetchers, &cache_key, || {
+            let credentials = self.credentials.get(&cont.url_prefix).cloned();
+            let (settings, cont, url) =
+                (self.settings.clone(), cont.clone(), chunk_location.clone());
+            async move || {
+                mk_fetcher_for(credentials.as_ref(), settings, &cont, &url).await
             }
-        }
+        })
+        .await
+        .map_err(|e| VirtualReferenceErrorKind::OtherError(Box::new(e)))
+        .capture()??;
+        Ok((fetcher, cont))
     }
 
     /// Whether the reader agreed to pay for this container's requester-pays bucket.
@@ -684,6 +774,7 @@ impl VirtualChunkResolver {
         attribution: RequestAttribution<'_>,
     ) -> Result<Bytes, VirtualReferenceError> {
         let location = self.expand_location(chunk_location)?;
+        self.fail_if_undecodable(&location)?;
 
         // The parsed `url` is used only for the scheme/host/port and for matching
         // a container.
@@ -713,6 +804,9 @@ impl VirtualChunkResolver {
         &self,
         location: &VirtualChunkLocation,
     ) -> Result<(), VirtualReferenceError> {
+        if let Ok(expanded) = self.expand_location(location.url()) {
+            self.fail_if_undecodable(&expanded)?;
+        }
         let cont = self
             .matching_container(location)
             .ok_or_else(|| {
@@ -730,320 +824,308 @@ impl VirtualChunkResolver {
         }
         Ok(())
     }
+}
 
-    async fn mk_fetcher_for(
-        &self,
-        cont: &VirtualChunkContainer,
-        chunk_location: &Url,
-    ) -> Result<Arc<dyn ChunkFetcher>, VirtualReferenceError> {
-        if let Some(fetcher) = self.container_fetchers.get(&cont.url_prefix) {
-            // runtime-supplied transport and credentials, but the container
-            // must still be authorized like any other
-            if !self.credentials.contains_key(&cont.url_prefix) {
-                return Err(
-                    VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                        url_prefix: cont.url_prefix.clone(),
-                        name: cont.name.clone(),
-                    },
+/// `credentials`: those configured for the container's prefix, `None` when the
+/// container isn't authorized.
+async fn mk_fetcher_for(
+    credentials: Option<&Option<Credentials>>,
+    settings: storage::Settings,
+    cont: &VirtualChunkContainer,
+    chunk_location: &Url,
+) -> Result<Arc<dyn ChunkFetcher>, VirtualReferenceError> {
+    if let Some(cred) = credentials {
+        cont.validate_requester_pays(cred.as_ref())
+            .map_err(VirtualReferenceErrorKind::RequesterPays)
+            .capture()?;
+    }
+    if agrees_to_pay(credentials.and_then(Option::as_ref)) {
+        tracing::info!(
+            "Requester pays: you pay for every request to {} and all the data downloaded from it",
+            cont.url_prefix
+        );
+    }
+    #[expect(clippy::unimplemented)]
+    match &cont.store {
+        #[cfg(feature = "s3")]
+        ObjectStoreConfig::S3(opts) | ObjectStoreConfig::S3Compatible(opts) => {
+            let (creds, requester_pays) = match credentials {
+                Some(Some(Credentials::S3(creds))) => (creds, false),
+                Some(Some(Credentials::S3RequesterPays(creds))) => (creds, true),
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "S3".to_string(),
+                    ))
+                    .capture()?
+                }
+                Some(None) => {
+                    if opts.anonymous {
+                        (&S3Credentials::Anonymous, false)
+                    } else {
+                        (&S3Credentials::FromEnv, false)
+                    }
+                }
+                None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?
+                }
+            };
+            // The container's flag alone never pays: the reader must agree too
+            let opts = opts.clone().with_requester_pays(requester_pays);
+            Ok(Arc::new(S3Fetcher::new(&opts, creds, settings).await))
+        }
+        #[cfg(feature = "s3")]
+        ObjectStoreConfig::Tigris(opts) => {
+            let (creds, requester_pays) = match credentials {
+                Some(Some(Credentials::S3(creds))) => (creds, false),
+                Some(Some(Credentials::S3RequesterPays(creds))) => (creds, true),
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "tigris".to_string(),
+                    ))
+                    .capture()?
+                }
+                Some(None) => {
+                    if opts.anonymous {
+                        (&S3Credentials::Anonymous, false)
+                    } else {
+                        (&S3Credentials::FromEnv, false)
+                    }
+                }
+                None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?
+                }
+            };
+            let mut opts = opts.clone().with_requester_pays(requester_pays);
+            if opts.endpoint_url.is_none() {
+                opts = opts.with_endpoint_url("https://t3.storage.dev");
+            }
+            Ok(Arc::new(S3Fetcher::new(&opts, creds, settings).await))
+        }
+        #[cfg(all(not(feature = "s3"), feature = "object-store-s3"))]
+        ObjectStoreConfig::S3(opts)
+        | ObjectStoreConfig::S3Compatible(opts)
+        | ObjectStoreConfig::Tigris(opts) => {
+            let (creds, requester_pays) = match credentials {
+                Some(Some(Credentials::S3(creds))) => (Some(creds.clone()), false),
+                Some(Some(Credentials::S3RequesterPays(creds))) => {
+                    (Some(creds.clone()), true)
+                }
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "S3".to_string(),
+                    ))
+                    .capture()?
+                }
+                Some(None) => {
+                    if opts.anonymous {
+                        (Some(S3Credentials::Anonymous), false)
+                    } else {
+                        (Some(S3Credentials::FromEnv), false)
+                    }
+                }
+                None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?
+                }
+            };
+
+            let bucket_name = if let Some(host) = chunk_location.host_str() {
+                urlencoding::decode(host).capture()?.into_owned()
+            } else {
+                Err(VirtualReferenceErrorKind::CannotParseBucketName(
+                    "No bucket name found".to_string(),
+                ))
+                .capture()?
+            };
+
+            Ok(Arc::new(
+                ObjectStoreFetcher::new_s3(
+                    bucket_name,
+                    None,
+                    creds,
+                    // The container's flag alone never pays: the reader must agree too
+                    Some(opts.clone().with_requester_pays(requester_pays)),
+                    settings,
                 )
-                .capture();
-            }
-            return Ok(Arc::clone(fetcher));
+                .await?,
+            ))
         }
-        if let Some(cred) = self.credentials.get(&cont.url_prefix) {
-            cont.validate_requester_pays(cred.as_ref())
-                .map_err(VirtualReferenceErrorKind::RequesterPays)
-                .capture()?;
-        }
-        if self.agreed_to_pay(cont) {
-            tracing::info!(
-                "Requester pays: you pay for every request to {} and all the data downloaded from it",
-                cont.url_prefix
-            );
-        }
-        #[expect(clippy::unimplemented)]
-        match &cont.store {
-            #[cfg(feature = "s3")]
-            ObjectStoreConfig::S3(opts) | ObjectStoreConfig::S3Compatible(opts) => {
-                let (creds, requester_pays) = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::S3(creds))) => (creds, false),
-                    Some(Some(Credentials::S3RequesterPays(creds))) => (creds, true),
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "S3".to_string(),
-                        ))
-                        .capture()?
-                    }
-                    Some(None) => {
-                        if opts.anonymous {
-                            (&S3Credentials::Anonymous, false)
-                        } else {
-                            (&S3Credentials::FromEnv, false)
-                        }
-                    }
-                    None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?
-                    }
-                };
-                // The container's flag alone never pays: the reader must agree too
-                let opts = opts.clone().with_requester_pays(requester_pays);
-                Ok(Arc::new(S3Fetcher::new(&opts, creds, self.settings.clone()).await))
-            }
-            #[cfg(feature = "s3")]
-            ObjectStoreConfig::Tigris(opts) => {
-                let (creds, requester_pays) = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::S3(creds))) => (creds, false),
-                    Some(Some(Credentials::S3RequesterPays(creds))) => (creds, true),
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "tigris".to_string(),
-                        ))
-                        .capture()?
-                    }
-                    Some(None) => {
-                        if opts.anonymous {
-                            (&S3Credentials::Anonymous, false)
-                        } else {
-                            (&S3Credentials::FromEnv, false)
-                        }
-                    }
-                    None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?
-                    }
-                };
-                let mut opts = opts.clone().with_requester_pays(requester_pays);
-                if opts.endpoint_url.is_none() {
-                    opts = opts.with_endpoint_url("https://t3.storage.dev");
-                }
-                Ok(Arc::new(S3Fetcher::new(&opts, creds, self.settings.clone()).await))
-            }
-            #[cfg(all(not(feature = "s3"), feature = "object-store-s3"))]
-            ObjectStoreConfig::S3(opts)
-            | ObjectStoreConfig::S3Compatible(opts)
-            | ObjectStoreConfig::Tigris(opts) => {
-                let (creds, requester_pays) = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::S3(creds))) => (Some(creds.clone()), false),
-                    Some(Some(Credentials::S3RequesterPays(creds))) => {
-                        (Some(creds.clone()), true)
-                    }
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "S3".to_string(),
-                        ))
-                        .capture()?
-                    }
-                    Some(None) => {
-                        if opts.anonymous {
-                            (Some(S3Credentials::Anonymous), false)
-                        } else {
-                            (Some(S3Credentials::FromEnv), false)
-                        }
-                    }
-                    None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?
-                    }
-                };
-
-                let bucket_name = if let Some(host) = chunk_location.host_str() {
-                    urlencoding::decode(host).capture()?.into_owned()
-                } else {
-                    Err(VirtualReferenceErrorKind::CannotParseBucketName(
-                        "No bucket name found".to_string(),
-                    ))
-                    .capture()?
-                };
-
-                Ok(Arc::new(
-                    ObjectStoreFetcher::new_s3(
-                        bucket_name,
-                        None,
-                        creds,
-                        // The container's flag alone never pays: the reader must agree too
-                        Some(opts.clone().with_requester_pays(requester_pays)),
-                        self.settings.clone(),
-                    )
-                    .await?,
-                ))
-            }
-            #[cfg(not(any(feature = "s3", feature = "object-store-s3")))]
-            ObjectStoreConfig::S3(_)
-            | ObjectStoreConfig::S3Compatible(_)
-            | ObjectStoreConfig::Tigris(_) => {
-                Err(VirtualReferenceErrorKind::OtherError(Box::new(
-                    std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "S3/Tigris virtual chunk fetching requires the `s3` or `object-store-s3` feature",
-                    ),
-                )))
-                .capture()
-            }
-            #[cfg(feature = "object-store-fs")]
-            ObjectStoreConfig::LocalFileSystem { .. } => {
-                match self.credentials.get(&cont.url_prefix) {
-                    Some(None) | Some(Some(Credentials::LocalFileSystemAccess)) => Ok(Arc::new(ObjectStoreFetcher::new_local(self.settings.clone()))),
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "file".to_string(),
-                        ))
-                        .capture()?
-                    }
-                    None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?
-                    }
-                }
-            }
-            #[cfg(feature = "object-store-gcs")]
-            ObjectStoreConfig::Gcs(opts) => {
-                let (creds, billing_project) = match self.credentials.get(&cont.url_prefix)
-                {
-                    Some(Some(Credentials::Gcs(creds))) => (creds, None),
-                    Some(Some(Credentials::GcsRequesterPays {
-                        credentials,
-                        billing_project,
-                    })) => (credentials, Some(billing_project.clone())),
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "GCS".to_string(),
-                        ))
-                        .capture()?
-                    }
-                    // FIXME: support from env
-                    Some(None) => (&GcsCredentials::Anonymous, None),
-                    None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?
-                    }
-                };
-
-                let bucket_name = if let Some(host) = chunk_location.host_str() {
-                    urlencoding::decode(host).capture()?.into_owned()
-                } else {
-                    Err(VirtualReferenceErrorKind::CannotParseBucketName(
-                        "No bucket name found".to_string(),
-                    ))
-                    .capture()?
-                };
-                Ok(Arc::new(
-                    ObjectStoreFetcher::new_gcs(
-                        bucket_name,
-                        None,
-                        Some(creds.clone()),
-                        opts.clone(),
-                        billing_project,
-                        self.settings.clone(),
-                    )
-                    .await?,
-                ))
-            }
-            #[cfg(not(feature = "object-store-http"))]
-            ObjectStoreConfig::Http(_) => Err(VirtualReferenceError::capture(
-                VirtualReferenceErrorKind::OtherError(
-                    "HTTP virtual chunks require a custom HTTP fetcher in this build".into(),
+        #[cfg(not(any(feature = "s3", feature = "object-store-s3")))]
+        ObjectStoreConfig::S3(_)
+        | ObjectStoreConfig::S3Compatible(_)
+        | ObjectStoreConfig::Tigris(_) => {
+            Err(VirtualReferenceErrorKind::OtherError(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "S3/Tigris virtual chunk fetching requires the `s3` or `object-store-s3` feature",
                 ),
-            )),
-            #[cfg(feature = "object-store-http")]
-            ObjectStoreConfig::Http(http_config) => {
-                match self.credentials.get(&cont.url_prefix) {
-                    // FIXME: support http auth
-                    Some(None) | Some(Some(Credentials::HttpAccess)) => {}
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "HTTP".to_string(),
-                        ))
-                        .capture()?;
-                    }
-                    None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?;
-                    }
-                };
-                let root_url = scheme_host_port(chunk_location).ok_or_else(|| {
-                    VirtualReferenceError::capture(
-                        VirtualReferenceErrorKind::CannotParseBucketName(
-                            "No hostname found for HTTP store".to_string(),
-                        ),
-                    )
-                })?;
-                Ok(Arc::new(
-                    ObjectStoreFetcher::new_http(
-                        &root_url,
-                        &http_config.opts,
-                        &http_config.headers,
-                        self.settings.clone(),
-                    )
-                    .await?,
-                ))
-            }
-            #[cfg(feature = "object-store-azure")]
-            ObjectStoreConfig::Azure(config) => {
-                let account = config
-                    .get("account")
-                    .ok_or(VirtualReferenceErrorKind::AzureConfigurationMustIncludeAccount)
-                    .capture()?;
-
-                let creds = match self.credentials.get(&cont.url_prefix) {
-                    Some(Some(Credentials::Azure(creds))) => creds,
-                    Some(Some(_)) => {
-                        Err(VirtualReferenceErrorKind::InvalidCredentials(
-                            "Azure".to_string(),
-                        ))
-                        .capture()?
-                    }
-                    // FIXME: support anonymous
-                    Some(None) | None => {
-                        Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
-                            url_prefix: cont.url_prefix().to_string(),
-                            name: cont.name().map(str::to_string),
-                        })
-                        .capture()?
-                    }
-                };
-
-                let container = if let Some(host) = chunk_location.host_str() {
-                    urlencoding::decode(host).capture()?.into_owned()
-                } else {
-                    Err(VirtualReferenceErrorKind::CannotParseBucketName(
-                        "No bucket name found".to_string(),
+            )))
+            .capture()
+        }
+        #[cfg(feature = "object-store-fs")]
+        ObjectStoreConfig::LocalFileSystem { .. } => {
+            match credentials {
+                Some(None) | Some(Some(Credentials::LocalFileSystemAccess)) => Ok(Arc::new(ObjectStoreFetcher::new_local(settings))),
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "file".to_string(),
                     ))
                     .capture()?
-                };
-                Ok(Arc::new(
-                    ObjectStoreFetcher::new_azure(
-                        account.clone(),
-                        container,
-                        None,
-                        Some(creds.clone()),
-                        config.clone(),
-                        self.settings.clone(),
-                    )
-                    .await?,
+                }
+                None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?
+                }
+            }
+        }
+        #[cfg(feature = "object-store-gcs")]
+        ObjectStoreConfig::Gcs(opts) => {
+            let (creds, billing_project) = match credentials {
+                Some(Some(Credentials::Gcs(creds))) => (creds, None),
+                Some(Some(Credentials::GcsRequesterPays {
+                    credentials,
+                    billing_project,
+                })) => (credentials, Some(billing_project.clone())),
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "GCS".to_string(),
+                    ))
+                    .capture()?
+                }
+                // FIXME: support from env
+                Some(None) => (&GcsCredentials::Anonymous, None),
+                None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?
+                }
+            };
+
+            let bucket_name = if let Some(host) = chunk_location.host_str() {
+                urlencoding::decode(host).capture()?.into_owned()
+            } else {
+                Err(VirtualReferenceErrorKind::CannotParseBucketName(
+                    "No bucket name found".to_string(),
                 ))
-            }
-            ObjectStoreConfig::InMemory => {
-                unimplemented!("support for virtual chunks in Memory")
-            }
+                .capture()?
+            };
+            Ok(Arc::new(
+                ObjectStoreFetcher::new_gcs(
+                    bucket_name,
+                    None,
+                    Some(creds.clone()),
+                    opts.clone(),
+                    billing_project,
+                    settings,
+                )
+                .await?,
+            ))
+        }
+        #[cfg(not(feature = "object-store-http"))]
+        ObjectStoreConfig::Http(_) => Err(VirtualReferenceError::capture(
+            VirtualReferenceErrorKind::OtherError(
+                "HTTP virtual chunks require a custom HTTP fetcher in this build".into(),
+            ),
+        )),
+        #[cfg(feature = "object-store-http")]
+        ObjectStoreConfig::Http(http_config) => {
+            match credentials {
+                // FIXME: support http auth
+                Some(None) | Some(Some(Credentials::HttpAccess)) => {}
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "HTTP".to_string(),
+                    ))
+                    .capture()?;
+                }
+                None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?;
+                }
+            };
+            let root_url = scheme_host_port(chunk_location).ok_or_else(|| {
+                VirtualReferenceError::capture(
+                    VirtualReferenceErrorKind::CannotParseBucketName(
+                        "No hostname found for HTTP store".to_string(),
+                    ),
+                )
+            })?;
+            Ok(Arc::new(
+                ObjectStoreFetcher::new_http(
+                    &root_url,
+                    &http_config.opts,
+                    &http_config.headers,
+                    settings,
+                )
+                .await?,
+            ))
+        }
+        #[cfg(feature = "object-store-azure")]
+        ObjectStoreConfig::Azure(config) => {
+            let account = config
+                .get("account")
+                .ok_or(VirtualReferenceErrorKind::AzureConfigurationMustIncludeAccount)
+                .capture()?;
+
+            let creds = match credentials {
+                Some(Some(Credentials::Azure(creds))) => creds,
+                Some(Some(_)) => {
+                    Err(VirtualReferenceErrorKind::InvalidCredentials(
+                        "Azure".to_string(),
+                    ))
+                    .capture()?
+                }
+                // FIXME: support anonymous
+                Some(None) | None => {
+                    Err(VirtualReferenceErrorKind::UnauthorizedVirtualChunkContainer {
+                        url_prefix: cont.url_prefix().to_string(),
+                        name: cont.name().map(str::to_string),
+                    })
+                    .capture()?
+                }
+            };
+
+            let container = if let Some(host) = chunk_location.host_str() {
+                urlencoding::decode(host).capture()?.into_owned()
+            } else {
+                Err(VirtualReferenceErrorKind::CannotParseBucketName(
+                    "No bucket name found".to_string(),
+                ))
+                .capture()?
+            };
+            Ok(Arc::new(
+                ObjectStoreFetcher::new_azure(
+                    account.clone(),
+                    container,
+                    None,
+                    Some(creds.clone()),
+                    config.clone(),
+                    settings,
+                )
+                .await?,
+            ))
+        }
+        ObjectStoreConfig::InMemory => {
+            unimplemented!("support for virtual chunks in Memory")
         }
     }
 }
@@ -1416,26 +1498,20 @@ impl ChunkFetcher for StorageChunkFetcher {
             ))
         })?;
         let ctx = StorageContext::new(&self.settings, attribution);
-        let (stream, version) = self
-            .storage
-            .get_object_range(&ctx, path, Some(&range))
-            .await
-            .map_err(|e| fetch_error(Box::new(e)))?;
         let modified = || {
             VirtualReferenceError::capture(VirtualReferenceErrorKind::ObjectModified(
                 chunk_location.to_string(),
             ))
         };
-        match checksum {
-            Some(Checksum::ETag(expected)) => match &version.etag {
-                Some(actual) if strip_quotes(&actual.0) == strip_quotes(&expected.0) => {}
-                Some(_) => return Err(modified()),
-                None => {
-                    return Err(fetch_error(
-                        "the reference has an ETag checksum, but the storage returned no ETag to verify it"
-                            .into(),
-                    ));
-                }
+        let stream = match checksum {
+            Some(Checksum::ETag(expected)) => match self
+                .storage
+                .get_object_range_if_match(&ctx, path, Some(&range), expected)
+                .await
+                .map_err(|e| fetch_error(Box::new(e)))?
+            {
+                GetIfMatchResult::Matched(stream) => stream,
+                GetIfMatchResult::Modified => return Err(modified()),
             },
             Some(Checksum::LastModified(SecondsSinceEpoch(seconds))) => {
                 let last_modified = self
@@ -1446,9 +1522,17 @@ impl ChunkFetcher for StorageChunkFetcher {
                 if last_modified.timestamp() > i64::from(*seconds) {
                     return Err(modified());
                 }
+                self.storage
+                    .get_object_range(&ctx, path, Some(&range))
+                    .await
+                    .map_err(|e| fetch_error(Box::new(e)))?
             }
-            None => {}
-        }
+            None => self
+                .storage
+                .get_object_range(&ctx, path, Some(&range))
+                .await
+                .map_err(|e| fetch_error(Box::new(e)))?,
+        };
         let mut parts: Vec<Bytes> =
             stream.try_collect().await.map_err(|e| fetch_error(Box::new(e)))?;
         let bytes = if parts.len() == 1 {
@@ -2411,7 +2495,7 @@ mod http_callback_tests {
 mod container_storage_tests {
     use super::*;
     use crate::storage::{
-        UNATTRIBUTED_LABELS, VersionedUpdateResult, new_in_memory_storage,
+        PutCondition, UNATTRIBUTED_LABELS, VersionedUpdateResult, new_in_memory_storage,
     };
 
     async fn setup(
@@ -2421,13 +2505,13 @@ mod container_storage_tests {
         let settings = storage::Settings::default();
         let ctx = StorageContext::unattributed(&settings);
         let VersionedUpdateResult::Updated { new_version } = storage
-            .put_object(
+            .put_object_conditional(
                 &ctx,
                 "dir/f.nc",
                 Bytes::from((0u8..100).collect::<Vec<_>>()),
                 None,
                 vec![],
-                None,
+                PutCondition::Create,
             )
             .await
             .unwrap()

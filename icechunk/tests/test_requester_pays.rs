@@ -15,7 +15,9 @@ use icechunk::{
     config::{Credentials, S3Credentials, S3Options, S3StaticCredentials},
     format::manifest::{VirtualReferenceError, VirtualReferenceErrorKind},
     new_s3_object_store_storage, new_s3_storage,
-    storage::{RequestAttribution, Settings, StorageContext, UNATTRIBUTED_LABELS},
+    storage::{
+        RequestAttribution, Settings, StorageContext, UNATTRIBUTED_LABELS, WriteHint,
+    },
     virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver},
 };
 #[cfg(feature = "object-store-gcs")]
@@ -71,11 +73,9 @@ async fn exercise_storage(storage: &(dyn Storage + Send + Sync)) {
             Bytes::from_static(b"single"),
             None,
             Vec::new(),
-            None,
+            WriteHint::NewObject,
         )
         .await
-        .unwrap()
-        .must_write()
         .unwrap();
     storage
         .put_object(
@@ -84,14 +84,12 @@ async fn exercise_storage(storage: &(dyn Storage + Send + Sync)) {
             Bytes::from_static(b"multi"),
             None,
             Vec::new(),
-            None,
+            WriteHint::NewObject,
         )
         .await
-        .unwrap()
-        .must_write()
         .unwrap();
 
-    let (mut reader, _) =
+    let mut reader =
         storage.get_object(&ctx, "chunks/single", Some(&(0..3))).await.unwrap();
     let mut buf = Vec::new();
     tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf).await.unwrap();
@@ -177,11 +175,9 @@ async fn put_virtual_object(store: &FakeStore) {
             Bytes::from_static(b"0123456789"),
             None,
             Vec::new(),
-            None,
+            WriteHint::NewObject,
         )
         .await
-        .unwrap()
-        .must_write()
         .unwrap();
     store.clear();
 }
@@ -457,14 +453,11 @@ async fn gcs_storage_bills_its_project() {
             Bytes::from_static(b"chunk"),
             None,
             Vec::new(),
-            None,
+            WriteHint::NewObject,
         )
         .await
-        .unwrap()
-        .must_write()
         .unwrap();
-    let (mut reader, _) =
-        storage.get_object(&ctx, "chunks/c", Some(&(0..3))).await.unwrap();
+    let mut reader = storage.get_object(&ctx, "chunks/c", Some(&(0..3))).await.unwrap();
     let mut buf = Vec::new();
     tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut buf).await.unwrap();
     assert_eq!(buf, b"chu");

@@ -10,10 +10,11 @@ import icechunk as ic
 import zarr
 
 
-def test_reindex_forward_only() -> None:
+def test_reindex_forward_only(spec_version: int | None) -> None:
     """Test reindex_array with forward only — stale data remains in vacated positions."""
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
@@ -39,9 +40,9 @@ def test_reindex_forward_only() -> None:
     np.testing.assert_equal(array[42:], np.arange(42, 50))
 
 
-def test_reindex_forward_backward() -> None:
+def test_reindex_forward_backward(spec_version: int | None) -> None:
     """Test reindex_array with both forward and backward clears stale data."""
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     root = zarr.group(store=session.store, overwrite=True)
     array = root.create_array(
@@ -72,9 +73,9 @@ def test_reindex_forward_backward() -> None:
     np.testing.assert_equal(array[42:], np.full(8, -1))
 
 
-def test_reindex_with_missing_chunks() -> None:
+def test_reindex_with_missing_chunks(spec_version: int | None) -> None:
     """Test reindex_array with backward handles empty chunks correctly."""
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     arr = zarr.open_array(
         session.store,
@@ -117,9 +118,9 @@ def test_reindex_with_missing_chunks() -> None:
 
 
 @pytest.mark.parametrize("fail_backward", [False, True], ids=["forward", "backward"])
-def test_reindex_callback_error(fail_backward: bool) -> None:
+def test_reindex_callback_error(fail_backward: bool, spec_version: int | None) -> None:
     """Callback failures leave the array and its writable session intact."""
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     data = np.arange(1, 4, dtype="i4")
     array = zarr.group(session.store).create_array("array", chunks=(1,), data=data)
@@ -158,7 +159,8 @@ def exit_on_thread_error(args):
 
 
 threading.excepthook = exit_on_thread_error
-repo = ic.Repository.create(storage=ic.in_memory_storage())
+spec_version = None if sys.argv[2] == "None" else int(sys.argv[2])
+repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
 session = repo.writable_session("main")
 store = session.store
 zarr.group(store).create_array("a", chunks=(1,), data=np.arange(256, dtype="i4"))
@@ -188,11 +190,11 @@ finally:
 
 
 @pytest.mark.parametrize("call", ["str-store", "str-session", "chunk-type"])
-def test_reindex_shared_session_no_deadlock(call: str) -> None:
+def test_reindex_shared_session_no_deadlock(call: str, spec_version: int | None) -> None:
     """Another thread can wait for the session lock while a reindex runs."""
     # A child interpreter, because a deadlocked thread can hold the GIL.
     result = subprocess.run(
-        [sys.executable, "-c", SHARED_SESSION_SCRIPT, call],
+        [sys.executable, "-c", SHARED_SESSION_SCRIPT, call, str(spec_version)],
         capture_output=True,
         check=False,
         text=True,

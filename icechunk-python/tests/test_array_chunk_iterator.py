@@ -40,12 +40,13 @@ def _drain(async_iter: AsyncIterator[Any]) -> list[Any]:
     return asyncio.run(_collect())
 
 
-def _mixed_repo() -> icechunk.Repository:
+def _mixed_repo(spec_version: int | None) -> icechunk.Repository:
     """A repo with virtual, inline, and (forced) native chunks on /a (shape=2x2x2)."""
     config = icechunk.RepositoryConfig.default()
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=config,
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     store = session.store
@@ -74,9 +75,11 @@ def _mixed_repo() -> icechunk.Repository:
     return repo
 
 
-def test_iterator_yields_columnar_batch_for_mixed_payloads() -> None:
+def test_iterator_yields_columnar_batch_for_mixed_payloads(
+    spec_version: int | None,
+) -> None:
     """Shape/dtype contract + per-row values for a virtual+inline mix."""
-    repo = _mixed_repo()
+    repo = _mixed_repo(spec_version)
     session = repo.readonly_session(branch="main")
     (batch,) = _drain(session.store.array_chunk_iterator("a", batch_size=100))
     coords, kinds, paths, offsets, lengths, inlined = batch
@@ -110,13 +113,14 @@ def test_iterator_yields_columnar_batch_for_mixed_payloads() -> None:
     assert virt_i not in inlined
 
 
-def test_iterator_native_chunk_returns_bare_id() -> None:
+def test_iterator_native_chunk_returns_bare_id(spec_version: int | None) -> None:
     """Native (managed) chunk paths come back as bare chunk_ids — no prefix."""
     config = icechunk.RepositoryConfig.default()
     config.inline_chunk_threshold_bytes = 0  # force native
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=config,
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     import zarr
@@ -140,12 +144,13 @@ def test_iterator_native_chunk_returns_bare_id() -> None:
     assert inlined == {}
 
 
-def test_iterator_batches_split_at_batch_size() -> None:
+def test_iterator_batches_split_at_batch_size(spec_version: int | None) -> None:
     """Many chunks crossing batch_size boundary are split across yields."""
     config = icechunk.RepositoryConfig.default()
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=config,
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     import zarr
@@ -169,7 +174,7 @@ def test_iterator_batches_split_at_batch_size() -> None:
 _LAST_UPDATED = datetime.datetime(2026, 12, 1, tzinfo=datetime.UTC)
 
 
-def _checksum_repo() -> icechunk.Repository:
+def _checksum_repo(spec_version: int | None) -> icechunk.Repository:
     """Two arrays: /c (shape=5) with virtual refs carrying an ETag, a
     last-modified time and no checksum, interleaved with inline chunks; and
     /d with one native chunk."""
@@ -178,6 +183,7 @@ def _checksum_repo() -> icechunk.Repository:
     repo = icechunk.Repository.create(
         storage=icechunk.in_memory_storage(),
         config=icechunk.RepositoryConfig.default(),
+        spec_version=spec_version,
     )
     session = repo.writable_session("main")
     store = session.store
@@ -228,17 +234,17 @@ def _checksum_rows(batches: list[Any]) -> dict[int, tuple[Any, ...]]:
     return rows
 
 
-def test_iterator_checksums_are_opt_in() -> None:
+def test_iterator_checksums_are_opt_in(spec_version: int | None) -> None:
     """The default batch stays a 6-tuple even when refs carry checksums."""
-    session = _checksum_repo().readonly_session(branch="main")
+    session = _checksum_repo(spec_version).readonly_session(branch="main")
     (batch,) = _drain(session.store.array_chunk_iterator("c", batch_size=100))
     assert len(batch) == 6
 
 
-def test_iterator_include_checksums() -> None:
+def test_iterator_include_checksums(spec_version: int | None) -> None:
     """ETag and last-modified checksums come back in their own columns,
     aligned with the other columns across batch boundaries."""
-    session = _checksum_repo().readonly_session(branch="main")
+    session = _checksum_repo(spec_version).readonly_session(branch="main")
     secs = int(_LAST_UPDATED.timestamp())
     want = {
         0: (ChunkType.virtual, "s3://bucket/a.nc", "0xETAG", 0),
@@ -257,9 +263,9 @@ def test_iterator_include_checksums() -> None:
         assert _checksum_rows(batches) == want
 
 
-def test_iterator_include_checksums_native() -> None:
+def test_iterator_include_checksums_native(spec_version: int | None) -> None:
     """A native chunk has neither checksum."""
-    session = _checksum_repo().readonly_session(branch="main")
+    session = _checksum_repo(spec_version).readonly_session(branch="main")
     batches = _drain(
         session.store.array_chunk_iterator("d", batch_size=100, include_checksums=True)
     )

@@ -7,7 +7,7 @@ use icechunk::format::format_constants::SpecVersionBin;
 use icechunk::format::manifest::{ChunkInfo, ChunkPayload, Manifest};
 use icechunk::format::snapshot::{ArrayShape, NodeData, NodeSnapshot, Snapshot};
 use icechunk::format::{ChunkIndices, IcechunkFormatError, ManifestId, NodeId, Path};
-use icechunk::storage::{self, new_local_filesystem_storage};
+use icechunk::storage::{self, WriteHint, new_local_filesystem_storage};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -18,7 +18,7 @@ fn make_snapshot(num_nodes: usize) -> Arc<Snapshot> {
 
     // Root group at "/"
     nodes.push(Ok(NodeSnapshot {
-        id: NodeId::random(),
+        id: NodeId::random_v2(),
         path: Path::root(),
         user_data: user_data.clone(),
         node_data: NodeData::Group,
@@ -29,7 +29,7 @@ fn make_snapshot(num_nodes: usize) -> Arc<Snapshot> {
         let path: Path = format!("/group/array_{i:04}").try_into().unwrap();
         let shape = ArrayShape::new(vec![(100, 10)]).unwrap();
         nodes.push(Ok(NodeSnapshot {
-            id: NodeId::random(),
+            id: NodeId::random_v2(),
             path,
             user_data: user_data.clone(),
             node_data: NodeData::Array {
@@ -44,7 +44,7 @@ fn make_snapshot(num_nodes: usize) -> Arc<Snapshot> {
         Snapshot::from_iter(
             None,
             None,
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "bench snapshot",
             None,
             vec![],
@@ -67,7 +67,7 @@ fn benchmark_write_new_snapshot(c: &mut Criterion) {
     let asset_manager = AssetManager::new_no_cache(
         storage,
         settings,
-        SpecVersionBin::current(),
+        SpecVersionBin::V2,
         3, // compression level
         16,
     );
@@ -82,7 +82,10 @@ fn benchmark_write_new_snapshot(c: &mut Criterion) {
                     || make_snapshot(num_nodes),
                     |snapshot| {
                         rt.block_on(async {
-                            asset_manager.write_snapshot(snapshot).await.unwrap();
+                            asset_manager
+                                .write_snapshot(snapshot, WriteHint::NewObject)
+                                .await
+                                .unwrap();
                         });
                     },
                     BatchSize::SmallInput,
@@ -94,7 +97,7 @@ fn benchmark_write_new_snapshot(c: &mut Criterion) {
 }
 
 fn make_manifest(num_chunks: u32, inline_size: usize) -> Arc<Manifest> {
-    let node_id = NodeId::random();
+    let node_id = NodeId::random_v2();
     let manifest_id = ManifestId::random();
     let inline_data = Bytes::from(vec![0xABu8; inline_size]);
     let chunks: Vec<ChunkInfo> = (0..num_chunks)
@@ -121,7 +124,7 @@ fn benchmark_write_new_manifest(c: &mut Criterion) {
     let settings =
         storage::Settings { unsafe_use_metadata: Some(false), ..Default::default() };
     let asset_manager =
-        AssetManager::new_no_cache(storage, settings, SpecVersionBin::current(), 3, 16);
+        AssetManager::new_no_cache(storage, settings, SpecVersionBin::V2, 3, 16);
 
     group.throughput(Throughput::Bytes(num_chunks as u64 * inline_size as u64));
     group.bench_function(BenchmarkId::new("inline", num_chunks), |b| {

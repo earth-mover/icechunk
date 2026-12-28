@@ -312,7 +312,14 @@ Icechunk can be used with [Azure Blob Storage](https://azure.microsoft.com/en-us
 
 ### Filesystem Storage
 
-Icechunk can also be used on a [local filesystem](../reference/storage.md#icechunk.storage.local_filesystem_storage) by providing a path to the location of the store
+Icechunk can also store a repository in a filesystem, given the path to the location of the store. There are two filesystem backends:
+
+| | [`local_filesystem_storage`](../reference/storage.md#icechunk.storage.local_filesystem_storage) | [`filesystem_storage`](../reference/storage.md#icechunk.storage.filesystem_storage) (experimental) |
+|---|---|---|
+| Platforms | all | Unix |
+| Icechunk 1 and 2 repositories | read and write; concurrent commits can be lost (warning) | refused, with an error that names the upgrade |
+| Icechunk 3 repositories | concurrent commits safe on a local disk; no `fsync` | concurrent commits safe on filesystems that meet [the requirements](#requirements-and-limits-of-filesystem_storage); crash consistent with `fsync` |
+| Use for | one machine, Windows, upgrading old repos | shared and network filesystems, such as NFS, and HPC |
 
 === "Local filesystem"
 
@@ -320,12 +327,77 @@ Icechunk can also be used on a [local filesystem](../reference/storage.md#icechu
     icechunk.local_filesystem_storage("/path/to/my/dataset")
     ```
 
-#### Limitations
+=== "Filesystem (safe for concurrent writers)"
+
+    ```python
+    icechunk.filesystem_storage("/path/to/my/dataset")
+    ```
+
+!!! warning "Experimental"
+
+    `filesystem_storage` is experimental. Feedback on how it behaves on different filesystems is welcome on the [issue tracker](https://github.com/earth-mover/icechunk/issues). To test it on your filesystem and send us the results, see the [testing guide](https://github.com/earth-mover/icechunk/blob/main/icechunk-fs-stress/TESTING.md).
+
+#### Limitations of `local_filesystem_storage`
 
 !!! warning
-    File system Storage is not safe in the presence of concurrent commits. If two sessions are trying to commit at the same time, both operations may return successfully but one of the commits can be lost. Don't use file system storage in production if there is the possibility of concurrent commits.
+    In Icechunk 1 and 2 repositories, `local_filesystem_storage` is not safe in the presence of concurrent commits. If two sessions are trying to commit at the same time, both operations may return successfully but one of the commits can be lost. Icechunk warns when it opens or creates such a repository. [Upgrade it to Icechunk 3](#icechunk-1-and-2-repositories) if there is the possibility of concurrent commits.
 
-- Icechunk currently does not work with a local filesystem storage backend on Windows. See [this issue](https://github.com/earth-mover/icechunk/issues/665) for more discussion. To work around, try using [WSL](https://learn.microsoft.com/en-us/windows/wsl/about) or a cloud storage backend.
+#### Requirements and limits of `filesystem_storage`
+
+- **Filesystem.** The filesystem must provide:
+    - hard links, with `link` failing with `EEXIST` when the target exists; on network filesystems, the server must decide it;
+    - atomic rename over an existing file;
+    - with `fsync` on, directory listings that report the same inode number for a file as `stat` does: Icechunk compares them whenever it confirms a version, in writers and readers.
+
+    For crash durability, a directory `fsync` must make the directory's entries durable, or fail. Where it silently does nothing, commits and other changes stay safe between concurrent writers, and the table below says whether they survive a crash. Where it fails, writers stop with [an error](#errors-of-filesystem_storage-repositories). On NFS, exports must be `sync` (the default). Icechunk doesn't check any of this up front.
+- **Unix only.** `filesystem_storage` is available on Unix platforms only; elsewhere it raises an error when constructed.
+- **Icechunk 3 only.** It can't create or open Icechunk 1 and 2 repositories. See [Icechunk 1 and 2 repositories](#icechunk-1-and-2-repositories).
+- **Readers** see every commit and other change acknowledged before their read began, from any machine. Exceptions on NFS are in the table below.
+- **Permissions.** Writers, garbage collection and expiration need write permission on the whole repository. With `fsync` on, readers create and remove small `.tmp.settle.*` files in the directories under `catalog/roots/`. A reader without write permission there still reads, with the weaker guarantee for NFS in the table below.
+- **Groups.** Files and directories are created with the process's umask and group. For a repository a group shares, use a setgid directory (`chmod g+s`) and a umask such as `002`.
+- **Clocks.** Commits and garbage collection compare the local clock with the filesystem's: they create a small file in `catalog/` and read its modification time. They refuse to run when the two differ by more than 10 minutes.
+- **Temporary files.** Files named `.tmp.settle.*`, `.tmp.time.*` or `*.staging.*` are temporary: listings skip them, and garbage collection deletes those that killed processes left behind once they are older than its cutoff and at least a day old.
+- **Creation.** Create each repository from one process. A creation that stopped half way is resumed by the next create.
+- **Conditional writes.** Repositories whose config disables `unsafe_use_conditional_create` or `unsafe_use_conditional_update` log a warning; the setting is ignored.
+- **Paths.** Pickled storage carries the absolute root path. With Dask or distributed, every worker must see the filesystem at the same path.
+
+`filesystem_storage` takes one optional setting, `fsync` (default `True`): every write returns only once it is on disk, a commit or other change is reported only once it survives an OS crash or power loss, and readers see only commits and other changes that survive one. Turning it off makes writes faster, but after an OS crash or power loss, recent commits and other changes can be lost, and the repository can point to files that were never written to disk. A crash of the process alone loses nothing.
+
+```python
+icechunk.filesystem_storage("/path/to/my/dataset", fsync=False)
+```
+
+Limits per filesystem. "No crash durability" means that after an OS or server crash or power loss, recent commits and other changes can be lost.
+
+| Filesystem | Limits |
+|---|---|
+| NFS | Concurrent writers tested on NFSv3, 4.0, 4.1 and 4.2. Server crashes tested with Linux servers exporting ext4 (NFSv3, 4.2) and xfs (NFSv4.2); servers exporting zfs aren't tested. Readers without write permission in `catalog/roots/`: a server crash within milliseconds of a commit can show them a version that the crash then removes. `soft` mounts turn outages into "outcome unknown" errors. With coarse timestamps (NFSv3, older server kernels), a version created in the same clock tick as a reader's lookup can stay hidden from that reader until the directory changes again. On NFSv4, when processes are killed in the middle of filesystem operations, operations can stall for about one lease period (90 s by default); this slows Icechunk down but doesn't affect correctness. Turning off delegations on the server (Linux: `sysctl fs.leases-enable=0`) avoided these stalls in our tests. |
+| NFS server exporting btrfs (knfsd) | No crash durability. |
+| Lustre | Tested on 2.17 with concurrent writers and with a power loss of the metadata server: a version Icechunk has confirmed survives it. 2.15 is also supported. Every directory of the repository must be on one MDT: before creating the repository, run `lfs setdirstripe -D -c 1 -i <n> <dir>` on the directory that will hold it. Afterwards, check with `lfs getdirstripe -D <dir>`, and with `lfs getdirstripe` on the deepest catalog directory, `catalog/roots/<xx>/<yy>`. Clients stamp modification times, so clocks must be synchronized for garbage collection. |
+| CephFS | Tested with concurrent writers on several clients, with the kernel and the FUSE client. Clients stamp modification times, so clocks must be synchronized for garbage collection. |
+| BeeGFS | Tested with concurrent writers on several clients. No crash durability. |
+| ZFS with `sync=disabled` | No crash durability. |
+| FUSE filesystems without `fsyncdir` | No crash durability. |
+| No hard links: gcsfuse, s3fs, mountpoint-s3 | Not usable: plain object writes work, but create-only writes fail, so creating a repository, commits and other changes fail. |
+| GPFS | Tested with concurrent writers on several clients. Crash durability isn't tested. |
+| WEKA, Quobyte, NFS appliances | Not tested yet. To test yours, see the [testing guide](https://github.com/earth-mover/icechunk/blob/main/icechunk-fs-stress/TESTING.md). |
+
+#### Errors of `filesystem_storage` repositories
+
+Besides the [errors of every Icechunk 3 repository](error-handling.md#icechunk-3-changes-and-creation), such as "outcome unknown", a `filesystem_storage` repository can raise these. Each carries the `kind` shown.
+
+| Error | `kind` | Meaning and what to do |
+|---|---|---|
+| `StorageError`: "this filesystem doesn't support directory fsync, so commits can't be made durable on it" | `directory-fsync-unsupported` | The filesystem refuses directory `fsync`. Writers fail; readers fall back to the repository's `recent` file, which can lag behind. Use another filesystem, or `fsync=False` if losing recent commits after a crash is acceptable. |
+| `FormatError`: "version N isn't built on version N-1 (or `catalog/created`): the history forks there. Repair: remove the stray root at `catalog/roots/…` and any roots above it by hand, then delete the repository's `recent` file, which Icechunk writes again. Create from one process" | `catalog-corrupted` | Two processes created the repository at once, and a server crash followed. Remove the root file the message names and every root file with a higher number, then delete `recent`: it may name a removed version. Create repositories from one process. Readers keep reading the versions below it, with a warning. |
+
+#### Icechunk 1 and 2 repositories
+
+`filesystem_storage` holds Icechunk 3 repositories only. To use it with an Icechunk 1 or 2 repository on a filesystem:
+
+1. Open the repository with `local_filesystem_storage`. It warns that concurrent commits can be lost.
+2. Stop every other writer, and upgrade the repository with `no_other_writers=True`, as described in [Migrate to 3.0](../reference/migration-3.md).
+3. Use the repository with either backend.
 
 ### HTTP Storage
 
@@ -356,6 +428,7 @@ See the [object_store ClientConfigKey documentation](https://docs.rs/object_stor
 
 - HTTP storage does not support write operations. Attempting to commit changes to a repository opened with HTTP storage will fail.
 - The HTTP server must serve the repository files as static content at the expected paths.
+- For an Icechunk 3 repository, a server or CDN can cache the objects under `catalog/roots/` indefinitely. Give `recent` a short cache lifetime and don't cache "not found" answers, or readers see new commits late.
 
 ### Redirect Storage
 

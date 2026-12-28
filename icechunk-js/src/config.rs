@@ -6,7 +6,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use napi_derive::napi;
 
 use icechunk::config::{
-    CachingConfig, CompressionAlgorithm, CompressionConfig, ManifestConfig,
+    CachingConfig, CompressionAlgorithm, CompressionConfig, Ic3Config, ManifestConfig,
     RepositoryConfig,
 };
 use icechunk::storage::{
@@ -93,6 +93,10 @@ pub struct JsCachingConfig {
     pub num_transaction_changes: Option<i64>,
     pub num_bytes_attributes: Option<i64>,
     pub num_bytes_chunks: Option<i64>,
+    /// Spec version 3 only: bytes of stored (compressed) metadata pages to cache.
+    pub num_bytes_metadata_pages: Option<i64>,
+    /// Spec version 3 only: bytes of decoded metadata pages and snapshots to cache.
+    pub num_bytes_decoded_metadata_pages: Option<i64>,
 }
 
 impl From<JsCachingConfig> for CachingConfig {
@@ -103,6 +107,10 @@ impl From<JsCachingConfig> for CachingConfig {
             num_transaction_changes: value.num_transaction_changes.map(|v| v as u64),
             num_bytes_attributes: value.num_bytes_attributes.map(|v| v as u64),
             num_bytes_chunks: value.num_bytes_chunks.map(|v| v as u64),
+            num_bytes_metadata_pages: value.num_bytes_metadata_pages.map(|v| v as u64),
+            num_bytes_decoded_metadata_pages: value
+                .num_bytes_decoded_metadata_pages
+                .map(|v| v as u64),
         }
     }
 }
@@ -272,6 +280,10 @@ pub struct JsRepositoryConfig {
     /// Manifest configuration, passed as a JSON-compatible object.
     /// The object is deserialized using serde, matching the Rust ManifestConfig structure.
     pub manifest: Option<serde_json::Value>,
+    /// Spec version 3 settings, passed as a JSON-compatible object.
+    /// The object is deserialized using serde, matching the Rust Ic3Config structure
+    /// (snake_case keys), e.g. `{ root_budget_bytes: 4096 }`.
+    pub ic3: Option<serde_json::Value>,
     /// Virtual chunk containers configuration
     pub virtual_chunk_containers: Option<HashMap<String, JsVirtualChunkContainer>>,
 }
@@ -292,6 +304,10 @@ pub struct JsRepositoryConfig {
     /// Manifest configuration, passed as a JSON-compatible object.
     /// The object is deserialized using serde, matching the Rust ManifestConfig structure.
     pub manifest: Option<serde_json::Value>,
+    /// Spec version 3 settings, passed as a JSON-compatible object.
+    /// The object is deserialized using serde, matching the Rust Ic3Config structure
+    /// (snake_case keys), e.g. `{ root_budget_bytes: 4096 }`.
+    pub ic3: Option<serde_json::Value>,
 }
 
 impl From<RepositoryConfig> for JsRepositoryConfig {
@@ -317,6 +333,10 @@ impl From<RepositoryConfig> for JsRepositoryConfig {
                 num_transaction_changes: c.num_transaction_changes.map(|v| v as i64),
                 num_bytes_attributes: c.num_bytes_attributes.map(|v| v as i64),
                 num_bytes_chunks: c.num_bytes_chunks.map(|v| v as i64),
+                num_bytes_metadata_pages: c.num_bytes_metadata_pages.map(|v| v as i64),
+                num_bytes_decoded_metadata_pages: c
+                    .num_bytes_decoded_metadata_pages
+                    .map(|v| v as i64),
             }),
             storage: value.storage.map(|s| JsStorageSettings {
                 concurrency: s.concurrency.map(|c| JsStorageConcurrencySettings {
@@ -349,6 +369,7 @@ impl From<RepositoryConfig> for JsRepositoryConfig {
                     .map(|v| v as i64),
             }),
             manifest: value.manifest.and_then(|m| serde_json::to_value(m).ok()),
+            ic3: value.ic3.and_then(|c| serde_json::to_value(c).ok()),
             #[cfg(not(browser))]
             virtual_chunk_containers: None, // Cannot easily round-trip VirtualChunkContainer
         }
@@ -361,6 +382,11 @@ impl TryFrom<JsRepositoryConfig> for RepositoryConfig {
     fn try_from(value: JsRepositoryConfig) -> Result<Self, Self::Error> {
         let manifest: Option<ManifestConfig> = value
             .manifest
+            .map(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+            .transpose()?;
+
+        let ic3: Option<Ic3Config> = value
+            .ic3
             .map(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
             .transpose()?;
 
@@ -398,6 +424,7 @@ impl TryFrom<JsRepositoryConfig> for RepositoryConfig {
             previous_file: None,
             repo_update_retries: None,
             num_updates_per_repo_info_file: None,
+            ic3,
         })
     }
 }

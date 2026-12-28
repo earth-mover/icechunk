@@ -10,44 +10,49 @@ import pytest
 import zarr
 from icechunk import (
     BasicConflictSolver,
+    CleanupProgress,
     Conflict,
     ConflictDetector,
     ConflictError,
     ConflictType,
     IcechunkError,
+    NativeChunkSpec,
     RebaseFailedError,
     Repository,
     RepositoryConfig,
     S3StaticCredentials,
+    UpgradeProgress,
     VersionSelection,
     VirtualChunkSpec,
     _icechunk_python,
+    delete_icechunk_2_files,
     in_memory_storage,
-    local_filesystem_storage,
     s3_storage,
+    upgrade_icechunk_repository,
 )
-from tests.conftest import Permission
+from tests.conftest import Permission, fs_storage
 
 
-def create_local_repo(path: str, spec_version: int | None) -> Repository:
+def create_local_repo(backend: str, path: str, spec_version: int | None) -> Repository:
     repo = Repository.create(
-        storage=local_filesystem_storage(path), spec_version=spec_version
+        storage=fs_storage(backend, path, spec_version), spec_version=spec_version
     )
     repo.set_default_commit_metadata({"author": "test"})
     return repo
 
 
 @pytest.fixture(scope="function")
-def tmp_repo(tmpdir: Path, any_spec_version: int | None) -> Repository:
+def tmp_repo(tmpdir: Path, any_spec_version: int | None, fs_backend: str) -> Repository:
     store_path = f"{tmpdir}"
     repo = create_local_repo(
+        fs_backend,
         store_path,
         spec_version=any_spec_version,
     )
     return repo
 
 
-def test_pickle_repository(tmpdir: Path, tmp_repo: Repository) -> None:
+def test_pickle_repository(tmpdir: Path, tmp_repo: Repository, fs_backend: str) -> None:
     pickled = pickle.dumps(tmp_repo)
     roundtripped = pickle.loads(pickled)
     assert tmp_repo.list_branches() == roundtripped.list_branches()
@@ -55,9 +60,10 @@ def test_pickle_repository(tmpdir: Path, tmp_repo: Repository) -> None:
     assert tmp_repo.default_commit_metadata() == {"author": "test"}
 
     storage = tmp_repo.storage
-    assert (
-        repr(storage) == f"<icechunk.Storage>\ntype: local filesystem\npath: {tmpdir}\n"
-    )
+    storage_type = {"local_filesystem": "local filesystem", "filesystem": "filesystem"}[
+        fs_backend
+    ]
+    assert repr(storage) == f"<icechunk.Storage>\ntype: {storage_type}\npath: {tmpdir}\n"
 
 
 def test_pickle_read_only(tmp_repo: Repository) -> None:
@@ -206,6 +212,16 @@ def pickle_samples() -> dict[str, tuple[Any, Callable[[Any], Any]]]:
     spec = VirtualChunkSpec(
         index=[0], location="s3://bucket/key", offset=1, length=2, etag_checksum="e"
     )
+    upgrade_progress: list[UpgradeProgress] = []
+    upgraded = upgrade_icechunk_repository(
+        Repository.create(in_memory_storage(), spec_version=2),
+        dry_run=False,
+        progress=upgrade_progress.append,
+    )
+    cleanup_progress: list[CleanupProgress] = []
+    cleanup = delete_icechunk_2_files(
+        upgraded, dry_run=True, progress=cleanup_progress.append
+    )
 
     def same(x: Any) -> Any:
         return x
@@ -223,10 +239,20 @@ def pickle_samples() -> dict[str, tuple[Any, Callable[[Any], Any]]]:
             spec,
             lambda s: (s.index, s.location, s.offset, s.length, s.etag_checksum),
         ),
+        "NativeChunkSpec": (
+            NativeChunkSpec(
+                index=[0], writer=bytes(range(16)), seq=1, offset=2, length=3
+            ),
+            lambda s: (s.index, s.writer, s.seq, s.offset, s.length),
+        ),
         "SnapshotInfo": (info, same),
         "ManifestFileInfo": (repo.list_manifest_files(snapshot)[0], same),
         "Diff": (repo.diff(from_snapshot_id=initial, to_snapshot_id=snapshot), same),
         "GCSummary": (gc, same),
+        "UpgradeProgress": (upgrade_progress[-1], same),
+        "CleanupProgress": (cleanup_progress[-1], same),
+        "CleanupReport": (cleanup, same),
+        "CleanupDirectory": (cleanup.directories[0], same),
     }
 
 

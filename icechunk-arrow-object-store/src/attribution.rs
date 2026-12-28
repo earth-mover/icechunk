@@ -8,8 +8,15 @@
 //! header. Requests without the extension (list and delete, whose `object_store`
 //! methods take no options) get only the icechunk product token. A user agent
 //! configured through `ClientOptions` is kept as a prefix.
+//!
+//! The same service fills a [`ServerDate`] extension, when a request carries
+//! one, with the time in the response's `Date` header.
+
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use icechunk_storage::parse_http_date;
 use object_store::{
     Certificate, ClientConfigKey, ClientOptions,
     client::{
@@ -28,6 +35,28 @@ pub fn extensions_for(fragment: String) -> http::Extensions {
     let mut ext = http::Extensions::new();
     ext.insert(UserAgentFragment(fragment));
     ext
+}
+
+/// Request extension receiving the time in the response's `Date` header, whatever
+/// the response's status.
+#[derive(Debug, Clone, Default)]
+pub struct ServerDate(pub Arc<Mutex<Option<DateTime<Utc>>>>);
+
+impl ServerDate {
+    pub fn get(&self) -> Option<DateTime<Utc>> {
+        self.0.lock().map_or(None, |date| *date)
+    }
+
+    fn record(&self, response: &HttpResponse) {
+        let date = response
+            .headers()
+            .get(http::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_http_date);
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = date;
+        }
+    }
 }
 
 /// [`HttpConnector`] wrapping [`ReqwestConnector`] so every built client
@@ -92,7 +121,12 @@ impl HttpService for AttributedHttpService {
         if let Ok(value) = http::HeaderValue::from_str(&self.user_agent_for(&req)) {
             req.headers_mut().insert(http::header::USER_AGENT, value);
         }
-        self.inner.execute(req).await
+        let server_date = req.extensions().get::<ServerDate>().cloned();
+        let response = self.inner.execute(req).await?;
+        if let Some(server_date) = server_date {
+            server_date.record(&response);
+        }
+        Ok(response)
     }
 }
 

@@ -1,8 +1,12 @@
 import test from 'ava'
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as zarr from 'zarrita'
 
-import { Storage, Repository, RepositoryConfig } from './binding'
+import { Storage, Repository, RepositoryConfig, wasmBindgen } from './binding'
 
 const decoder = new TextDecoder()
 function decodeBytes(data: Uint8Array): string {
@@ -110,16 +114,42 @@ test('commit, branches, and tags', async (t) => {
   assert.equal(readSession.readOnly, true)
   const result = await readSession.store.get('zarr.json')
   assert(result)
-  assert.equal(decodeBytes(result!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(result!), '{"node_type":"group","zarr_format":3}')
 
   // readonly session from tag
   const tagSession = await repo2.readonlySession({ tag: 'v1.0' })
   assert.equal(tagSession.readOnly, true)
   const tagResult = await tagSession.store.get('zarr.json')
   assert(tagResult)
-  assert.equal(decodeBytes(tagResult!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(tagResult!), '{"node_type":"group","zarr_format":3}')
 
   t.pass()
+})
+
+test('open with recent freshness', async (t) => {
+  const storage = await Storage.newInMemory()
+  const repo = await Repository.create(storage)
+  const session = await repo.writableSession('main')
+  await session.store.set('zarr.json', Buffer.from('{"zarr_format":3,"node_type":"group"}'))
+  const snapshotId = await session.commit('initial commit')
+
+  const recent = await Repository.open(storage, undefined, undefined, 'recent')
+  t.is(await recent.lookupBranch('main'), snapshotId)
+  const current = await Repository.open(storage, undefined, undefined, 'current')
+  t.is(await current.lookupBranch('main'), snapshotId)
+  const openedOrCreated = await Repository.openOrCreate(storage, undefined, undefined, undefined, undefined, 'recent')
+  t.is(await openedOrCreated.lookupBranch('main'), snapshotId)
+})
+
+test('open rejects an unknown freshness', async (t) => {
+  const storage = await Storage.newInMemory()
+  await Repository.create(storage)
+  for (const open of [
+    () => Repository.open(storage, undefined, undefined, 'newest' as 'recent'),
+    () => Repository.openOrCreate(storage, undefined, undefined, undefined, undefined, 'newest' as 'recent'),
+  ]) {
+    await t.throwsAsync(open, { message: /freshness must be "current" or "recent", not "newest"/ })
+  }
 })
 
 test('back-to-back commits and ref updates', async (t) => {
@@ -158,6 +188,8 @@ test('create with repository config', async (t) => {
       numTransactionChanges: 50,
       numBytesAttributes: 10000,
       numBytesChunks: 100000,
+      numBytesMetadataPages: 1 << 20,
+      numBytesDecodedMetadataPages: 1 << 20,
     },
     storage: {
       retries: { maxTries: 5, initialBackoffMs: 100, maxBackoffMs: 5000 },
@@ -222,7 +254,8 @@ test('create with manifest splitting config', async (t) => {
     },
   }
 
-  const repo = await Repository.create(storage, config)
+  // FIXME(ic3): pinned to spec version 2: manifests are not supported in ic3
+  const repo = await Repository.create(storage, config, 2)
   assert(repo)
 
   const session = await repo.writableSession('main')
@@ -311,7 +344,7 @@ test('create with full manifest config', async (t) => {
   const readSession = await repo2.readonlySession({ branch: 'main' })
   const result = await readSession.store.get('zarr.json')
   assert(result)
-  assert.equal(decodeBytes(result!), '{"zarr_format":3,"node_type":"group"}')
+  assert.equal(decodeBytes(result!), '{"node_type":"group","zarr_format":3}')
 
   t.pass()
 })
@@ -415,6 +448,59 @@ test('zarrita read and write', async (t) => {
   t.pass()
 })
 
+// filesystem constructors are native-only: not in js-test-wasi (NAPI_RS_FORCE_WASI) or the browser build
+const nativeOnly = process.env.NAPI_RS_FORCE_WASI || wasmBindgen ? test.skip : test
+const nativeUnixOnly = process.platform === 'win32' ? test.skip : nativeOnly
+
+nativeUnixOnly('filesystem storage lifecycle', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
+  try {
+    const repo = await Repository.create(await Storage.newFilesystem(dir), undefined, 3)
+    const session = await repo.writableSession('main')
+    const store = session.store
+    const enc = new TextEncoder()
+
+    await store.set('zarr.json', enc.encode(JSON.stringify({
+      zarr_format: 3,
+      node_type: 'group',
+    })))
+    await store.set('temperature/zarr.json', enc.encode(JSON.stringify({
+      zarr_format: 3,
+      node_type: 'array',
+      shape: [4],
+      data_type: 'float32',
+      chunk_grid: { name: 'regular', configuration: { chunk_shape: [4] } },
+      chunk_key_encoding: { name: 'default', configuration: { separator: '/' } },
+      fill_value: 0,
+      codecs: [{ name: 'bytes', configuration: { endian: 'little' } }],
+    })))
+    await store.set('temperature/c/0', new Uint8Array(new Float32Array([1.5, 2.5, 3.5, 4.5]).buffer))
+    await session.commit('add temperature array')
+
+    const reopened = await Repository.open(await Storage.newFilesystem(dir))
+    const readSession = await reopened.readonlySession({ branch: 'main' })
+    const arr = await zarr.open(zarr.root(readSession.store).resolve('/temperature'), { kind: 'array' })
+    const data = await zarr.get(arr)
+    assert.deepEqual(Array.from(data.data as Float32Array), [1.5, 2.5, 3.5, 4.5])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+
+  t.pass()
+})
+
+nativeUnixOnly('filesystem storage refuses spec version 2', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'icechunk-js-fs-'))
+  try {
+    await t.throwsAsync(
+      async () => { await Repository.create(await Storage.newFilesystem(dir), undefined, 2) },
+      { message: /spec version 3 or later/ },
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('invalid manifest config gives error', async (t) => {
   const storage = await Storage.newInMemory()
 
@@ -431,4 +517,86 @@ test('invalid manifest config gives error', async (t) => {
     async () => { await Repository.create(storage, config) },
     { message: /.*/ },
   )
+})
+
+/** Read-only storage over a repository directory, through JS callbacks so it works under WASI. */
+function directoryStorage(dir: string): Storage {
+  const notFound = (err: unknown, path: string) => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`ObjectNotFound: ${path}`)
+    throw err
+  }
+  const read = async (path: string) => {
+    try {
+      return await readFile(join(dir, path))
+    } catch (err) {
+      return notFound(err, path)
+    }
+  }
+  const readOnly = async () => {
+    throw new Error('read-only storage')
+  }
+  const version = { etag: 'fixture' }
+  return Storage.newCustom({
+    canWrite: async () => false,
+    getObjectRange: async (_err, { path, rangeStart, rangeEnd }) => {
+      const data = await read(path)
+      return { data: data.subarray(rangeStart ?? 0, rangeEnd ?? data.length), version }
+    },
+    putObject: readOnly,
+    copyObject: readOnly,
+    listObjects: async (_err, prefix) => {
+      const base = join(dir, prefix)
+      let entries
+      try {
+        entries = await readdir(base, { recursive: true, withFileTypes: true })
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+        throw err
+      }
+      return Promise.all(
+        entries
+          .filter((entry) => entry.isFile())
+          .map(async (entry) => {
+            const full = join(entry.parentPath, entry.name)
+            const info = await stat(full)
+            return { id: relative(base, full), createdAt: info.mtime, sizeBytes: info.size }
+          }),
+      )
+    },
+    deleteBatch: readOnly,
+    getObjectLastModified: async (_err, path) => {
+      try {
+        return (await stat(join(dir, path))).mtime
+      } catch (err) {
+        return notFound(err, path)
+      }
+    },
+    getObjectConditional: async (_err, { path }) => ({
+      kind: 'modified',
+      data: await read(path),
+      newVersion: version,
+    }),
+  })
+}
+
+// Written by `generate_js_gcs_vcc_fixture` in icechunk/tests/test_config_compliance.rs.
+// The WASM build has no GCS support, so it can't decode the container's store settings.
+test('repository with a GCS virtual chunk container opens and reads non-virtual data', async (t) => {
+  const dir = fileURLToPath(new URL('./data/gcs-vcc-repo', import.meta.url))
+  const repo = await Repository.open(directoryStorage(dir))
+  const session = await repo.readonlySession({ branch: 'main' })
+  const root = zarr.root(session.store)
+
+  const temperature = await zarr.open(root.resolve('/temperature'), { kind: 'array' })
+  const data = await zarr.get(temperature)
+  assert.deepEqual(Array.from(data.data as Float32Array), [1.5, 2.5, 3.5, 4.5])
+
+  const virtual = await zarr.open(root.resolve('/virtual'), { kind: 'array' })
+  // WASM: the store settings don't decode; native: the container isn't authorized
+  await assert.rejects(
+    async () => { await zarr.get(virtual) },
+    /gs:\/\/some-bucket\/data\/ \(container: gcs-data\), (whose store settings this Icechunk library can't decode|to be able to fetch the chunk you need to authorize)/,
+  )
+
+  t.pass()
 })

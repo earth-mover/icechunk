@@ -14,13 +14,17 @@ from icechunk.testing.utils import (
     precommit_postcommit_readonly,
     tree_to_model_and_icechunk,
 )
+from tests.conftest import SPEC_VERSION_IDS, SPEC_VERSIONS
+
+# Not the `spec_version` fixture: hypothesis refuses function scoped fixtures
+pytestmark = pytest.mark.parametrize("spec_version", SPEC_VERSIONS, ids=SPEC_VERSION_IDS)
 
 
 @pytest.mark.asyncio
 @given(tree=trees())
-async def test_list_prefix(tree: GroupNode) -> None:
+async def test_list_prefix(tree: GroupNode, spec_version: int | None) -> None:
     """list_prefix on each node path should match."""
-    model, session, repo = tree_to_model_and_icechunk(tree)
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
 
     all_nodes = tree.nodes(include_root=True)
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -39,9 +43,9 @@ async def test_list_prefix(tree: GroupNode) -> None:
 
 @pytest.mark.asyncio
 @given(tree=trees())
-async def test_list_dir(tree: GroupNode) -> None:
+async def test_list_dir(tree: GroupNode, spec_version: int | None) -> None:
     """list_dir on every group path should match."""
-    model, session, repo = tree_to_model_and_icechunk(tree)
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
 
     groups = tree.groups(include_root=True)
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -53,8 +57,8 @@ async def test_list_dir(tree: GroupNode) -> None:
 
 @pytest.mark.asyncio
 @given(tree=trees())
-async def test_exists(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+async def test_exists(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
 
     groups = tree.groups(include_root=True)
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -67,8 +71,8 @@ async def test_exists(tree: GroupNode) -> None:
 
 @pytest.mark.asyncio
 @given(tree=trees())
-async def test_is_empty(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+async def test_is_empty(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
 
     groups = tree.groups(include_root=True)
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -79,8 +83,8 @@ async def test_is_empty(tree: GroupNode) -> None:
 
 
 @given(tree=trees())
-def test_keys(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+def test_keys(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     model_group = zarr.open_group(model)
     expected = set(model_group.keys())
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -89,8 +93,8 @@ def test_keys(tree: GroupNode) -> None:
 
 
 @given(tree=trees())
-def test_members(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+def test_members(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     model_group = zarr.open_group(model)
     expected = {(name, type(v).__name__) for name, v in model_group.members()}
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -100,8 +104,8 @@ def test_members(tree: GroupNode) -> None:
 
 
 @given(tree=trees())
-def test_contains(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+def test_contains(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     model_group = zarr.open_group(model)
     all_nodes = tree.nodes()
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -113,8 +117,8 @@ def test_contains(tree: GroupNode) -> None:
 
 
 @given(tree=trees())
-def test_getitem(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+def test_getitem(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     model_group = zarr.open_group(model)
     all_nodes = tree.nodes()
     for label, store in precommit_postcommit_readonly(session, repo):
@@ -131,8 +135,8 @@ def test_getitem(tree: GroupNode) -> None:
 
 
 @given(tree=trees())
-def test_group_keys_and_array_keys(tree: GroupNode) -> None:
-    model, session, repo = tree_to_model_and_icechunk(tree)
+def test_group_keys_and_array_keys(tree: GroupNode, spec_version: int | None) -> None:
+    model, session, repo = tree_to_model_and_icechunk(tree, spec_version=spec_version)
     model_group = zarr.open_group(model)
     expected_gk = set(model_group.group_keys())
     expected_ak = set(model_group.array_keys())

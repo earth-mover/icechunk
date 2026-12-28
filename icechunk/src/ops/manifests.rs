@@ -5,6 +5,7 @@ use crate::{
     format::{
         SnapshotId, format_constants::SpecVersionBin, snapshot::SnapshotProperties,
     },
+    repository::ic3_unsupported_error,
     session::{CommitMethod, SessionError},
 };
 
@@ -28,6 +29,11 @@ pub async fn rewrite_manifests(
     properties: Option<SnapshotProperties>,
     commit_method: CommitMethod,
 ) -> ManifestOpsResult<SnapshotId> {
+    if repository.spec_version() >= SpecVersionBin::V3 {
+        return Err(ManifestOpsError::ManifestRewriteError(Box::new(
+            ic3_unsupported_error("rewriting manifests").inject(),
+        )));
+    }
     if commit_method == CommitMethod::Amend
         && repository.spec_version() < SpecVersionBin::V2
     {

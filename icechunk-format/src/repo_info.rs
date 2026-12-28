@@ -20,22 +20,16 @@ use chrono::{DateTime, Utc};
 use flatbuffers::{UnionWIPOffset, VerifierOptions, WIPOffset};
 use icechunk_types::ICResultExt as _;
 
+/// Ops-log entries per repo info file when the repository's configuration
+/// doesn't set `num_updates_per_repo_info_file`.
+pub const DEFAULT_NUM_UPDATES_PER_REPO_INFO_FILE: u16 = 1_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepoAvailability {
     Online,
     ReadOnly,
-    // Offline is defined in the flatbuffers, but we won't support it
-    // before better specs on how we want to use it
-}
-
-impl From<generated::RepoAvailability> for RepoAvailability {
-    fn from(value: generated::RepoAvailability) -> Self {
-        match value {
-            generated::RepoAvailability::Online => RepoAvailability::Online,
-            generated::RepoAvailability::ReadOnly => RepoAvailability::ReadOnly,
-            _ => RepoAvailability::Online,
-        }
-    }
+    // The stored Offline (reserved) and undefined values read as ReadOnly,
+    // see `StoredRepoStatus::repo_status`; they are never written.
 }
 
 impl From<RepoAvailability> for generated::RepoAvailability {
@@ -54,21 +48,124 @@ pub struct RepoStatus {
     pub limited_availability_reason: Option<String>,
 }
 
-impl TryFrom<generated::RepoStatus<'_>> for RepoStatus {
+/// A `RepoStatus` table exactly as stored, including availability values this
+/// library never writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredRepoStatus {
+    #[serde(serialize_with = "serialize_raw_availability")]
+    availability: generated::RepoAvailability,
+    set_at: DateTime<Utc>,
+    limited_availability_reason: Option<String>,
+}
+
+fn serialize_raw_availability<S: serde::Serializer>(
+    availability: &generated::RepoAvailability,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match availability.variant_name() {
+        Some(name) => serializer.serialize_str(name),
+        None => serializer.serialize_u8(availability.0),
+    }
+}
+
+impl StoredRepoStatus {
+    pub fn new(status: &RepoStatus) -> Self {
+        StoredRepoStatus {
+            availability: status.availability.into(),
+            set_at: status.set_at,
+            limited_availability_reason: status.limited_availability_reason.clone(),
+        }
+    }
+
+    pub(crate) fn from_stored(
+        availability: u8,
+        set_at: DateTime<Utc>,
+        limited_availability_reason: Option<String>,
+    ) -> Self {
+        StoredRepoStatus {
+            availability: generated::RepoAvailability(availability),
+            set_at,
+            limited_availability_reason,
+        }
+    }
+
+    pub(crate) fn availability_code(&self) -> u8 {
+        self.availability.0
+    }
+
+    pub(crate) fn set_at(&self) -> DateTime<Utc> {
+        self.set_at
+    }
+
+    pub(crate) fn limited_availability_reason(&self) -> Option<&str> {
+        self.limited_availability_reason.as_deref()
+    }
+
+    /// Any status as stored, including values this library never writes.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn for_tests(
+        availability: generated::RepoAvailability,
+        set_at: DateTime<Utc>,
+        limited_availability_reason: Option<String>,
+    ) -> Self {
+        Self { availability, set_at, limited_availability_reason }
+    }
+
+    /// The status as read: `Offline` and undefined availabilities read as
+    /// `ReadOnly`
+    pub fn repo_status(&self) -> RepoStatus {
+        let stored_reason = self.limited_availability_reason.as_deref();
+        let (availability, limited_availability_reason) = match self.availability {
+            generated::RepoAvailability::Online => {
+                (RepoAvailability::Online, stored_reason.map(String::from))
+            }
+            generated::RepoAvailability::ReadOnly => {
+                (RepoAvailability::ReadOnly, stored_reason.map(String::from))
+            }
+            raw => {
+                let synthetic = match raw.variant_name() {
+                    Some(name) => {
+                        format!(
+                            "availability {name} ({}) is reserved, read as ReadOnly",
+                            raw.0
+                        )
+                    }
+                    None => format!("undefined availability {}, read as ReadOnly", raw.0),
+                };
+                let reason = match stored_reason {
+                    Some(stored) => format!("{synthetic}; {stored}"),
+                    None => synthetic,
+                };
+                (RepoAvailability::ReadOnly, Some(reason))
+            }
+        };
+        RepoStatus { availability, set_at: self.set_at, limited_availability_reason }
+    }
+
+    fn to_fb<'bldr>(
+        &self,
+        builder: &mut flatbuffers::FlatBufferBuilder<'bldr>,
+    ) -> WIPOffset<generated::RepoStatus<'bldr>> {
+        let limited_availability_reason =
+            self.limited_availability_reason.as_deref().map(|r| builder.create_string(r));
+        generated::RepoStatus::create(
+            builder,
+            &generated::RepoStatusArgs {
+                availability: self.availability,
+                set_at: self.set_at.timestamp_micros() as u64,
+                limited_availability_reason,
+            },
+        )
+    }
+}
+
+impl TryFrom<generated::RepoStatus<'_>> for StoredRepoStatus {
     type Error = IcechunkFormatError;
 
     fn try_from(fb_status: generated::RepoStatus<'_>) -> Result<Self, Self::Error> {
-        let ts: i64 = fb_status
-            .set_at()
-            .try_into()
-            .map_err(|_| IcechunkFormatErrorKind::InvalidTimestamp)
-            .capture()?;
-        let set_at = DateTime::from_timestamp_micros(ts)
-            .ok_or(IcechunkFormatErrorKind::InvalidTimestamp)
-            .capture()?;
-        Ok(RepoStatus {
-            availability: fb_status.availability().into(),
-            set_at,
+        Ok(StoredRepoStatus {
+            availability: fb_status.availability(),
+            set_at: timestamp_to_timestamp(fb_status.set_at())?,
             limited_availability_reason: fb_status
                 .limited_availability_reason()
                 .map(|s| s.to_string()),
@@ -117,8 +214,7 @@ impl std::fmt::Debug for RepoInfo {
             .into_iter()
             .map(|(name, snap)| format!("{name} -> {snap}"))
             .join(", ");
-        let snaps =
-            self.snapshot_and_parent_ids().map(Vec::from_iter).unwrap_or_default();
+        let snaps = self.snapshot_and_parent_ids().unwrap_or_default();
         let snaps = snaps
             .into_iter()
             .map(|(id, parent_id)| {
@@ -139,6 +235,15 @@ impl std::fmt::Debug for RepoInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeBase {
+    /// The source is the target or is behind it.
+    AlreadyMerged,
+    Unique(SnapshotId),
+    /// More than one lowest common ancestor, sorted by id.
+    Ambiguous(Vec<SnapshotId>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateType {
     RepoInitializedUpdate,
     RepoMigratedUpdate {
@@ -146,7 +251,8 @@ pub enum UpdateType {
         to_version: SpecVersionBin,
     },
     RepoStatusChangedUpdate {
-        status: RepoStatus,
+        /// The new status, as stored
+        status: StoredRepoStatus,
     },
     ConfigChangedUpdate,
     MetadataChangedUpdate,
@@ -176,6 +282,11 @@ pub enum UpdateType {
         branch: String,
         previous_snap_id: SnapshotId,
         new_snap_id: SnapshotId,
+    },
+    BranchMergedUpdate {
+        branch: String,
+        new_snap_id: SnapshotId,
+        source_snap_id: SnapshotId,
     },
     NewDetachedSnapshotUpdate {
         new_snap_id: SnapshotId,
@@ -248,7 +359,7 @@ impl RepoInfo {
         config_bytes: Option<&[u8]>,
         sorted_enabled_feature_flags: Option<EFFIt>,
         sorted_disabled_feature_flags: Option<DFFIt>,
-        status: &RepoStatus,
+        status: &StoredRepoStatus,
     ) -> IcechunkResult<Self> {
         let mut snapshots: Vec<_> = snapshots.into_iter().collect();
         snapshots.sort_by_key(|a| a.id.0);
@@ -298,9 +409,15 @@ impl RepoInfo {
         config_bytes: Option<&[u8]>,
         sorted_enabled_feature_flags: Option<EFFIt>,
         sorted_disabled_feature_flags: Option<DFFIt>,
-        status: &RepoStatus,
+        status: &StoredRepoStatus,
     ) -> IcechunkResult<Self> {
         trace!("Creating new repo info from parts");
+        if spec_version != SpecVersionBin::V2 {
+            return Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: spec_version as u8,
+            })
+            .capture();
+        }
         let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(4_096);
         let tags = sorted_tags
             .into_iter()
@@ -367,6 +484,14 @@ impl RepoInfo {
                     }
                     None => Ok::<_, IcechunkFormatError>(-1),
                 }?;
+                if snap.merge_source.is_some() {
+                    return Err(
+                        IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                            version: SpecVersionBin::V2 as u8,
+                        },
+                    )
+                    .capture();
+                }
 
                 let metadata_items: Vec<_> = snap
                     .metadata
@@ -415,6 +540,7 @@ impl RepoInfo {
                     message: Some(builder.create_string(snap.message.as_str())),
                     metadata: Some(metadata),
                     pruned_ancestor_tx_logs,
+                    ..Default::default()
                 };
                 Ok::<_, IcechunkFormatError>(generated::SnapshotInfo::create(
                     &mut builder,
@@ -424,18 +550,7 @@ impl RepoInfo {
             .try_collect()?;
         let snapshots = builder.create_vector(&snapshots);
 
-        let limited_reason = status
-            .limited_availability_reason
-            .as_deref()
-            .map(|s| builder.create_string(s));
-        let status = generated::RepoStatus::create(
-            &mut builder,
-            &generated::RepoStatusArgs {
-                availability: status.availability.into(),
-                set_at: status.set_at.timestamp_micros() as u64,
-                limited_availability_reason: limited_reason,
-            },
-        );
+        let status = status.to_fb(&mut builder);
 
         let metadata_items: Vec<_> = metadata
             .iter()
@@ -499,25 +614,32 @@ impl RepoInfo {
     ) -> LatestUpdatesResult<'bldr> {
         // replace the backup path in the last update, that must be None, by the new backup path
         let mut previous_updates = update.previous_updates.into_iter();
-        let last_update = previous_updates.next().map(|maybe_data| {
-            maybe_data.map(|(ut, dt, path)| {
-                assert!(
-                    path.is_none(),
-                    "Invalid latest update iterator, last element has backup path"
-                );
-                (ut, dt, backup_path)
+        let last_update = previous_updates
+            .next()
+            .map(|maybe_data| {
+                let (ut, dt, path) = maybe_data?;
+                if path.is_some() {
+                    return Err(IcechunkFormatErrorKind::MalformedRepoInfo(
+                        "the newest ops log entry has a backup path".to_string(),
+                    ))
+                    .capture();
+                }
+                Ok((ut, dt, backup_path))
             })
-        });
+            .transpose()?
+            .map(Ok);
         // A backup_path points to the previous repo info file. It is only meaningful
         // when there are previous updates (you can't back up what doesn't exist).
         // However, previous updates CAN exist without a backup_path: during migration,
         // synthetic ops log entries are generated with no prior repo info file to
         // reference. (This differs from RepoInitializedUpdate, which has neither
         // previous updates nor a backup path.)
-        assert!(
-            backup_path.is_none() || last_update.is_some(),
-            "A backup path must not be provided without previous updates"
-        );
+        if backup_path.is_some() && last_update.is_none() {
+            return Err(IcechunkFormatErrorKind::MalformedRepoInfo(
+                "the ops log has no entries".to_string(),
+            ))
+            .capture();
+        }
 
         // The ops log must be strictly ordered by time: an update not newer than the
         // top of the log goes right after it
@@ -599,10 +721,12 @@ impl RepoInfo {
                 },
             ));
         }
-        debug_assert!(
-            !fb_updates.is_empty(),
-            "Must have at least one update in repo file"
-        );
+        if fb_updates.is_empty() {
+            return Err(IcechunkFormatErrorKind::MalformedRepoInfo(
+                "the ops log has no entries".to_string(),
+            ))
+            .capture();
+        }
         let updates = builder.create_vector(&fb_updates);
         let repo_before_updates = repo_before_updates.map(|s| builder.create_string(s));
         Ok((updates, repo_before_updates))
@@ -643,11 +767,11 @@ impl RepoInfo {
             config_bytes.as_deref(),
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoStatus {
+            &StoredRepoStatus::new(&RepoStatus {
                 availability: RepoAvailability::Online,
                 set_at: update_time.unwrap_or_else(Utc::now),
                 limited_availability_reason: None,
-            },
+            }),
         )
         .expect("Cannot generate initial snapshot")
     }
@@ -657,19 +781,52 @@ impl RepoInfo {
         Ok(self.root()?.config().map(|v| v.bytes().to_vec()))
     }
 
-    /// Read the repository configuration from the repo info.
-    /// Returns `None` for repos created before config was embedded,
-    /// or for repos using the default configuration.
-    pub fn config<C: serde::de::DeserializeOwned>(&self) -> IcechunkResult<Option<C>> {
-        match self.root()?.config() {
-            None => Ok(None),
-            Some(config_fb) => {
-                let config: C = flexbuffers::from_slice(config_fb.bytes())
-                    .map_err(Box::new)
-                    .capture()?;
-                Ok(Some(config))
+    /// The `num_updates_per_repo_info_file` key of the stored configuration,
+    /// `None` when there is no configuration or the key is unset. Reads only
+    /// this key, so other keys this library can't decode don't matter. A value
+    /// it can't decode (wrong type, out of range, or a configuration that
+    /// isn't a map) reads as unset, with a warning (spec 2.2).
+    pub fn num_updates_per_repo_info_file(&self) -> IcechunkResult<Option<u16>> {
+        use flexbuffers::{FlexBufferType, ReaderError};
+        const KEY: &str = "num_updates_per_repo_info_file";
+        let undecodable = |reason: String| {
+            tracing::warn!(
+                "ignoring the repository configuration key `{KEY}`, this Icechunk library can't decode its value: {reason}"
+            );
+            None
+        };
+        let Some(config) = self.root()?.config() else {
+            return Ok(None);
+        };
+        let config = match flexbuffers::Reader::get_root(config.bytes())
+            .and_then(|root| root.get_map())
+        {
+            Ok(config) => config,
+            Err(e) => {
+                return Ok(undecodable(format!("the configuration isn't a map: {e}")));
             }
-        }
+        };
+        let value = match config.index(KEY) {
+            Ok(value) => value,
+            Err(ReaderError::KeyNotFound) => return Ok(None),
+            Err(e) => return Ok(undecodable(e.to_string())),
+        };
+        let wrong_value = |found: String| {
+            undecodable(format!(
+                "expected an integer from 0 to {}, found {found}",
+                u16::MAX
+            ))
+        };
+        let n = match value.flexbuffer_type() {
+            FlexBufferType::Null => return Ok(None),
+            FlexBufferType::UInt => value.get_u64().map(i128::from),
+            FlexBufferType::Int => value.get_i64().map(i128::from),
+            other => return Ok(wrong_value(format!("{other:?}"))),
+        };
+        Ok(match n {
+            Ok(n) => u16::try_from(n).ok().or_else(|| wrong_value(n.to_string())),
+            Err(e) => undecodable(e.to_string()),
+        })
     }
 
     pub fn metadata(&self) -> IcechunkResult<SnapshotProperties> {
@@ -687,10 +844,39 @@ impl RepoInfo {
             .try_collect()
     }
 
+    /// The repository status, as read: see [`StoredRepoStatus::repo_status`].
     pub fn status(&self) -> IcechunkResult<RepoStatus> {
-        let root = self.root()?;
-        let fb_status = root.status();
-        fb_status.try_into()
+        Ok(self.raw_status()?.repo_status())
+    }
+
+    /// The status as stored.
+    pub fn raw_status(&self) -> IcechunkResult<StoredRepoStatus> {
+        self.root()?.status().try_into()
+    }
+
+    /// The same repo info with `status` stored exactly as given, including values
+    /// this library never writes.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn with_raw_status_for_tests(
+        &self,
+        status: &StoredRepoStatus,
+    ) -> IcechunkResult<Self> {
+        let snaps: Vec<_> = self.all_snapshots()?.try_collect()?;
+        let latest_updates = self.latest_updates()?;
+        let rbu = self.repo_before_updates()?;
+        Self::from_parts(
+            self.spec_version()?,
+            self.all_tags()?,
+            self.all_branches()?,
+            self.deleted_tags()?,
+            snaps,
+            &self.metadata()?,
+            |builder| Self::mk_latest_updates_passthrough(builder, latest_updates, rbu),
+            self.config_bytes_raw()?.as_deref(),
+            self.enabled_feature_flags()?,
+            self.disabled_feature_flags()?,
+            status,
+        )
     }
 
     pub fn enabled_feature_flags(
@@ -751,17 +937,17 @@ impl RepoInfo {
     /// Reads the ids from the flatbuffer. It does not deserialize snapshot metadata.
     fn snapshot_and_parent_ids(
         &self,
-    ) -> IcechunkResult<impl Iterator<Item = (SnapshotId, Option<SnapshotId>)>> {
+    ) -> IcechunkResult<Vec<(SnapshotId, Option<SnapshotId>)>> {
         let root = self.root()?;
-        Ok(root.snapshots().iter().map(move |snap| {
-            let parent_id = if snap.parent_offset() >= 0 {
-                let parent = root.snapshots().get(snap.parent_offset() as usize).id();
-                Some(SnapshotId::new(parent.0))
-            } else {
-                None
-            };
-            (SnapshotId::new(snap.id().0), parent_id)
-        }))
+        root.snapshots()
+            .iter()
+            .map(|snap| {
+                let parent_id = parent_index(&root, &snap)?
+                    .map(|ix| snapshot_at(&root, ix).map(|p| SnapshotId::new(p.id().0)))
+                    .transpose()?;
+                Ok((SnapshotId::new(snap.id().0), parent_id))
+            })
+            .try_collect()
     }
 
     /// Doesn't check the validity of `flag_id`
@@ -840,7 +1026,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             eff.map(|it| it.into_iter()),
             dff.map(|it| it.into_iter()),
-            &self.status()?,
+            &self.raw_status()?,
         )
     }
 
@@ -904,7 +1090,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &self.status()?,
+            &self.raw_status()?,
         )?;
         Ok(res)
     }
@@ -958,7 +1144,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.status()?,
+                    &self.raw_status()?,
                 )?)
             }
             None => Err(IcechunkFormatErrorKind::SnapshotIdNotFound {
@@ -1009,7 +1195,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.status()?,
+                    &self.raw_status()?,
                 )
             }
             Err(IcechunkFormatError {
@@ -1066,7 +1252,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.status()?,
+                    &self.raw_status()?,
                 )?)
             }
             None => Err(IcechunkFormatErrorKind::SnapshotIdNotFound {
@@ -1130,7 +1316,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.status()?,
+                    &self.raw_status()?,
                 )?)
             }
             None => Err(IcechunkFormatErrorKind::SnapshotIdNotFound {
@@ -1186,7 +1372,7 @@ impl RepoInfo {
                     self.config_bytes_raw()?.as_deref(),
                     self.enabled_feature_flags()?,
                     self.disabled_feature_flags()?,
-                    &self.status()?,
+                    &self.raw_status()?,
                 )
             }
             Err(IcechunkFormatError {
@@ -1231,7 +1417,7 @@ impl RepoInfo {
             self.config_bytes_raw()?.as_deref(),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &self.status()?,
+            &self.raw_status()?,
         )
     }
 
@@ -1270,7 +1456,7 @@ impl RepoInfo {
             Some(config_bytes.as_slice()),
             self.enabled_feature_flags()?,
             self.disabled_feature_flags()?,
-            &self.status()?,
+            &self.raw_status()?,
         )
     }
 
@@ -1290,8 +1476,9 @@ impl RepoInfo {
         let snaps: Vec<_> = self.all_snapshots()?.try_collect()?;
         let latest_updates = self.latest_updates()?;
         let rbu = self.repo_before_updates()?;
+        let stored = StoredRepoStatus::new(status);
         if let Some((previous_file, num_updates_per_file)) = update_config {
-            let status_update = status.clone();
+            let status_update = stored.clone();
             Self::from_parts(
                 spec_version,
                 self.all_tags()?,
@@ -1317,7 +1504,7 @@ impl RepoInfo {
                 self.config_bytes_raw()?.as_deref(),
                 self.enabled_feature_flags()?,
                 self.disabled_feature_flags()?,
-                status,
+                &stored,
             )
         } else {
             Self::from_parts(
@@ -1333,7 +1520,7 @@ impl RepoInfo {
                 self.config_bytes_raw()?.as_deref(),
                 self.enabled_feature_flags()?,
                 self.disabled_feature_flags()?,
-                status,
+                &stored,
             )
         }
     }
@@ -1350,9 +1537,14 @@ impl RepoInfo {
             check_snapshot_index(r.snapshot_index() as usize, num_snaps)?;
         }
         for snap in root.snapshots().iter() {
-            let parent = snap.parent_offset();
-            if parent >= 0 {
-                check_snapshot_index(parent as usize, num_snaps)?;
+            parent_index(&root, &snap)?;
+            if snap.merge_source_offset() != -1 {
+                return Err(IcechunkFormatErrorKind::MalformedRepoInfo(format!(
+                    "snapshot {} has merge source offset {}, spec 2.x has no merge commits",
+                    SnapshotId::new(snap.id().0),
+                    snap.merge_source_offset()
+                )))
+                .capture();
             }
         }
         Ok(())
@@ -1385,17 +1577,25 @@ impl RepoInfo {
     }
 
     pub fn tags(&self) -> IcechunkResult<impl Iterator<Item = (&str, SnapshotId)>> {
-        let root = self.root()?;
-        Ok(self.all_tags()?.map(move |(name, idx)| {
-            (name, SnapshotId::new(root.snapshots().get(idx as usize).id().0))
-        }))
+        self.resolve_refs(self.all_tags()?)
     }
 
     pub fn branches(&self) -> IcechunkResult<impl Iterator<Item = (&str, SnapshotId)>> {
+        self.resolve_refs(self.all_branches()?)
+    }
+
+    fn resolve_refs<'a>(
+        &'a self,
+        refs: impl Iterator<Item = (&'a str, u32)>,
+    ) -> IcechunkResult<impl Iterator<Item = (&'a str, SnapshotId)>> {
         let root = self.root()?;
-        Ok(self.all_branches()?.map(move |(name, idx)| {
-            (name, SnapshotId::new(root.snapshots().get(idx as usize).id().0))
-        }))
+        let resolved: Vec<_> = refs
+            .map(|(name, idx)| {
+                let snap = snapshot_at(&root, idx as usize)?;
+                Ok::<_, IcechunkFormatError>((name, SnapshotId::new(snap.id().0)))
+            })
+            .try_collect()?;
+        Ok(resolved.into_iter())
     }
 
     pub fn resolve_tag(&self, name: &str) -> IcechunkResult<SnapshotId> {
@@ -1403,14 +1603,10 @@ impl RepoInfo {
         let res = root
             .tags()
             .lookup_by_key(name, |r, key| r.name().cmp(key))
-            .map(|r| {
-                let index = r.snapshot_index();
-                SnapshotId::new(root.snapshots().get(index as usize).id().0)
-            })
             .ok_or_else(|| IcechunkFormatErrorKind::TagNotFound { tag: name.to_string() })
             .capture()?;
-
-        Ok(res)
+        let snap = snapshot_at(&root, res.snapshot_index() as usize)?;
+        Ok(SnapshotId::new(snap.id().0))
     }
 
     pub fn tag_was_deleted(&self, name: &str) -> IcechunkResult<bool> {
@@ -1424,26 +1620,30 @@ impl RepoInfo {
         let res = root
             .branches()
             .lookup_by_key(name, |r, key| r.name().cmp(key))
-            .map(|r| {
-                let index = r.snapshot_index();
-                SnapshotId::new(root.snapshots().get(index as usize).id().0)
-            })
             .ok_or_else(|| IcechunkFormatErrorKind::BranchNotFound {
                 branch: name.to_string(),
             })
             .capture()?;
-
-        Ok(res)
+        let snap = snapshot_at(&root, res.snapshot_index() as usize)?;
+        Ok(SnapshotId::new(snap.id().0))
     }
 
+    /// The spec version in the `Repo` table: always 2 (spec 1 repositories
+    /// have no repo info, and spec 3 repositories keep theirs elsewhere).
     pub fn spec_version(&self) -> IcechunkResult<SpecVersionBin> {
         let raw = self.root()?.spec_version();
-        raw.try_into()
-            .map_err(|_| IcechunkFormatErrorKind::InvalidSpecVersion {
-                found: raw,
-                max_supported: SpecVersionBin::current() as u8,
-            })
-            .capture()
+        match raw {
+            n if n == SpecVersionBin::V2 as u8 => Ok(SpecVersionBin::V2),
+            n if n > SpecVersionBin::current() as u8 => {
+                Err(IcechunkFormatErrorKind::InvalidSpecVersion {
+                    found: n,
+                    max_supported: SpecVersionBin::current() as u8,
+                })
+                .capture()
+            }
+            n => Err(IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: n })
+                .capture(),
+        }
     }
 
     pub fn latest_updates(
@@ -1467,13 +1667,27 @@ impl RepoInfo {
         &self,
         update: &generated::Update<'_>,
     ) -> IcechunkResult<UpdateType> {
-        #[expect(clippy::unwrap_used)]
+        // The verifier guarantees a table for every defined union tag, so
+        // these accessors return `Some`; a format error keeps it panic free.
+        fn table<T>(table: Option<T>) -> IcechunkResult<T> {
+            table
+                .ok_or_else(|| {
+                    IcechunkFormatErrorKind::InvalidFlatBuffer(
+                        flatbuffers::InvalidFlatbuffer::InconsistentUnion {
+                            field: Cow::Borrowed("update_type_type"),
+                            field_type: Cow::Borrowed("UpdateType"),
+                            error_trace: Default::default(),
+                        },
+                    )
+                })
+                .capture()
+        }
         match update.update_type_type() {
             generated::UpdateType::RepoInitializedUpdate => {
                 Ok(UpdateType::RepoInitializedUpdate)
             }
             generated::UpdateType::RepoMigratedUpdate => {
-                let up = update.update_type_as_repo_migrated_update().unwrap();
+                let up = table(update.update_type_as_repo_migrated_update())?;
                 let from_raw = up.from_version();
                 let to_raw = up.to_version();
                 Ok(UpdateType::RepoMigratedUpdate {
@@ -1494,21 +1708,19 @@ impl RepoInfo {
                 })
             }
             generated::UpdateType::RepoStatusChangedUpdate => {
-                let up = update.update_type_as_repo_status_changed_update().unwrap();
-                // `status` is not `(required)` in the schema, so a malformed file
-                // can omit it.
-                let fb_status = up
+                let up = table(update.update_type_as_repo_status_changed_update())?;
+                let status = up
                     .status()
                     .ok_or_else(|| {
                         IcechunkFormatErrorKind::InvalidFlatBuffer(
                             flatbuffers::InvalidFlatbuffer::MissingRequiredField {
-                                required: Cow::Borrowed("status"),
+                                required: Cow::Borrowed("RepoStatusChangedUpdate.status"),
                                 error_trace: Default::default(),
                             },
                         )
                     })
-                    .capture()?;
-                let status = fb_status.try_into()?;
+                    .capture()?
+                    .try_into()?;
 
                 Ok(UpdateType::RepoStatusChangedUpdate { status })
             }
@@ -1519,11 +1731,11 @@ impl RepoInfo {
                 Ok(UpdateType::MetadataChangedUpdate)
             }
             generated::UpdateType::TagCreatedUpdate => {
-                let up = update.update_type_as_tag_created_update().unwrap();
+                let up = table(update.update_type_as_tag_created_update())?;
                 Ok(UpdateType::TagCreatedUpdate { name: up.name().to_string() })
             }
             generated::UpdateType::TagDeletedUpdate => {
-                let up = update.update_type_as_tag_deleted_update().unwrap();
+                let up = table(update.update_type_as_tag_deleted_update())?;
                 let previous_snap_id = SnapshotId::new(up.previous_snap_id().0);
                 Ok(UpdateType::TagDeletedUpdate {
                     name: up.name().to_string(),
@@ -1531,11 +1743,11 @@ impl RepoInfo {
                 })
             }
             generated::UpdateType::BranchCreatedUpdate => {
-                let up = update.update_type_as_branch_created_update().unwrap();
+                let up = table(update.update_type_as_branch_created_update())?;
                 Ok(UpdateType::BranchCreatedUpdate { name: up.name().to_string() })
             }
             generated::UpdateType::BranchDeletedUpdate => {
-                let up = update.update_type_as_branch_deleted_update().unwrap();
+                let up = table(update.update_type_as_branch_deleted_update())?;
                 let previous_snap_id = SnapshotId::new(up.previous_snap_id().0);
                 Ok(UpdateType::BranchDeletedUpdate {
                     name: up.name().to_string(),
@@ -1543,7 +1755,7 @@ impl RepoInfo {
                 })
             }
             generated::UpdateType::BranchResetUpdate => {
-                let up = update.update_type_as_branch_reset_update().unwrap();
+                let up = table(update.update_type_as_branch_reset_update())?;
                 let previous_snap_id = SnapshotId::new(up.previous_snap_id().0);
                 Ok(UpdateType::BranchResetUpdate {
                     name: up.name().to_string(),
@@ -1551,7 +1763,7 @@ impl RepoInfo {
                 })
             }
             generated::UpdateType::NewCommitUpdate => {
-                let up = update.update_type_as_new_commit_update().unwrap();
+                let up = table(update.update_type_as_new_commit_update())?;
                 let new_snap_id = SnapshotId::new(up.new_snap_id().0);
                 Ok(UpdateType::NewCommitUpdate {
                     branch: up.branch().to_string(),
@@ -1559,7 +1771,7 @@ impl RepoInfo {
                 })
             }
             generated::UpdateType::CommitAmendedUpdate => {
-                let up = update.update_type_as_commit_amended_update().unwrap();
+                let up = table(update.update_type_as_commit_amended_update())?;
                 let previous_snap_id = SnapshotId::new(up.previous_snap_id().0);
                 let new_snap_id = SnapshotId::new(up.new_snap_id().0);
                 Ok(UpdateType::CommitAmendedUpdate {
@@ -1568,8 +1780,15 @@ impl RepoInfo {
                     new_snap_id,
                 })
             }
+            generated::UpdateType::BranchMergedUpdate => {
+                Err(IcechunkFormatErrorKind::MalformedRepoInfo(
+                    "the ops log has a branch merged update, spec 2.x has no merge commits"
+                        .to_string(),
+                ))
+                .capture()
+            }
             generated::UpdateType::NewDetachedSnapshotUpdate => {
-                let up = update.update_type_as_new_detached_snapshot_update().unwrap();
+                let up = table(update.update_type_as_new_detached_snapshot_update())?;
                 let new_snap_id = SnapshotId::new(up.new_snap_id().0);
                 Ok(UpdateType::NewDetachedSnapshotUpdate { new_snap_id })
             }
@@ -1578,7 +1797,7 @@ impl RepoInfo {
                 Ok(UpdateType::ExpirationRanUpdate)
             }
             generated::UpdateType::FeatureFlagChangedUpdate => {
-                let up = update.update_type_as_feature_flag_changed_update().unwrap();
+                let up = table(update.update_type_as_feature_flag_changed_update())?;
                 Ok(UpdateType::FeatureFlagChanged {
                     id: up.id(),
                     new_value: if up.is_set() { Some(up.new_value()) } else { None },
@@ -1595,6 +1814,8 @@ impl RepoInfo {
         }
     }
 
+    // FIXME(ic3): parents only. Spec version 3 reachability follows merge sources
+    // and merged ancestors, in `ic3::catalog::squash::Graph`, not here.
     pub fn ancestry<'a>(
         &'a self,
         snapshot: &SnapshotId,
@@ -1602,33 +1823,25 @@ impl RepoInfo {
     {
         let root = self.root()?;
         if let Some(start) = self.resolve_snapshot_index(snapshot)? {
-            let mut index = Some(start as i32);
-            // A well-formed ancestry visits each snapshot at most once, so more
-            // steps than snapshots means the parent offsets form a cycle.
-            let mut remaining_steps = root.snapshots().len();
+            let mut next = Some(start);
+            // a chain without a cycle visits every snapshot at most once
+            let mut steps_left = root.snapshots().len();
             let iter = std::iter::from_fn(move || {
-                if let Some(ix) = index {
-                    if ix >= 0 {
-                        if remaining_steps == 0 {
-                            index = None;
-                            return Some(
-                                Err(IcechunkFormatErrorKind::InvalidFlatBuffer(
-                                    flatbuffers::InvalidFlatbuffer::DepthLimitReached,
-                                ))
-                                .capture(),
-                            );
-                        }
-                        remaining_steps -= 1;
-                        let snap = root.snapshots().get(ix as usize);
-                        index = Some(snap.parent_offset());
-                        Some(mk_snapshot_info(&root, &snap))
-                    } else {
-                        index = None;
-                        None
-                    }
-                } else {
-                    None
+                let ix = next.take()?;
+                if steps_left == 0 {
+                    return Some(
+                        Err(IcechunkFormatErrorKind::MalformedRepoInfo(
+                            "the snapshot parents form a cycle".to_string(),
+                        ))
+                        .capture(),
+                    );
                 }
+                steps_left -= 1;
+                let snap = snapshot_at(&root, ix).and_then(|snap| {
+                    next = parent_index(&root, &snap)?;
+                    mk_snapshot_info(&root, &snap)
+                });
+                Some(snap)
             });
             Ok(iter)
         } else {
@@ -1640,13 +1853,68 @@ impl RepoInfo {
     }
 
     pub fn find_snapshot(&self, id: &SnapshotId) -> IcechunkResult<SnapshotInfo> {
-        let mut anc = self.ancestry(id)?;
-        #[expect(clippy::panic)]
-        match anc.next() {
-            Some(snap) => snap,
-            // It's OK to panic here because ancestry already found the snapshot, and
-            // it's always the first element of the ancestry
-            None => panic!("Ancestry head snapshot not found"),
+        // ancestry found the snapshot, and it is always the first element
+        self.ancestry(id)?.next().unwrap_or_else(|| {
+            Err(IcechunkFormatErrorKind::SnapshotIdNotFound { snapshot_id: id.clone() })
+                .capture()
+        })
+    }
+
+    /// The lowest common ancestor of `target` and `source` over parents.
+    pub fn merge_base(
+        &self,
+        target: &SnapshotId,
+        source: &SnapshotId,
+    ) -> IcechunkResult<MergeBase> {
+        let root = self.root()?;
+        let index_of = |id: &SnapshotId| {
+            self.resolve_snapshot_index(id)?
+                .ok_or_else(|| IcechunkFormatErrorKind::SnapshotIdNotFound {
+                    snapshot_id: id.clone(),
+                })
+                .capture()
+        };
+        let (target_ix, source_ix) = (index_of(target)?, index_of(source)?);
+        let len = root.snapshots().len();
+
+        let mut behind_target = vec![false; len];
+        mark_reachable(&root, &mut behind_target, vec![target_ix])?;
+        if behind_target[source_ix] {
+            return Ok(MergeBase::AlreadyMerged);
+        }
+        let mut behind_source = vec![false; len];
+        mark_reachable(&root, &mut behind_source, vec![source_ix])?;
+
+        let common: Vec<usize> =
+            (0..len).filter(|&ix| behind_target[ix] && behind_source[ix]).collect();
+        if common.is_empty() {
+            return Err(IcechunkFormatErrorKind::MalformedRepoInfo(format!(
+                "snapshots {target} and {source} have no common ancestor"
+            )))
+            .capture();
+        }
+
+        let edges: Vec<_> =
+            common.iter().map(|&ix| parent_at(&root, ix)).try_collect()?;
+        let mut dominated = vec![false; len];
+        mark_reachable(&root, &mut dominated, edges.into_iter().flatten().collect())?;
+
+        let mut lowest: Vec<SnapshotId> = common
+            .into_iter()
+            .filter(|&ix| !dominated[ix])
+            .map(|ix| snapshot_at(&root, ix).map(|snap| SnapshotId::new(snap.id().0)))
+            .try_collect()?;
+        match lowest.len() {
+            // every common ancestor is behind another one
+            0 => Err(IcechunkFormatErrorKind::MalformedRepoInfo(format!(
+                "the snapshots behind {target} and {source} form a cycle"
+            )))
+            .capture(),
+            1 => Ok(MergeBase::Unique(lowest.swap_remove(0))),
+            _ => {
+                lowest.sort();
+                Ok(MergeBase::Ambiguous(lowest))
+            }
         }
     }
 
@@ -1658,6 +1926,23 @@ impl RepoInfo {
         Ok(lookup_index_by_key(self.root()?.snapshots(), &id.0, |snap, key| {
             snap.id().0.cmp(key)
         }))
+    }
+}
+
+/// What the write checks read from a repo info of any spec version.
+pub trait RepoState {
+    /// The stored setting of a feature flag; `None` if the repo info doesn't set it.
+    fn feature_flag_enabled(&self, id: u16) -> IcechunkResult<Option<bool>>;
+    fn status(&self) -> IcechunkResult<RepoStatus>;
+}
+
+impl RepoState for RepoInfo {
+    fn feature_flag_enabled(&self, id: u16) -> IcechunkResult<Option<bool>> {
+        RepoInfo::feature_flag_enabled(self, id)
+    }
+
+    fn status(&self) -> IcechunkResult<RepoStatus> {
+        RepoInfo::status(self)
     }
 }
 
@@ -1703,17 +1988,87 @@ fn timestamp_to_timestamp(ts: u64) -> IcechunkResult<DateTime<Utc>> {
         .capture()
 }
 
+/// The snapshot at a stored index, a format error when it is out of range.
+fn snapshot_at<'a>(
+    repo: &generated::Repo<'a>,
+    index: usize,
+) -> IcechunkResult<generated::SnapshotInfo<'a>> {
+    let snapshots = repo.snapshots();
+    if index < snapshots.len() {
+        Ok(snapshots.get(index))
+    } else {
+        Err(IcechunkFormatErrorKind::MalformedRepoInfo(format!(
+            "snapshot index {index} is out of range, the repo info has {} snapshots",
+            snapshots.len()
+        )))
+        .capture()
+    }
+}
+
+/// The index of `snap`'s parent: `None` for -1, a format error for any other
+/// negative offset or one out of range.
+fn parent_index(
+    repo: &generated::Repo<'_>,
+    snap: &generated::SnapshotInfo<'_>,
+) -> IcechunkResult<Option<usize>> {
+    stored_snapshot_index(repo, snap, "parent offset", snap.parent_offset())
+}
+
+/// The index of the parent of the snapshot at `index`.
+fn parent_at(repo: &generated::Repo<'_>, index: usize) -> IcechunkResult<Option<usize>> {
+    parent_index(repo, &snapshot_at(repo, index)?)
+}
+
+/// Marks `pending` and every snapshot reachable from it over parents. A marked
+/// snapshot is never expanded again, so this visits each snapshot at most once,
+/// cycles included.
+fn mark_reachable(
+    repo: &generated::Repo<'_>,
+    marks: &mut [bool],
+    mut pending: Vec<usize>,
+) -> IcechunkResult<()> {
+    while let Some(ix) = pending.pop() {
+        if !marks[ix] {
+            marks[ix] = true;
+            pending.extend(parent_at(repo, ix)?);
+        }
+    }
+    Ok(())
+}
+
+/// A snapshot index stored in `snap`'s `field`: `None` for -1, a format
+/// error for any other negative offset or one out of range.
+fn stored_snapshot_index(
+    repo: &generated::Repo<'_>,
+    snap: &generated::SnapshotInfo<'_>,
+    field: &str,
+    offset: i32,
+) -> IcechunkResult<Option<usize>> {
+    match offset {
+        -1 => Ok(None),
+        offset => usize::try_from(offset)
+            .ok()
+            .filter(|ix| *ix < repo.snapshots().len())
+            .map(Some)
+            .ok_or_else(|| {
+                IcechunkFormatErrorKind::MalformedRepoInfo(format!(
+                    "snapshot {} has {field} {offset}, the repo info has {} snapshots",
+                    SnapshotId::new(snap.id().0),
+                    repo.snapshots().len()
+                ))
+            })
+            .capture(),
+    }
+}
+
 fn mk_snapshot_info(
     repo: &generated::Repo<'_>,
     snap: &generated::SnapshotInfo<'_>,
 ) -> IcechunkResult<SnapshotInfo> {
     let flushed_at = timestamp_to_timestamp(snap.flushed_at())?;
-    let parent_id = if snap.parent_offset() >= 0 {
-        let parent = repo.snapshots().get(snap.parent_offset() as usize).id();
-        Some(parent)
-    } else {
-        None
-    };
+    let parent_id = parent_index(repo, snap)?
+        .map(|ix| snapshot_at(repo, ix).map(|parent| parent.id()))
+        .transpose()?;
     let metadata = snap
         .metadata()
         .map(|items| {
@@ -1744,6 +2099,7 @@ fn mk_snapshot_info(
         metadata,
         parent_id: parent_id.map(|buf| SnapshotId::new(buf.0)),
         pruned_ancestor_tx_logs,
+        merge_source: None,
     })
 }
 
@@ -1772,18 +2128,7 @@ fn update_type_to_fb<'bldr>(
             .as_union_value(),
         )),
         UpdateType::RepoStatusChangedUpdate { status } => {
-            let limited_availability_reason = status
-                .limited_availability_reason
-                .as_ref()
-                .map(|r| builder.create_string(r));
-            let status = generated::RepoStatus::create(
-                builder,
-                &generated::RepoStatusArgs {
-                    availability: status.availability.into(),
-                    set_at: status.set_at.timestamp_micros() as u64,
-                    limited_availability_reason,
-                },
-            );
+            let status = status.to_fb(builder);
 
             Ok((
                 generated::UpdateType::RepoStatusChangedUpdate,
@@ -1903,6 +2248,13 @@ fn update_type_to_fb<'bldr>(
                 .as_union_value(),
             ))
         }
+        // spec 2.x has no merge commits
+        UpdateType::BranchMergedUpdate { .. } => {
+            Err(IcechunkFormatErrorKind::UnsupportedOperationForVersion {
+                version: SpecVersionBin::V2 as u8,
+            })
+            .capture()
+        }
         UpdateType::NewDetachedSnapshotUpdate { new_snap_id } => {
             let object_id12 = generated::ObjectId12::new(&new_snap_id.0);
             let new_snap_id = Some(&object_id12);
@@ -1960,6 +2312,7 @@ mod tests {
             message: message.to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         }
     }
 
@@ -1968,7 +2321,7 @@ mod tests {
     fn valid_repo_info() -> impl Strategy<Value = RepoInfo> {
         proptest::collection::vec(any::<String>(), 1..5).prop_map(|messages| {
             RepoInfo::initial(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 a_snapshot_info(messages.first().map_or("initial", |m| m.as_str())),
                 100,
                 None::<&()>,
@@ -2014,6 +2367,7 @@ mod tests {
                     &generated::SnapshotInfoArgs {
                         id: Some(&id),
                         parent_offset,
+                        merge_source_offset: -1,
                         flushed_at: 1_000_000,
                         message,
                         metadata: None,
@@ -2036,7 +2390,7 @@ mod tests {
         let repo = generated::Repo::create(
             &mut builder,
             &generated::RepoArgs {
-                spec_version: SpecVersionBin::current() as u8,
+                spec_version: SpecVersionBin::V2 as u8,
                 tags: Some(tags),
                 branches: Some(branches),
                 deleted_tags: Some(deleted_tags),
@@ -2101,6 +2455,7 @@ mod tests {
             &generated::SnapshotInfoArgs {
                 id: Some(&id),
                 parent_offset: -1,
+                merge_source_offset: -1,
                 flushed_at: 1_000_000,
                 message,
                 metadata: None,
@@ -2133,7 +2488,7 @@ mod tests {
         let repo = generated::Repo::create(
             &mut builder,
             &generated::RepoArgs {
-                spec_version: SpecVersionBin::current() as u8,
+                spec_version: SpecVersionBin::V2 as u8,
                 tags: Some(tags),
                 branches: Some(branches),
                 deleted_tags: Some(deleted_tags),
@@ -2170,7 +2525,7 @@ mod tests {
         let snapshots: Vec<_> = (0..n).map(|_| a_snapshot_info("")).collect();
         let branch_target = snapshots[0].id.clone();
         let info = RepoInfo::new(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             [],
             [("main", branch_target)],
             [],
@@ -2187,11 +2542,11 @@ mod tests {
             None,
             None::<std::iter::Empty<u16>>,
             None::<std::iter::Empty<u16>>,
-            &RepoStatus {
+            &StoredRepoStatus::new(&RepoStatus {
                 availability: RepoAvailability::Online,
                 set_at: Utc::now(),
                 limited_availability_reason: None,
-            },
+            }),
         )?;
 
         let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
@@ -2211,14 +2566,10 @@ mod tests {
             message: "snap 1".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
-        let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
-            snap1.clone(),
-            100,
-            None::<&()>,
-            None,
-        );
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1.clone(), 100, None::<&()>, None);
         assert_eq!(repo.all_snapshots()?.next().unwrap().unwrap(), snap1);
 
         let id2 = SnapshotId::random();
@@ -2230,7 +2581,7 @@ mod tests {
             ..snap1.clone()
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap2.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -2264,7 +2615,7 @@ mod tests {
             ..snap2.clone()
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap3.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -2304,14 +2655,10 @@ mod tests {
             message: "root".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
-        let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
-            root.clone(),
-            100,
-            None::<&()>,
-            None,
-        );
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, root.clone(), 100, None::<&()>, None);
 
         // an edited snapshot carrying a non-empty list
         let pruned =
@@ -2324,9 +2671,10 @@ mod tests {
             message: "tip".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: pruned.clone(),
+            merge_source: None,
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             tip.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -2348,6 +2696,342 @@ mod tests {
         Ok(())
     }
 
+    fn info_at(
+        id: u8,
+        parent: Option<u8>,
+        merge_source: Option<u8>,
+        micros: i64,
+    ) -> SnapshotInfo {
+        SnapshotInfo {
+            id: SnapshotId::new([id; 12]),
+            parent_id: parent.map(|p| SnapshotId::new([p; 12])),
+            flushed_at: at(micros),
+            message: format!("snap {id}"),
+            metadata: Default::default(),
+            pruned_ancestor_tx_logs: vec![],
+            merge_source: merge_source.map(|m| SnapshotId::new([m; 12])),
+        }
+    }
+
+    fn add_detached(
+        repo: &RepoInfo,
+        spec_version: SpecVersionBin,
+        snap: SnapshotInfo,
+    ) -> IcechunkResult<RepoInfo> {
+        let micros = snap.flushed_at.timestamp_micros();
+        let new_snap_id = snap.id.clone();
+        repo.add_snapshot(
+            spec_version,
+            snap,
+            None,
+            UpdateType::NewDetachedSnapshotUpdate { new_snap_id },
+            Some(at(micros)),
+            "backup",
+            100,
+        )
+    }
+
+    fn refused_for_version<T>(result: &IcechunkResult<T>, version: u8) -> bool {
+        matches!(
+            result,
+            Err(IcechunkFormatError {
+                kind: IcechunkFormatErrorKind::UnsupportedOperationForVersion { version: v },
+                ..
+            }) if *v == version
+        )
+    }
+
+    #[test]
+    fn writing_a_merge_source_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = RepoInfo::initial(
+            SpecVersionBin::V2,
+            info_at(0x10, None, None, 1_000_000),
+            100,
+            None::<&()>,
+            Some(at(1_000_000)),
+        );
+        let res = add_detached(
+            &repo,
+            SpecVersionBin::V2,
+            info_at(0x20, Some(0x10), Some(0x10), 2_000_000),
+        );
+        assert!(refused_for_version(&res, 2), "{res:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn writing_spec_version_3_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let build = |spec_version| {
+            RepoInfo::new(
+                spec_version,
+                [],
+                [("main", SnapshotId::new([0x10; 12]))],
+                [],
+                [info_at(0x10, None, None, 1_000_000)],
+                &Default::default(),
+                UpdateInfo {
+                    update_type: UpdateType::RepoInitializedUpdate,
+                    update_time: at(1_000_000),
+                    previous_updates: [],
+                },
+                None,
+                100,
+                None,
+                None,
+                None::<std::iter::Empty<u16>>,
+                None::<std::iter::Empty<u16>>,
+                &StoredRepoStatus::new(&read_only("r")),
+            )
+        };
+        assert!(refused_for_version(&build(SpecVersionBin::V3), 3));
+        let repo = build(SpecVersionBin::V2)?;
+        let id = repo.resolve_branch("main")?;
+        assert!(refused_for_version(
+            &repo.add_branch(SpecVersionBin::V3, "dev", &id, "backup", 100),
+            3
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn repo_info_without_merges_does_not_store_merge_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let snaps = [
+            info_at(0x10, None, None, 1_000_000),
+            info_at(0x20, Some(0x10), None, 2_000_000),
+            info_at(0x30, Some(0x20), None, 3_000_000),
+        ];
+        let build = |snaps: Vec<SnapshotInfo>| {
+            RepoInfo::new(
+                SpecVersionBin::V2,
+                [("t", SnapshotId::new([0x20; 12]))],
+                [("main", SnapshotId::new([0x30; 12]))],
+                [],
+                snaps,
+                &Default::default(),
+                UpdateInfo {
+                    update_type: UpdateType::RepoInitializedUpdate,
+                    update_time: at(1_000_000),
+                    previous_updates: [],
+                },
+                None,
+                100,
+                None,
+                None,
+                None::<std::iter::Empty<u16>>,
+                None::<std::iter::Empty<u16>>,
+                &StoredRepoStatus::new(&read_only("r")),
+            )
+        };
+        let built = build(snaps.to_vec())?;
+        let round_tripped = build(built.all_snapshots()?.try_collect()?)?;
+        assert_eq!(built.bytes(), round_tripped.bytes());
+        let stored = |snap: &generated::SnapshotInfo<'_>| {
+            snap._tab.vtable().get(generated::SnapshotInfo::VT_MERGE_SOURCE_OFFSET) != 0
+        };
+        for info in [&built, &round_tripped] {
+            assert!(info.root()?.snapshots().iter().all(|snap| !stored(&snap)));
+            assert!(
+                info.root()?
+                    .snapshots()
+                    .iter()
+                    .all(|snap| snap.merge_source_offset() == -1)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adding_a_branch_merged_update_is_refused() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let repo = RepoInfo::initial(
+            SpecVersionBin::V2,
+            info_at(0x10, None, None, 1_000_000),
+            100,
+            None::<&()>,
+            Some(at(1_000_000)),
+        );
+        let c = info_at(0x30, Some(0x10), None, 2_000_000);
+        let res = repo.add_snapshot(
+            SpecVersionBin::V2,
+            c.clone(),
+            Some("main"),
+            UpdateType::BranchMergedUpdate {
+                branch: "main".to_string(),
+                new_snap_id: c.id,
+                source_snap_id: SnapshotId::new([0x10; 12]),
+            },
+            Some(at(2_000_000)),
+            "backup",
+            100,
+        );
+        assert!(refused_for_version(&res, 2), "{res:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn stored_merge_source_offsets_are_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // in range or not
+        for offset in [0, 1, 2, 5, -2, i32::MIN] {
+            let err = crafted_repo(&[-1, 0], &[-1, offset], 1, 0, 2)
+                .err()
+                .and_then(|e| e.downcast::<IcechunkFormatError>().ok())
+                .map(|e| e.kind);
+            assert!(
+                matches!(err, Some(IcechunkFormatErrorKind::MalformedRepoInfo(_))),
+                "{offset}: {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stored_branch_merged_update_is_malformed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let info = crafted(|b| {
+            let branch = Some(b.create_string("main"));
+            let id = generated::ObjectId12::new(&[1; 12]);
+            let up = generated::BranchMergedUpdate::create(
+                b,
+                &generated::BranchMergedUpdateArgs {
+                    branch,
+                    new_snap_id: Some(&id),
+                    source_snap_id: Some(&id),
+                },
+            )
+            .as_union_value();
+            vec![update(b, generated::UpdateType::BranchMergedUpdate, up, None)]
+        })?;
+        let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
+        let res = info.latest_updates()?.try_collect::<_, Vec<_>, _>();
+        assert!(
+            matches!(
+                res,
+                Err(IcechunkFormatError {
+                    kind: IcechunkFormatErrorKind::MalformedRepoInfo(_),
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+        Ok(())
+    }
+
+    type Graph = (RepoInfo, HashMap<&'static str, SnapshotId>);
+    type Edge = (&'static str, Option<&'static str>);
+
+    /// A repo info with one snapshot per `(name, parent)`, `main` at the first
+    /// one, and the ids by name.
+    fn graph(snaps: &[Edge]) -> Result<Graph, Box<dyn std::error::Error>> {
+        let ids: HashMap<_, _> =
+            snaps.iter().map(|(name, _)| (*name, SnapshotId::random())).collect();
+        let infos = snaps.iter().map(|(name, parent)| SnapshotInfo {
+            id: ids[name].clone(),
+            parent_id: parent.map(|p| ids[p].clone()),
+            flushed_at: at(1_000_000),
+            message: name.to_string(),
+            metadata: Default::default(),
+            pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
+        });
+        let repo = RepoInfo::new(
+            SpecVersionBin::V2,
+            [],
+            [("main", ids[snaps[0].0].clone())],
+            [],
+            infos,
+            &Default::default(),
+            UpdateInfo {
+                update_type: UpdateType::RepoInitializedUpdate,
+                update_time: at(1_000_000),
+                previous_updates: [],
+            },
+            None,
+            100,
+            None,
+            None,
+            None::<std::iter::Empty<u16>>,
+            None::<std::iter::Empty<u16>>,
+            &StoredRepoStatus::new(&read_only("r")),
+        )?;
+        Ok((repo, ids))
+    }
+
+    const FORK: [Edge; 6] = [
+        ("M", None),
+        ("S1", Some("M")),
+        ("S2", Some("S1")),
+        ("S3", Some("S2")),
+        ("T1", Some("M")),
+        ("T2", Some("T1")),
+    ];
+
+    #[test]
+    fn merge_base_of_a_fork_is_the_fork_point() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (repo, ids) = graph(&FORK)?;
+        for (target, source) in [("T2", "S3"), ("S3", "T2"), ("T1", "S1"), ("M", "S3")] {
+            assert_eq!(
+                repo.merge_base(&ids[target], &ids[source])?,
+                MergeBase::Unique(ids["M"].clone()),
+                "{target} {source}"
+            );
+        }
+        assert_eq!(
+            repo.merge_base(&ids["S1"], &ids["S3"])?,
+            MergeBase::Unique(ids["S1"].clone())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_base_of_an_ancestor_is_already_merged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, ids) = graph(&FORK)?;
+        for source in ["S3", "S2", "M"] {
+            assert_eq!(
+                repo.merge_base(&ids["S3"], &ids[source])?,
+                MergeBase::AlreadyMerged,
+                "{source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_base_unknown_id() -> Result<(), Box<dyn std::error::Error>> {
+        let (repo, ids) = graph(&FORK)?;
+        let unknown = SnapshotId::random();
+        for (target, source) in [(&ids["T2"], &unknown), (&unknown, &ids["S3"])] {
+            assert!(matches!(
+                repo.merge_base(target, source),
+                Err(IcechunkFormatError {
+                    kind: IcechunkFormatErrorKind::SnapshotIdNotFound { snapshot_id },
+                    ..
+                }) if snapshot_id == unknown
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_base_without_common_ancestor_is_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (info, ids) = crafted_snapshots(&[-1, -1], 0, 0)?;
+        assert!(is_malformed(&info.merge_base(&ids[0], &ids[1])));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_base_over_a_parent_cycle_is_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 0 and 1 are each other's parent, 2 is on 0 and 3 on 1
+        let (info, ids) = crafted_snapshots(&[1, 0, 0, 1], 0, 0)?;
+        assert!(is_malformed(&info.merge_base(&ids[2], &ids[3])));
+        Ok(())
+    }
+
     #[test]
     fn test_tags_and_branches() -> Result<(), Box<dyn std::error::Error>> {
         let id1 = SnapshotId::random();
@@ -2359,19 +3043,15 @@ mod tests {
             message: "snap 1".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
-        let repo = RepoInfo::initial(
-            SpecVersionBin::current(),
-            snap1.clone(),
-            100,
-            None::<&()>,
-            None,
-        );
-        let repo = repo.add_branch(SpecVersionBin::current(), "foo", &id1, "foo", 100)?;
-        let repo = repo.add_branch(SpecVersionBin::current(), "bar", &id1, "bar", 100)?;
+        let repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1.clone(), 100, None::<&()>, None);
+        let repo = repo.add_branch(SpecVersionBin::V2, "foo", &id1, "foo", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "bar", &id1, "bar", 100)?;
         assert!(matches!(
             repo.add_branch(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 "bad-snap",
                 &SnapshotId::random(),
                 "bad",
@@ -2384,7 +3064,7 @@ mod tests {
         ));
         // cannot add existing
         assert!(matches!(
-            repo.add_branch(SpecVersionBin::current(), "bar", &id1, "/foo/bar", 100),
+            repo.add_branch(SpecVersionBin::V2, "bar", &id1, "/foo/bar", 100),
             Err(IcechunkFormatError {
                 kind: IcechunkFormatErrorKind::BranchAlreadyExists { .. },
                 ..
@@ -2405,7 +3085,7 @@ mod tests {
             ..snap1.clone()
         };
         let repo = repo.add_snapshot(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap2.clone(),
             Some("main"),
             UpdateType::NewCommitUpdate {
@@ -2416,14 +3096,13 @@ mod tests {
             "foo",
             100,
         )?;
-        let repo =
-            repo.add_branch(SpecVersionBin::current(), "baz", &id2, "/foo/bar", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "baz", &id2, "/foo/bar", 100)?;
         assert_eq!(repo.resolve_branch("main")?, id2.clone());
         assert_eq!(repo.resolve_branch("foo")?, id1.clone());
         assert_eq!(repo.resolve_branch("bar")?, id1.clone());
         assert_eq!(repo.resolve_branch("baz")?, id2.clone());
 
-        let repo = repo.delete_branch(SpecVersionBin::current(), "bar", "bar", 100)?;
+        let repo = repo.delete_branch(SpecVersionBin::V2, "bar", "bar", 100)?;
         assert!(repo.resolve_branch("bar").is_err());
         assert_eq!(
             repo.all_branches()?.map(|(n, _)| n).collect::<HashSet<_>>(),
@@ -2431,16 +3110,15 @@ mod tests {
         );
 
         assert!(
-            repo.delete_branch(SpecVersionBin::current(), "bad-branch", "bad", 100)
-                .is_err()
+            repo.delete_branch(SpecVersionBin::V2, "bad-branch", "bad", 100).is_err()
         );
 
         // tags
-        let repo = repo.add_tag(SpecVersionBin::current(), "tag1", &id1, "tag1", 100)?;
-        let repo = repo.add_tag(SpecVersionBin::current(), "tag2", &id2, "tag2", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "tag1", &id1, "tag1", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "tag2", &id2, "tag2", 100)?;
         assert!(
             repo.add_tag(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 "bad-snap",
                 &SnapshotId::random(),
                 "bad",
@@ -2449,8 +3127,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            repo.add_tag(SpecVersionBin::current(), "tag1", &id1, "tag1-again", 100)
-                .is_err()
+            repo.add_tag(SpecVersionBin::V2, "tag1", &id1, "tag1-again", 100).is_err()
         );
         assert_eq!(repo.resolve_tag("tag1")?, id1.clone());
         assert_eq!(repo.resolve_tag("tag2")?, id2.clone());
@@ -2460,21 +3137,19 @@ mod tests {
         );
 
         // delete tags
-        let repo = repo.add_tag(SpecVersionBin::current(), "tag3", &id1, "tag3", 100)?;
-        let repo =
-            repo.delete_tag(SpecVersionBin::current(), "tag3", "delete-tag3", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "tag3", &id1, "tag3", 100)?;
+        let repo = repo.delete_tag(SpecVersionBin::V2, "tag3", "delete-tag3", 100)?;
         assert_eq!(
             repo.all_tags()?.map(|(n, _)| n).collect::<HashSet<_>>(),
             ["tag1", "tag2"].into()
         );
         // cannot add deleted
         assert!(
-            repo.add_tag(SpecVersionBin::current(), "tag3", &id1, "tag3-again", 100)
-                .is_err()
+            repo.add_tag(SpecVersionBin::V2, "tag3", &id1, "tag3-again", 100).is_err()
         );
         // cannot delete deleted
         assert!(
-            repo.delete_tag(SpecVersionBin::current(), "tag3", "delete-tag3-again", 100)
+            repo.delete_tag(SpecVersionBin::V2, "tag3", "delete-tag3-again", 100)
                 .is_err()
         );
         assert_eq!(
@@ -2495,6 +3170,7 @@ mod tests {
             message: "snap 1".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
 
         let num_updates_per_file: u16 = 10;
@@ -2502,7 +3178,7 @@ mod tests {
 
         // check updates for a new repo
         let mut repo = RepoInfo::initial(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             snap1,
             num_updates_per_file,
             None::<&()>,
@@ -2517,7 +3193,7 @@ mod tests {
         // fill the first page of updates by adding branches
         for i in 1..=(n - 1) {
             repo = repo.add_branch(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 i.to_string().as_str(),
                 &id1,
                 (i - 1).to_string().as_str(),
@@ -2550,7 +3226,7 @@ mod tests {
 
         // Now, if we add another change, it won't fit in the first "page" of repo updates
         repo = repo.add_tag(
-            SpecVersionBin::current(),
+            SpecVersionBin::V2,
             "tag",
             &id1,
             "first-branches",
@@ -2602,14 +3278,10 @@ mod tests {
             message: "snap 1".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
-        let mut repo = RepoInfo::initial(
-            SpecVersionBin::current(),
-            snap1,
-            100,
-            None::<&()>,
-            Some(t0),
-        );
+        let mut repo =
+            RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, Some(t0));
 
         // An update not after the top of the ops log goes one microsecond after
         // it: a clock that did not advance (equal), one inside the same
@@ -2629,9 +3301,10 @@ mod tests {
                 message: "snap".to_string(),
                 metadata: Default::default(),
                 pruned_ancestor_tx_logs: vec![],
+                merge_source: None,
             };
             repo = repo.add_snapshot(
-                SpecVersionBin::current(),
+                SpecVersionBin::V2,
                 snap,
                 Some("main"),
                 UpdateType::NewCommitUpdate {
@@ -2660,14 +3333,13 @@ mod tests {
             message: "snap 1".to_string(),
             metadata: Default::default(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         };
 
-        let repo =
-            RepoInfo::initial(SpecVersionBin::current(), snap1, 100, None::<&()>, None);
+        let repo = RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, None);
 
         // Add a branch to have more than one ops log entry
-        let repo =
-            repo.add_branch(SpecVersionBin::current(), "dev", &id1, "backup0", 100)?;
+        let repo = repo.add_branch(SpecVersionBin::V2, "dev", &id1, "backup0", 100)?;
 
         let updates_before: Vec<_> =
             repo.latest_updates()?.collect::<Result<Vec<_>, _>>()?;
@@ -2680,11 +3352,8 @@ mod tests {
             set_at: Utc::now(),
             limited_availability_reason: Some("maintenance".to_string()),
         };
-        let repo_normal = repo.set_status(
-            SpecVersionBin::current(),
-            &new_status,
-            Some(("backup1", 100)),
-        )?;
+        let repo_normal =
+            repo.set_status(SpecVersionBin::V2, &new_status, Some(("backup1", 100)))?;
         let updates_after_normal: Vec<_> =
             repo_normal.latest_updates()?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(updates_after_normal.len(), num_updates_before + 1);
@@ -2705,8 +3374,7 @@ mod tests {
             set_at: Utc::now(),
             limited_availability_reason: None,
         };
-        let repo_silent =
-            repo.set_status(SpecVersionBin::current(), &silent_status, None)?;
+        let repo_silent = repo.set_status(SpecVersionBin::V2, &silent_status, None)?;
 
         let updates_after_silent: Vec<_> =
             repo_silent.latest_updates()?.collect::<Result<Vec<_>, _>>()?;
@@ -2725,5 +3393,638 @@ mod tests {
         assert!(silent_result_status.limited_availability_reason.is_none());
 
         Ok(())
+    }
+
+    fn read_only(reason: &str) -> RepoStatus {
+        RepoStatus {
+            availability: RepoAvailability::ReadOnly,
+            set_at: DateTime::from_timestamp_micros(5_000_000).unwrap(),
+            limited_availability_reason: Some(reason.to_string()),
+        }
+    }
+
+    /// A repo info with a branch `dev`, a tag `t` and a `ReadOnly` status with a
+    /// reason.
+    fn read_only_repo() -> Result<(RepoInfo, SnapshotId), Box<dyn std::error::Error>> {
+        let snap1 = a_snapshot_info("snap 1");
+        let id1 = snap1.id.clone();
+        let repo = RepoInfo::initial(SpecVersionBin::V2, snap1, 100, None::<&()>, None);
+        let repo = repo.add_branch(SpecVersionBin::V2, "dev", &id1, "b0", 100)?;
+        let repo = repo.add_tag(SpecVersionBin::V2, "t", &id1, "b1", 100)?;
+        let repo = repo.set_status(
+            SpecVersionBin::V2,
+            &read_only("maintenance"),
+            Some(("b2", 100)),
+        )?;
+        Ok((repo, id1))
+    }
+
+    fn status_entries(
+        info: &RepoInfo,
+    ) -> Result<Vec<StoredRepoStatus>, Box<dyn std::error::Error>> {
+        Ok(info
+            .latest_updates()?
+            .map_ok(|(update, _, _)| update)
+            .filter_map_ok(|update| match update {
+                UpdateType::RepoStatusChangedUpdate { status } => Some(status),
+                _ => None,
+            })
+            .try_collect()?)
+    }
+
+    type Mutator = Box<dyn Fn(&RepoInfo) -> IcechunkResult<RepoInfo>>;
+
+    #[test]
+    fn every_mutator_keeps_the_stored_status() -> Result<(), Box<dyn std::error::Error>> {
+        let (base, id1) = read_only_repo()?;
+        let v = SpecVersionBin::V2;
+        let snap2 = SnapshotInfo { parent_id: Some(id1.clone()), ..a_snapshot_info("2") };
+        let new_status = RepoStatus {
+            availability: RepoAvailability::Online,
+            set_at: DateTime::from_timestamp_micros(9_000_000).unwrap(),
+            limited_availability_reason: None,
+        };
+        let id = id1.clone();
+        let mutators: Vec<(&str, Mutator)> = vec![
+            (
+                "update_feature_flag",
+                Box::new(move |r| r.update_feature_flag(v, 3, Some(false), "bk", 100)),
+            ),
+            (
+                "add_snapshot",
+                Box::new(move |r| {
+                    r.add_snapshot(
+                        v,
+                        snap2.clone(),
+                        Some("main"),
+                        UpdateType::NewCommitUpdate {
+                            branch: "main".to_string(),
+                            new_snap_id: snap2.id.clone(),
+                        },
+                        None,
+                        "bk",
+                        100,
+                    )
+                }),
+            ),
+            ("add_branch", Box::new(move |r| r.add_branch(v, "other", &id, "bk", 100))),
+            ("delete_branch", Box::new(move |r| r.delete_branch(v, "dev", "bk", 100))),
+            (
+                "update_branch",
+                Box::new({
+                    let id = id1.clone();
+                    move |r| r.update_branch(v, "dev", &id, "bk", 100)
+                }),
+            ),
+            (
+                "add_tag",
+                Box::new({
+                    let id = id1.clone();
+                    move |r| r.add_tag(v, "t2", &id, "bk", 100)
+                }),
+            ),
+            ("delete_tag", Box::new(move |r| r.delete_tag(v, "t", "bk", 100))),
+            (
+                "set_metadata",
+                Box::new(move |r| {
+                    r.set_metadata(
+                        v,
+                        &[("k".to_string(), serde_json::json!(1))].into(),
+                        "bk",
+                        100,
+                    )
+                }),
+            ),
+            (
+                "set_config",
+                Box::new(move |r| {
+                    r.set_config(v, &HashMap::from([("k", 1u32)]), "bk", 100)
+                }),
+            ),
+            (
+                "set_status",
+                Box::new({
+                    let s = new_status.clone();
+                    move |r| r.set_status(v, &s, Some(("bk", 100)))
+                }),
+            ),
+        ];
+        assert_eq!(mutators.len(), 10);
+
+        for (name, mutate) in mutators {
+            let after = RepoInfo::from_buffer(mutate(&base)?.bytes().to_vec())?;
+            if name == "set_status" {
+                assert_eq!(after.status()?, new_status);
+                assert_eq!(status_entries(&after)?[0], after.raw_status()?);
+            } else {
+                assert_eq!(after.raw_status()?, base.raw_status()?, "{name}");
+                assert_eq!(after.status()?, read_only("maintenance"), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_status_round_trips() -> Result<(), Box<dyn std::error::Error>> {
+        let at = DateTime::from_timestamp_micros(3_000_000).unwrap();
+        let online = RepoStatus {
+            availability: RepoAvailability::Online,
+            set_at: at,
+            limited_availability_reason: None,
+        };
+        let plain = RepoInfo::initial(
+            SpecVersionBin::V2,
+            a_snapshot_info("1"),
+            100,
+            None::<&()>,
+            Some(at),
+        );
+        let plain = RepoInfo::from_buffer(plain.bytes().to_vec())?;
+        let raw = plain.raw_status()?;
+        assert_eq!(raw.availability, generated::RepoAvailability::Online);
+        assert_eq!(raw.limited_availability_reason, None);
+        assert_eq!(raw.repo_status(), online);
+        assert_eq!(plain.status()?, online);
+        assert_eq!(plain.latest_updates()?.count(), 1);
+
+        let plain =
+            plain.set_status(SpecVersionBin::V2, &read_only("why"), Some(("b", 100)))?;
+        let plain = RepoInfo::from_buffer(plain.bytes().to_vec())?;
+        assert_eq!(plain.status()?, read_only("why"));
+        assert_eq!(plain.raw_status()?.repo_status(), read_only("why"));
+        Ok(())
+    }
+
+    fn at(micros: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_micros(micros).unwrap()
+    }
+
+    fn stored(
+        availability: u8,
+        set_at: DateTime<Utc>,
+        reason: Option<&str>,
+    ) -> StoredRepoStatus {
+        StoredRepoStatus::for_tests(
+            generated::RepoAvailability(availability),
+            set_at,
+            reason.map(String::from),
+        )
+    }
+
+    fn plain_repo() -> RepoInfo {
+        RepoInfo::initial(
+            SpecVersionBin::V2,
+            a_snapshot_info("1"),
+            100,
+            None::<&()>,
+            Some(at(1_000_000)),
+        )
+    }
+
+    fn is_malformed<T>(result: &IcechunkResult<T>) -> bool {
+        matches!(
+            result,
+            Err(IcechunkFormatError {
+                kind: IcechunkFormatErrorKind::MalformedRepoInfo(_),
+                ..
+            })
+        )
+    }
+
+    #[test]
+    fn offline_and_undefined_availability_read_as_read_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let set_at = at(5_000_000);
+        let cases = [
+            (2, None, "availability Offline (2) is reserved, read as ReadOnly"),
+            (
+                2,
+                Some("down"),
+                "availability Offline (2) is reserved, read as ReadOnly; down",
+            ),
+            (9, None, "undefined availability 9, read as ReadOnly"),
+            (255, Some("x"), "undefined availability 255, read as ReadOnly; x"),
+        ];
+        for (raw, reason, expected) in cases {
+            let expected = RepoStatus {
+                availability: RepoAvailability::ReadOnly,
+                set_at,
+                limited_availability_reason: Some(expected.to_string()),
+            };
+            let info =
+                plain_repo().with_raw_status_for_tests(&stored(raw, set_at, reason))?;
+            let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
+            assert_eq!(info.status()?, expected);
+            assert_eq!(info.raw_status()?.availability.0, raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repo_info_spec_version_is_2() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(plain_repo().spec_version()?, SpecVersionBin::V2);
+        for found in [0, 1, 3] {
+            let (info, _) = crafted_repo(&[-1], &[-1], 0, 0, found)?;
+            assert!(
+                matches!(
+                    info.spec_version(),
+                    Err(IcechunkFormatError {
+                        kind: IcechunkFormatErrorKind::InvalidRepoInfoSpecVersion { found: f },
+                        ..
+                    }) if f == found
+                ),
+                "{found}"
+            );
+        }
+        for found in [SpecVersionBin::current() as u8 + 1, u8::MAX] {
+            let (info, _) = crafted_repo(&[-1], &[-1], 0, 0, found)?;
+            assert!(
+                matches!(
+                    info.spec_version(),
+                    Err(IcechunkFormatError {
+                        kind: IcechunkFormatErrorKind::InvalidSpecVersion { found: f, .. },
+                        ..
+                    }) if f == found
+                ),
+                "{found}"
+            );
+        }
+        Ok(())
+    }
+
+    type CraftedUpdates = for<'b> fn(
+        &mut flatbuffers::FlatBufferBuilder<'b>,
+    ) -> Vec<WIPOffset<generated::Update<'b>>>;
+
+    /// A repo info whose ops log is built by `updates`, unverified.
+    fn crafted(updates: CraftedUpdates) -> IcechunkResult<RepoInfo> {
+        RepoInfo::from_parts(
+            SpecVersionBin::V2,
+            [],
+            [("main", 0)],
+            [],
+            [a_snapshot_info("1")],
+            &Default::default(),
+            |builder| {
+                let updates = updates(builder);
+                Ok((builder.create_vector(&updates), None))
+            },
+            None,
+            None::<std::iter::Empty<u16>>,
+            None::<std::iter::Empty<u16>>,
+            &StoredRepoStatus::new(&read_only("r")),
+        )
+    }
+
+    fn update<'b>(
+        builder: &mut flatbuffers::FlatBufferBuilder<'b>,
+        update_type_type: generated::UpdateType,
+        update_type: WIPOffset<UnionWIPOffset>,
+        backup_path: Option<&str>,
+    ) -> WIPOffset<generated::Update<'b>> {
+        let backup_path = backup_path.map(|p| builder.create_string(p));
+        generated::Update::create(
+            builder,
+            &generated::UpdateArgs {
+                update_type_type,
+                update_type: Some(update_type),
+                updated_at: 1_000_000,
+                backup_path,
+            },
+        )
+    }
+
+    fn gc_ran(
+        builder: &mut flatbuffers::FlatBufferBuilder<'_>,
+    ) -> WIPOffset<UnionWIPOffset> {
+        generated::GCRanUpdate::create(builder, &generated::GCRanUpdateArgs {})
+            .as_union_value()
+    }
+
+    #[test]
+    fn crafted_ops_log_entries_are_errors_not_panics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // a union tag without its table fails verification
+        let tag_without_table = crafted(|b| {
+            // the generated builder refuses to omit a required field
+            let start = b.start_table();
+            b.push_slot(
+                generated::Update::VT_UPDATE_TYPE_TYPE,
+                generated::UpdateType::TagCreatedUpdate,
+                generated::UpdateType::NONE,
+            );
+            b.push_slot(generated::Update::VT_UPDATED_AT, 1_000_000u64, 0);
+            vec![WIPOffset::new(b.end_table(start).value())]
+        })?;
+        assert!(RepoInfo::from_buffer(tag_without_table.bytes().to_vec()).is_err());
+
+        let status_without_status = crafted(|b| {
+            let up = generated::RepoStatusChangedUpdate::create(
+                b,
+                &generated::RepoStatusChangedUpdateArgs { status: None },
+            )
+            .as_union_value();
+            vec![update(b, generated::UpdateType::RepoStatusChangedUpdate, up, None)]
+        })?;
+        let unknown_tag = crafted(|b| {
+            let up = gc_ran(b);
+            vec![update(b, generated::UpdateType(200), up, None)]
+        })?;
+        for info in [status_without_status, unknown_tag] {
+            let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
+            assert!(info.latest_updates()?.try_collect::<_, Vec<_>, _>().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_ops_log_is_an_error_when_changing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let v = SpecVersionBin::V2;
+        let empty = crafted(|_| vec![])?;
+        let newest_with_backup = crafted(|b| {
+            let up = gc_ran(b);
+            vec![update(b, generated::UpdateType::GCRanUpdate, up, Some("bk"))]
+        })?;
+        for info in [empty, newest_with_backup] {
+            let info = RepoInfo::from_buffer(info.bytes().to_vec())?;
+            let id = info.resolve_branch("main")?;
+            assert!(matches!(
+                info.add_branch(v, "dev", &id, "bk2", 100),
+                Err(IcechunkFormatError {
+                    kind: IcechunkFormatErrorKind::MalformedRepoInfo(_),
+                    ..
+                })
+            ));
+        }
+        let empty = RepoInfo::from_buffer(crafted(|_| vec![])?.bytes().to_vec())?;
+        assert!(matches!(
+            empty.set_status(v, &read_only("r2"), None),
+            Err(IcechunkFormatError {
+                kind: IcechunkFormatErrorKind::MalformedRepoInfo(_),
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn deepest_path_of_a_large_ops_log_verifies() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let v = SpecVersionBin::V2;
+        let mut repo = RepoInfo::initial(
+            v,
+            a_snapshot_info("1"),
+            1000,
+            None::<&()>,
+            Some(at(1_000_000)),
+        );
+        for i in 0..999 {
+            repo = repo.set_status(
+                v,
+                &RepoStatus {
+                    availability: RepoAvailability::ReadOnly,
+                    set_at: at(2_000_000 + i),
+                    limited_availability_reason: Some(format!("reason {i}")),
+                },
+                Some((&format!("b{i}"), 1000)),
+            )?;
+        }
+        let repo = RepoInfo::from_buffer(repo.bytes().to_vec())?;
+        let entries = status_entries(&repo)?;
+        assert_eq!(repo.latest_updates()?.count(), 1000);
+        assert_eq!(entries.len(), 999);
+        assert!(entries.iter().all(|s| s.limited_availability_reason.is_some()));
+
+        // Repo → Update → RepoStatusChangedUpdate → status
+        let depth = |max_depth| {
+            let opts = VerifierOptions { max_depth, ..ROOT_OPTIONS };
+            flatbuffers::root_with_opts::<generated::Repo<'_>>(&opts, repo.bytes())
+                .is_ok()
+        };
+        assert!(depth(4));
+        assert!(!depth(3));
+        Ok(())
+    }
+
+    fn snapshot_ref<'b>(
+        builder: &mut flatbuffers::FlatBufferBuilder<'b>,
+        name: &str,
+        snapshot_index: u32,
+    ) -> WIPOffset<generated::Ref<'b>> {
+        let name = builder.create_string(name);
+        generated::Ref::create(
+            builder,
+            &generated::RefArgs { name: Some(name), snapshot_index },
+        )
+    }
+
+    /// A verified repo info whose snapshots (sorted ids, returned) have the
+    /// given parent offsets, with `main` and tag `t` at the given indexes.
+    fn crafted_snapshots(
+        parent_offsets: &[i32],
+        main: u32,
+        tag: u32,
+    ) -> Result<(RepoInfo, Vec<SnapshotId>), Box<dyn std::error::Error>> {
+        let merge_offsets = vec![-1; parent_offsets.len()];
+        crafted_repo(parent_offsets, &merge_offsets, main, tag, SpecVersionBin::V2 as u8)
+    }
+
+    /// Like `crafted_snapshots`, with the given merge source offsets and
+    /// stored spec version.
+    fn crafted_repo(
+        parent_offsets: &[i32],
+        merge_source_offsets: &[i32],
+        main: u32,
+        tag: u32,
+        spec_version: u8,
+    ) -> Result<(RepoInfo, Vec<SnapshotId>), Box<dyn std::error::Error>> {
+        let mut ids: Vec<_> =
+            parent_offsets.iter().map(|_| SnapshotId::random()).collect();
+        ids.sort_by_key(|id| id.0);
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let snapshots: Vec<_> = ids
+            .iter()
+            .zip(parent_offsets.iter().zip(merge_source_offsets))
+            .map(|(id, (parent_offset, merge_source_offset))| {
+                let oid = generated::ObjectId12::new(&id.0);
+                let message = b.create_string("m");
+                generated::SnapshotInfo::create(
+                    &mut b,
+                    &generated::SnapshotInfoArgs {
+                        id: Some(&oid),
+                        parent_offset: *parent_offset,
+                        flushed_at: 1_000_000,
+                        message: Some(message),
+                        metadata: None,
+                        pruned_ancestor_tx_logs: None,
+                        merge_source_offset: *merge_source_offset,
+                    },
+                )
+            })
+            .collect();
+        let snapshots = b.create_vector(&snapshots);
+        let branches = [snapshot_ref(&mut b, "main", main)];
+        let branches = b.create_vector(&branches);
+        let tags = [snapshot_ref(&mut b, "t", tag)];
+        let tags = b.create_vector(&tags);
+        let deleted_tags = b.create_vector::<flatbuffers::ForwardsUOffset<&str>>(&[]);
+        let status = StoredRepoStatus::new(&read_only("r")).to_fb(&mut b);
+        let up = generated::RepoInitializedUpdate::create(
+            &mut b,
+            &generated::RepoInitializedUpdateArgs {},
+        )
+        .as_union_value();
+        let updates =
+            [update(&mut b, generated::UpdateType::RepoInitializedUpdate, up, None)];
+        let latest_updates = b.create_vector(&updates);
+        let repo = generated::Repo::create(
+            &mut b,
+            &generated::RepoArgs {
+                spec_version,
+                tags: Some(tags),
+                branches: Some(branches),
+                deleted_tags: Some(deleted_tags),
+                snapshots: Some(snapshots),
+                status: Some(status),
+                latest_updates: Some(latest_updates),
+                ..Default::default()
+            },
+        );
+        b.finish(repo, Some("Ichk"));
+        Ok((RepoInfo::from_buffer(b.finished_data().to_vec())?, ids))
+    }
+
+    #[test]
+    fn out_of_range_snapshot_indexes_are_errors_not_panics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parse_error = |offsets: &[i32], main, tag| {
+            crafted_snapshots(offsets, main, tag)
+                .err()
+                .and_then(|e| e.downcast::<IcechunkFormatError>().ok())
+                .map(|e| e.kind)
+        };
+
+        // parsing rejects branch and tag indexes past the end
+        for (main, tag) in [(1, 0), (0, 3)] {
+            let err = parse_error(&[-1], main, tag);
+            assert!(
+                matches!(
+                    err,
+                    Some(IcechunkFormatErrorKind::InvalidFlatBuffer(
+                        flatbuffers::InvalidFlatbuffer::RangeOutOfBounds { .. }
+                    ))
+                ),
+                "{main} {tag}: {err:?}"
+            );
+        }
+
+        // parsing rejects parent offsets past the end, or negative other than -1
+        for offsets in [&[1], &[5], &[-2], &[i32::MIN]] {
+            let err = parse_error(offsets, 0, 0);
+            assert!(
+                matches!(err, Some(IcechunkFormatErrorKind::MalformedRepoInfo(_))),
+                "{offsets:?}: {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_parent_cycles_are_errors_not_hangs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // a self-parent, a two-cycle, and a two-cycle beside a root
+        for (offsets, in_cycle) in
+            [(vec![0], vec![0]), (vec![1, 0], vec![0, 1]), (vec![-1, 2, 1], vec![1, 2])]
+        {
+            let (info, ids) = crafted_snapshots(&offsets, 0, 0)?;
+            for ix in in_cycle {
+                assert!(is_malformed(
+                    &info.ancestry(&ids[ix])?.try_collect::<_, Vec<_>, _>()
+                ));
+                info.find_snapshot(&ids[ix])?;
+            }
+        }
+        let (info, ids) = crafted_snapshots(&[-1, 2, 1], 0, 0)?;
+        assert_eq!(info.ancestry(&ids[0])?.try_collect::<_, Vec<_>, _>()?.len(), 1);
+        Ok(())
+    }
+
+    fn with_config(config: Option<&serde_json::Value>) -> RepoInfo {
+        RepoInfo::initial(
+            SpecVersionBin::V2,
+            a_snapshot_info("initial"),
+            100,
+            config,
+            None,
+        )
+    }
+
+    #[test]
+    fn num_updates_per_repo_info_file_reads_the_configured_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for n in [0, 7, 1_000, u16::MAX] {
+            let info = with_config(Some(&serde_json::json!({
+                "inline_chunk_threshold_bytes": 12,
+                "num_updates_per_repo_info_file": n,
+            })));
+            assert_eq!(info.num_updates_per_repo_info_file()?, Some(n));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn num_updates_per_repo_info_file_is_none_when_unset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(with_config(None).num_updates_per_repo_info_file()?, None);
+        let empty = serde_json::json!({});
+        assert_eq!(with_config(Some(&empty)).num_updates_per_repo_info_file()?, None);
+        let other_keys = serde_json::json!({"inline_chunk_threshold_bytes": 12});
+        assert_eq!(
+            with_config(Some(&other_keys)).num_updates_per_repo_info_file()?,
+            None
+        );
+        // how serde writes an unset `Option` field
+        let null = serde_json::json!({"num_updates_per_repo_info_file": null});
+        assert_eq!(with_config(Some(&null)).num_updates_per_repo_info_file()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn num_updates_per_repo_info_file_ignores_keys_it_does_not_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // values no `RepositoryConfig` decodes, next to the one key we read
+        let config = serde_json::json!({
+            "caching": "not a caching config",
+            "compression": [1, 2, 3],
+            "a_key_from_the_future": {"nested": true},
+            "num_updates_per_repo_info_file": 5,
+        });
+        assert_eq!(with_config(Some(&config)).num_updates_per_repo_info_file()?, Some(5));
+        Ok(())
+    }
+
+    #[test]
+    fn num_updates_per_repo_info_file_it_cannot_decode_reads_as_unset() {
+        for value in [
+            serde_json::json!("1000"),
+            serde_json::json!(-1),
+            serde_json::json!(65_536),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!([1]),
+            serde_json::json!({"n": 1}),
+        ] {
+            let config = serde_json::json!({ "num_updates_per_repo_info_file": value });
+            let res = with_config(Some(&config)).num_updates_per_repo_info_file();
+            assert!(matches!(res, Ok(None)), "{value}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_is_not_a_map_reads_as_unset() {
+        let res = with_config(Some(&serde_json::json!([1, 2])))
+            .num_updates_per_repo_info_file();
+        assert!(matches!(res, Ok(None)), "{res:?}");
     }
 }

@@ -1,5 +1,6 @@
 from icechunk._icechunk_python import (
     ChunkRef,
+    NativeChunkSpec,
     VirtualChunkContainer,
     VirtualChunkRef,
     VirtualChunkSpec,
@@ -7,6 +8,7 @@ from icechunk._icechunk_python import (
 
 __all__ = [
     "ChunkRef",
+    "NativeChunkSpec",
     "VirtualChunkContainer",
     "VirtualChunkRef",
     "VirtualChunkSpec",

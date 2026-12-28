@@ -45,13 +45,13 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
     status = session.status()
     assert status.new_groups == {"/"}
     assert status.new_arrays == {"/air_temp"}
-    assert list(status.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(status.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(status.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(status.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert status.deleted_groups == set()
     assert status.deleted_arrays == set()
-    assert status.updated_arrays == set()
+    assert status.arrays_with_updated_metadata == set()
     assert status.updated_groups == set()
 
     if using_flush:
@@ -147,7 +147,14 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
         "Repository initialized",
     ]
     assert parents[-1].id == "1CECHNKREP0F1RSTCMT0"
-    assert [len(repo.list_manifest_files(snap.id)) for snap in parents] == [1, 1, 1, 0]
+    # IC2 only: ic3 has no manifests
+    if repo.spec_version < 3:
+        assert [len(repo.list_manifest_files(snap.id)) for snap in parents] == [
+            1,
+            1,
+            1,
+            0,
+        ]
     assert sorted(parents, key=lambda p: p.written_at) == list(reversed(parents))
     assert len(set([snap.id for snap in parents])) == 4
     assert list(repo.ancestry(tag="v1.0")) == parents
@@ -156,14 +163,22 @@ def test_timetravel(using_flush: bool, any_spec_version: int | None) -> None:
     diff = repo.diff(to_tag="v1.0", from_snapshot_id=parents[-1].id)
     assert diff.new_groups == {"/"}
     assert diff.new_arrays == {"/air_temp"}
-    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(diff.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(diff.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
     assert diff.updated_groups == set()
+    # spec version 3 diffs list the arrays, not their chunks
+    chunks = (
+        "    /air_temp\n\n"
+        if repo.spec_version >= 3
+        else "    /air_temp:\n"
+        + "".join(f"        [0, {j}]\n" for j in range(10))
+        + "        ... 90 more\n"
+    )
     assert (
         repr(diff)
         == """\
@@ -174,19 +189,8 @@ Arrays created:
     /air_temp
 
 Chunks updated:
-    /air_temp:
-        [0, 0]
-        [0, 1]
-        [0, 2]
-        [0, 3]
-        [0, 4]
-        [0, 5]
-        [0, 6]
-        [0, 7]
-        [0, 8]
-        [0, 9]
-        ... 90 more
 """
+        + chunks
     )
 
     session = repo.writable_session("main")
@@ -208,9 +212,18 @@ Arrays deleted:
 """
     )
 
-    with pytest.raises(ic.IcechunkError, match="doesn't include"):
-        # if we call diff in the wrong order it fails with a message
-        repo.diff(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+    if repo.spec_version < 3:
+        with pytest.raises(ic.IcechunkError, match="doesn't include"):
+            # if we call diff in the wrong order it fails with a message
+            repo.diff(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+    else:
+        # spec version 3 diffs any two snapshots
+        diff = repo.diff(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+        assert diff.deleted_groups == {"/"}
+        assert diff.deleted_arrays == {"/air_temp"}
+        assert diff.new_groups == set()
+        assert diff.new_arrays == set()
+        assert diff.arrays_with_updated_chunks == set()
 
     # check async ancestry works
     assert list(repo.ancestry(snapshot_id=feature_snapshot_id)) == asyncio.run(
@@ -374,15 +387,17 @@ def test_empty_commit(any_spec_version: int | None) -> None:
     # Verify the empty commit was created with correct parent
     snap2_info = repo.lookup_snapshot(snap2)
     assert snap2_info.parent_id == snap1
+    assert snap2_info.merge_source is None
 
     # Verify there are no changes between the two snapshots
     diff = repo.diff(from_snapshot_id=snap1, to_snapshot_id=snap2)
     assert diff.is_empty()
 
 
-def test_set_metadata() -> None:
+def test_set_metadata(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -391,9 +406,10 @@ def test_set_metadata() -> None:
     assert repo.metadata == {"user": "test"}
 
 
-async def test_set_metadata_async() -> None:
+async def test_set_metadata_async(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -401,9 +417,10 @@ async def test_set_metadata_async() -> None:
     assert await repo.get_metadata_async() == {"user": "test"}
 
 
-async def test_update_metadata() -> None:
+async def test_update_metadata(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -415,9 +432,10 @@ async def test_update_metadata() -> None:
     assert repo.get_metadata() == {"user": "test", "foo": 43}
 
 
-async def test_update_metadata_async() -> None:
+async def test_update_metadata_async(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
     assert repo.metadata == {}
 
@@ -454,13 +472,13 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
     status = session.status()
     assert status.new_groups == {"/"}
     assert status.new_arrays == {"/air_temp"}
-    assert list(status.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(status.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(status.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(status.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert status.deleted_groups == set()
     assert status.deleted_arrays == set()
-    assert status.updated_arrays == set()
+    assert status.arrays_with_updated_metadata == set()
     assert status.updated_groups == set()
 
     if using_flush:
@@ -553,7 +571,14 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
         "Repository initialized",
     ]
     assert parents[-1].id == "1CECHNKREP0F1RSTCMT0"
-    assert [len(repo.list_manifest_files(snap.id)) for snap in parents] == [1, 1, 1, 0]
+    # IC2 only: ic3 has no manifests
+    if repo.spec_version < 3:
+        assert [len(repo.list_manifest_files(snap.id)) for snap in parents] == [
+            1,
+            1,
+            1,
+            0,
+        ]
     assert sorted(parents, key=lambda p: p.written_at) == list(reversed(parents))
     assert len(set([snap.id for snap in parents])) == 4
     assert [parent async for parent in repo.async_ancestry(tag="v1.0")] == parents
@@ -564,14 +589,22 @@ async def test_timetravel_async(using_flush: bool, any_spec_version: int | None)
     diff = await repo.diff_async(to_tag="v1.0", from_snapshot_id=parents[-1].id)
     assert diff.new_groups == {"/"}
     assert diff.new_arrays == {"/air_temp"}
-    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(diff.updated_chunks["/air_temp"]) == sorted(
+    assert sorted(diff.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(diff.updated_chunks_of("/air_temp")) == sorted(
         [[i, j] for i in range(10) for j in range(10)]
     )
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
     assert diff.updated_groups == set()
+    # spec version 3 diffs list the arrays, not their chunks
+    chunks = (
+        "    /air_temp\n\n"
+        if repo.spec_version >= 3
+        else "    /air_temp:\n"
+        + "".join(f"        [0, {j}]\n" for j in range(10))
+        + "        ... 90 more\n"
+    )
     assert (
         repr(diff)
         == """\
@@ -582,19 +615,8 @@ Arrays created:
     /air_temp
 
 Chunks updated:
-    /air_temp:
-        [0, 0]
-        [0, 1]
-        [0, 2]
-        [0, 3]
-        [0, 4]
-        [0, 5]
-        [0, 6]
-        [0, 7]
-        [0, 8]
-        [0, 9]
-        ... 90 more
 """
+        + chunks
     )
 
     session = await repo.writable_session_async("main")
@@ -614,9 +636,18 @@ Arrays deleted:
 """
     )
 
-    with pytest.raises(ic.IcechunkError, match="doesn't include"):
-        # if we call diff in the wrong order it fails with a message
-        await repo.diff_async(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+    if repo.spec_version < 3:
+        with pytest.raises(ic.IcechunkError, match="doesn't include"):
+            # if we call diff in the wrong order it fails with a message
+            await repo.diff_async(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+    else:
+        # spec version 3 diffs any two snapshots
+        diff = await repo.diff_async(from_tag="v1.0", to_snapshot_id=parents[-1].id)
+        assert diff.deleted_groups == {"/"}
+        assert diff.deleted_arrays == {"/air_temp"}
+        assert diff.new_groups == set()
+        assert diff.new_arrays == set()
+        assert diff.arrays_with_updated_chunks == set()
 
     tags = await repo.list_tags_async()
     assert tags == set(["v1.0"])
@@ -653,11 +684,21 @@ Arrays deleted:
         assert all(isinstance(o, e) for (o, e) in zip(ops, expected, strict=True))
 
 
-async def test_async_iterators_read_storage_on_first_anext(tmp_path: Path) -> None:
-    repo = await ic.Repository.create_async(
-        storage=ic.local_filesystem_storage(str(tmp_path))
-    )
-    (tmp_path / "repo").unlink()
+async def test_async_iterators_read_storage_on_first_anext(
+    tmp_path: Path, spec_version: int | None
+) -> None:
+    storage = ic.local_filesystem_storage(str(tmp_path))
+    repo = await ic.Repository.create_async(storage=storage, spec_version=spec_version)
+    if repo.spec_version < 3:
+        (tmp_path / "repo").unlink()
+    else:
+        # another writer's change, whose repo info root then fails to decode
+        other = await ic.Repository.open_async(storage=storage)
+        main = await other.lookup_branch_async("main")
+        await other.create_tag_async("t", snapshot_id=main)
+        roots = (tmp_path / "catalog" / "roots").glob("*/*/*")
+        newest = max(roots, key=lambda root: int(root.name))
+        newest.write_bytes(b"not a repo info")
 
     ops = repo.ops_log_async()
     ancestry = repo.async_ancestry(branch="main")
@@ -956,6 +997,8 @@ async def test_repository_lifecycle_async(any_spec_version: int | None) -> None:
 
 async def test_rewrite_manifests_async(any_spec_version: int | None) -> None:
     """Test Repository.rewrite_manifests_async method."""
+    if any_spec_version is None:
+        pytest.skip("IC2 only: ic3 has no manifests to rewrite")
     repo = await ic.Repository.create_async(
         storage=ic.in_memory_storage(),
         config=ic.RepositoryConfig(inline_chunk_threshold_bytes=0),
@@ -1070,12 +1113,18 @@ def test_amend(spec_version: int | None) -> None:
     diff = repo.diff(to_branch="main", from_snapshot_id=parents[-1].id)
     assert diff.new_groups == {"/", "/group"}
     assert diff.new_arrays == {"/air_temp", "/group/foo"}
-    assert list(diff.updated_chunks.keys()) == ["/air_temp"]
-    assert sorted(diff.updated_chunks["/air_temp"]) == sorted([[0, 0], [5, 5]])
+    assert sorted(diff.arrays_with_updated_chunks) == ["/air_temp"]
+    assert sorted(diff.updated_chunks_of("/air_temp")) == sorted([[0, 0], [5, 5]])
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
     assert diff.updated_groups == set()
+    # spec version 3 diffs list the arrays, not their chunks
+    chunks = (
+        "    /air_temp\n\n"
+        if repo.spec_version >= 3
+        else "    /air_temp:\n        [0, 0]\n        [5, 5]\n"
+    )
     assert (
         repr(diff)
         == """\
@@ -1088,10 +1137,8 @@ Arrays created:
     /group/foo
 
 Chunks updated:
-    /air_temp:
-        [0, 0]
-        [5, 5]
 """
+        + chunks
     )
 
 
@@ -1111,22 +1158,24 @@ async def test_long_ops_log(spec_version: int | None) -> None:
     updates = [update async for update in repo.ops_log_async()]
     assert len(updates) == NUM_BRANCHES + 1
 
-    assert isinstance(updates[0].kind, ic.UpdateType.BranchCreated)
-    assert updates[0].backup_path is None
-
+    assert all(
+        isinstance(update.kind, ic.UpdateType.BranchCreated) for update in updates[:-1]
+    )
     assert isinstance(updates[-1].kind, ic.UpdateType.RepoInitialized)
-    assert updates[-1].backup_path is not None
 
-    for i in range(1, NUM_BRANCHES):
-        assert updates[i].backup_path is not None
-        assert isinstance(updates[i].kind, ic.UpdateType.BranchCreated)
+    if spec_version is None:
+        assert all(update.backup_path is None for update in updates)
+    else:
+        assert updates[0].backup_path is None
+        assert all(update.backup_path is not None for update in updates[1:])
 
     # TODO: add check for next updates page path
 
 
-def test_ops_log_commit_snap_id() -> None:
+def test_ops_log_commit_snap_id(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")
@@ -1141,9 +1190,10 @@ def test_ops_log_commit_snap_id() -> None:
     assert change.kind.branch == "main"
 
 
-def test_ops_log_amend_snap_id() -> None:
+def test_ops_log_amend_snap_id(spec_version: int | None) -> None:
     repo = ic.Repository.create(
         storage=ic.in_memory_storage(),
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")

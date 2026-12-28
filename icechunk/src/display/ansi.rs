@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use super::ancestry_graph::{
-    AncestryGraph, AncestryNode, LayoutElement, TAG_COLOR_ANSI, palette_ansi,
+    AncestryGraph, AncestryNode, LayoutElement, MergeMark, TAG_COLOR_ANSI, merge_lanes,
+    palette_ansi, short_id,
 };
 
 const RESET: &str = "\x1b[0m";
@@ -41,6 +42,20 @@ fn format_labels(node: &AncestryNode, col_colors: &[usize], plain: bool) -> Stri
     if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) }
 }
 
+fn format_merge_mark(mark: &MergeMark<'_>, col_colors: &[usize], plain: bool) -> String {
+    let text = match mark.source {
+        Some((_, Some(branch))) => format!("⇠ {} ({branch})", mark.short_id),
+        _ => format!("⇠ {}", mark.short_id),
+    };
+    match (plain, mark.source) {
+        (true, _) => format!(" {text}"),
+        (false, Some((col, _))) => {
+            format!(" {}{text}{RESET}", palette_ansi(col_colors[col]))
+        }
+        (false, None) => format!(" {DIM}{text}{RESET}"),
+    }
+}
+
 /// A single column's rendering: glyph + trailing character, each with its own color.
 struct ColCell {
     glyph: char,
@@ -49,15 +64,121 @@ struct ColCell {
     trail_color: usize,
 }
 
-/// Render a graph line prefix: for each column, draw a glyph + trailing char.
-/// The closure returns a `ColCell` or `None` for blank (`  `).
+/// A merge edge drawn in its lane at grid position `pos`, over rows `top..=bottom`.
+struct LaneEdge {
+    top: usize,
+    bottom: usize,
+    pos: usize,
+    color: usize,
+}
+
+/// Merge edges in text: a dotted vertical `┆` in the edge's lane, joined to its
+/// two nodes by dotted horizontal `┄` connectors on their rows.
+struct Lanes {
+    num_columns: usize,
+    edges: Vec<LaneEdge>,
+}
+
+impl Lanes {
+    fn new(elements: &[LayoutElement], col_colors: &[usize]) -> Self {
+        let num_columns = col_colors.len();
+        let edges = elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::MergeEdge { from_row, from_col, to_row, lane, .. } => {
+                    Some(LaneEdge {
+                        top: *from_row.min(to_row),
+                        bottom: *from_row.max(to_row),
+                        pos: num_columns + lane,
+                        color: col_colors[*from_col],
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        Self { num_columns, edges }
+    }
+
+    /// Whether a lane runs from `row` to `row + 1`.
+    fn active_after(&self, row: usize) -> bool {
+        self.edges.iter().any(|e| e.top <= row && row < e.bottom)
+    }
+
+    fn connector_cell(&self, row: usize, pos: usize) -> Option<ColCell> {
+        self.edges.iter().find(|e| e.pos == pos && e.top <= row && row < e.bottom).map(
+            |e| ColCell {
+                glyph: '┆', glyph_color: e.color, trail: ' ', trail_color: 0
+            },
+        )
+    }
+
+    /// The cell at `pos` on a node row: lanes and horizontal connectors laid over
+    /// the branch cells.
+    fn node_cell(
+        &self,
+        row: usize,
+        node_col: usize,
+        pos: usize,
+        branch_cell: impl Fn(usize) -> Option<ColCell>,
+    ) -> Option<ColCell> {
+        let ends = || self.edges.iter().filter(|e| e.top == row || e.bottom == row);
+        let reach = ends().map(|e| e.pos).max();
+        // A horizontal connector leaves `q` to the right.
+        let leaves = |q: usize| reach.is_some_and(|r| q >= node_col && q < r);
+        // Horizontal segments take the colour of the nearest lane to their right.
+        let h_color = |q: usize| {
+            ends().filter(|e| e.pos >= q).min_by_key(|e| e.pos).map_or(0, |e| e.color)
+        };
+        let dotted = |q: usize| ColCell {
+            glyph: '┄',
+            glyph_color: h_color(q),
+            trail: '┄',
+            trail_color: h_color(q + 1),
+        };
+
+        if pos < self.num_columns {
+            let cell = branch_cell(pos);
+            if !leaves(pos) {
+                return cell;
+            }
+            return match cell {
+                None => Some(dotted(pos)),
+                Some(cell) if cell.trail == ' ' => {
+                    Some(ColCell { trail: '┄', trail_color: h_color(pos + 1), ..cell })
+                }
+                cell => cell,
+            };
+        }
+
+        let (trail, trail_color) =
+            if leaves(pos) { ('┄', h_color(pos + 1)) } else { (' ', 0) };
+        match self.edges.iter().find(|e| e.pos == pos && e.top <= row && row <= e.bottom)
+        {
+            Some(e) => {
+                let glyph = match (e.top == row, e.bottom == row, trail == '┄') {
+                    (true, _, false) => '╮',
+                    (true, _, true) => '┬',
+                    (_, true, false) => '╯',
+                    (_, true, true) => '┴',
+                    _ => '┆',
+                };
+                Some(ColCell { glyph, glyph_color: e.color, trail, trail_color })
+            }
+            None if leaves(pos) => Some(dotted(pos)),
+            None => None,
+        }
+    }
+}
+
+/// Render a graph line prefix: for each of `width` columns, draw a glyph + trailing
+/// char. The closure returns a `ColCell` or `None` for blank (`  `).
 fn render_prefix(
-    col_colors: &[usize],
+    width: usize,
     plain: bool,
     cell_for: impl Fn(usize) -> Option<ColCell>,
 ) -> String {
-    let mut out = String::with_capacity(col_colors.len() * 8);
-    for c in 0..col_colors.len() {
+    let mut out = String::with_capacity(width * 8);
+    for c in 0..width {
         if let Some(cell) = cell_for(c) {
             if plain {
                 out.push(cell.glyph);
@@ -89,6 +210,9 @@ impl fmt::Display for AncestryGraph {
 
         let col_colors = self.column_colors();
         let elements = self.layout();
+        let merge_marks = self.merge_marks();
+        let lanes = Lanes::new(&elements, &col_colors);
+        let width = col_colors.len() + merge_lanes(&elements);
 
         // Group Line elements by their from_row (connector rows between nodes).
         let mut connector_lines: HashMap<usize, Vec<&LayoutElement>> = HashMap::new();
@@ -102,7 +226,7 @@ impl fmt::Display for AncestryGraph {
                 LayoutElement::Fork { to_row, .. } => {
                     forks_at_node.entry(*to_row).or_default().push(elem);
                 }
-                LayoutElement::Node { .. } => {}
+                LayoutElement::Node { .. } | LayoutElement::MergeEdge { .. } => {}
             }
         }
 
@@ -134,7 +258,7 @@ impl fmt::Display for AncestryGraph {
                     .unwrap_or(0)
             };
 
-            let prefix = render_prefix(&col_colors, self.plain, |c| {
+            let branch_cell = |c: usize| -> Option<ColCell> {
                 // On a fork row, columns between ● and the rightmost ╯ use ─ as
                 // the trailing char, colored to match the nearest ╯ to the right.
                 let on_fork_row =
@@ -197,23 +321,36 @@ impl fmt::Display for AncestryGraph {
                     });
                 }
                 None
+            };
+            let prefix = render_prefix(width, self.plain, |p| {
+                lanes.node_cell(row, node.column, p, branch_cell)
             });
 
-            let short_id = &node.info.id.to_string()[..8];
+            let id = short_id(&node.info.id);
             let labels = format_labels(node, &col_colors, self.plain);
             let msg = truncate_message(&node.info.message, 60);
+            let merge = merge_marks[row]
+                .as_ref()
+                .map(|mark| format_merge_mark(mark, &col_colors, self.plain))
+                .unwrap_or_default();
             if self.plain {
-                writeln!(f, "{prefix}{short_id}{labels} {msg}")?;
+                writeln!(f, "{prefix}{id}{labels} {msg}{merge}")?;
             } else {
-                writeln!(f, "{prefix}{DIM}{short_id}{RESET}{labels} {msg}")?;
+                writeln!(f, "{prefix}{DIM}{id}{RESET}{labels} {msg}{merge}")?;
             }
 
             // Connector line: │ for active columns (no more ╱ here, forks are on node lines)
-            if let Some(elems) = connector_lines.get(&row) {
-                let line = render_prefix(&col_colors, self.plain, |c| {
-                    let is_pipe = elems.iter().any(
-                        |e| matches!(e, LayoutElement::Line { col, .. } if *col == c),
-                    );
+            let elems = connector_lines.get(&row);
+            if elems.is_some() || lanes.active_after(row) {
+                let line = render_prefix(width, self.plain, |c| {
+                    if c >= col_colors.len() {
+                        return lanes.connector_cell(row, c);
+                    }
+                    let is_pipe = elems.is_some_and(|elems| {
+                        elems.iter().any(
+                            |e| matches!(e, LayoutElement::Line { col, .. } if *col == c),
+                        )
+                    });
                     if is_pipe {
                         Some(ColCell {
                             glyph: '│',

@@ -159,10 +159,16 @@ def rebase_transfer_task(repo: icechunk.Repository) -> WireResult:
         if res == WireResult.NOT_ENOUGH_BALANCE:
             return res
         if res == WireResult.DONE:
+            # both fail the rebase on any conflict
+            rebase_with = (
+                icechunk.MergeConflictResolver()
+                if repo.spec_version >= icechunk.SpecVersion.v3
+                else icechunk.ConflictDetector()
+            )
             try:
                 session.commit(
                     f"wired ${amount}: {from_account} -> {to_account}",
-                    rebase_with=icechunk.ConflictDetector(),
+                    rebase_with=rebase_with,
                 )
                 return WireResult.DONE
             except icechunk.RebaseFailedError:

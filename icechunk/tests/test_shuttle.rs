@@ -11,6 +11,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use futures::future::try_join_all;
+use icechunk::format::format_constants::SpecVersionBin;
 use icechunk::format::manifest::ChunkPayload;
 use icechunk::format::repo_info::UpdateType;
 use icechunk::format::snapshot::ArrayShape;
@@ -19,6 +20,8 @@ use icechunk::repository::VersionInfo;
 use icechunk::{Repository, new_in_memory_storage};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use rstest::rstest;
+use rstest_reuse::{self, *};
 use shuttle::future::{block_on, spawn};
 use shuttle::{Config, Runner, scheduler};
 use std::collections::HashSet;
@@ -37,9 +40,10 @@ fn assert_ops_log_invariants(log: &[(DateTime<Utc>, UpdateType, Option<String>)]
     });
 
     // all non-None backup paths must be unique
-    let backup_paths: HashSet<_> =
-        log[..log.len() - 1].iter().map(|(_, _, path)| path.as_ref()).collect();
-    assert_eq!(backup_paths.len(), log.len() - 1);
+    let backup_paths: Vec<_> =
+        log.iter().filter_map(|(_, _, path)| path.as_ref()).collect();
+    let unique: HashSet<_> = backup_paths.iter().collect();
+    assert_eq!(unique.len(), backup_paths.len());
 
     // last entry (earliest) should always be RepoInitializedUpdate
     if let Some((_, update_type, _backup_path)) = log.last() {
@@ -77,22 +81,41 @@ async fn mk_commit(
             Some(ChunkPayload::Inline("foo".into())),
         )
         .await?;
-    Ok(session
-        .commit("write chunk")
-        .rebase(&icechunk::conflicts::detector::ConflictDetector, 3)
-        .execute()
-        .await?)
+    let commit = session.commit("write chunk");
+    // Icechunk 3 rebases with merge conflict resolvers, Icechunk 2 with conflict solvers
+    let commit = if repo.spec_version() >= SpecVersionBin::V3 {
+        commit.rebase_with_resolver(&icechunk::ic3::merge::resolver::Strict, 3)
+    } else {
+        commit.rebase(&icechunk::conflicts::detector::ConflictDetector, 3)
+    };
+    Ok(commit.execute().await?)
 }
 
-async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send + Sync>> {
+#[template]
+#[rstest]
+#[case::v2(SpecVersionBin::V2)]
+#[case::v3(SpecVersionBin::V3)]
+fn v2_and_v3(#[case] spec_version: SpecVersionBin) {}
+
+/// The zarr.json of the `[10]` array with one chunk the tests create.
+const ARRAY_META: &[u8] = br#"{"zarr_format":3,"node_type":"array","shape":[10],"data_type":"uint8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[10]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0,"codecs":[{"name":"bytes"}]}"#;
+
+async fn mk_concurrent_commits_same_branch(
+    spec_version: SpecVersionBin,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let storage = new_in_memory_storage().await?;
-    let repo =
-        Arc::new(Repository::create(storage).check_clean_root(false).execute().await?);
+    let repo = Arc::new(
+        Repository::create(storage)
+            .check_clean_root(false)
+            .spec_version(spec_version)
+            .execute()
+            .await?,
+    );
 
     let mut session = repo.writable_session("main").await?;
     let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
     let path: Path = "/array".try_into()?;
-    session.add_array(path.clone(), shape, None, Bytes::new()).await?;
+    session.add_array(path.clone(), shape, None, Bytes::from_static(ARRAY_META)).await?;
 
     let mut snaps = vec![];
     snaps.push(session.commit("init array").execute().await?);
@@ -111,7 +134,7 @@ async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send 
         r?;
     }
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let log: Vec<_> = stream.try_collect().await?;
     assert_ops_log_invariants(&log);
 
@@ -119,11 +142,12 @@ async fn mk_concurrent_commits_same_branch() -> Result<(), Box<dyn Error + Send 
 }
 
 // Regression test for https://github.com/earth-mover/icechunk/pull/1798
+#[apply(v2_and_v3)]
 #[test]
-fn concurrent_commits_same_branch() {
+fn concurrent_commits_same_branch(#[case] spec_version: SpecVersionBin) {
     check_pct(
-        || {
-            block_on(mk_concurrent_commits_same_branch()).unwrap();
+        move || {
+            block_on(mk_concurrent_commits_same_branch(spec_version)).unwrap();
         },
         100,
         3,
@@ -347,22 +371,28 @@ fn assert_ops_log_contains(
 
 async fn execute_concurrent_actions(
     actions: Vec<Action>,
+    spec_version: SpecVersionBin,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let branches: Vec<String> =
         (0..actions.len()).map(|i| format!("branch-{i}")).collect();
     let storage = new_in_memory_storage().await?;
-    let repo =
-        Arc::new(Repository::create(storage).check_clean_root(false).execute().await?);
+    let repo = Arc::new(
+        Repository::create(storage)
+            .check_clean_root(false)
+            .spec_version(spec_version)
+            .execute()
+            .await?,
+    );
 
     let mut session = repo.writable_session("main").await?;
     let shape = ArrayShape::new(vec![(10, 10)]).unwrap();
     let path: Path = "/array".try_into()?;
-    session.add_array(path.clone(), shape, None, Bytes::new()).await?;
+    session.add_array(path.clone(), shape, None, Bytes::from_static(ARRAY_META)).await?;
     session.commit("foo").execute().await?;
 
     setup_branches(repo.clone(), &actions, &branches).await?;
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let ops_count_before = stream.try_collect::<Vec<_>>().await?.len();
 
     let handles = actions
@@ -381,7 +411,7 @@ async fn execute_concurrent_actions(
     let results: Vec<_> =
         try_join_all(handles).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-    let (stream, _, _) = repo.ops_log().await?;
+    let (stream, _) = repo.ops_log().await?;
     let log: Vec<_> = stream.try_collect().await?;
 
     let new_entries: Vec<_> = log[..log.len() - ops_count_before].to_vec();
@@ -401,10 +431,12 @@ async fn execute_concurrent_actions(
 proptest! {
     #[test]
     fn concurrent_actions(acts in actions(3..=5)) {
-        let acts = acts.clone();
-        check_pct(move || {
+        for spec_version in [SpecVersionBin::V2, SpecVersionBin::V3] {
             let acts = acts.clone();
-            block_on(execute_concurrent_actions(acts)).unwrap();
-        }, 100, 3);
+            check_pct(move || {
+                let acts = acts.clone();
+                block_on(execute_concurrent_actions(acts, spec_version)).unwrap();
+            }, 100, 3);
+        }
     }
 }

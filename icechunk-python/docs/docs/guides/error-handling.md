@@ -57,6 +57,13 @@ except icechunk.ConflictError:
     session.commit("append forecast")
 ```
 
+!!! note "Icechunk 3"
+    In Icechunk 3 repositories, `Session.rebase` raises an `IcechunkError` with
+    `kind == ErrorKind.REBASE_NOT_AVAILABLE`. Rebase inside the commit instead, with
+    `session.commit(..., rebase_with=icechunk.MergeConflictResolver())`. A failed
+    rebase raises `RebaseFailedError`, whose `conflicts` lists
+    `UnresolvedMergeConflict`s, and leaves the session as it was.
+
 ```python
 try:
     session = repo.readonly_session(tag=name)
@@ -111,6 +118,21 @@ The `KeyError` is most relevant for `zarr`, which internally checks for
 it when handling missing keys. `ValueError` is kept for preserving
 compatibility with earlier Icechunk releases, which raised it for
 invalid input.
+
+## Icechunk 3 changes and creation
+
+On any storage, a commit or another change to an Icechunk 3 repository
+(branches, tags, configuration, garbage collection, expiration) can fail with
+the first two of these errors. Opening a repository can fail with the third.
+Any of these operations, and reads of the current version, can fail with the
+fourth.
+
+| `kind` | Message | What to do |
+|---|---|---|
+| `update-outcome-unknown` (`StorageError`) | "the update may have been applied; check the history before retrying" | The change may or may not have landed. Check the history ([`Repository.ancestry`](../reference/index.md#icechunk.Repository.ancestry), [`Repository.ops_log`](../reference/index.md#icechunk.Repository.ops_log)) before repeating it. Garbage collection deletes nothing after it. |
+| `update-not-applied` (`StorageError`) | "the update was not applied: …" | The change didn't land and won't. Retry it. |
+| `creation-unfinished` (`SessionStateError`) | "the repository's creation didn't finish; run create again" | The repository's creation stopped half way. Create it again: the create resumes it. |
+| `catalog-unavailable` (`StorageError`) | "can't find the repository's current version right now: …" | Transient: the newest versions kept changing while they were read (many concurrent changes), or, on a network filesystem, a client cache hid a version for longer than 90 s. Nothing was changed. Retry later. If you removed root files by hand, delete the repository's `recent` file first. |
 
 ## What an error looks like
 

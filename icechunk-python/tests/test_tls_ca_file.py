@@ -11,6 +11,7 @@ import pytest
 
 import icechunk as ic
 from icechunk.storage import http_storage, redirect_storage
+from tests.conftest import SPEC_VERSION_IDS, SPEC_VERSIONS
 
 ENV = "ICECHUNK_TLS_CA_FILE"
 CONFIG = ic.RepositoryConfig(
@@ -45,11 +46,17 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
-@pytest.fixture(scope="module")
-def https_port(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:
+# module scoped, so it can't use the function scoped `spec_version` fixture
+@pytest.fixture(scope="module", params=SPEC_VERSIONS, ids=SPEC_VERSION_IDS)
+def https_port(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[int]:
     """Serve a new repo at bucket/repo over HTTPS on localhost."""
     root = tmp_path_factory.mktemp("www")
-    ic.Repository.create(ic.local_filesystem_storage(str(root / "bucket/repo")))
+    ic.Repository.create(
+        ic.local_filesystem_storage(str(root / "bucket/repo")),
+        spec_version=request.param,
+    )
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(TLS_DIR / "server.pem", TLS_DIR / "server.key")

@@ -16,6 +16,10 @@ export function fetchStorageBackend(baseUrl) {
     if (resp.status === 404) {
       throw new Error(`ObjectNotFound: ${url}`)
     }
+    // S3/GCS answer a missing key with 403 when the reader can't list
+    if (resp.status === 403) {
+      throw new Error(`AccessDenied: ${url}`)
+    }
     throw new Error(`HTTP ${resp.status}: ${url}`)
   }
 

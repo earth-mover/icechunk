@@ -7,7 +7,7 @@ from icechunk import IcechunkError, IcechunkStore, Repository, in_memory_storage
 
 pytest.importorskip("hypothesis")
 import hypothesis.strategies as st
-from hypothesis import given
+from hypothesis import given, reject
 
 from zarr.testing.strategies import arrays, numpy_arrays
 
@@ -53,6 +53,12 @@ def test_roundtrip(data: st.DataObject, nparray: Any, spec_version: int | None) 
             and "Non-regular chunk grids are not supported in icechunk" in e.message
         ):
             pass
+        # ic3 intentionally rejects zarr.json with lone surrogates, which
+        # Python's json writes as `\ud800`-style escapes
+        elif spec_version is None and (
+            "surrogate" in e.message or "hex escape" in e.message
+        ):
+            reject()
         else:
             raise
     else:

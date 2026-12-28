@@ -137,6 +137,7 @@ fn version_anchor(spec_version: SpecVersionBin) -> &'static str {
     match spec_version {
         SpecVersionBin::V2 => "repo",
         SpecVersionBin::V1 => "refs/branch.main/ref.json",
+        SpecVersionBin::V3 => unreachable!("FIXME(ic3): no V3 key layout yet"),
     }
 }
 
@@ -147,9 +148,12 @@ async fn write_one_chunk(
     let mut ds = repo.writable_session("main").await?;
     let array_path: Path = "/array".try_into().unwrap();
     if ds.get_node(&array_path).await.is_err() {
-        ds.add_group(Path::root(), Bytes::new()).await?;
+        // spec version 3 parses the metadata
+        let group = br#"{"zarr_format":3,"node_type":"group"}"#;
+        ds.add_group(Path::root(), Bytes::from_static(group)).await?;
         let shape = ArrayShape::new(vec![(2, 1)]).unwrap();
-        ds.add_array(array_path.clone(), shape, None, Bytes::new()).await?;
+        let array = br#"{"zarr_format":3,"node_type":"array","shape":[2],"data_type":"int8","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"chunk_key_encoding":{"name":"default"},"fill_value":0,"codecs":[{"name":"bytes"}]}"#;
+        ds.add_array(array_path.clone(), shape, None, Bytes::from_static(array)).await?;
     }
     let payload = ds.get_chunk_writer(&array_path, &ChunkIndices(vec![0]))?(
         Bytes::copy_from_slice(&value.to_be_bytes()),
@@ -211,12 +215,16 @@ async fn prefix_with_url_special_characters_roundtrips()
 -> Result<(), Box<dyn std::error::Error>> {
     let bucket = fresh_bucket().await;
     for (prefix, value) in [("a%20b", 1), ("a+b", 2), ("a?versionId=x", 3), ("é", 4)] {
-        let storage = root_storage(&bucket, Some(prefix), false);
-        create_repo_with_one_chunk(Arc::clone(&storage), SpecVersionBin::V2, value)
-            .await?;
-        let repo = Repository::open(storage).execute().await?;
-        assert_eq!(read_chunk0(&repo).await?, value, "prefix {prefix:?}");
+        for spec_version in [SpecVersionBin::V2, SpecVersionBin::V3] {
+            let prefix = format!("{prefix}/{}", spec_version as u8);
+            let storage = root_storage(&bucket, Some(&prefix), false);
+            create_repo_with_one_chunk(Arc::clone(&storage), spec_version, value).await?;
+            let repo = Repository::open(storage).execute().await?;
+            assert_eq!(read_chunk0(&repo).await?, value, "prefix {prefix:?}");
+        }
 
+        // spec version 3 has no backups
+        let prefix = format!("{prefix}/2");
         let backups = format!("{prefix}/overwritten/");
         let keys = raw_keys(&bucket).await;
         assert!(

@@ -38,6 +38,17 @@ To skip logging setup entirely, set `ICECHUNK_NO_LOGS` (to any value) before imp
 
 To send logs to stdout instead of stderr, set `ICECHUNK_LOG_TO_STDOUT` (to any value) before importing `icechunk`. The stream is fixed when logging is first initialized at import, so this variable has no effect if set afterwards; `set_logs_filter` only changes the verbosity, not the stream.
 
+### Logs during an upgrade
+
+[`upgrade_icechunk_repository`](../reference/migration-3.md) and `delete_icechunk_2_files` change where logs go for the duration of the call:
+
+- With `log_file`, logs go to that file.
+- Without it, while the call shows its progress display on a terminal, logs go to a file in the working directory: `icechunk-upgrade-<time>.log`, or `icechunk-cleanup-<time>.log` for `delete_icechunk_2_files`. The display shows the latest warning.
+- Without a terminal and without a `progress` callback, logs stay where they are, with a progress line every few seconds.
+- With a `progress` callback, logs don't change.
+
+The file gets the upgrade's messages at the `info` level, whatever the filter is. So does the console or Python `logging` when logs stay where they are, without a `progress` callback. When the call ends, logs go back to their earlier destination and filter.
+
 ### Sending logs to Python `logging`
 
 Icechunk can send its logs to the standard Python [`logging`](https://docs.python.org/3/library/logging.html) module instead of the console. Then your handlers, formatters and levels apply to Icechunk logs. Call `set_logs_destination`:

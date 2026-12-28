@@ -1,5 +1,6 @@
 import math
 import os
+import sys
 from enum import Enum
 from typing import Literal, cast
 
@@ -13,7 +14,14 @@ from packaging.version import Version
 
 import zarr
 import zarr.testing.strategies as zarr_st
-from icechunk import Repository, SpecVersion, in_memory_storage, local_filesystem_storage
+from icechunk import (
+    Repository,
+    SpecVersion,
+    Storage,
+    filesystem_storage,
+    in_memory_storage,
+    local_filesystem_storage,
+)
 
 # Zarr may gate rectilinear chunk grids behind a config flag.
 # Icechunk supports them, so enable unconditionally for tests.
@@ -86,20 +94,49 @@ class Permission(Enum):
                 return ("test1234", "test1234")
 
 
+FS_BACKENDS = [
+    "local_filesystem",
+    pytest.param(
+        "filesystem",
+        marks=pytest.mark.skipif(
+            sys.platform == "win32", reason="FilesystemStorage is Unix-only"
+        ),
+    ),
+]
+
+
+@pytest.fixture(params=FS_BACKENDS)
+def fs_backend(request: pytest.FixtureRequest) -> str:
+    return cast(str, request.param)
+
+
+def fs_storage(
+    backend: str,
+    path: str,
+    spec_version: SpecVersion | int | Literal["unknown"] | None = "unknown",
+) -> Storage:
+    """`spec_version` is the repository's spec version, `None` for the default;
+    "unknown" when the caller opens a repository without knowing it."""
+    if backend == "filesystem":
+        if spec_version in (1, 2):
+            pytest.skip("FilesystemStorage holds only spec version 3 repositories")
+        return filesystem_storage(path)
+    return local_filesystem_storage(path)
+
+
 def parse_repo(
-    store: Literal["local", "memory"], path: str, spec_version: SpecVersion | int | None
+    store: Literal["local", "filesystem", "memory"],
+    path: str,
+    spec_version: SpecVersion | int | None,
 ) -> Repository:
-    if store == "local":
-        return Repository.create(
-            storage=local_filesystem_storage(path),
-            spec_version=spec_version,
-        )
     if store == "memory":
-        return Repository.create(
-            storage=in_memory_storage(),
-            spec_version=spec_version,
-        )
-    raise ValueError(f"Unknown store type: {store}")
+        storage = in_memory_storage()
+    elif store in ("local", "filesystem"):
+        backend = "local_filesystem" if store == "local" else store
+        storage = fs_storage(backend, path, spec_version)
+    else:
+        raise ValueError(f"Unknown store type: {store}")
+    return Repository.create(storage=storage, spec_version=spec_version)
 
 
 @pytest.fixture(scope="function")
@@ -150,6 +187,16 @@ def write_chunks_to_minio(
 )
 def any_spec_version(request: pytest.FixtureRequest) -> SpecVersion | int | None:
     return cast(SpecVersion | int | None, request.param)
+
+
+SPEC_VERSIONS = [2, None]
+SPEC_VERSION_IDS = ["spec-v2", "default"]
+
+
+@pytest.fixture(scope="function", params=SPEC_VERSIONS, ids=SPEC_VERSION_IDS)
+def spec_version(request: pytest.FixtureRequest) -> int | None:
+    """Runs a test on spec version 2 and on the default version."""
+    return cast(int | None, request.param)
 
 
 SHARD_ENV = "ICECHUNK_PYTEST_SHARD"

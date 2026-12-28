@@ -143,27 +143,11 @@ impl AncestryGraph {
 // consumed by any renderer (ANSI text, SVG, etc.). This separation means the
 // graph traversal logic (active columns, fork detection) is written once.
 
-// TODO: Merge commit support and Sugiyama layout algorithm
-//
-// Currently icechunk snapshots are single-parent only, so the commit graph is a
-// tree (branches diverge but never reconverge). The layout is trivial: each branch
-// gets its own column, and fork points are where a side branch's oldest commit's
-// parent lives in the trunk column.
-//
-// If icechunk adds merge commits (multi-parent snapshots), the graph becomes a DAG
-// and the layout problem gets harder:
-// - Edges can cross: two branches merging into different targets may produce
-//   crossing lines that need to be minimized for readability.
-// - Column assignment is no longer one-branch-per-column: a merge commit has
-//   parents in multiple columns, requiring connector lines between them.
-//
-// The standard solution is the Sugiyama algorithm (layered graph drawing):
-//   1. Layer assignment — assign each node to a row based on depth
-//   2. Crossing reduction — reorder nodes within each row to minimize edge crossings
-//   3. Coordinate assignment — compute x positions to keep edges short and straight
-//
-// At that point, consider using a layout crate (e.g. `ascii-dag` for text output)
-// rather than hand-rolling the algorithm.
+// Snapshots have a single parent, so the parent graph is a tree: each branch gets
+// its own column, and fork points are where a side branch's oldest commit's parent
+// lives in another column. Merge commits don't change that: a merge edge is not a
+// parent, it is drawn as an extra non-parent edge in its own lane, right of the
+// branch columns.
 
 /// A positioned element in the graph layout, independent of rendering format.
 #[derive(Debug, Clone)]
@@ -172,8 +156,41 @@ pub enum LayoutElement {
     Node { row: usize, col: usize, node_idx: usize },
     /// A vertical line segment in a column, between two rows.
     Line { from_row: usize, to_row: usize, col: usize },
-    /// A diagonal fork/merge line from one (row, col) to another.
+    /// A fork line: a side branch joining its fork point.
     Fork { from_row: usize, from_col: usize, to_row: usize, to_col: usize },
+    /// A merge edge from a merge source's node (from) to the merge commit's node
+    /// (to), routed through `lane`: lanes are extra columns right of the branch
+    /// columns, shared by merge edges whose row ranges don't overlap.
+    MergeEdge {
+        from_row: usize,
+        from_col: usize,
+        to_row: usize,
+        to_col: usize,
+        lane: usize,
+    },
+}
+
+/// Number of merge lanes a layout uses.
+pub(super) fn merge_lanes(elements: &[LayoutElement]) -> usize {
+    elements
+        .iter()
+        .filter_map(|e| match e {
+            LayoutElement::MergeEdge { lane, .. } => Some(lane + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The `⇠ <source>` annotation of a merge commit.
+pub(super) struct MergeMark<'a> {
+    pub short_id: String,
+    /// The source's column and branch name, when the source node is in the graph.
+    pub source: Option<(usize, Option<&'a str>)>,
+}
+
+pub(super) fn short_id(id: &SnapshotId) -> String {
+    id.to_string()[..8].to_string()
 }
 
 impl AncestryGraph {
@@ -181,12 +198,40 @@ impl AncestryGraph {
     pub fn column_colors(&self) -> Vec<usize> {
         (0..self.num_columns)
             .map(|col| {
-                self.nodes
-                    .iter()
-                    .find(|n| n.column == col)
-                    .and_then(|n| n.branches.first())
+                self.column_branch(col)
                     .map(|name| self.color_index_for_branch(name))
                     .unwrap_or(col)
+            })
+            .collect()
+    }
+
+    /// The branch owning a column: the first label of the column's newest node.
+    fn column_branch(&self, col: usize) -> Option<&str> {
+        self.nodes
+            .iter()
+            .find(|n| n.column == col)
+            .and_then(|n| n.branches.first())
+            .map(String::as_str)
+    }
+
+    fn rows_by_id(&self) -> HashMap<&SnapshotId, usize> {
+        self.nodes.iter().enumerate().map(|(row, n)| (&n.info.id, row)).collect()
+    }
+
+    /// The merge annotation of each row, `None` for rows that are not merge commits.
+    pub(super) fn merge_marks(&self) -> Vec<Option<MergeMark<'_>>> {
+        let rows = self.rows_by_id();
+        self.nodes
+            .iter()
+            .map(|node| {
+                let source = node.info.merge_source.as_ref()?;
+                Some(MergeMark {
+                    short_id: short_id(source),
+                    source: rows.get(source).map(|&row| {
+                        let col = self.nodes[row].column;
+                        (col, self.column_branch(col).filter(|name| !name.is_empty()))
+                    }),
+                })
             })
             .collect()
     }
@@ -269,6 +314,40 @@ impl AncestryGraph {
             }
         }
 
+        let rows = self.rows_by_id();
+        let mut edges: Vec<(usize, usize)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(to_row, node)| {
+                let from_row = *rows.get(node.info.merge_source.as_ref()?)?;
+                Some((from_row, to_row))
+            })
+            .collect();
+        edges.sort_by_key(|&(from_row, to_row)| from_row.min(to_row));
+        // Greedy interval colouring, by top row: the last row each lane is busy.
+        let mut lane_ends: Vec<usize> = Vec::new();
+        for (from_row, to_row) in edges {
+            let (top, bottom) = (from_row.min(to_row), from_row.max(to_row));
+            let lane = match lane_ends.iter().position(|&end| end < top) {
+                Some(lane) => {
+                    lane_ends[lane] = bottom;
+                    lane
+                }
+                None => {
+                    lane_ends.push(bottom);
+                    lane_ends.len() - 1
+                }
+            };
+            elements.push(LayoutElement::MergeEdge {
+                from_row,
+                from_col: self.nodes[from_row].column,
+                to_row,
+                to_col: self.nodes[to_row].column,
+                lane,
+            });
+        }
+
         elements
     }
 }
@@ -327,6 +406,7 @@ mod tests {
             message: format!("Commit {id_byte}"),
             metadata: BTreeMap::new(),
             pruned_ancestor_tx_logs: vec![],
+            merge_source: None,
         }
     }
 
@@ -729,6 +809,218 @@ mod tests {
         assert!(
             !merge_line.contains("● ─") && !merge_line.contains("─ ╯"),
             "horizontal line should be continuous (no spaces between ─): {merge_line:?}"
+        );
+    }
+
+    fn make_merge(id_byte: u8, parent_id_byte: u8, source_id_byte: u8) -> SnapshotInfo {
+        let mut source = [0u8; 12];
+        source[0] = source_id_byte;
+        SnapshotInfo {
+            merge_source: Some(SnapshotId::new(source)),
+            ..make_snapshot(id_byte, Some(parent_id_byte))
+        }
+    }
+
+    fn merge_edges(graph: &AncestryGraph) -> Vec<(usize, usize, usize, usize, usize)> {
+        graph
+            .layout()
+            .into_iter()
+            .filter_map(|e| match e {
+                LayoutElement::MergeEdge { from_row, from_col, to_row, to_col, lane } => {
+                    Some((from_row, from_col, to_row, to_col, lane))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn line_with<'a>(output: &'a str, needle: &str) -> &'a str {
+        output.lines().find(|l| l.contains(needle)).expect("line missing")
+    }
+
+    #[test]
+    fn test_merge_edge() {
+        //   dev:  s1 -> s2 -> s4 -> s6 (tip)
+        //   main: s1 -> s3 -> s5 (tip, merges s4)
+        let s1 = make_snapshot(1, None);
+        let s2 = make_snapshot(2, Some(1));
+        let s3 = make_snapshot(3, Some(1));
+        let s4 = make_snapshot(4, Some(2));
+        let s5 = make_merge(5, 3, 4);
+        let s6 = make_snapshot(6, Some(4));
+
+        let branch_ancestries = vec![
+            ("main".to_string(), vec![s5.clone(), s3.clone(), s1.clone()]),
+            ("dev".to_string(), vec![s6.clone(), s4.clone(), s2.clone(), s1.clone()]),
+        ];
+        let all = vec!["dev".to_string(), "main".to_string()];
+        let graph = AncestryGraph::new(branch_ancestries, &HashMap::new(), all, true);
+
+        // Rows: s6, s5, s4, s3, s2, s1. Columns: main 0, dev 1.
+        assert_eq!(merge_edges(&graph), vec![(2, 1, 1, 0, 0)]);
+
+        let output = graph.to_string();
+        let prefixes: Vec<String> =
+            output.lines().map(|l| l.chars().take(6).collect()).collect();
+        assert_eq!(
+            prefixes,
+            vec![
+                "  ●   ",
+                "  │   ",
+                "●┄│┄╮ ",
+                "│ │ ┆ ",
+                "│ ●┄╯ ",
+                "│ │   ",
+                "● │   ",
+                "│ │   ",
+                "│ ●   ",
+                "│ │   ",
+                "●─╯   ",
+            ],
+            "{output}"
+        );
+        let merge_line = line_with(&output, "Commit 5");
+        assert!(
+            merge_line.ends_with(&format!("⇠ {} (dev)", short_id(&s4.id))),
+            "merge commit should be annotated: {output}"
+        );
+        assert_eq!(output.matches('⇠').count(), 1);
+
+        let svg = graph.to_svg();
+        assert_eq!(svg.matches("stroke-dasharray").count(), 1);
+        assert!(svg.contains(&format!("⇠ {} (dev)", short_id(&s4.id))), "{svg}");
+    }
+
+    #[test]
+    fn test_two_merges_from_same_source_branch() {
+        //   dev:  s1 -> s2 -> s4 -> s6 (tip)
+        //   main: s1 -> s3 -> s5 (merges s4) -> s7 (tip, merges s6)
+        let s1 = make_snapshot(1, None);
+        let s2 = make_snapshot(2, Some(1));
+        let s3 = make_snapshot(3, Some(1));
+        let s4 = make_snapshot(4, Some(2));
+        let s5 = make_merge(5, 3, 4);
+        let s6 = make_snapshot(6, Some(4));
+        let s7 = make_merge(7, 5, 6);
+
+        let branch_ancestries = vec![
+            ("main".to_string(), vec![s7.clone(), s5.clone(), s3.clone(), s1.clone()]),
+            ("dev".to_string(), vec![s6.clone(), s4.clone(), s2.clone(), s1.clone()]),
+        ];
+        let all = vec!["dev".to_string(), "main".to_string()];
+        let graph = AncestryGraph::new(branch_ancestries, &HashMap::new(), all, true);
+
+        // Rows: s7, s6, s5, s4, s3, s2, s1.
+        let mut edges = merge_edges(&graph);
+        edges.sort();
+        // Sequential edges share lane 0.
+        assert_eq!(edges, vec![(1, 1, 0, 0, 0), (3, 1, 2, 0, 0)]);
+
+        let output = graph.to_string();
+        assert!(
+            line_with(&output, "Commit 7")
+                .ends_with(&format!("⇠ {} (dev)", short_id(&s6.id)))
+        );
+        assert!(
+            line_with(&output, "Commit 5")
+                .ends_with(&format!("⇠ {} (dev)", short_id(&s4.id)))
+        );
+        assert_eq!(graph.to_svg().matches("stroke-dasharray").count(), 2);
+    }
+
+    #[test]
+    fn test_overlapping_merge_edges_get_separate_lanes() {
+        //   dev:  s1 -> s2 (tip)
+        //   feat: s1 -> s3 (tip)
+        //   main: s1 -> s4 (merges s2) -> s5 (tip, merges s3)
+        let s1 = make_snapshot(1, None);
+        let s2 = make_snapshot(2, Some(1));
+        let s3 = make_snapshot(3, Some(1));
+        let s4 = make_merge(4, 1, 2);
+        let s5 = make_merge(5, 4, 3);
+
+        let branch_ancestries = vec![
+            ("main".to_string(), vec![s5.clone(), s4.clone(), s1.clone()]),
+            ("dev".to_string(), vec![s2.clone(), s1.clone()]),
+            ("feat".to_string(), vec![s3.clone(), s1.clone()]),
+        ];
+        let all = vec!["dev".to_string(), "feat".to_string(), "main".to_string()];
+        let graph = AncestryGraph::new(branch_ancestries, &HashMap::new(), all, true);
+
+        // Rows: s5, s4, s3, s2, s1. Columns: main 0, dev 1, feat 2.
+        // Edge rows 0..=2 and 1..=3 overlap.
+        let mut edges = merge_edges(&graph);
+        edges.sort();
+        assert_eq!(edges, vec![(2, 2, 0, 0, 0), (3, 1, 1, 0, 1)]);
+
+        let output = graph.to_string();
+        let prefixes: Vec<String> =
+            output.lines().map(|l| l.chars().take(10).collect()).collect();
+        assert_eq!(
+            prefixes,
+            vec![
+                "●┄┄┄┄┄╮   ",
+                "│     ┆   ",
+                "●┄┄┄┄┄┆┄╮ ",
+                "│     ┆ ┆ ",
+                "│   ●┄╯ ┆ ",
+                "│   │   ┆ ",
+                "│ ●┄│┄┄┄╯ ",
+                "│ │ │     ",
+                "●─╯─╯     ",
+            ],
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn test_merge_source_not_in_graph() {
+        // Single-branch view of main; the source s4 lives on another branch.
+        let s1 = make_snapshot(1, None);
+        let s3 = make_snapshot(3, Some(1));
+        let s4 = make_snapshot(4, Some(2));
+        let s5 = make_merge(5, 3, 4);
+
+        let graph = AncestryGraph::new(
+            vec![("main".to_string(), vec![s5.clone(), s3.clone(), s1.clone()])],
+            &HashMap::new(),
+            vec!["dev".to_string(), "main".to_string()],
+            true,
+        );
+
+        assert!(merge_edges(&graph).is_empty());
+
+        let output = graph.to_string();
+        assert!(
+            line_with(&output, "Commit 5").ends_with(&format!("⇠ {}", short_id(&s4.id))),
+            "annotation without branch name: {output}"
+        );
+
+        let svg = graph.to_svg();
+        assert!(!svg.contains("stroke-dasharray"));
+        assert!(svg.contains(&format!("⇠ {}", short_id(&s4.id))));
+        assert!(!svg.contains(&format!("⇠ {} (", short_id(&s4.id))));
+    }
+
+    #[test]
+    fn test_merge_annotation_colored_like_source_column() {
+        let s1 = make_snapshot(1, None);
+        let s2 = make_snapshot(2, Some(1));
+        let s3 = make_merge(3, 1, 2);
+
+        let branch_ancestries = vec![
+            ("main".to_string(), vec![s3.clone(), s1.clone()]),
+            ("dev".to_string(), vec![s2.clone(), s1.clone()]),
+        ];
+        let all = vec!["dev".to_string(), "main".to_string()];
+        let graph = AncestryGraph::new(branch_ancestries, &HashMap::new(), all, false);
+        let dev_color = palette_ansi(graph.column_colors()[1]);
+
+        let output = graph.to_string();
+        assert!(
+            line_with(&output, "Commit 3")
+                .contains(&format!("{dev_color}⇠ {} (dev)", short_id(&s2.id))),
+            "{output:?}"
         );
     }
 }

@@ -4,6 +4,7 @@
 
 ### Features
 
+- New experimental `icechunk.filesystem_storage` for Icechunk 3 repositories: safe for concurrent writers on filesystems that meet the requirements (hard links, atomic rename), including shared and network filesystems, and crash consistent with `fsync`. `local_filesystem_storage` is unchanged, and now warns about concurrent commits only for Icechunk 1 and 2 repositories. See [Filesystem Storage](https://icechunk.io/en/stable/guides/storage/#filesystem-storage) for the requirements and limits per filesystem.
 - `Session` gains `get_chunk_payload` and `get_chunk_payload_async` methods for retrieving the stored representation of a chunk at a particular chunk index ([#2723](https://github.com/earth-mover/icechunk/pull/2723)). The stored representation of a chunk takes one of the following values:
   - `bytes`, for a chunk stored directly in the chunk manifest.
   - `ChunkRef`, for a reference to a chunk stored in the repository.
@@ -12,6 +13,9 @@
 
 ### Fixes
 
+- Icechunk opens repositories whose configuration holds settings it doesn't know or can't decode, such as keys added by later versions or virtual chunk containers for storage it doesn't support, ignores them, and keeps them unchanged when it changes the configuration.
+- Garbage collection deletes only files whose names are exactly the encoding of an object id of the right size; other files in `snapshots/`, `manifests/`, `transactions/` and `chunks/` are kept.
+- Reading a malformed repo info file, such as one whose snapshot parents are out of range or form a cycle, raises an error instead of crashing or hanging.
 - Spec 1 repositories on local filesystem, GCS, Azure or `s3_object_store_storage` now handle branch and tag names with characters such as `é` or `%`. Such tags were not listed, and garbage collection could delete their snapshots ([#2582](https://github.com/earth-mover/icechunk/pull/2582)).
 - S3 repositories work when their prefix contains characters that are special in URLs, such as `%`, `+` or `?`. Commits and other repository updates to them could fail with `NoSuchKey` or retry for a long time. ([#2730](https://github.com/earth-mover/icechunk/pull/2730))
 

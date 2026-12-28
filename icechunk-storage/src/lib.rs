@@ -5,6 +5,8 @@ pub mod s3_config;
 mod storage;
 pub mod tls;
 
+/// The spec version type of [`Storage::minimum_spec_version`].
+pub use icechunk_format::format_constants::SpecVersionBin;
 pub use icechunk_macros::maybe_send_async_trait;
 pub use icechunk_types::ICError;
 pub use icechunk_types::sealed;

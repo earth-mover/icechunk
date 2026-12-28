@@ -7,11 +7,13 @@ If something changes in the on disk format, we probably won't be able to read th
 test will fail and we can avoid breaking user data.
 
 When new features that impact the stored info are added, or when the on-disk format is
-intentionally changed, the repository files must be regenerated. For that, run the current
-file as a python script: `python ./tests/test_can_read_old.py`.
+intentionally changed, the repository files must be regenerated. For that, delete the
+fixture directories and run `just gen-can-read-old-fixtures <set>...`, see FIXTURE_SETS.
 """
 
 import shutil
+import sys
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -25,9 +27,13 @@ import zarr
 # This file can be run as a script to regenerate test data (see module docstring).
 # When run as a script, `tests` is not a package, so we fall back to a direct import.
 try:
-    from tests.conftest import Permission
+    from tests.conftest import Permission, fs_storage
 except ImportError:
-    from conftest import Permission  # type: ignore[import-not-found,no-redef]
+    from conftest import (  # type: ignore[import-not-found,no-redef]
+        Permission,
+        fs_storage,
+    )
+
 
 UPDATED_SPLITTING_CONFIG = ic.ManifestSplittingConfig.from_dict(
     {
@@ -41,9 +47,16 @@ UPDATED_SPLITTING_CONFIG = ic.ManifestSplittingConfig.from_dict(
 
 
 def mk_repo(
-    *, create: bool, store_path: str, config: ic.RepositoryConfig | None = None
+    *,
+    create: bool,
+    store_path: str,
+    backend: str,
+    config: ic.RepositoryConfig | None = None,
+    spec_version: int | None = None,
 ) -> ic.Repository:
-    """Create a store that can access virtual chunks in localhost MinIO"""
+    """Create a store that can access virtual chunks in localhost MinIO.
+
+    `spec_version` is the version `create` writes, `None` for the default."""
     if create and config is None:
         config = ic.RepositoryConfig.default()
         config.inline_chunk_threshold_bytes = 12
@@ -67,17 +80,21 @@ def mk_repo(
         }
     )
 
-    operation = ic.Repository.create if create else ic.Repository.open
-    repo = operation(
-        storage=ic.local_filesystem_storage(store_path),
+    if create:
+        return ic.Repository.create(
+            storage=fs_storage(backend, store_path, spec_version),
+            config=config,
+            authorize_virtual_chunk_access=credentials,
+            spec_version=spec_version,
+        )
+    return ic.Repository.open(
+        storage=fs_storage(backend, store_path),
         config=config,
         authorize_virtual_chunk_access=credentials,
     )
 
-    return repo
 
-
-async def write_a_split_repo(path: str) -> None:
+async def write_a_split_repo(path: str, *, backend: str, spec_version: int) -> None:
     """Write the test repository with manifest splitting."""
 
     store_path = path
@@ -96,7 +113,13 @@ async def write_a_split_repo(path: str) -> None:
     )
 
     print(f"Writing repository to {store_path}")
-    repo = mk_repo(create=True, store_path=store_path, config=config)
+    repo = mk_repo(
+        create=True,
+        store_path=store_path,
+        config=config,
+        backend=backend,
+        spec_version=spec_version,
+    )
     session = repo.writable_session("main")
     store = session.store
 
@@ -145,7 +168,7 @@ async def write_a_split_repo(path: str) -> None:
     config = ic.RepositoryConfig.default()
     config.inline_chunk_threshold_bytes = 12
     config.manifest = ic.ManifestConfig(splitting=UPDATED_SPLITTING_CONFIG)
-    repo = mk_repo(create=False, store_path=store_path, config=config)
+    repo = mk_repo(create=False, store_path=store_path, config=config, backend=backend)
     repo.save_config()
     session = repo.writable_session("main")
     big_chunks = zarr.open_array(session.store, path="group1/split", mode="a")
@@ -155,8 +178,10 @@ async def write_a_split_repo(path: str) -> None:
     session.commit("write data again with more splits")
 
 
-async def do_icechunk_can_read_old_repo_with_manifest_splitting(path: str) -> None:
-    repo = mk_repo(create=False, store_path=path)
+async def do_icechunk_can_read_old_repo_with_manifest_splitting(
+    path: str, *, backend: str
+) -> None:
+    repo = mk_repo(create=False, store_path=path, backend=backend)
     ancestry = list(repo.ancestry(branch="main"))[::-1]
 
     init_snapshot = ancestry[1]
@@ -179,7 +204,7 @@ async def do_icechunk_can_read_old_repo_with_manifest_splitting(path: str) -> No
     assert repo.config.manifest.splitting == UPDATED_SPLITTING_CONFIG
 
 
-async def write_a_test_repo(path: str) -> None:
+async def write_a_test_repo(path: str, *, backend: str, spec_version: int) -> None:
     """Write the test repository.
 
     This function tries to explore as many icechunk features as possible, to generate
@@ -190,7 +215,9 @@ async def write_a_test_repo(path: str) -> None:
     """
 
     print(f"Writing repository to {path}")
-    repo = mk_repo(create=True, store_path=path)
+    repo = mk_repo(
+        create=True, store_path=path, backend=backend, spec_version=spec_version
+    )
     session = repo.writable_session("main")
     store = session.store
 
@@ -292,13 +319,14 @@ async def write_a_test_repo(path: str) -> None:
     store.close()
 
 
-async def do_icechunk_can_read_old_repo(path: str) -> None:
+async def do_icechunk_can_read_old_repo(path: str, *, backend: str) -> None:
+    """Check the content of a repository written by write_a_test_repo."""
     try:
         from tests.conftest import write_chunks_to_minio
     except ImportError:
         from conftest import write_chunks_to_minio  # type: ignore[no-redef]
 
-    repo = mk_repo(create=False, store_path=path)
+    repo = mk_repo(create=False, store_path=path, backend=backend)
     main_snapshot = repo.lookup_branch("main")
 
     expected_main_history = [
@@ -360,7 +388,7 @@ async def do_icechunk_can_read_old_repo(path: str) -> None:
         [p async for p in store.list_dir("group2/group3/group4/group5/inner")]
     ) == ["c", "zarr.json"]
 
-    root = zarr.group(store=store)
+    root = zarr.open_group(store=store, mode="r")
     # inner is not initialized, so it's all fill values
     inner = cast("zarr.Array[Any]", root["group2/group3/group4/group5/inner"])
     assert_array_equal(inner[:], float("nan"))
@@ -390,58 +418,64 @@ async def do_icechunk_can_read_old_repo(path: str) -> None:
     diff = repo.diff(to_branch="main", from_snapshot_id=parents[-2].id)
     assert diff.new_groups == set()
     assert diff.new_arrays == set()
-    assert set(diff.updated_chunks.keys()) == {
+    assert diff.arrays_with_updated_chunks == {
         "/group1/big_chunks",
         "/group1/small_chunks",
     }
-    assert sorted(diff.updated_chunks["/group1/big_chunks"]) == sorted(
+    assert sorted(diff.updated_chunks_of("/group1/big_chunks")) == sorted(
         [[i, j] for i in range(2) for j in range(2)]
     )
-    assert sorted(diff.updated_chunks["/group1/small_chunks"]) == sorted(
+    assert sorted(diff.updated_chunks_of("/group1/small_chunks")) == sorted(
         [[i] for i in range(5)]
     )
     assert diff.deleted_groups == set()
     assert diff.deleted_arrays == set()
     assert diff.updated_groups == set()
-    assert diff.updated_arrays == set()
+    assert diff.arrays_with_updated_metadata == set()
 
 
 def migrate_repo_v1_to_v2(from_dir: str, to_dir: str) -> None:
     shutil.copytree(from_dir, to_dir, dirs_exist_ok=True)
-    repo = mk_repo(create=False, store_path=to_dir)
+    repo = mk_repo(create=False, store_path=to_dir, backend="local_filesystem")
     ic.upgrade_icechunk_repository(repo, dry_run=False)
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_icechunk_can_read_old_repo_v1() -> None:
-    await do_icechunk_can_read_old_repo("./tests/data/test-repo-v1")
+    await do_icechunk_can_read_old_repo(
+        "./tests/data/test-repo-v1", backend="local_filesystem"
+    )
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_icechunk_can_read_old_repo_v2() -> None:
-    await do_icechunk_can_read_old_repo("./tests/data/test-repo-v2")
+    await do_icechunk_can_read_old_repo(
+        "./tests/data/test-repo-v2", backend="local_filesystem"
+    )
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_icechunk_can_read_old_repo_v2_migrated() -> None:
-    await do_icechunk_can_read_old_repo("./tests/data/test-repo-v2-migrated")
+    await do_icechunk_can_read_old_repo(
+        "./tests/data/test-repo-v2-migrated", backend="local_filesystem"
+    )
 
 
 async def test_icechunk_can_read_old_repo_with_manifest_splitting_v1() -> None:
     await do_icechunk_can_read_old_repo_with_manifest_splitting(
-        "./tests/data/split-repo-v1"
+        "./tests/data/split-repo-v1", backend="local_filesystem"
     )
 
 
 async def test_icechunk_can_read_old_repo_with_manifest_splitting_v2() -> None:
     await do_icechunk_can_read_old_repo_with_manifest_splitting(
-        "./tests/data/split-repo-v2"
+        "./tests/data/split-repo-v2", backend="local_filesystem"
     )
 
 
 async def test_icechunk_can_read_old_repo_with_manifest_splitting_v2_migrated() -> None:
     await do_icechunk_can_read_old_repo_with_manifest_splitting(
-        "./tests/data/split-repo-v2-migrated"
+        "./tests/data/split-repo-v2-migrated", backend="local_filesystem"
     )
 
 
@@ -463,7 +497,7 @@ EXPIRED_FEATURE_HISTORY = ["feature post-t2", "Repository initialized"]
 EXPIRED_PROTECT_B_HISTORY = ["write b", "Repository initialized"]
 
 
-async def do_read_expired_repo(path: str, *, tracks_tx_logs: bool) -> None:
+async def do_read_expired_repo(path: str, *, tracks_tx_logs: bool, backend: str) -> None:
     """Read a repo that went through two rounds of expiration + GC.
 
     ``tracks_tx_logs`` selects the expectation: the v2 fixture written by a
@@ -472,7 +506,7 @@ async def do_read_expired_repo(path: str, *, tracks_tx_logs: bool) -> None:
     synthetic composite and a root-to-tip diff is complete); every other fixture
     lost those logs to GC (degraded but non-crashing).
     """
-    repo = ic.Repository.open(storage=ic.local_filesystem_storage(path))
+    repo = ic.Repository.open(storage=fs_storage(backend, path))
 
     # ----- common: surviving structure is identical across all fixtures -----
     branches = repo.list_branches()
@@ -521,9 +555,9 @@ async def do_read_expired_repo(path: str, *, tracks_tx_logs: bool) -> None:
         # chunk folded in from the pruned-ancestor logs.
         assert "/group1/data" in diff.new_arrays
         assert "/group1/small" in diff.new_arrays
-        assert set(diff.updated_chunks.keys()) == {"/group1/data", "/group1/small"}
-        assert len(diff.updated_chunks["/group1/data"]) == 12
-        assert len(diff.updated_chunks["/group1/small"]) == 4
+        assert diff.arrays_with_updated_chunks == {"/group1/data", "/group1/small"}
+        assert len(list(diff.updated_chunks_of("/group1/data"))) == 12
+        assert len(list(diff.updated_chunks_of("/group1/small"))) == 4
 
         # The referenced pruned-ancestor logs physically survived GC...
         on_disk = {p.name for p in tx_dir.iterdir()}
@@ -542,21 +576,27 @@ async def do_read_expired_repo(path: str, *, tracks_tx_logs: bool) -> None:
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_read_expired_repo_v1_by_1_1_21() -> None:
     await do_read_expired_repo(
-        "./tests/data/expire-repo-v1-by-1.1.21", tracks_tx_logs=False
+        "./tests/data/expire-repo-v1-by-1.1.21",
+        tracks_tx_logs=False,
+        backend="local_filesystem",
     )
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_read_expired_repo_v1_by_2_0_5() -> None:
     await do_read_expired_repo(
-        "./tests/data/expire-repo-v1-by-2.0.5", tracks_tx_logs=False
+        "./tests/data/expire-repo-v1-by-2.0.5",
+        tracks_tx_logs=False,
+        backend="local_filesystem",
     )
 
 
 @pytest.mark.filterwarnings("ignore:datetime.datetime.utcnow")
 async def test_read_expired_repo_v2_by_2_0_5() -> None:
     await do_read_expired_repo(
-        "./tests/data/expire-repo-v2-by-2.0.5", tracks_tx_logs=False
+        "./tests/data/expire-repo-v2-by-2.0.5",
+        tracks_tx_logs=False,
+        backend="local_filesystem",
     )
 
 
@@ -565,6 +605,7 @@ async def test_read_expired_repo_v1_by_working_copy() -> None:
     await do_read_expired_repo(
         "./tests/data/expire-repo-v1-by-working-copy",
         tracks_tx_logs=False,
+        backend="local_filesystem",
     )
 
 
@@ -573,20 +614,47 @@ async def test_read_expired_repo_v2_by_working_copy() -> None:
     await do_read_expired_repo(
         "./tests/data/expire-repo-v2-by-working-copy",
         tracks_tx_logs=True,
+        backend="local_filesystem",
     )
+
+
+async def migrate_v1_fixture(from_dir: str, to_dir: str) -> None:
+    migrate_repo_v1_to_v2(from_dir, to_dir)
+
+
+Writer = Callable[[str], Coroutine[Any, Any, None]]
+
+# Each set maps the directories under tests/data it holds to their writers.
+FIXTURE_SETS: dict[str, dict[str, Writer]] = {
+    "v2": {
+        "test-repo-v2": lambda path: write_a_test_repo(
+            path, backend="local_filesystem", spec_version=2
+        ),
+        "split-repo-v2": lambda path: write_a_split_repo(
+            path, backend="local_filesystem", spec_version=2
+        ),
+    },
+    "v2-migrated": {
+        "test-repo-v2-migrated": lambda path: migrate_v1_fixture(
+            "./tests/data/test-repo-v1", path
+        ),
+        "split-repo-v2-migrated": lambda path: migrate_v1_fixture(
+            "./tests/data/split-repo-v1", path
+        ),
+    },
+}
 
 
 if __name__ == "__main__":
     import asyncio
 
-    # we import here so it works when the script is ran by pytest
-
-    asyncio.run(write_a_test_repo("./tests/data/test-repo-v2"))
-    asyncio.run(write_a_split_repo("./tests/data/split-repo-v2"))
-
-    migrate_repo_v1_to_v2(
-        "./tests/data/test-repo-v1", "./tests/data/test-repo-v2-migrated"
-    )
-    migrate_repo_v1_to_v2(
-        "./tests/data/split-repo-v1", "./tests/data/split-repo-v2-migrated"
-    )
+    sets = sys.argv[1:]
+    if not sets or not set(sets) <= FIXTURE_SETS.keys():
+        sys.exit(f"usage: {sys.argv[0]} {{{','.join(FIXTURE_SETS)}}}...")
+    for name in sets:
+        for directory, writer in FIXTURE_SETS[name].items():
+            path = f"./tests/data/{directory}"
+            if Path(path).exists():
+                print(f"Skipping {path}: it exists, delete it to regenerate")
+            else:
+                asyncio.run(writer(path))

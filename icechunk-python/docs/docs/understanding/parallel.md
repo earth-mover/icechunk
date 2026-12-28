@@ -177,6 +177,8 @@ xr.testing.assert_identical(ds, ondisk)
 
 Here is an example of uncooperative distributed writes using `multiprocessing`, based on [this discussion](https://github.com/earth-mover/icechunk/discussions/802).
 
+`local_filesystem_storage` is safe for concurrent commits only to Icechunk 3 repositories on one machine. For concurrent commits from several machines on a shared filesystem, use [`filesystem_storage`](../guides/storage.md#filesystem-storage) instead.
+
 ```python
 import multiprocessing as mp
 import icechunk as ic

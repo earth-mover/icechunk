@@ -9,8 +9,10 @@ use icechunk::{
     format::{
         ChunkLength, ChunkOffset,
         manifest::{
-            Checksum, ChunkPayload, ChunkRef, SecondsSinceEpoch, VirtualChunkRef,
+            Checksum, ChunkPayload, ChunkRef, NativeChunkRef, SecondsSinceEpoch,
+            VirtualChunkRef,
         },
+        v3::ids::chunk_name,
     },
     storage::ETag,
 };
@@ -137,6 +139,15 @@ impl From<ChunkRef> for PyChunkRef {
     }
 }
 
+/// Spec version 3 chunks have a writer and a sequence number instead of an id. The
+/// name both make identifies the chunk object.
+impl From<NativeChunkRef> for PyChunkRef {
+    fn from(c: NativeChunkRef) -> Self {
+        let NativeChunkRef { writer, seq, offset, length } = c;
+        Self { id: chunk_name(&writer, seq), offset, length }
+    }
+}
+
 impl_pickle_reduce!(PyChunkRef);
 
 impl PyRepr for PyChunkRef {
@@ -183,6 +194,7 @@ impl TryFrom<ChunkPayload> for PyChunkPayload {
         match p {
             ChunkPayload::Inline(b) => Ok(Self::Inline(Cow::Owned(b.to_vec()))),
             ChunkPayload::Ref(r) => Ok(Self::Native(r.into())),
+            ChunkPayload::Native(r) => Ok(Self::Native(r.into())),
             ChunkPayload::Virtual(v) => Ok(Self::Virtual(v.into())),
             _ => {
                 let msg = format!(

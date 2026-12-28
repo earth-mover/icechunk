@@ -15,11 +15,14 @@ use super::{
     spawn_void, to_js, to_js_nullable,
 };
 use crate::config::{JsRepositoryConfig, JsStorageSettings};
+use crate::diff::{DiffData, JsDiff};
 use crate::repository::{
-    JsCredentials, JsDiff, JsDiffOptions, JsFeatureFlag, JsManifestFileInfo,
-    JsRepository, JsSnapshotInfo, JsVersionOptions, ReadonlySessionOptions,
-    convert_config, convert_credentials, convert_spec_version, diff_versions,
-    parse_snapshot_id, readonly_session_version, version_options_to_version_info,
+    Inspect, JsCompactIndexesOptions, JsCredentials, JsDiffOptions, JsFeatureFlag,
+    JsInspectIndexPageOptions, JsInspectOptions, JsInspectRepoInfoOptions,
+    JsManifestFileInfo, JsRepository, JsSnapshotInfo, JsVersionOptions, PageTree,
+    ReadonlySessionOptions, convert_config, convert_credentials, convert_spec_version,
+    diff_versions, parse_freshness, parse_snapshot_id, readonly_session_version,
+    version_options_to_version_info,
 };
 use crate::session::JsSession;
 use crate::storage::JsStorage;
@@ -37,6 +40,24 @@ fn credentials(
 ) -> JsResult<HashMap<String, Option<icechunk::config::Credentials>>> {
     let creds: Option<HashMap<String, Option<JsCredentials>>> = from_js_optional(value)?;
     convert_credentials(creds).map_err(js_error)
+}
+
+/// Run the inspect call `inspect`, resolving to a plain object.
+fn inspect(repo: &Arc<RwLock<Repository>>, inspect: JsResult<Inspect>) -> Promise {
+    let repo = Arc::clone(repo);
+    spawn(async move {
+        let value = inspect?.run(&repo).await.map_err(js_error)?;
+        to_js(&value)
+    })
+}
+
+/// [`inspect`] with the call built from its options object.
+fn inspect_with<O: serde::de::DeserializeOwned>(
+    repo: &Arc<RwLock<Repository>>,
+    options: JsValue,
+    call: impl FnOnce(Option<O>) -> Result<Inspect, String>,
+) -> Promise {
+    inspect(repo, from_js_optional(options).and_then(|o| call(o).map_err(js_error)))
 }
 
 fn config(value: JsValue) -> JsResult<Option<icechunk::config::RepositoryConfig>> {
@@ -70,7 +91,7 @@ impl JsRepository {
         storage: &JsStorage,
     ) -> Promise {
         let repo = Arc::clone(&self.0);
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn_void(async move {
             repo.write().await.set_virtual_chunk_storage(&url_prefix, storage).js()
         })
@@ -84,11 +105,12 @@ impl JsRepository {
         check_clean_root: Option<bool>,
     ) -> Promise {
         spawn(create_or_open(
-            Arc::clone(&storage.0),
+            Arc::clone(&storage.storage),
             config,
             spec_version,
             authorize_virtual_chunk_access,
             check_clean_root,
+            None,
             false,
         ))
     }
@@ -97,12 +119,15 @@ impl JsRepository {
         storage: &JsStorage,
         config: JsValue,
         authorize_virtual_chunk_access: JsValue,
+        freshness: Option<String>,
     ) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
-            let builder = Repository::open(storage).authorize_virtual_chunk_access(
-                credentials(authorize_virtual_chunk_access)?,
-            );
+            let builder = Repository::open(storage)
+                .authorize_virtual_chunk_access(credentials(
+                    authorize_virtual_chunk_access,
+                )?)
+                .freshness(parse_freshness(freshness.as_deref()).map_err(js_error)?);
             let builder = match self::config(config)? {
                 Some(c) => builder.config(c),
                 None => builder,
@@ -118,19 +143,21 @@ impl JsRepository {
         spec_version: Option<u32>,
         authorize_virtual_chunk_access: JsValue,
         check_clean_root: Option<bool>,
+        freshness: Option<String>,
     ) -> Promise {
         spawn(create_or_open(
-            Arc::clone(&storage.0),
+            Arc::clone(&storage.storage),
             config,
             spec_version,
             authorize_virtual_chunk_access,
             check_clean_root,
+            freshness,
             true,
         ))
     }
 
     pub fn exists(storage: &JsStorage, storage_settings: JsValue) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let settings = from_js_optional::<JsStorageSettings>(storage_settings)?;
             let exists =
@@ -270,7 +297,7 @@ impl JsRepository {
 
     #[wasm_bindgen(js_name = fetchSpecVersion)]
     pub fn fetch_spec_version(storage: &JsStorage, storage_settings: JsValue) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let settings = from_js_optional::<JsStorageSettings>(storage_settings)?;
             let detected =
@@ -283,7 +310,7 @@ impl JsRepository {
 
     #[wasm_bindgen(js_name = fetchConfig)]
     pub fn fetch_config(storage: &JsStorage) -> Promise {
-        let storage = Arc::clone(&storage.0);
+        let storage = Arc::clone(&storage.storage);
         spawn(async move {
             let config = Repository::fetch_config(storage).await.js()?;
             to_js_nullable(config.map(|(config, _)| JsRepositoryConfig::from(config)))
@@ -314,8 +341,115 @@ impl JsRepository {
         spawn(async move {
             let (from, to) =
                 diff_versions(from_js::<JsDiffOptions>(options)?).map_err(js_error)?;
-            let diff = repo.read().await.diff(&from, &to).await.js()?;
-            to_js(&JsDiff::from(diff))
+            let diff = DiffData::new(&*repo.read().await, &from, &to).await.js()?;
+            Ok(JsDiff(Arc::new(diff)).into())
+        })
+    }
+
+    #[wasm_bindgen(js_name = compactIndexes)]
+    pub fn compact_indexes(&self, branch: String, options: JsValue) -> Promise {
+        let options = from_js_optional::<JsCompactIndexesOptions>(options);
+        let repo = Arc::clone(&self.0);
+        spawn(async move {
+            let id =
+                JsCompactIndexesOptions::compact(options?, &*repo.read().await, &branch)
+                    .await
+                    .map_err(js_error)?;
+            to_js_nullable(id)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectSnapshot)]
+    pub fn inspect_snapshot(&self, snapshot_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::snapshot(&snapshot_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectRepoInfo)]
+    pub fn inspect_repo_info(&self, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectRepoInfoOptions>| {
+            Inspect::repo_info(o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectManifest)]
+    pub fn inspect_manifest(&self, manifest_id: String) -> Promise {
+        inspect(&self.0, Inspect::manifest(&manifest_id).map_err(js_error))
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectTransactionLog)]
+    pub fn inspect_transaction_log(&self, snapshot_id: String) -> Promise {
+        inspect(&self.0, Inspect::transaction_log(&snapshot_id).map_err(js_error))
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectRecent)]
+    pub fn inspect_recent(&self, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Ok(Inspect::recent(o))
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectCatalogCreated)]
+    pub fn inspect_catalog_created(&self) -> Promise {
+        inspect(&self.0, Ok(Inspect::CatalogCreated))
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectNodePage)]
+    pub fn inspect_node_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::Nodes, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectChunkRefsPage)]
+    pub fn inspect_chunk_refs_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::ChunkRefs, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectIndexPage)]
+    pub fn inspect_index_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectIndexPageOptions>| {
+            Inspect::index_page(false, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectIndexDeltaPage)]
+    pub fn inspect_index_delta_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectIndexPageOptions>| {
+            Inspect::index_page(true, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectCatalogSnapshotsPage)]
+    pub fn inspect_catalog_snapshots_page(
+        &self,
+        page_id: String,
+        options: JsValue,
+    ) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::CatalogSnapshots, &page_id, o)
+        })
+    }
+
+    /// See `index.d.ts`.
+    #[wasm_bindgen(js_name = inspectCatalogOpsPage)]
+    pub fn inspect_catalog_ops_page(&self, page_id: String, options: JsValue) -> Promise {
+        inspect_with(&self.0, options, |o: Option<JsInspectOptions>| {
+            Inspect::page(PageTree::CatalogOps, &page_id, o)
         })
     }
 
@@ -403,17 +537,20 @@ async fn create_or_open(
     spec_version: Option<u32>,
     authorize_virtual_chunk_access: JsValue,
     check_clean_root: Option<bool>,
+    freshness: Option<String>,
     open_existing: bool,
 ) -> JsResult<JsValue> {
     let config = self::config(config)?;
     let version = convert_spec_version(spec_version).map_err(js_error)?;
     let creds = credentials(authorize_virtual_chunk_access)?;
     let check_clean_root = check_clean_root.unwrap_or(true);
+    let freshness = parse_freshness(freshness.as_deref()).map_err(js_error)?;
     macro_rules! build {
         ($builder:expr) => {{
             let builder = $builder
                 .authorize_virtual_chunk_access(creds)
-                .check_clean_root(check_clean_root);
+                .check_clean_root(check_clean_root)
+                .freshness(freshness);
             let builder = match config {
                 Some(c) => builder.config(c),
                 None => builder,

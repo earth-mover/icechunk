@@ -122,8 +122,11 @@ def test_version_int_or_specversion() -> None:
     repo = ic.Repository.create(storage, spec_version=ic.SpecVersion.v2)
     assert repo.spec_version == ic.SpecVersion.v2
     assert repo.spec_version == 2
-    assert ic.SpecVersion.current() == ic.SpecVersion.v2
+    assert ic.SpecVersion.current() == ic.SpecVersion.v3
 
 
 def test_version_supported_listing() -> None:
-    assert str(ic.supported_spec_versions()) == "[SpecVersion.v2, SpecVersion.v1]"
+    assert (
+        str(ic.supported_spec_versions())
+        == "[SpecVersion.v3, SpecVersion.v2, SpecVersion.v1]"
+    )

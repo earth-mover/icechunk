@@ -110,19 +110,25 @@ def test_change_log_levels_from_argument(
     ic.set_logs_filter(None)
 
 
+def with_spec_version(snippet: str, spec_version: int | None) -> str:
+    """`snippet` with `SPEC_VERSION` defined, the version its repositories use."""
+    return f"SPEC_VERSION = {spec_version!r}\n{snippet}"
+
+
 # The console writer is fixed when logging is first initialized (at `import
 # icechunk`), so the stdout/stderr routing can only be exercised in a fresh
 # interpreter with the environment set before the import.
 LOG_SNIPPET = (
-    "import icechunk as ic\nic.Repository.create(storage=ic.in_memory_storage())\n"
+    "import icechunk as ic\n"
+    "ic.Repository.create(storage=ic.in_memory_storage(), spec_version=SPEC_VERSION)\n"
 )
 
 
 def run_logging_subprocess(
-    extra_env: dict[str, str],
+    extra_env: dict[str, str], spec_version: int | None
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-c", LOG_SNIPPET],
+        [sys.executable, "-c", with_spec_version(LOG_SNIPPET, spec_version)],
         capture_output=True,
         text=True,
         env={**os.environ, "ICECHUNK_LOG": "debug", **extra_env},
@@ -130,14 +136,14 @@ def run_logging_subprocess(
     )
 
 
-def test_logs_go_to_stderr_by_default() -> None:
-    result = run_logging_subprocess({})
+def test_logs_go_to_stderr_by_default(spec_version: int | None) -> None:
+    result = run_logging_subprocess({}, spec_version)
     assert "Creating Repository" in result.stderr
     assert "Creating Repository" not in result.stdout
 
 
-def test_logs_go_to_stdout_when_requested() -> None:
-    result = run_logging_subprocess({"ICECHUNK_LOG_TO_STDOUT": "1"})
+def test_logs_go_to_stdout_when_requested(spec_version: int | None) -> None:
+    result = run_logging_subprocess({"ICECHUNK_LOG_TO_STDOUT": "1"}, spec_version)
     assert "Creating Repository" in result.stdout
     assert "Creating Repository" not in result.stderr
 
@@ -145,6 +151,8 @@ def test_logs_go_to_stdout_when_requested() -> None:
 def test_warn_on_small_caches(
     capfd: CaptureFixture[str], any_spec_version: int | None
 ) -> None:
+    if any_spec_version is None:
+        pytest.skip("IC2 only: ic3 has no manifest or snapshot-node caches")
     # first with logs disabled
     ic.set_logs_filter("warn")
     config = ic.RepositoryConfig(
@@ -368,7 +376,8 @@ def test_python_logging_trace_level_and_fields(
     python_logs: pytest.LogCaptureFixture,
 ) -> None:
     ic.set_logs_filter("icechunk=trace")
-    repo = ic.Repository.create(storage=ic.in_memory_storage())
+    # IC2 only: asserts the spec 2 snapshot write event
+    repo = ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)
     session = repo.writable_session("main")
     array = zarr.create_array(
         store=session.store, name="a", shape=(4,), chunks=(2,), dtype="int8"
@@ -389,13 +398,15 @@ def test_python_logging_trace_level_and_fields(
 
 
 def test_python_logging_from_many_threads(
-    python_logs: pytest.LogCaptureFixture,
+    python_logs: pytest.LogCaptureFixture, spec_version: int | None
 ) -> None:
     ic.set_logs_filter("icechunk=debug")
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(
             pool.map(
-                lambda _: ic.Repository.create(storage=ic.in_memory_storage()),
+                lambda _: ic.Repository.create(
+                    storage=ic.in_memory_storage(), spec_version=spec_version
+                ),
                 range(32),
             )
         )
@@ -408,10 +419,12 @@ def test_python_logging_from_many_threads(
 
 
 def test_python_destination_turns_console_off(
-    capfd: CaptureFixture[str], python_logs: pytest.LogCaptureFixture
+    capfd: CaptureFixture[str],
+    python_logs: pytest.LogCaptureFixture,
+    spec_version: int | None,
 ) -> None:
     ic.set_logs_filter("icechunk=debug")
-    ic.Repository.create(storage=ic.in_memory_storage())
+    ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     assert any(
         r.getMessage() == "Creating Repository" for r in icechunk_records(python_logs)
     )
@@ -419,16 +432,18 @@ def test_python_destination_turns_console_off(
 
 
 def test_destination_switch_keeps_the_filter(
-    capfd: CaptureFixture[str], python_logs: pytest.LogCaptureFixture
+    capfd: CaptureFixture[str],
+    python_logs: pytest.LogCaptureFixture,
+    spec_version: int | None,
 ) -> None:
     ic.set_logs_filter("icechunk=debug")
     ic.set_logs_destination("console")
-    ic.Repository.create(storage=ic.in_memory_storage())
+    ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     assert "Creating Repository" in capfd.readouterr().err
     assert icechunk_records(python_logs) == []
 
     ic.set_logs_destination("python")
-    ic.Repository.create(storage=ic.in_memory_storage())
+    ic.Repository.create(storage=ic.in_memory_storage(), spec_version=spec_version)
     assert "Creating Repository" not in capfd.readouterr().err
     assert any(
         r.getMessage() == "Creating Repository" for r in icechunk_records(python_logs)
@@ -444,16 +459,19 @@ PYTHON_LOG_SNIPPET = (
     "import logging, sys\n"
     "logging.basicConfig(stream=sys.stdout, level=1, format='PY %(name)s %(message)s')\n"
     "import icechunk as ic\n"
-    "ic.Repository.create(storage=ic.in_memory_storage())\n"
+    "ic.Repository.create(storage=ic.in_memory_storage(), spec_version=SPEC_VERSION)\n"
 )
 
 
 def run_snippet(
-    snippet: str, env: dict[str, str] | None = None
+    snippet: str,
+    env: dict[str, str] | None = None,
+    *,
+    spec_version: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # A subprocess lets a hang fail the test by timeout. Pytest does not block.
     return subprocess.run(
-        [sys.executable, "-c", snippet],
+        [sys.executable, "-c", with_spec_version(snippet, spec_version)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -462,11 +480,12 @@ def run_snippet(
     )
 
 
-def test_python_logging_from_environment_at_import() -> None:
+def test_python_logging_from_environment_at_import(spec_version: int | None) -> None:
     # The snippet does not flush. The atexit hook must deliver the records.
     result = run_snippet(
         PYTHON_LOG_SNIPPET,
         {"ICECHUNK_LOG": "icechunk=debug", "ICECHUNK_LOG_DESTINATION": "python"},
+        spec_version=spec_version,
     )
     assert result.returncode == 0, result.stderr
     assert "PY icechunk.repository.builder Creating Repository" in result.stdout
@@ -485,14 +504,16 @@ FLUSH_IN_HANDLER_SNIPPET = (
     "logging.getLogger('icechunk').setLevel(logging.DEBUG)\n"
     "ic.set_logs_filter('icechunk=debug')\n"
     "ic.set_logs_destination('python')\n"
-    "ic.Repository.create(storage=ic.in_memory_storage())\n"
+    "ic.Repository.create(storage=ic.in_memory_storage(), spec_version=SPEC_VERSION)\n"
     "_flush_python_logs()\n"
     "print('done')\n"
 )
 
 
-def test_python_logging_flush_from_handler_does_not_hang() -> None:
-    result = run_snippet(FLUSH_IN_HANDLER_SNIPPET)
+def test_python_logging_flush_from_handler_does_not_hang(
+    spec_version: int | None,
+) -> None:
+    result = run_snippet(FLUSH_IN_HANDLER_SNIPPET, spec_version=spec_version)
     assert result.stdout == "done\n", result.stderr
 
 
@@ -510,9 +531,11 @@ class StallingHandler(logging.Handler):
             self.resume.wait(timeout=60)
 
 
-def trace_workload(n_repos: int) -> None:
+def trace_workload(n_repos: int, spec_version: int | None) -> None:
     def one(_: int) -> None:
-        repo = ic.Repository.create(storage=ic.in_memory_storage())
+        repo = ic.Repository.create(
+            storage=ic.in_memory_storage(), spec_version=spec_version
+        )
         session = repo.writable_session("main")
         array = zarr.create_array(
             store=session.store, name="a", shape=(200,), chunks=(2,), dtype="int64"
@@ -525,14 +548,14 @@ def trace_workload(n_repos: int) -> None:
 
 
 def test_python_logging_drops_records_when_handler_stalls(
-    python_logs: pytest.LogCaptureFixture,
+    python_logs: pytest.LogCaptureFixture, spec_version: int | None
 ) -> None:
     handler = StallingHandler()
     logging.getLogger("icechunk").addHandler(handler)
     try:
         ic.set_logs_filter("icechunk=trace")
         # Producers must not block while the handler stalls.
-        trace_workload(n_repos=128)
+        trace_workload(n_repos=128, spec_version=spec_version)
         assert handler.stalled.is_set()
         handler.resume.set()
         records = icechunk_records(python_logs)
@@ -558,19 +581,21 @@ STALLED_HANDLER_SNIPPET = (
     "logging.getLogger('icechunk').setLevel(logging.DEBUG)\n"
     "ic.set_logs_filter('icechunk=debug')\n"
     "ic.set_logs_destination('python')\n"
-    "ic.Repository.create(storage=ic.in_memory_storage())\n"
+    "ic.Repository.create(storage=ic.in_memory_storage(), spec_version=SPEC_VERSION)\n"
     "stalled.wait()\n"
 )
 
 
-def test_python_logging_exit_does_not_wait_for_stalled_handler() -> None:
-    result = run_snippet(STALLED_HANDLER_SNIPPET)
+def test_python_logging_exit_does_not_wait_for_stalled_handler(
+    spec_version: int | None,
+) -> None:
+    result = run_snippet(STALLED_HANDLER_SNIPPET, spec_version=spec_version)
     assert result.returncode == 0, result.stderr
     assert "did not reach Python logging" in result.stderr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
-def test_python_logging_flush_is_interruptible() -> None:
+def test_python_logging_flush_is_interruptible(spec_version: int | None) -> None:
     result = run_snippet(
         STALLED_HANDLER_SNIPPET
         + "import os, signal\n"
@@ -580,7 +605,8 @@ def test_python_logging_flush_is_interruptible() -> None:
         + "    _flush_python_logs()\n"
         + "except KeyboardInterrupt:\n"
         + "    print('interrupted', flush=True)\n"
-        + "os._exit(0)\n"
+        + "os._exit(0)\n",
+        spec_version=spec_version,
     )
     assert result.stdout == "interrupted\n", result.stderr
 
@@ -594,7 +620,7 @@ FORK_SNIPPET = (
     "logging.basicConfig(level=logging.DEBUG)\n"
     "ic.set_logs_filter('icechunk=debug')\n"
     "ic.set_logs_destination('python')\n"
-    "ic.Repository.create(storage=ic.in_memory_storage())\n"
+    "ic.Repository.create(storage=ic.in_memory_storage(), spec_version=SPEC_VERSION)\n"
     "_flush_python_logs()\n"
     "pid = os.fork()\n"
     "if pid == 0:\n"
@@ -606,8 +632,8 @@ FORK_SNIPPET = (
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_python_logging_flush_in_forked_child() -> None:
-    result = run_snippet(FORK_SNIPPET)
+def test_python_logging_flush_in_forked_child(spec_version: int | None) -> None:
+    result = run_snippet(FORK_SNIPPET, spec_version=spec_version)
     assert result.returncode == 0, result.stderr
     assert result.stdout == "status 0\n", result.stderr
 
@@ -630,7 +656,8 @@ QUEUE_SIZE_SNIPPET = (
     "ic.set_logs_filter('icechunk=debug')\n"
     "ic.set_logs_destination('python')\n"
     "for _ in range(5):\n"
-    "    ic.Repository.create(storage=ic.in_memory_storage())\n"
+    # IC2 only: the bound needs spec 2's debug volume
+    "    ic.Repository.create(storage=ic.in_memory_storage(), spec_version=2)\n"
     "resume.set()\n"
     "_flush_python_logs()\n"
     "print(len(messages), sum(m.startswith('Dropped ') for m in messages))\n"
@@ -660,10 +687,11 @@ def test_python_logging_invalid_queue_size(value: str) -> None:
     assert result.stdout.split()[1] == "0"
 
 
-def test_invalid_destination_from_environment() -> None:
+def test_invalid_destination_from_environment(spec_version: int | None) -> None:
     result = run_snippet(
         PYTHON_LOG_SNIPPET,
         {"ICECHUNK_LOG": "icechunk=debug", "ICECHUNK_LOG_DESTINATION": "stdout"},
+        spec_version=spec_version,
     )
     assert result.returncode == 0, result.stderr
     assert "ICECHUNK_LOG_DESTINATION" in result.stderr
@@ -673,8 +701,12 @@ def test_invalid_destination_from_environment() -> None:
 
 
 @mock.patch.dict(os.environ)
-def test_python_logging_needs_opt_in_at_import() -> None:
+def test_python_logging_needs_opt_in_at_import(spec_version: int | None) -> None:
     os.environ.pop("ICECHUNK_LOG_DESTINATION", None)
-    result = run_snippet(PYTHON_LOG_SNIPPET, {"ICECHUNK_LOG": "icechunk=debug"})
+    result = run_snippet(
+        PYTHON_LOG_SNIPPET,
+        {"ICECHUNK_LOG": "icechunk=debug"},
+        spec_version=spec_version,
+    )
     assert result.returncode == 0, result.stderr
     assert "PY icechunk" not in result.stdout

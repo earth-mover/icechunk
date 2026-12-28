@@ -11,13 +11,13 @@ from icechunk.testing.models import GroupNode, ModelStore
 
 
 def tree_to_model_and_icechunk(
-    tree: GroupNode, add_hypothesis_note: bool = True
+    tree: GroupNode, add_hypothesis_note: bool = True, spec_version: int | None = None
 ) -> tuple[ModelStore, Session, Repository]:
     """Materialize tree into ModelStore + IcechunkStore (uncommitted)."""
     model = ModelStore()
     tree.materialize(model)
 
-    repo = Repository.create(storage=in_memory_storage())
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
     session = repo.writable_session("main")
     tree.materialize(session.store)
     if add_hypothesis_note:

@@ -26,21 +26,22 @@ from icechunk import (
     VirtualChunkRef,
     VirtualChunkSpec,
     in_memory_storage,
-    local_filesystem_storage,
     local_filesystem_store,
     s3_storage,
     s3_store,
     upgrade_icechunk_repository,
 )
 from icechunk.distributed import merge_sessions
-from tests.conftest import Permission
+from tests.conftest import Permission, fs_storage
 
 
 @pytest.mark.parametrize("use_async", [True, False])
-async def test_session_fork(use_async: bool, any_spec_version: int | None) -> None:
+async def test_session_fork(
+    use_async: bool, any_spec_version: int | None, fs_backend: str
+) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         repo = Repository.create(
-            local_filesystem_storage(tmpdir),
+            fs_storage(fs_backend, tmpdir, any_spec_version),
             spec_version=any_spec_version,
         )
         session = repo.writable_session("main")
@@ -125,12 +126,12 @@ async def test_session_fork(use_async: bool, any_spec_version: int | None) -> No
         assert groups == {"foo", "foo1", "foo2", "foo3", "foo4"}
 
 
-async def test_fork_chain(any_spec_version: int | None) -> None:
+async def test_fork_chain(any_spec_version: int | None, fs_backend: str) -> None:
     # a starter process dirties a session and forks it to a coordinator, which
     # writes and forks again, once per worker
     with tempfile.TemporaryDirectory() as tmpdir:
         repo = Repository.create(
-            local_filesystem_storage(tmpdir),
+            fs_storage(fs_backend, tmpdir, any_spec_version),
             spec_version=any_spec_version,
         )
         session = repo.writable_session("main")
@@ -315,7 +316,8 @@ async def test_chunk_type(
             assert hash(reference_chunk_pickled) == hash(inline_or_native_payload)
             assert inline_or_native_payload.length == 4
             assert inline_or_native_payload.offset == 0
-            assert len(inline_or_native_payload.id) == 20
+            id_length = 44 if repo.spec_version == 3 else 20
+            assert len(inline_or_native_payload.id) == id_length
             assert repr(inline_or_native_payload) == (
                 "<icechunk.ChunkRef>\n"
                 f'id: "{inline_or_native_payload.id}"\n'
@@ -346,9 +348,11 @@ async def _get_chunk_payload(
 
 
 @pytest.fixture
-def chunk_payload_session() -> Session:
+def chunk_payload_session(spec_version: int | None) -> Session:
     """A writable session with a group at /group and a 1-D array at /group/array."""
-    session = Repository.create(storage=in_memory_storage()).writable_session("main")
+    session = Repository.create(
+        storage=in_memory_storage(), spec_version=spec_version
+    ).writable_session("main")
     group = zarr.group(session.store)
     group.create_group("group").create_array("array", shape=(4,), chunks=(2,), dtype="i4")
     return session
@@ -386,8 +390,8 @@ async def test_get_chunk_payload_negative_coordinate(
         await _get_chunk_payload(chunk_payload_session, use_async, "/group/array", [-1])
 
 
-def test_session_mode() -> None:
-    repo = Repository.create(storage=in_memory_storage())
+def test_session_mode(spec_version: int | None) -> None:
+    repo = Repository.create(storage=in_memory_storage(), spec_version=spec_version)
 
     # writable session
     writable = repo.writable_session("main")
@@ -558,10 +562,11 @@ def test_repo_status_readonly_change_during_writable_session() -> None:
     repo.garbage_collect(datetime.now(UTC))
 
 
-def test_repo_status_readonly_blocks_rearrange_session() -> None:
+@pytest.mark.parametrize("spec_version", [2, 3])
+def test_repo_status_readonly_blocks_rearrange_session(spec_version: int) -> None:
     repo = Repository.create(
         storage=in_memory_storage(),
-        spec_version=2,
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")
@@ -612,10 +617,11 @@ def test_repo_status_change_migration() -> None:
     assert repo.status.set_at == init_op.updated_at
 
 
-def test_repo_status_readonly_change_during_rearrange_session() -> None:
+@pytest.mark.parametrize("spec_version", [2, 3])
+def test_repo_status_readonly_change_during_rearrange_session(spec_version: int) -> None:
     repo = Repository.create(
         storage=in_memory_storage(),
-        spec_version=2,
+        spec_version=spec_version,
     )
 
     session = repo.writable_session("main")
@@ -658,10 +664,13 @@ def test_repo_status_readonly_change_during_rearrange_session() -> None:
     repo.garbage_collect(datetime.now(UTC))
 
 
-async def test_repo_status_readonly_blocks_rearrange_session_async() -> None:
+@pytest.mark.parametrize("spec_version", [2, 3])
+async def test_repo_status_readonly_blocks_rearrange_session_async(
+    spec_version: int,
+) -> None:
     repo = await Repository.create_async(
         storage=in_memory_storage(),
-        spec_version=2,
+        spec_version=spec_version,
     )
 
     session = await repo.writable_session_async("main")
@@ -716,16 +725,18 @@ async def test_repo_status_readonly_blocks_rearrange_session_async() -> None:
     await repo.garbage_collect_async(datetime.now(UTC))
 
 
-def test_open_doesnt_create_dir() -> None:
+def test_open_doesnt_create_dir(fs_backend: str, spec_version: int | None) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         missing = Path(tmpdir) / "should_not_exist"
         present = Path(tmpdir) / "present"
 
         with pytest.raises(IcechunkError, match=r"the repository doesn.t exist"):
-            Repository.open(local_filesystem_storage(str(missing)))
+            Repository.open(fs_storage(fs_backend, str(missing)))
         assert not missing.exists()
 
-        Repository.create(local_filesystem_storage(str(present)))
+        Repository.create(
+            fs_storage(fs_backend, str(present), spec_version), spec_version=spec_version
+        )
         assert present.exists()
 
 

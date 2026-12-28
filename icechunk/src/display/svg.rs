@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::ancestry_graph::{
-    AncestryGraph, AncestryNode, LayoutElement, TAG_COLOR_HEX, palette_hex,
+    AncestryGraph, AncestryNode, LayoutElement, MergeMark, TAG_COLOR_HEX, merge_lanes,
+    palette_hex, short_id,
 };
 
 // Layout constants (pixels)
@@ -16,6 +17,8 @@ const PADDING_LEFT: f64 = 15.0;
 const PADDING_TOP: f64 = 10.0;
 const LINE_WIDTH: f64 = 2.0;
 const FONT_SIZE: f64 = 13.0;
+const MERGE_DASH: &str = "4 3";
+const MERGE_CORNER_RADIUS: f64 = 6.0;
 
 fn col_x(col: usize) -> f64 {
     PADDING_LEFT + col as f64 * COL_SPACING
@@ -59,6 +62,40 @@ fn format_labels_svg(node: &AncestryNode, col_colors: &[usize]) -> String {
     if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) }
 }
 
+fn format_merge_mark_svg(mark: &MergeMark<'_>, col_colors: &[usize]) -> String {
+    let color = mark.source.map_or("#888", |(col, _)| palette_hex(col_colors[col]));
+    let text = match mark.source {
+        Some((_, Some(branch))) => {
+            format!("⇠ {} ({})", mark.short_id, escape_html(branch))
+        }
+        _ => format!("⇠ {}", mark.short_id),
+    };
+    format!(" <tspan fill=\"{color}\">{text}</tspan>")
+}
+
+/// The corners of a merge edge's route: from the upper node right to its lane,
+/// down the lane, and left to the lower node. Lanes are right of every branch
+/// column and each row has a single node, so the route touches no other node.
+pub(super) fn merge_edge_route(
+    num_columns: usize,
+    (from_row, from_col): (usize, usize),
+    (to_row, to_col): (usize, usize),
+    lane: usize,
+) -> [(f64, f64); 4] {
+    let (top, bottom) = if from_row < to_row {
+        ((from_row, from_col), (to_row, to_col))
+    } else {
+        ((to_row, to_col), (from_row, from_col))
+    };
+    let lane_x = col_x(num_columns + lane);
+    [
+        (col_x(top.1), row_y(top.0)),
+        (lane_x, row_y(top.0)),
+        (lane_x, row_y(bottom.0)),
+        (col_x(bottom.1), row_y(bottom.0)),
+    ]
+}
+
 impl AncestryGraph {
     /// Render the graph as an SVG string wrapped in an HTML div.
     ///
@@ -73,11 +110,15 @@ impl AncestryGraph {
 
         let col_colors = self.column_colors();
         let elements = self.layout();
+        let merge_marks = self.merge_marks();
+        let grid_columns = self.num_columns + merge_lanes(&elements);
 
-        let graph_width = PADDING_LEFT + (self.num_columns.max(1)) as f64 * COL_SPACING;
+        let graph_width = PADDING_LEFT + (grid_columns.max(1)) as f64 * COL_SPACING;
         let text_x = graph_width + TEXT_X_OFFSET;
         let total_height = PADDING_TOP * 2.0 + self.nodes.len() as f64 * ROW_HEIGHT;
-        let total_width = text_x + 500.0; // enough room for text
+        let merge_mark_width =
+            if merge_marks.iter().any(Option::is_some) { 200.0 } else { 0.0 };
+        let total_width = text_x + 500.0 + merge_mark_width; // enough room for text
 
         let mut svg = String::new();
         let _ = writeln!(
@@ -166,6 +207,32 @@ impl AncestryGraph {
             }
         }
 
+        // Merge edges: dashed, routed through their lane, with rounded corners.
+        for elem in &elements {
+            if let LayoutElement::MergeEdge { from_row, from_col, to_row, to_col, lane } =
+                elem
+            {
+                let color = palette_hex(col_colors[*from_col]);
+                let [(x1, y1), (lx, _), _, (x2, y2)] = merge_edge_route(
+                    self.num_columns,
+                    (*from_row, *from_col),
+                    (*to_row, *to_col),
+                    *lane,
+                );
+                let r = MERGE_CORNER_RADIUS;
+                let _ = writeln!(
+                    svg,
+                    "  <path d=\"M {x1} {y1} H {} Q {lx} {y1}, {lx} {} V {} Q {lx} {y2}, {} {y2} H {x2}\" \
+                     fill=\"none\" stroke=\"{color}\" stroke-width=\"{LINE_WIDTH}\" \
+                     stroke-dasharray=\"{MERGE_DASH}\" />",
+                    lx - r,
+                    y1 + r,
+                    y2 - r,
+                    lx - r,
+                );
+            }
+        }
+
         // Render nodes (circles) and text labels
         for (row, node) in self.nodes.iter().enumerate() {
             let cx = col_x(node.column);
@@ -179,16 +246,20 @@ impl AncestryGraph {
             );
 
             // Text: short ID + labels + message
-            let short_id = &node.info.id.to_string()[..8];
+            let id = short_id(&node.info.id);
             let labels = format_labels_svg(node, &col_colors);
             let msg = escape_html(&truncate_message(&node.info.message, 60));
+            let merge = merge_marks[row]
+                .as_ref()
+                .map(|mark| format_merge_mark_svg(mark, &col_colors))
+                .unwrap_or_default();
             let text_y = cy + FONT_SIZE / 3.0; // vertical center
 
             let _ = writeln!(
                 svg,
                 "  <text x=\"{text_x}\" y=\"{text_y}\" fill=\"#aaa\">\
-                 <tspan fill=\"#888\">{short_id}</tspan>\
-                 {labels} {msg}</text>"
+                 <tspan fill=\"#888\">{id}</tspan>\
+                 {labels} {msg}{merge}</text>"
             );
         }
 
@@ -206,5 +277,100 @@ impl AncestryGraph {
         let _ = writeln!(svg, "</svg>");
 
         svg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use chrono::{Duration, Utc};
+    use icechunk_format::{SnapshotId, snapshot::SnapshotInfo};
+
+    use super::*;
+
+    fn snap(id: u8, parent: Option<u8>, merge_source: Option<u8>) -> SnapshotInfo {
+        let mk = |b: u8| {
+            let mut bytes = [0u8; 12];
+            bytes[0] = b;
+            SnapshotId::new(bytes)
+        };
+        SnapshotInfo {
+            id: mk(id),
+            parent_id: parent.map(mk),
+            flushed_at: Utc::now() + Duration::minutes(id as i64),
+            message: format!("Commit {id}"),
+            metadata: BTreeMap::new(),
+            pruned_ancestor_tx_logs: vec![],
+            merge_source: merge_source.map(mk),
+        }
+    }
+
+    fn distance_to_segment(
+        (px, py): (f64, f64),
+        (ax, ay): (f64, f64),
+        (bx, by): (f64, f64),
+    ) -> f64 {
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 == 0.0 {
+            0.0
+        } else {
+            (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+        };
+        let (cx, cy) = (ax + t * dx, ay + t * dy);
+        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+    }
+
+    #[test]
+    fn test_merge_edge_clear_of_other_nodes() {
+        // Rows: 0 main merge commit (source: feature's commit), 1 dev commit,
+        // 2 feature commit, 3 root. Columns: main 0, dev 1, feature 2.
+        let root = snap(1, None, None);
+        let feature = snap(2, Some(1), None);
+        let dev = snap(3, Some(1), None);
+        let merge = snap(4, Some(1), Some(2));
+        let graph = AncestryGraph::new(
+            vec![
+                ("main".to_string(), vec![merge, root.clone()]),
+                ("dev".to_string(), vec![dev, root.clone()]),
+                ("feature".to_string(), vec![feature, root]),
+            ],
+            &HashMap::new(),
+            vec!["dev".to_string(), "feature".to_string(), "main".to_string()],
+            false,
+        );
+
+        let elements = graph.layout();
+        let edges: Vec<_> = elements
+            .iter()
+            .filter_map(|e| match e {
+                LayoutElement::MergeEdge { from_row, from_col, to_row, to_col, lane } => {
+                    Some(((*from_row, *from_col), (*to_row, *to_col), *lane))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges, vec![((2, 2), (0, 0), 0)]);
+
+        let svg = graph.to_svg();
+        for (from, to, lane) in edges {
+            let route = merge_edge_route(graph.num_columns, from, to, lane);
+            let (x, y) = route[0];
+            assert!(svg.contains(&format!("<path d=\"M {x} {y} H ")), "{svg}");
+            for (row, node) in graph.nodes.iter().enumerate() {
+                if row == from.0 || row == to.0 {
+                    continue;
+                }
+                let centre = (col_x(node.column), row_y(row));
+                for segment in route.windows(2) {
+                    assert!(
+                        distance_to_segment(centre, segment[0], segment[1])
+                            > NODE_RADIUS + LINE_WIDTH,
+                        "edge passes node at row {row}: {route:?}"
+                    );
+                }
+            }
+        }
     }
 }
