@@ -204,6 +204,29 @@ async fn empty_prefix_writes_clean_keys() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Every repo update backs up the `repo` object with a server-side copy, whose
+/// source the server URL-decodes.
+#[tokio_test]
+async fn prefix_with_url_special_characters_roundtrips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bucket = fresh_bucket().await;
+    for (prefix, value) in [("a%20b", 1), ("a+b", 2), ("a?versionId=x", 3), ("é", 4)] {
+        let storage = root_storage(&bucket, Some(prefix), false);
+        create_repo_with_one_chunk(Arc::clone(&storage), SpecVersionBin::V2, value)
+            .await?;
+        let repo = Repository::open(storage).execute().await?;
+        assert_eq!(read_chunk0(&repo).await?, value, "prefix {prefix:?}");
+
+        let backups = format!("{prefix}/overwritten/");
+        let keys = raw_keys(&bucket).await;
+        assert!(
+            keys.iter().any(|k| k.starts_with(&backups)),
+            "no backup under {backups:?}, got {keys:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Round-trip through icechunk on a clean empty-prefix repo. Both spec versions,
 /// so reopen exercises layout detection via each version's anchor file.
 #[tokio_test]
