@@ -45,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -82,7 +82,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
@@ -310,7 +310,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: prefix-dev/setup-pixi@v0.11.3
+      - uses: prefix-dev/setup-pixi@v0.11.4
         with:
           pixi-version: ${{ env.PIXI_VERSION }}
           cache: false
