@@ -32,7 +32,7 @@ icechunk-storage = { path = "../icechunk-storage" }
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 icechunk = { path = "../icechunk" }
 napi = { version = "3.16.3", features = ["async", "tokio_rt", "serde-json", "chrono_date"] }
-napi-derive = "~3.7"
+napi-derive = "~3.8"
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 icechunk = { path = "../icechunk", default-features = false }
