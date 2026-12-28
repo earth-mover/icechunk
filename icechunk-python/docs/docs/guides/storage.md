@@ -454,6 +454,15 @@ To open a repository in a requester-pays bucket, agree to pay:
 
 To read virtual chunks from a requester-pays bucket, see [Virtual Datasets](virtual.md).
 
+### Permissions for read-only access
+
+The permissions needed to read a repository depend on its [spec version](../reference/migration-2.md):
+
+| Spec version | S3 | Google Cloud Storage |
+|---|---|---|
+| 2 | `s3:GetObject` | `storage.objects.get` |
+| 1 | `s3:GetObject` and `s3:ListBucket` | `storage.objects.get` and `storage.objects.list` |
+
 ### Custom request headers
 
 You can attach arbitrary HTTP headers to the object-store requests Icechunk makes.

@@ -34,6 +34,9 @@ assert migrated_repo.spec_version == 2
 session = migrated_repo.writable_session("main")
 ```
 
+!!! note
+    Version 1 repositories can only be opened with credentials that can list the bucket. Version 2 repositories don't need that to be read. See [permissions for read-only access](../guides/storage.md#permissions-for-read-only-access).
+
 ### Parameters
 
 | Parameter | Default | Description |

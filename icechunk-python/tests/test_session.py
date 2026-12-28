@@ -464,7 +464,14 @@ def test_repository_open_no_list_bucket(any_spec_version: int | None) -> None:
     air_temp[0, 3] = 41
     session.commit("tag and branch")
 
-    # Opening the repo with a storage without ListBucket permissions
+    # Without ListBucket permissions, S3 answers 403 instead of 404 for the
+    # objects a V1 repo doesn't have, so V1 repos can't be opened
+    if any_spec_version == 1:
+        with pytest.raises(IcechunkError) as e:
+            Repository.open(storage=readonly_storage, config=config)
+        assert "Access Denied" in e.value.message
+        return
+
     repo = Repository.open(storage=readonly_storage, config=config)
     if any_spec_version:
         assert repo.spec_version == any_spec_version
@@ -478,21 +485,9 @@ def test_repository_open_no_list_bucket(any_spec_version: int | None) -> None:
 
     assert len(list(repo.ancestry(branch="main"))) == 3
     assert len(list(repo.ancestry(branch="new_branch"))) == 2
-    if repo.spec_version == 1:
-        # This should fail for v1 spec, since listing branches and tags
-        # try to list from the object store instead of reading from
-        # repo_info like in a v2 repo
-        with pytest.raises(IcechunkError) as e:
-            assert repo.list_branches() == set(["main"])
-        assert "Access Denied" in e.value.message
-        with pytest.raises(IcechunkError) as e:
-            assert len(list(repo.list_tags())) == 1
-        assert "Access Denied" in e.value.message
-        # skip ops log check, need repo v2
-    else:
-        assert repo.list_branches() == set(["main", "new_branch"])
-        assert list(repo.list_tags()) == ["new_tag"]
-        assert len(list(repo.ops_log())) == 5
+    assert repo.list_branches() == set(["main", "new_branch"])
+    assert list(repo.list_tags()) == ["new_tag"]
+    assert len(list(repo.ops_log())) == 5
 
 
 def test_repo_status_readonly_blocks_writable_session() -> None:
