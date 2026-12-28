@@ -1684,6 +1684,13 @@ impl ObjectStoreBackend for GcsObjectStoreBackend {
 
         let builder = builder.with_bucket_name(&self.bucket);
 
+        // Delete objects one by one, each with its own retries. In a batch request a
+        // key refused with a 429/503 is not retried, and GC counts it as a failed
+        // delete. Some GCS-compatible endpoints don't support batches at all.
+        // FIXME: batches would be faster. Enable them once `delete_batch` can detect
+        // throttled keys and retry them.
+        let builder = builder.with_disable_bulk_delete(true);
+
         // Add options (user config takes precedence over defaults)
         let builder = self
             .config
