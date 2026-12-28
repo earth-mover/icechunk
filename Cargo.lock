@@ -2430,6 +2430,7 @@ dependencies = [
  "icechunk-macros",
  "icechunk-storage",
  "icechunk-types",
+ "percent-encoding",
  "serde",
  "serde_json",
  "test-log",

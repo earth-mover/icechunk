@@ -56,12 +56,18 @@ use icechunk_storage::{
     sealed, split_in_multiple_equal_requests, strip_quotes, throttled_error,
 };
 use icechunk_types::ICResultExt as _;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use tokio_util::io::StreamReader;
 use tracing::{error, instrument, trace, warn};
 use typed_path::Utf8UnixPath;
 use uuid::Uuid;
+
+/// Bytes escaped in the key of an `x-amz-copy-source` header: all but the RFC 3986
+/// unreserved characters and the `/` separator.
+const COPY_SOURCE_ENCODE_SET: &AsciiSet =
+    &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~').remove(b'/');
 
 /// How object keys are laid out inside the bucket for a given repository.
 ///
@@ -1222,7 +1228,13 @@ impl Storage for S3Storage {
         version: &VersionInfo,
     ) -> StorageResult<VersionedUpdateResult> {
         let layout = self.layout(ctx).await?;
-        let from = format!("{}/{}", self.bucket, self.key_for(layout, from));
+        // The SDK encodes `key` but sends `copy_source` as given, and S3 decodes it.
+        let from = self.key_for(layout, from);
+        let from = format!(
+            "{}/{}",
+            self.bucket,
+            utf8_percent_encode(&from, COPY_SOURCE_ENCODE_SET)
+        );
         let to = self.key_for(layout, to);
         let mut req = self
             .get_client(ctx.settings)
@@ -2510,16 +2522,16 @@ mod tests {
         assert_eq!(restored.key_layout.get().copied(), Some(KeyLayout::LegacyRoot));
     }
 
-    /// Storage at prefix `repo` whose client records the `prefix` of each list
-    /// request and answers with the `keys` that start with it, as S3 does.
-    fn listing_storage(
+    /// Storage whose client sends its requests to `http` instead of the network.
+    fn storage_with_http_client(
         bucket: &str,
-        keys: &'static [&'static str],
-    ) -> (S3Storage, Arc<std::sync::Mutex<Vec<String>>>) {
+        prefix: &str,
+        http: impl aws_sdk_s3::config::HttpClient + 'static,
+    ) -> S3Storage {
         let storage = S3Storage::new(
             S3Options::default(),
             bucket.to_string(),
-            Some("repo".to_string()),
+            Some(prefix.to_string()),
             S3Credentials::FromEnv,
             true,
             Vec::new(),
@@ -2527,6 +2539,25 @@ mod tests {
             None,
         )
         .unwrap();
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "key", "secret", None, None, "test",
+            ))
+            .disable_s3_express_session_auth(true)
+            .http_client(http)
+            .build();
+        storage.client.set(Arc::new(Client::from_conf(config))).unwrap();
+        storage
+    }
+
+    /// Storage at prefix `repo` whose client records the `prefix` of each list
+    /// request and answers with the `keys` that start with it, as S3 does.
+    fn listing_storage(
+        bucket: &str,
+        keys: &'static [&'static str],
+    ) -> (S3Storage, Arc<std::sync::Mutex<Vec<String>>>) {
         let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&prefixes);
         let http = aws_smithy_http_client::test_util::infallible_client_fn(move |req| {
@@ -2557,17 +2588,45 @@ mod tests {
                 ))
                 .unwrap()
         });
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                "key", "secret", None, None, "test",
-            ))
-            .disable_s3_express_session_auth(true)
-            .http_client(http)
-            .build();
-        storage.client.set(Arc::new(Client::from_conf(config))).unwrap();
-        (storage, prefixes)
+        (storage_with_http_client(bucket, "repo", http), prefixes)
+    }
+
+    async fn copy_source_header(prefix: &str) -> String {
+        let header = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&header);
+        let http = aws_smithy_http_client::test_util::infallible_client_fn(move |req| {
+            *seen.lock().unwrap() = req
+                .headers()
+                .get("x-amz-copy-source")
+                .map(|v| String::from_utf8(v.as_bytes().to_vec()).unwrap());
+            http::Response::builder()
+                .status(200)
+                .body("<CopyObjectResult></CopyObjectResult>")
+                .unwrap()
+        });
+        let storage = storage_with_http_client("my.bucket-1", prefix, http);
+        let settings = Settings::default();
+        let ctx = StorageContext::unattributed(&settings);
+        storage
+            .copy_object(&ctx, "repo", "backup", None, &VersionInfo::for_creation())
+            .await
+            .unwrap();
+        header.lock().unwrap().take().expect("no x-amz-copy-source header sent")
+    }
+
+    /// S3 URL-decodes the copy source, and the SDK sends it as given.
+    #[tokio_test]
+    async fn copy_source_key_is_url_encoded() {
+        for (prefix, expected) in [
+            ("a/b-c_d.e~f", "my.bucket-1/a/b-c_d.e~f/repo"),
+            ("a%20b", "my.bucket-1/a%2520b/repo"),
+            ("a+b", "my.bucket-1/a%2Bb/repo"),
+            ("a  b", "my.bucket-1/a%20%20b/repo"),
+            ("a?versionId=x", "my.bucket-1/a%3FversionId%3Dx/repo"),
+            ("é", "my.bucket-1/%C3%A9/repo"),
+        ] {
+            assert_eq!(copy_source_header(prefix).await, expected, "prefix {prefix:?}");
+        }
     }
 
     async fn sorted_ids(
