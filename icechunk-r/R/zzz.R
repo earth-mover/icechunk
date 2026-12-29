@@ -5,8 +5,8 @@
 #' Start with [create_repository()] or [open_repository()] on a storage backend
 #' ([local_filesystem_storage()], [in_memory_storage()], [s3_storage()], [gcs_storage()]),
 #' open a session with `repo$readonly_session()` or `repo$writable_session()`, and read or
-#' write through the raw key/value [IcechunkStore]. Names and arguments follow
-#' icechunk-python.
+#' write through [as_pizzarr_store()], [as_zarr_store()] or the raw key/value
+#' [IcechunkStore]. See `vignette("icechunk")`. Names and arguments follow icechunk-python.
 #'
 #' Every call blocks until Icechunk has finished. Network I/O runs on background threads
 #' that never call into R. Errors are classed conditions, see [icechunk_conditions].

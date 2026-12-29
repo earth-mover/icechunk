@@ -8,8 +8,9 @@ Authors@R: c(
 Description: Binds the 'Icechunk' Rust library, a transactional storage engine
     for 'Zarr' version 3 data with commits, branches and tags, on local
     disk, in memory, on 'Amazon S3' and S3-compatible services, and on
-    'Google Cloud Storage'. Repositories open as sessions, which read and
-    write Zarr keys. This is an experimental prototype: its interface may change without notice
+    'Google Cloud Storage'. Repositories open as sessions, and a session
+    can be used as a 'pizzarr' store or read with the 'zarr' package. This
+    is an experimental prototype: its interface may change without notice
     and it is not ready for production use.
 License: Apache License (>= 2)
 URL: https://github.com/earth-mover/icechunk, https://icechunk.io
@@ -22,9 +23,15 @@ Imports:
     R6,
     utils
 Suggests:
+    bit64,
+    knitr,
     parallel,
+    pizzarr (>= 0.2.1),
+    zarr (>= 0.5.1),
+    rmarkdown,
     testthat (>= 3.0.0),
     withr
+VignetteBuilder: knitr
 Config/testthat/edition: 3
 Config/rextendr/version: 0.5.0
 SystemRequirements: Cargo (Rust's package manager), rustc >= 1.95
