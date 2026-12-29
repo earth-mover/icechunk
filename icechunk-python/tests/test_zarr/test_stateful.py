@@ -85,7 +85,7 @@ def storage_chunk_sizes(arr: "Array[Any]") -> tuple[tuple[int, ...], ...]:
     computed directly.
     """
     if hasattr(arr, "write_chunk_sizes"):
-        return arr.write_chunk_sizes  # type: ignore[no-any-return]
+        return arr.write_chunk_sizes
     cell = arr.shards or arr.chunks
     # a zero-length dimension holds no chunks, and its cell size may be zero too
     return tuple(

@@ -21,16 +21,13 @@ license = { file = "LICENSE" }
 dynamic = ["version"]
 authors = [{ name = "Earthmover", email = "info@earthmover.io" }]
 
-# This is the minimum zarr version for users. The pixi dev environments set a
-# maximum version. See [tool.pixi.feature.dev.pypi-dependencies] below.
+# This is the minimum zarr version for users.
 dependencies = ["zarr>=3.1.0"]
 
 [dependency-groups]
 dev = [
   { include-group = "test" },
   "mypy==2.3.1",
-  # same reason as [tool.pixi.feature.dev.pypi-dependencies] below
-  "zarr<3.2",
   "ruff==0.16.4",
   "maturin>=1.7,<2.0",
   "maturin-import-hook>=0.3.0",
@@ -218,11 +215,6 @@ platforms = [
   "win-64",
   "osx-64",
 ]
-
-# zarr 3.2 changed the type hints that the zarr test overrides suppress.
-# mypy then reports unused suppressions. A separate change adds zarr 3.2 support.
-[tool.pixi.feature.dev.pypi-dependencies]
-zarr = "<3.2"
 
 [tool.pixi.feature.netcdf.dependencies]
 netcdf4 = ">=1.7.4,<2"
