@@ -34,6 +34,6 @@ We don't backport fixes to earlier 2.x releases, so please upgrade to the latest
 
 1. We look into the report and may contact you with questions.
 2. If we confirm the problem, we prepare a fix in private.
-3. We release the fix and publish a [security advisory](https://github.com/earth-mover/icechunk/security/advisories). It credits you, unless you prefer not to be named.
+3. We release the fix and publish a [security advisory](https://github.com/earth-mover/icechunk/security/advisories). It will credit you with discovery, unless you let us know that you prefer not to be named.
 
 Please keep the issue private until the advisory is published, or until we agree on a disclosure date with you.
