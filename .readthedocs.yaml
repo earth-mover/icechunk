@@ -6,6 +6,9 @@ build:
     python: "mambaforge-latest"
 
   jobs:
+    post_checkout:
+      # full history, so the page revision dates are right
+      - git fetch --unshallow || true
     install:
       - which mamba
       - cd icechunk-python && maturin build && pip install "$(ls ../target/wheels/*.whl | head -n 1)" && pip install --group docs
