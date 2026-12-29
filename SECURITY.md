@@ -26,15 +26,20 @@ If the problem is in a dependency, such as Zarr, please report it to that projec
 
 If the problem is in a third-party Icechunk binding or implementation and you can't reach its maintainers, tell us and we'll try to help.
 
-## Supported versions
+## Which versions get security fixes
+
+We fix security issues in the latest release of each major version we still support. The [version policy](https://icechunk.io/en/stable/reference/version-policy/#support-window) explains how long that is.
+
+Please report problems you find in any version, even one that no longer gets fixes: newer versions may have the same problem.
 
 | Version | Security fixes |
 |---------|----------------|
 | 2.x | Yes, in a new 2.x release |
-| 1.x and older | No |
+| 1.x | Yes, in a new 1.x release, until at least April 8, 2027 |
+| 0.x | No |
 | Pre-releases and nightly builds | Only in newer builds |
 
-We don't backport fixes to earlier 2.x releases, so please upgrade to the latest one.
+We don't backport fixes to earlier releases of a major version, so please upgrade to the latest one.
 
 ## What happens next
 
