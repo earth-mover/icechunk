@@ -150,7 +150,7 @@ pub async fn mk_client(
     #[allow(clippy::unwrap_used)]
     let app_name = AppName::new("icechunk").unwrap();
     let mut aws_config =
-        aws_config::defaults(BehaviorVersion::latest()).region(region).app_name(app_name);
+        aws_config::defaults(behavior_version()).region(region).app_name(app_name);
 
     if let Some(endpoint) = endpoint {
         aws_config = aws_config.endpoint_url(endpoint)
@@ -233,6 +233,12 @@ pub async fn mk_client(
     let config = s3_builder.build();
 
     Client::from_conf(config)
+}
+
+/// Pinned, so an SDK upgrade doesn't change retries, timeouts or the identity cache.
+#[expect(deprecated, reason = "newer versions change the SDK defaults")]
+fn behavior_version() -> BehaviorVersion {
+    BehaviorVersion::v2026_01_12()
 }
 
 impl S3Storage {

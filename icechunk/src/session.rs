@@ -988,7 +988,7 @@ impl Session {
         let properties = properties
             .map(|p| {
                 let mut merged = default_metadata.clone();
-                merged.extend(p.into_iter());
+                merged.extend(p);
                 merged
             })
             .unwrap_or(default_metadata);

@@ -65,12 +65,12 @@ impl TransactionLog {
         let updated_chunks = builder.create_vector(updated_chunks.as_slice());
         let updated_chunks = Some(updated_chunks);
 
-        new_groups.sort_by(|a, b| a.0.cmp(&b.0));
-        new_arrays.sort_by(|a, b| a.0.cmp(&b.0));
-        deleted_groups.sort_by(|a, b| a.0.cmp(&b.0));
-        deleted_arrays.sort_by(|a, b| a.0.cmp(&b.0));
-        updated_groups.sort_by(|a, b| a.0.cmp(&b.0));
-        updated_arrays.sort_by(|a, b| a.0.cmp(&b.0));
+        new_groups.sort_by_key(|a| a.0);
+        new_arrays.sort_by_key(|a| a.0);
+        deleted_groups.sort_by_key(|a| a.0);
+        deleted_arrays.sort_by_key(|a| a.0);
+        updated_groups.sort_by_key(|a| a.0);
+        updated_arrays.sort_by_key(|a| a.0);
 
         let new_groups = Some(builder.create_vector(new_groups.as_slice()));
         let new_arrays = Some(builder.create_vector(new_arrays.as_slice()));

@@ -452,7 +452,7 @@ fn binary_file_header(
     // magic numbers
     buffer.extend_from_slice(ICECHUNK_FORMAT_MAGIC_BYTES);
     // implementation name
-    let implementation = format!("{:<24}", &*ICECHUNK_CLIENT_NAME);
+    let implementation = format!("{:<24}", *ICECHUNK_CLIENT_NAME);
     buffer.extend_from_slice(&implementation.as_bytes()[..24]);
     // spec version
     buffer.push(spec_version as u8);

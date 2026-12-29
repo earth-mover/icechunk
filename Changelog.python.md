@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `to_icechunk` works with the latest xarray, which removed two arguments of `ZarrStore.open_group`.
+
 ## Python Icechunk Library 1.1.21
 
 ### Fixes

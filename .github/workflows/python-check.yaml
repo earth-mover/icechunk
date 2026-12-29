@@ -237,7 +237,12 @@ jobs:
           set -e
           # pass xarray's pyproject.toml so that pytest can find the `flaky` fixture
           source .venv/bin/activate
-          python -m pytest -c=../../xarray/pyproject.toml -W ignore --override-ini="strict_markers=false" tests/run_xarray_backends_tests.py
+          # pytest only loads conftest.py files on the tested paths, so load xarray's
+          # conftests as plugins. Copy the root one: with the clone on PYTHONPATH, its
+          # xarray would shadow the installed one.
+          conftest_dir=$(mktemp -d)
+          cp ../../xarray/conftest.py "$conftest_dir/xarray_root_conftest.py"
+          PYTHONPATH="$conftest_dir" python -m pytest -p xarray_root_conftest -p xarray.tests.conftest -c=../../xarray/pyproject.toml -W ignore --override-ini="strict_markers=false" tests/run_xarray_backends_tests.py
 
   check-xarray-docs:
     runs-on: ubuntu-latest

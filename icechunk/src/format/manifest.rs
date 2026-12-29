@@ -102,8 +102,8 @@ impl ManifestExtents {
         debug_assert!(
             self.len() == other.len(),
             "Length mismatch: self = {:?}, other = {:?}",
-            &self,
-            &other
+            self,
+            other
         );
         let mut overlap = Overlap::Complete;
         for (a, b) in zip(other.iter(), self.iter()) {
