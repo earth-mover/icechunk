@@ -101,6 +101,14 @@ ci-js:
   just js-test
 
 [group('ci')]
+[doc("Reproduce r-ci.yaml for the host: lint, MSRV, coverage (which runs the tests) and R CMD check (S3 tests need RustFS: just rustfs-up)")]
+ci-r:
+  just r-lint
+  just r-msrv
+  just r-coverage
+  just r-check
+
+[group('ci')]
 [doc("Run all Python and Rust checks")]
 all-checks:
   just pytest
@@ -808,3 +816,114 @@ js-build-browser cargo_profile="dev":
 [doc("Run icechunk-js tests against the browser build (web.mjs) under node (needs js-build-browser)")]
 js-test-browser *args: js-install
   cd icechunk-js && ICECHUNK_JS_BINDING=wasm-bindgen yarn test "$@"
+
+# The R package in icechunk-r/ links against R through extendr, so its crate is its own
+# Cargo workspace, built by R's tools. Inside this checkout it builds against the in-repo
+# icechunk crate through a generated manifest (icechunk-r/tools/local-core.R); its source
+# tarball builds against crates.io with the committed Cargo.lock.
+r_local_manifest := "icechunk-r/src/rust/local/Cargo.toml"
+r_target_dir := "icechunk-r/src/rust/target"
+
+# Prints nothing; (re)writes the generated manifest for the cargo recipes below
+[private]
+r-local-manifest:
+  @cd icechunk-r && Rscript tools/local-core.R > /dev/null
+
+# The rust of pixi.lock's default environment (what the other workflows use) and the R crate's
+# rust-version, as `NAME=value` lines for $GITHUB_ENV
+[private]
+r-toolchain-env:
+  @awk '/^  [a-z0-9-]+:$/ {env = $1} /^packages:/ {exit} env == "default:" && match($0, /\/rust-1\.[0-9]+\.[0-9]+-h/) {print "RUST_TOOLCHAIN=" substr($0, RSTART + 6, RLENGTH - 8); exit}' icechunk-python/pixi.lock
+  @sed -n 's/^rust-version = "\(.*\)"$/R_CRATE_MSRV=\1/p' icechunk-r/src/rust/Cargo.toml
+
+[group('r')]
+[doc("Install the R packages used to build, test and check the R package (from the configured repositories, e.g. the RSPM binaries set up by setup-r)")]
+r-deps:
+  Rscript -e 'if (getOption("repos")[["CRAN"]] == "@CRAN@") options(repos = c(CRAN = "https://cloud.r-project.org")); install.packages(c("jsonlite", "R6", "knitr", "rmarkdown", "pizzarr", "zarr", "bit64", "testthat", "withr", "roxygen2", "lintr", "covr")); for (p in c("pizzarr", "zarr", "bit64")) loadNamespace(p)'
+
+[group('r')]
+[doc("Install the R package from icechunk-r/, built against the in-repo icechunk crate, with its test hooks")]
+r-install *args:
+  NOT_CRAN=true ICECHUNK_R_TEST_HOOKS=true R CMD INSTALL "$@" icechunk-r
+
+[group('r')]
+[script]
+[doc("Regenerate icechunk-r/R/extendr-wrappers.R, man/ and NAMESPACE")]
+r-document: r-local-manifest
+  export DYLD_FALLBACK_LIBRARY_PATH="$(R RHOME)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$(R RHOME)/lib:${LD_LIBRARY_PATH:-}"
+  cargo run --quiet --manifest-path {{r_local_manifest}} --target-dir {{r_target_dir}} --bin document -- icechunk-r/R/extendr-wrappers.R
+  cd icechunk-r && NOT_CRAN=true Rscript -e 'roxygen2::roxygenise()'
+
+[group('r')]
+[script]
+[doc("Install and test the R package; uses RustFS (just rustfs-up) when it is running")]
+r-test: r-install
+  if [ -z "${ICECHUNK_R_TEST_S3_ENDPOINT:-}" ] && curl --silent --fail http://localhost:4200/health >/dev/null; then
+    # the RustFS service of compose.yaml
+    export ICECHUNK_R_TEST_S3_ENDPOINT=http://localhost:4200 AWS_ACCESS_KEY_ID=test1234 AWS_SECRET_ACCESS_KEY=test1234
+  fi
+  cd icechunk-r
+  NOT_CRAN=true Rscript -e 'testthat::test_dir("tests/testthat", package = "icechunk", load_package = "installed", stop_on_failure = TRUE)'
+
+[group('r')]
+[script]
+[doc("Build the R source tarball outside the checkout (it builds against icechunk from crates.io, --locked) and run R CMD check --as-cran on it; fails on warnings")]
+r-check *args:
+  pkg="$PWD/icechunk-r"
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  cd "$dir"
+  R CMD build "$pkg"
+  R CMD check --as-cran --no-manual "$@" icechunk_*.tar.gz
+  # R CMD check fails only on errors; fail on warnings too
+  if grep -q "WARNING" icechunk.Rcheck/00check.log; then exit 1; fi
+
+[group('r')]
+[doc("Format the R package's Rust code (pass `--check` to verify only)")]
+r-format *args:
+  cargo fmt --manifest-path icechunk-r/src/rust/Cargo.toml "$@"
+
+[group('r')]
+[doc("Lint the R package: lintr (on the installed package), rustfmt, clippy (with and without the test hooks) and cargo-deny")]
+r-lint: r-install r-local-manifest
+  cd icechunk-r && Rscript -e 'lints <- lintr::lint_package(); print(lints); quit(status = length(lints) > 0)'
+  just r-format --check
+  cargo clippy --manifest-path {{r_local_manifest}} --target-dir {{r_target_dir}} --all-targets -- -D warnings
+  cargo clippy --manifest-path {{r_local_manifest}} --target-dir {{r_target_dir}} --all-targets --features test-hooks -- -D warnings
+  just r-check-deps
+
+[group('r')]
+[doc("Check the dependencies of the source tarball (src/rust/Cargo.lock, crates.io) with cargo-deny and the root deny.toml")]
+r-check-deps *args:
+  cargo deny --manifest-path icechunk-r/src/rust/Cargo.toml --locked --all-features check "$@"
+
+[group('r')]
+[script]
+[doc("Check that the R package's crate builds with its rust-version (MSRV, needs that toolchain through rustup)")]
+r-msrv: r-local-manifest
+  msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' icechunk-r/src/rust/Cargo.toml)
+  rustup run "$msrv" cargo check --manifest-path {{r_local_manifest}} --target-dir {{r_target_dir}}/msrv
+  rustup run "$msrv" cargo check --manifest-path icechunk-r/src/rust/Cargo.toml --locked --target-dir {{r_target_dir}}/msrv
+
+[group('r')]
+[script]
+[doc("Run the Rust unit tests of the R package's crate (they link against R)")]
+r-rust-test *args: r-local-manifest
+  export DYLD_FALLBACK_LIBRARY_PATH="$(R RHOME)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$(R RHOME)/lib:${LD_LIBRARY_PATH:-}"
+  cargo test --manifest-path {{r_local_manifest}} --target-dir {{r_target_dir}} "$@"
+
+[group('r')]
+[script]
+[doc("R and Rust line coverage of the R package, merged from the R tests (covr) and the Rust unit tests (cargo llvm-cov); fails below 100% (needs `rustup component add llvm-tools`, or LLVM_COV/LLVM_PROFDATA set)")]
+r-coverage: r-local-manifest
+  if [ -z "${ICECHUNK_R_TEST_S3_ENDPOINT:-}" ] && curl --silent --fail http://localhost:4200/health >/dev/null; then
+    export ICECHUNK_R_TEST_S3_ENDPOINT=http://localhost:4200 AWS_ACCESS_KEY_ID=test1234 AWS_SECRET_ACCESS_KEY=test1234
+  fi
+  out="${R_COVERAGE_DIR:-$(mktemp -d)}"
+  NOT_CRAN=true ICECHUNK_R_TEST_HOOKS=true Rscript -e 'if (nzchar(Sys.getenv("LLVM_COV"))) options(covr.llvm_cov = Sys.getenv("LLVM_COV"), covr.llvm_profdata = Sys.getenv("LLVM_PROFDATA")); cov <- covr::package_coverage("icechunk-r", type = "tests"); saveRDS(cov, file.path(commandArgs(TRUE), "covr.rds")); covr::to_cobertura(cov, file.path(commandArgs(TRUE), "coverage_r.xml"))' "$out"
+  export DYLD_FALLBACK_LIBRARY_PATH="$(R RHOME)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$(R RHOME)/lib:${LD_LIBRARY_PATH:-}"
+  cargo llvm-cov --manifest-path {{r_local_manifest}} --lcov --output-path "$out/unit.lcov"
+  cd icechunk-r && Rscript tools/coverage.R "$out/covr.rds" "$out/unit.lcov"

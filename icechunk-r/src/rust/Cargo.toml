@@ -1,0 +1,45 @@
+[package]
+name = "icechunk_r"
+publish = false
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+name = "icechunk_r"
+
+# Writes R/extendr-wrappers.R; run by `just r-document`, never at install time.
+[[bin]]
+name = "document"
+path = "document.rs"
+
+[features]
+# Test-only entry points (`ic_debug_*`, `ic_callback_count`). Enabled by test and coverage
+# builds (ICECHUNK_R_TEST_HOOKS=true), never in a normal install.
+test-hooks = []
+
+[dependencies]
+extendr-api = "0.9"
+# This manifest and Cargo.lock describe the source tarball, which builds against icechunk from
+# crates.io (with --locked). Inside an icechunk checkout, tools/local-core.R generates
+# local/Cargo.toml (untracked) with a path dependency on the in-repo crate instead.
+icechunk = { version = "2.4.2", default-features = false, features = ["s3", "object-store-gcs", "object-store-fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+futures = "0.3"
+async-trait = "0.1"
+typetag = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+
+[profile.release]
+# panic must stay "unwind": panics are caught at the FFI boundary and become R conditions.
+lto = "thin"
+codegen-units = 1
+
+# Not a member of the icechunk workspace: this crate links against R and is built by
+# R CMD INSTALL.
+[workspace]

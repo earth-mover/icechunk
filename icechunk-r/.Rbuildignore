@@ -1,0 +1,8 @@
+^\.lintr$
+^notebooks$
+^tools/make_fixtures\.py$
+^tools/coverage\.R$
+^src/rust/local$
+^src/rust/target$
+^src/Makevars$
+^src/Makevars\.win$
