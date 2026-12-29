@@ -8,22 +8,16 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 
-from icechunk import IcechunkStore
-from tests.conftest import parse_repo
-from zarr import Group, create_array
+from icechunk import IcechunkError, IcechunkStore
+from tests.conftest import parse_repo, zarr_has_rectilinear_chunks
+from zarr import Array, Group, create_array
 from zarr.core.buffer import default_buffer_prototype
 from zarr.core.common import ZarrFormat
 from zarr.errors import ContainsArrayError, ContainsGroupError
 from zarr.storage import StorePath
 
-try:
-    from zarr.core.chunk_grids import (  # type: ignore[attr-defined, unused-ignore]
-        RectilinearChunkGrid,
-    )
-
-    _has_rectilinear = True
-except ImportError:
-    _has_rectilinear = False
+if zarr_has_rectilinear_chunks:
+    from zarr.core.metadata.v3 import RectilinearChunkGridMetadata
 
 
 # @pytest.fixture(params=["local"])
@@ -181,15 +175,28 @@ def test_scalar_array_roundtrip_regular(store: IcechunkStore) -> None:
     assert a[()] == 42.0
 
 
-@pytest.mark.skipif(not _has_rectilinear, reason="RectilinearChunkGrid not available")
-def test_scalar_array_roundtrip_rectilinear(store: IcechunkStore) -> None:
-    a = create_array(
-        store=store,
-        shape=(),
-        dtype=np.float64,
-        fill_value=0.0,
-        chunks=RectilinearChunkGrid(chunk_shapes=[]),
-    )
+@pytest.mark.skipif(
+    not zarr_has_rectilinear_chunks, reason="zarr lacks rectilinear chunk grid support"
+)
+def test_scalar_array_roundtrip_rectilinear(
+    store: IcechunkStore, any_spec_version: int | None
+) -> None:
+    def create() -> Array[Any]:
+        return create_array(
+            store=store,
+            shape=(),
+            dtype=np.float64,
+            fill_value=0.0,
+            chunks=RectilinearChunkGridMetadata(chunk_shapes=[]),
+        )
+
+    if any_spec_version == 1:
+        with pytest.raises(IcechunkError, match="Non-regular chunk grids"):
+            create()
+        return
+
+    a = create()
+    assert isinstance(a.metadata.chunk_grid, RectilinearChunkGridMetadata)
     assert a.shape == ()
     a[()] = 42.0
     assert a[()] == 42.0
