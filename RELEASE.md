@@ -44,17 +44,29 @@ The `publish` job only runs on a manual `workflow_dispatch`. Push and pull reque
 The npm dist-tag comes from the version in `icechunk-js/package.json`:
 
 | Version in `package.json` | npm dist-tag |
-|---------------------------|--------------|
+| --------------------------- | -------------- |
 | `2.2.2` | `latest` |
 | `2.3.0-alpha.0` | `alpha` |
 | `2.3.0-rc.1` | `rc` |
+
+## Publishing a security fix
+
+Keep the problem private until the fixed version is released. Public commits, PRs and issues shouldn't describe it before then.
+
+1. Work in a [draft security advisory](https://github.com/earth-mover/icechunk/security/advisories).
+1. Fill in the severity, the workaround if there is one, the reporter's credit, and the affected and fixed versions of each affected package: `icechunk` on PyPI, `@earthmover/icechunk` on npm, and the crates on crates.io. If a version line we no longer support is also affected, say so, for example "There is no fixed 0.x release". If the fix is only partial, say what isn't covered.
+1. Request a CVE from the advisory page. GitHub reviews the request, so do it before the release.
+1. Prepare the fix in the advisory's temporary private fork. CI doesn't run there, so run the tests locally. If 1.x is affected and still [supported](SECURITY.md#which-versions-get-security-fixes), prepare a fix for `support/v1.x` too.
+1. Merge the fix and release all affected packages, following the sections above. Add the fix to `Changelog.md`, with a link to the advisory.
+1. Publish the advisory as soon as the packages are available. This is what alerts Dependabot and `npm audit` users.
+1. If a Rust crate is affected, open a PR to the [RustSec advisory database](https://github.com/rustsec/advisory-db), which `cargo audit` and `cargo deny` use.
 
 ## Understanding the Python CI workflow options
 
 The [`Python CI and library release` workflow](https://github.com/earth-mover/icechunk/actions/workflows/python-ci.yaml) has three inputs that control what gets built and where it goes:
 
 | Input | Purpose |
-|-------|---------|
+| ------- | --------- |
 | `pypi_release` | If checked, uploads wheels to PyPI |
 | `use_git_version` | If checked, generates version from git tags (e.g., `2.0.0-alpha.0-dev123+gabc1234`). If unchecked, uses version from `Cargo.toml` |
 | `branch` | Which branch to build (`main` or `support/v1.x`) |
@@ -62,7 +74,7 @@ The [`Python CI and library release` workflow](https://github.com/earth-mover/ic
 ### Where wheels are uploaded
 
 | Trigger | Destination |
-|---------|-------------|
+| --------- | ------------- |
 | Scheduled (cron) | Scientific Python nightly only |
 | Manual with `pypi_release: false` | Scientific Python nightly only |
 | Manual with `pypi_release: true` | PyPI and Scientific Python nightly |

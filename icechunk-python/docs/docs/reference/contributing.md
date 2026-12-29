@@ -17,6 +17,9 @@ Icechunk is an open source (Apache 2.0) project and welcomes contributions in th
 - Documentation improvements - [open a GitHub pull request](https://github.com/earth-mover/icechunk/pulls)
 - Bug fixes and enhancements - [open a GitHub pull request](https://github.com/earth-mover/icechunk/pulls)
 
+!!! warning "Security issues"
+    Please don't open a public issue for a security problem. Follow our [Security Policy](https://github.com/earth-mover/icechunk/blob/main/SECURITY.md) to report it privately.
+
 You can also join the [Earthmover Community Slack](https://join.slack.com/t/earthmover-community/shared_invite/zt-2cwje92ir-xU3CfdG8BI~4CJOJy~sceQ) to ask questions and discuss your contributions with the community.
 
 Please read our [Code of Conduct](https://github.com/earth-mover/icechunk/blob/main/CODE_OF_CONDUCT.md). By participating in this project you agree to abide by its terms.
