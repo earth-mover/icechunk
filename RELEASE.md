@@ -54,7 +54,7 @@ The npm dist-tag comes from the version in `icechunk-js/package.json`:
 Keep the problem private until the fixed version is released. Public commits, PRs and issues shouldn't describe it before then.
 
 1. Work in a [draft security advisory](https://github.com/earth-mover/icechunk/security/advisories).
-1. Fill in the severity, the workaround if there is one, the reporter's credit, and the affected and fixed versions of each affected package: `icechunk` on PyPI, `@earthmover/icechunk` on npm, and the crates on crates.io.
+1. Fill in the severity, the workaround if there is one, the reporter's credit, and the affected and fixed versions of each affected package: `icechunk` on PyPI, `@earthmover/icechunk` on npm, and the crates on crates.io. If a version line we no longer support is also affected, say so, for example "There is no fixed 1.x release". If the fix is only partial, say what isn't covered.
 1. Request a CVE from the advisory page. GitHub reviews the request, so do it before the release.
 1. Prepare the fix in the advisory's temporary private fork. CI doesn't run there, so run the tests locally.
 1. Merge the fix and release all affected packages, following the sections above. Add the fix to `Changelog.md`, with a link to the advisory.
