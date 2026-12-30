@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Python Icechunk Library 2.6.1
 
 ### Features
 
@@ -12,8 +12,18 @@
 
 ### Fixes
 
+- **Security:** HTML reprs escape all text ([GHSA-48pw-mf24-7f8g](https://github.com/earth-mover/icechunk/security/advisories/GHSA-48pw-mf24-7f8g)).
+- **Security:** Errors, logs and reprs hide credentials, HTTP headers and store options ([GHSA-64qc-28jg-2f8x](https://github.com/earth-mover/icechunk/security/advisories/GHSA-64qc-28jg-2f8x)).
+- `Repository.ancestry_graph` no longer panics when it displays a commit message that is long and has non-ASCII characters. The same is fixed for the repr of `S3StaticCredentials` with a non-ASCII access key.
 - Spec 1 repositories on local filesystem, GCS, Azure or `s3_object_store_storage` now handle branch and tag names with characters such as `é` or `%`. Such tags were not listed, and garbage collection could delete their snapshots ([#2582](https://github.com/earth-mover/icechunk/pull/2582)).
 - S3 repositories work when their prefix contains characters that are special in URLs, such as `%`, `+` or `?`. Commits and other repository updates to them could fail with `NoSuchKey` or retry for a long time. ([#2730](https://github.com/earth-mover/icechunk/pull/2730))
+
+## Python Icechunk Library 1.1.22
+
+### Fixes
+
+- **Security:** Errors, logs and reprs hide credentials, HTTP headers and store options ([GHSA-64qc-28jg-2f8x](https://github.com/earth-mover/icechunk/security/advisories/GHSA-64qc-28jg-2f8x)).
+- `to_icechunk` works with the latest xarray, which removed two arguments of `ZarrStore.open_group` ([#2733](https://github.com/earth-mover/icechunk/pull/2733)).
 
 ## Python Icechunk Library 2.6.0
 

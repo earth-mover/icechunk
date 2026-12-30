@@ -6,7 +6,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::display::{PyAncestryGraph, PyRepr, ReprMode, py_bool, py_option};
+use crate::display::{
+    PyAncestryGraph, PyRepr, Rendered, ReprMode, dataclass_html_repr, dataclass_str,
+    py_bool, py_option, rendered_fields,
+};
 use itertools::Itertools as _;
 
 use chrono::{DateTime, Utc};
@@ -231,6 +234,7 @@ impl From<SnapshotInfo> for PySnapshotInfo {
 
 impl PyRepr for PyManifestFileInfo {
     const EXECUTABLE: bool = false;
+    type Value = String;
 
     fn cls_name() -> &'static str {
         "icechunk.snapshots.ManifestFileInfo"
@@ -262,6 +266,7 @@ impl PyManifestFileInfo {
 
 impl PyRepr for PySnapshotInfo {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.snapshots.SnapshotInfo"
     }
@@ -357,6 +362,7 @@ impl From<Diff> for PyDiff {
 
 impl PyRepr for PyDiff {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.snapshots.Diff"
     }
@@ -523,6 +529,7 @@ impl From<GCSummary> for PyGCSummary {
 
 impl PyRepr for PyGCSummary {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.ops.GCSummary"
     }
@@ -636,6 +643,7 @@ impl Display for PyRepoStatus {
 
 impl PyRepr for PyRepoStatus {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.repository.RepoStatus"
     }
@@ -778,6 +786,7 @@ pub(crate) struct PyUpdate {
 
 impl PyRepr for PyUpdate {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.ops.Update"
     }
@@ -820,6 +829,7 @@ pub(crate) struct PyFeatureFlag {
 
 impl PyRepr for PyFeatureFlag {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.config.FeatureFlag"
     }
@@ -1164,32 +1174,32 @@ impl PyRepository {
 
 impl PyRepr for PyRepository {
     const EXECUTABLE: bool = false;
+    type Value = Rendered;
 
     fn cls_name() -> &'static str {
         "icechunk.Repository"
     }
 
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Rendered)> {
         let repo = self.0.blocking_read();
         let info = repo.storage().storage_info();
         let mut storage_fields = vec![("type", info.backend_type.to_string())];
         storage_fields.extend(info.fields);
-        let storage_refs: Vec<(&str, &str)> =
-            storage_fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let storage = match mode {
-            ReprMode::Html => {
-                crate::display::dataclass_html_repr("icechunk.Storage", &storage_refs)
-            }
-            _ => crate::display::dataclass_str("icechunk.Storage", &storage_refs),
-        };
+        let storage_fields = rendered_fields(storage_fields);
         match mode {
             ReprMode::Html => {
                 let py_config: PyRepositoryConfig = repo.config().clone().into();
-                vec![("storage", storage), ("config", py_config.render(mode))]
+                vec![
+                    (
+                        "storage",
+                        dataclass_html_repr("icechunk.Storage", &storage_fields).into(),
+                    ),
+                    ("config", py_config.render(mode)),
+                ]
             }
             _ => vec![
-                ("storage", storage),
-                ("config", "<RepositoryConfig ...>".to_string()),
+                ("storage", dataclass_str("icechunk.Storage", &storage_fields).into()),
+                ("config", "<RepositoryConfig ...>".to_string().into()),
             ],
         }
     }
@@ -1208,10 +1218,7 @@ impl PyRepository {
 impl PyRepository {
     pub(crate) fn __repr__(&self) -> String {
         let cls = self.cls_name_with_version();
-        let fields = self.fields(ReprMode::Str);
-        let refs: Vec<(&str, &str)> =
-            fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        crate::display::dataclass_str(&cls, &refs)
+        dataclass_str(&cls, &self.fields(ReprMode::Str))
     }
 
     pub(crate) fn __str__(&self) -> String {
@@ -1220,10 +1227,7 @@ impl PyRepository {
 
     pub(crate) fn _repr_html_(&self) -> String {
         let cls = self.cls_name_with_version();
-        let fields = self.fields(ReprMode::Html);
-        let refs: Vec<(&str, &str)> =
-            fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        crate::display::dataclass_html_repr(&cls, &refs)
+        dataclass_html_repr(&cls, &self.fields(ReprMode::Html)).into_string()
     }
 
     #[classmethod]

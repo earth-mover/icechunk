@@ -1313,10 +1313,27 @@ impl ChunkFetcher for S3Fetcher {
     feature = "object-store-azure",
     feature = "object-store-http"
 ))]
-#[derive(Debug)]
 pub struct ObjectStoreFetcher {
     client: Arc<dyn ObjectStore>,
     settings: storage::Settings,
+}
+
+#[cfg(any(
+    feature = "object-store-s3",
+    feature = "object-store-fs",
+    feature = "object-store-gcs",
+    feature = "object-store-azure",
+    feature = "object-store-http"
+))]
+impl std::fmt::Debug for ObjectStoreFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The `Debug` output of the client contains tokens and headers
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { client: _, settings } = self;
+        f.debug_struct("ObjectStoreFetcher")
+            .field("settings", settings)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Serves an HTTP container through a deprecated [`HttpVirtualChunkFetcher`],
@@ -1702,6 +1719,29 @@ mod tests {
         storage::{RequestAttribution, UNATTRIBUTED_LABELS},
         virtual_chunks::{VirtualChunkContainer, VirtualChunkResolver},
     };
+
+    #[cfg(all(feature = "object-store-gcs", feature = "object-store-azure"))]
+    #[test]
+    fn test_store_config_debug_hides_values() {
+        use crate::config::HttpConfig;
+        use std::collections::HashMap;
+
+        let values =
+            |key: &str| HashMap::from([(key.to_string(), "hunter2".to_string())]);
+        for (store, expected) in [
+            (ObjectStoreConfig::Gcs(values("key")), r#"Gcs({"key": ****})"#),
+            (ObjectStoreConfig::Azure(values("key")), r#"Azure({"key": ****})"#),
+            (
+                ObjectStoreConfig::Http(HttpConfig {
+                    opts: values("proxy_url"),
+                    headers: values("authorization"),
+                }),
+                r#"Http(HttpConfig { opts: {"proxy_url": ****}, headers: {"authorization": ****} })"#,
+            ),
+        ] {
+            assert_eq!(format!("{store:?}"), expected);
+        }
+    }
 
     // The object key reaching a fetcher must be the verbatim, percent-decoded
     // path: `//`, `.` and `..` are literal bytes of an opaque key.

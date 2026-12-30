@@ -10,7 +10,7 @@ All internal crates are versioned in lockstep with the JS package: bump every wo
 1. Update `icechunk-js/package.json` to the same version.
 1. Update the version of the dependency on the core Rust Icechunk library in `icechunk-python/Cargo.toml`, ensuring that it is consistent with the latest version of the core icechunk rust crate. Update the other internal crate pins under `[workspace.dependencies]` in the top-level `Cargo.toml` to match.
 1. Update the `Cargo.lock` file, by running `cargo check` from the top-level icechunk directory.
-1. Document changes in `Changelog.md`.
+1. Document changes in `Changelog.md`. For a V1 support release, also copy the new section to `Changelog.md` on `main`, in release date order. The `stable` and `latest` docs show that one.
 1. Commit all changes and make a PR.
 1. Once CI passes on the PR merge it.
 

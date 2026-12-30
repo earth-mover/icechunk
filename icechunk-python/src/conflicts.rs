@@ -101,6 +101,7 @@ pub(crate) struct PyConflict {
 
 impl PyRepr for PyConflict {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.conflicts.Conflict"
     }

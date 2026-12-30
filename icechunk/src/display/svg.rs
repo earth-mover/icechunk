@@ -32,15 +32,6 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn truncate_message(msg: &str, max_len: usize) -> String {
-    let first_line = msg.lines().next().unwrap_or("");
-    if first_line.len() <= max_len {
-        first_line.to_string()
-    } else {
-        format!("{}...", &first_line[..max_len - 3])
-    }
-}
-
 fn format_labels_svg(node: &AncestryNode, col_colors: &[usize]) -> String {
     let mut parts = Vec::new();
     for b in &node.branches {
@@ -181,7 +172,7 @@ impl AncestryGraph {
             // Text: short ID + labels + message
             let short_id = &node.info.id.to_string()[..8];
             let labels = format_labels_svg(node, &col_colors);
-            let msg = escape_html(&truncate_message(&node.info.message, 60));
+            let msg = escape_html(&super::truncate_message(&node.info.message, 60));
             let text_y = cy + FONT_SIZE / 3.0; // vertical center
 
             let _ = writeln!(

@@ -82,6 +82,7 @@ impl_pickle_reduce!(PyVirtualChunkRef);
 
 impl PyRepr for PyVirtualChunkRef {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.VirtualChunkRef"
     }
@@ -141,6 +142,7 @@ impl_pickle_reduce!(PyChunkRef);
 
 impl PyRepr for PyChunkRef {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.ChunkRef"
     }

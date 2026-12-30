@@ -77,9 +77,64 @@ pub(crate) fn py_option_bool_or_default(
     }
 }
 
+/// HTML that is safe to embed in a page.
+///
+/// The field is private, so only this module can build one, and it escapes all text.
+pub(crate) struct Html(String);
+
+/// The value of a field in a repr.
+pub(crate) enum Rendered {
+    /// Plain text. The HTML repr escapes it.
+    Text(String),
+    /// The HTML repr of a nested object. The HTML repr embeds it as is.
+    Html(Html),
+}
+
+impl Html {
+    pub(crate) fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl Rendered {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Html(Html(html)) => html,
+        }
+    }
+}
+
+impl From<String> for Rendered {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<Html> for Rendered {
+    fn from(html: Html) -> Self {
+        Self::Html(html)
+    }
+}
+
+/// Convert field values to [`Rendered`].
+pub(crate) fn rendered_fields<V: Into<Rendered>>(
+    fields: Vec<(&str, V)>,
+) -> Vec<(&str, Rendered)> {
+    fields.into_iter().map(|(name, value)| (name, value.into())).collect()
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 /// Trait for Python repr/str/html methods on icechunk classes.
 ///
-/// Implementers provide `cls_name`, `fields`, and `EXECUTABLE`.
+/// Implementers provide `cls_name`, `fields`, `Value`, and `EXECUTABLE`.
 /// Default implementations of `__str__`, `__repr__`, and `_repr_html_` are provided.
 ///
 /// The `fields(mode)` parameter controls how nested objects render themselves:
@@ -96,48 +151,50 @@ pub(crate) trait PyRepr {
     /// Fully-qualified Python class name, e.g. `"icechunk.Session"`.
     fn cls_name() -> &'static str;
 
+    /// `String` for classes with only text fields, [`Rendered`] for classes that nest
+    /// other objects.
+    type Value: Into<Rendered>;
+
     /// Field name/value pairs.
     ///
-    /// Values should be pre-formatted strings appropriate for the given mode.
+    /// Values should be pre-formatted appropriately for the given mode.
     /// Pass the mode through to nested repr calls (e.g. `py_option_nested_repr`)
     /// so the recursion pattern is consistent.
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)>;
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Self::Value)>;
 
     /// Dispatch to the appropriate repr method for the given mode.
-    fn render(&self, mode: ReprMode) -> String {
+    fn render(&self, mode: ReprMode) -> Rendered {
         match mode {
-            ReprMode::Str => self.__str__(),
-            ReprMode::Repr => self.__repr__(),
-            ReprMode::Html => self._repr_html_(),
+            ReprMode::Str => self.__str__().into(),
+            ReprMode::Repr => self.__repr__().into(),
+            ReprMode::Html => self.html().into(),
         }
     }
 
+    fn html(&self) -> Html {
+        dataclass_html_repr(
+            Self::cls_name(),
+            &rendered_fields(self.fields(ReprMode::Html)),
+        )
+    }
+
     fn __str__(&self) -> String {
-        let fields = self.fields(ReprMode::Str);
-        let refs: Vec<(&str, &str)> =
-            fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        dataclass_str(Self::cls_name(), &refs)
+        dataclass_str(Self::cls_name(), &rendered_fields(self.fields(ReprMode::Str)))
     }
 
     fn __repr__(&self) -> String {
         if Self::EXECUTABLE {
-            let fields = self.fields(ReprMode::Repr);
-            let refs: Vec<(&str, &str)> =
-                fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            dataclass_repr(Self::cls_name(), &refs)
+            dataclass_repr(
+                Self::cls_name(),
+                &rendered_fields(self.fields(ReprMode::Repr)),
+            )
         } else {
-            let fields = self.fields(ReprMode::Str);
-            let refs: Vec<(&str, &str)> =
-                fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            dataclass_str(Self::cls_name(), &refs)
+            self.__str__()
         }
     }
 
     fn _repr_html_(&self) -> String {
-        let fields = self.fields(ReprMode::Html);
-        let refs: Vec<(&str, &str)> =
-            fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        dataclass_html_repr(Self::cls_name(), &refs)
+        self.html().into_string()
     }
 }
 
@@ -150,9 +207,9 @@ pub(crate) trait PyRepr {
 pub(crate) fn py_option_nested_repr<T: PyRepr + PyClass>(
     opt: &Option<Py<T>>,
     mode: ReprMode,
-) -> String {
+) -> Rendered {
     match opt {
-        None => "None".to_string(),
+        None => "None".to_string().into(),
         Some(py_obj) => Python::attach(|py| py_obj.borrow(py).render(mode)),
     }
 }
@@ -169,11 +226,11 @@ pub(crate) fn py_option_nested_repr_or_default<T: PyRepr + PyClass>(
     opt: &Option<Py<T>>,
     mode: ReprMode,
     make_default: impl FnOnce() -> T,
-) -> String {
+) -> Rendered {
     match opt {
         Some(py_obj) => Python::attach(|py| py_obj.borrow(py).render(mode)),
         None => match mode {
-            ReprMode::Repr => "None".to_string(),
+            ReprMode::Repr => "None".to_string().into(),
             _ => make_default().render(mode),
         },
     }
@@ -183,10 +240,11 @@ pub(crate) fn py_option_nested_repr_or_default<T: PyRepr + PyClass>(
 ///
 /// `cls_name` is the public Python class name.
 /// `fields` are `(field_name, rendered_value)` pairs.
-pub(crate) fn dataclass_str(cls_name: &str, fields: &[(&str, &str)]) -> String {
+pub(crate) fn dataclass_str(cls_name: &str, fields: &[(&str, Rendered)]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "<{cls_name}>");
     for (key, value) in fields {
+        let value = value.as_str();
         // If the value contains newlines, indent the nested block
         if value.contains('\n') {
             let _ = writeln!(out, "{key}:");
@@ -203,10 +261,11 @@ pub(crate) fn dataclass_str(cls_name: &str, fields: &[(&str, &str)]) -> String {
 /// Render an executable-style Python repr for a dataclass-like struct.
 ///
 /// Produces multi-line output with indentation for readability.
-pub(crate) fn dataclass_repr(cls_name: &str, fields: &[(&str, &str)]) -> String {
+pub(crate) fn dataclass_repr(cls_name: &str, fields: &[(&str, Rendered)]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{cls_name}(");
     for (key, value) in fields {
+        let value = value.as_str();
         if value.contains('\n') {
             // Indent all lines of a multi-line value
             let _ = write!(out, "    {key}=");
@@ -292,35 +351,52 @@ body.vscode-dark {
 
 /// Render a static HTML representation suitable for Jupyter `_repr_html_`.
 ///
-/// Uses a `<details>` pattern for nested values that contain HTML (detected by
-/// checking for `<div`). Plain values are rendered inline. Includes CSS with
-/// `:root` custom properties for theme-aware styling in notebooks.
-pub(crate) fn dataclass_html_repr(cls_name: &str, fields: &[(&str, &str)]) -> String {
+/// Uses a `<details>` pattern for nested HTML values. Text values are escaped and
+/// rendered inline. Includes CSS with `:root` custom properties for theme-aware
+/// styling in notebooks.
+pub(crate) fn dataclass_html_repr(cls_name: &str, fields: &[(&str, Rendered)]) -> Html {
     let mut out = String::new();
     let _ = writeln!(out, "{ICECHUNK_CSS}");
     let _ = writeln!(out, "<div class=\"icechunk-repr\">");
-    let _ = writeln!(out, "  <div class=\"icechunk-header\">{cls_name}</div>");
+    let _ =
+        writeln!(out, "  <div class=\"icechunk-header\">{}</div>", escape_html(cls_name));
     for (key, value) in fields {
-        // If the value contains HTML (from a nested _repr_html_ call), render
-        // it inside a collapsible <details> element.
-        if value.contains("<div") {
-            let _ = writeln!(out, "  <details>");
-            let _ = writeln!(
-                out,
-                "    <summary class=\"icechunk-field-name\">{key}</summary>",
-            );
-            let _ = writeln!(out, "    {value}");
-            let _ = writeln!(out, "  </details>");
-        } else {
-            let escaped = value.replace('<', "&lt;").replace('>', "&gt;");
-            let _ = writeln!(
-                out,
-                "  <div class=\"icechunk-field\"><span class=\"icechunk-field-name\">{key}:</span> <span class=\"icechunk-field-value\">{escaped}</span></div>",
-            );
+        let key = escape_html(key);
+        match value {
+            Rendered::Html(Html(html)) => {
+                let _ = writeln!(out, "  <details>");
+                let _ = writeln!(
+                    out,
+                    "    <summary class=\"icechunk-field-name\">{key}</summary>",
+                );
+                let _ = writeln!(out, "    {html}");
+                let _ = writeln!(out, "  </details>");
+            }
+            Rendered::Text(text) => {
+                let escaped = escape_html(text);
+                let _ = writeln!(
+                    out,
+                    "  <div class=\"icechunk-field\"><span class=\"icechunk-field-name\">{key}:</span> <span class=\"icechunk-field-value\">{escaped}</span></div>",
+                );
+            }
         }
     }
     let _ = writeln!(out, "</div>");
-    out
+    Html(out)
+}
+
+/// Render a map of objects as one collapsible element per entry.
+pub(crate) fn map_html_repr<'a>(entries: impl Iterator<Item = (&'a str, Html)>) -> Html {
+    let mut out = String::from("<div class=\"icechunk-repr\">");
+    for (key, Html(html)) in entries {
+        let _ = write!(
+            out,
+            "<details><summary class=\"icechunk-field-name\">{}</summary>{html}</details>",
+            escape_html(key),
+        );
+    }
+    out.push_str("</div>");
+    Html(out)
 }
 
 #[pyclass(name = "AncestryGraph")]

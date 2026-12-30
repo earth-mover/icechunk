@@ -17,6 +17,12 @@ use futures::{
 use http::header::{HeaderName, HeaderValue};
 #[cfg(any(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
 use icechunk_storage::Timeout;
+#[cfg(any(feature = "gcs", feature = "azure"))]
+use icechunk_storage::redact::Redacted;
+#[cfg(any(feature = "gcs", feature = "azure", feature = "http"))]
+use icechunk_storage::redact::RedactedValues;
+#[cfg(any(feature = "s3", feature = "gcs"))]
+use icechunk_storage::redact::redacted_headers;
 #[cfg(feature = "s3")]
 use icechunk_storage::s3_config::{S3Credentials, S3Options};
 use icechunk_storage::{
@@ -226,7 +232,7 @@ fn sorted_headers(mut headers: Vec<(String, String)>) -> Vec<(String, String)> {
 // --- GCS credential types ---
 
 #[cfg(feature = "gcs")]
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 // We need to adjacently tag because we more than one variant with matching inner types https://github.com/serde-rs/serde/issues/1307
 #[serde(tag = "gcs_static_credential_type", content = "__field0")]
 #[serde(rename_all = "snake_case")]
@@ -238,10 +244,42 @@ pub enum GcsStaticCredentials {
 }
 
 #[cfg(feature = "gcs")]
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+impl Debug for GcsStaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServiceAccount(path) => {
+                f.debug_tuple("ServiceAccount").field(path).finish()
+            }
+            Self::ServiceAccountKey(_) => {
+                f.debug_tuple("ServiceAccountKey").field(&Redacted).finish()
+            }
+            Self::ApplicationCredentials(path) => {
+                f.debug_tuple("ApplicationCredentials").field(path).finish()
+            }
+            Self::BearerToken(credential) => {
+                f.debug_tuple("BearerToken").field(credential).finish()
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gcs")]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GcsBearerCredential {
     pub bearer: String,
     pub expires_after: Option<DateTime<Utc>>,
+}
+
+#[cfg(feature = "gcs")]
+impl Debug for GcsBearerCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { bearer: _, expires_after } = self;
+        f.debug_struct("GcsBearerCredential")
+            .field("bearer", &Redacted)
+            .field("expires_after", expires_after)
+            .finish()
+    }
 }
 
 #[cfg(feature = "gcs")]
@@ -274,7 +312,7 @@ pub enum GcsCredentials {
 // --- Azure credential types ---
 
 #[cfg(feature = "azure")]
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 // We need to adjacently tag because we more than one variant with matching inner types https://github.com/serde-rs/serde/issues/1307
 #[serde(tag = "az_static_credential_type", content = "__field0")]
 #[serde(rename_all = "snake_case")]
@@ -284,18 +322,52 @@ pub enum AzureStaticCredentials {
     BearerToken(String),
 }
 
+#[cfg(feature = "azure")]
+impl Debug for AzureStaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::AccessKey(_) => "AccessKey",
+            Self::SASToken(_) => "SASToken",
+            Self::BearerToken(_) => "BearerToken",
+        };
+        f.debug_tuple(variant).field(&Redacted).finish()
+    }
+}
+
 /// A refreshable Azure credential with optional expiration.
 ///
 /// Mirrors [`AzureStaticCredentials`] but includes an expiration time so the
 /// credential provider knows when to call the fetcher again.
 #[cfg(feature = "azure")]
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "az_refreshable_credential_type", content = "__field0")]
 #[serde(rename_all = "snake_case")]
 pub enum AzureRefreshableCredential {
     AccessKey { key: String, expires_after: Option<DateTime<Utc>> },
     SASToken { token: String, expires_after: Option<DateTime<Utc>> },
     BearerToken { bearer: String, expires_after: Option<DateTime<Utc>> },
+}
+
+#[cfg(feature = "azure")]
+impl Debug for AzureRefreshableCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let (variant, secret, expires_after) = match self {
+            Self::AccessKey { key: _, expires_after } => {
+                ("AccessKey", "key", expires_after)
+            }
+            Self::SASToken { token: _, expires_after } => {
+                ("SASToken", "token", expires_after)
+            }
+            Self::BearerToken { bearer: _, expires_after } => {
+                ("BearerToken", "bearer", expires_after)
+            }
+        };
+        f.debug_struct(variant)
+            .field(secret, &Redacted)
+            .field("expires_after", expires_after)
+            .finish()
+    }
 }
 
 #[cfg(feature = "azure")]
@@ -328,7 +400,7 @@ pub enum AzureCredentials {
     Refreshable(Arc<dyn AzureCredentialsFetcher>),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ObjectStorage {
     backend: Arc<dyn ObjectStoreBackend>,
     /// Test/internal escape hatch permitting repository creation at an empty
@@ -347,6 +419,23 @@ pub struct ObjectStorage {
     read_client: OnceCell<Arc<dyn ObjectStore>>,
     #[serde(skip)]
     write_client: OnceCell<Arc<dyn ObjectStore>>,
+}
+
+impl Debug for ObjectStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The `Debug` output of the clients contains tokens and headers
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self {
+            backend,
+            allow_empty_prefix_creation,
+            read_client: _,
+            write_client: _,
+        } = self;
+        f.debug_struct("ObjectStorage")
+            .field("backend", backend)
+            .field("allow_empty_prefix_creation", allow_empty_prefix_creation)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ObjectStorage {
@@ -1213,12 +1302,25 @@ impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
 }
 
 #[cfg(feature = "http")]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct HttpObjectStoreBackend {
     pub url: String,
     pub config: Option<HashMap<ClientConfigKey, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
+}
+
+#[cfg(feature = "http")]
+impl Debug for HttpObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { url, config, headers } = self;
+        f.debug_struct("HttpObjectStoreBackend")
+            .field("url", url)
+            .field("config", &config.as_ref().map(|c| RedactedValues(c.keys())))
+            .field("headers", &headers.as_ref().map(|h| RedactedValues(h.keys())))
+            .finish()
+    }
 }
 
 #[cfg(feature = "http")]
@@ -1228,7 +1330,10 @@ impl Display for HttpObjectStoreBackend {
             .config
             .as_ref()
             .map(|c| {
-                c.iter().map(|(k, v)| format!("{k:?}={v}")).collect::<Vec<_>>().join(", ")
+                c.keys()
+                    .map(|k| format!("{k:?}=<redacted>"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             })
             .unwrap_or_else(|| "None".to_string());
         let headers_str = self
@@ -1333,7 +1438,7 @@ impl ObjectStoreBackend for HttpObjectStoreBackend {
 }
 
 #[cfg(feature = "s3")]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct S3ObjectStoreBackend {
     pub bucket: String,
     pub prefix: Option<String>,
@@ -1345,6 +1450,29 @@ pub struct S3ObjectStoreBackend {
     /// Extra HTTP headers sent on write requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_write_headers: Vec<(String, String)>,
+}
+
+#[cfg(feature = "s3")]
+impl Debug for S3ObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self {
+            bucket,
+            prefix,
+            credentials,
+            config,
+            extra_read_headers,
+            extra_write_headers,
+        } = self;
+        f.debug_struct("S3ObjectStoreBackend")
+            .field("bucket", bucket)
+            .field("prefix", prefix)
+            .field("credentials", credentials)
+            .field("config", config)
+            .field("extra_read_headers", &redacted_headers(extra_read_headers))
+            .field("extra_write_headers", &redacted_headers(extra_write_headers))
+            .finish()
+    }
 }
 
 #[cfg(feature = "s3")]
@@ -1487,13 +1615,28 @@ impl ObjectStoreBackend for S3ObjectStoreBackend {
 }
 
 #[cfg(feature = "azure")]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct AzureObjectStoreBackend {
     pub account: String,
     pub container: String,
     pub prefix: Option<String>,
     pub credentials: Option<AzureCredentials>,
     pub config: Option<HashMap<AzureConfigKey, String>>,
+}
+
+#[cfg(feature = "azure")]
+impl Debug for AzureObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { account, container, prefix, credentials, config } = self;
+        f.debug_struct("AzureObjectStoreBackend")
+            .field("account", account)
+            .field("container", container)
+            .field("prefix", prefix)
+            .field("credentials", credentials)
+            .field("config", &config.as_ref().map(|c| RedactedValues(c.keys())))
+            .finish()
+    }
 }
 
 #[cfg(feature = "azure")]
@@ -1605,7 +1748,7 @@ impl ObjectStoreBackend for AzureObjectStoreBackend {
 }
 
 #[cfg(feature = "gcs")]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct GcsObjectStoreBackend {
     pub bucket: String,
     pub prefix: Option<String>,
@@ -1620,6 +1763,29 @@ pub struct GcsObjectStoreBackend {
     /// Extra HTTP headers sent on write requests. See [`Self::extra_read_headers`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_write_headers: Vec<(String, String)>,
+}
+
+#[cfg(feature = "gcs")]
+impl Debug for GcsObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self {
+            bucket,
+            prefix,
+            credentials,
+            config,
+            extra_read_headers,
+            extra_write_headers,
+        } = self;
+        f.debug_struct("GcsObjectStoreBackend")
+            .field("bucket", bucket)
+            .field("prefix", prefix)
+            .field("credentials", credentials)
+            .field("config", &config.as_ref().map(|c| RedactedValues(c.keys())))
+            .field("extra_read_headers", &redacted_headers(extra_read_headers))
+            .field("extra_write_headers", &redacted_headers(extra_write_headers))
+            .finish()
+    }
 }
 
 #[cfg(feature = "gcs")]
@@ -1915,6 +2081,138 @@ mod tests {
     };
     #[cfg(feature = "http")]
     use super::{NonZeroU16, RetriesSettings, Url};
+
+    const SECRET: &str = "hunter2";
+
+    #[cfg(feature = "gcs")]
+    #[test]
+    fn gcs_debug_hides_secrets() {
+        use super::{GcsBearerCredential, GcsCredentials, GcsStaticCredentials};
+
+        let bearer =
+            GcsBearerCredential { bearer: SECRET.to_string(), expires_after: None };
+        for (credentials, expected) in [
+            (
+                GcsStaticCredentials::ServiceAccountKey(SECRET.to_string()),
+                "Static(ServiceAccountKey(****))",
+            ),
+            (
+                GcsStaticCredentials::BearerToken(bearer),
+                "Static(BearerToken(GcsBearerCredential { bearer: ****, expires_after: None }))",
+            ),
+            (
+                GcsStaticCredentials::ServiceAccount("/key.json".into()),
+                r#"Static(ServiceAccount("/key.json"))"#,
+            ),
+        ] {
+            assert_eq!(format!("{:?}", GcsCredentials::Static(credentials)), expected);
+        }
+    }
+
+    #[cfg(feature = "azure")]
+    #[test]
+    fn azure_debug_hides_secrets() {
+        use super::{AzureRefreshableCredential, AzureStaticCredentials};
+
+        let secret = || SECRET.to_string();
+        for (credentials, expected) in [
+            (AzureStaticCredentials::AccessKey(secret()), "AccessKey(****)"),
+            (AzureStaticCredentials::SASToken(secret()), "SASToken(****)"),
+            (AzureStaticCredentials::BearerToken(secret()), "BearerToken(****)"),
+        ] {
+            assert_eq!(format!("{credentials:?}"), expected);
+        }
+        for (credentials, expected) in [
+            (
+                AzureRefreshableCredential::AccessKey {
+                    key: secret(),
+                    expires_after: None,
+                },
+                "AccessKey { key: ****, expires_after: None }",
+            ),
+            (
+                AzureRefreshableCredential::SASToken {
+                    token: secret(),
+                    expires_after: None,
+                },
+                "SASToken { token: ****, expires_after: None }",
+            ),
+            (
+                AzureRefreshableCredential::BearerToken {
+                    bearer: secret(),
+                    expires_after: None,
+                },
+                "BearerToken { bearer: ****, expires_after: None }",
+            ),
+        ] {
+            assert_eq!(format!("{credentials:?}"), expected);
+        }
+    }
+
+    #[cfg(all(feature = "s3", feature = "gcs", feature = "azure", feature = "http"))]
+    #[tokio_test]
+    async fn storage_debug_and_display_hide_secrets() {
+        use super::{
+            AzureConfigKey, AzureObjectStoreBackend, ClientConfigKey,
+            GcsBearerCredential, GcsCredentials, GcsObjectStoreBackend,
+            GcsStaticCredentials, GoogleConfigKey, HttpObjectStoreBackend,
+            ObjectStoreBackend, S3ObjectStoreBackend,
+        };
+        use std::{collections::HashMap, sync::Arc};
+
+        let headers = || vec![("authorization".to_string(), SECRET.to_string())];
+        let proxy = ClientConfigKey::ProxyUrl;
+        let proxy_url = format!("http://user:{SECRET}@localhost");
+        let backends: [Arc<dyn ObjectStoreBackend>; 4] = [
+            Arc::new(HttpObjectStoreBackend {
+                url: "https://example.com".to_string(),
+                config: Some(HashMap::from([(proxy, proxy_url.clone())])),
+                headers: Some(headers().into_iter().collect()),
+            }),
+            Arc::new(S3ObjectStoreBackend {
+                bucket: "bucket".to_string(),
+                prefix: None,
+                credentials: None,
+                config: None,
+                extra_read_headers: headers(),
+                extra_write_headers: headers(),
+            }),
+            Arc::new(AzureObjectStoreBackend {
+                account: "account".to_string(),
+                container: "container".to_string(),
+                prefix: None,
+                credentials: None,
+                config: Some(HashMap::from([(
+                    AzureConfigKey::Client(proxy),
+                    proxy_url.clone(),
+                )])),
+            }),
+            Arc::new(GcsObjectStoreBackend {
+                bucket: "bucket".to_string(),
+                prefix: None,
+                credentials: Some(GcsCredentials::Static(
+                    GcsStaticCredentials::BearerToken(GcsBearerCredential {
+                        bearer: SECRET.to_string(),
+                        expires_after: None,
+                    }),
+                )),
+                config: Some(HashMap::from([(
+                    GoogleConfigKey::Client(proxy),
+                    proxy_url,
+                )])),
+                extra_read_headers: headers(),
+                extra_write_headers: headers(),
+            }),
+        ];
+        for backend in backends {
+            let storage = ObjectStorage::from_backend(backend);
+            // The clients hold credentials and headers too
+            storage.get_client(&Settings::default(), Role::Read).await.unwrap();
+            for text in [format!("{storage:?}"), storage.to_string()] {
+                assert!(!text.contains(SECRET), "{text}");
+            }
+        }
+    }
 
     /// GC fans listings out per id prefix only where the store lists a prefix
     /// natively. Backends that filter a full listing client-side must report

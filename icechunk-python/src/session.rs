@@ -75,6 +75,7 @@ impl From<SessionMode> for PySessionMode {
 
 impl PyRepr for PySession {
     const EXECUTABLE: bool = false;
+    type Value = String;
 
     fn cls_name() -> &'static str {
         "icechunk.session.Session"

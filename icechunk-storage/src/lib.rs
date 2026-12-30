@@ -1,6 +1,8 @@
 pub mod attribution;
 pub mod maybe_send;
 pub mod readback;
+#[doc(hidden)]
+pub mod redact;
 pub mod s3_config;
 mod storage;
 pub mod tls;

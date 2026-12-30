@@ -12,15 +12,6 @@ const BOLD: &str = "\x1b[1m";
 const ITALIC: &str = "\x1b[3m";
 const DIM: &str = "\x1b[2m";
 
-fn truncate_message(msg: &str, max_len: usize) -> String {
-    let first_line = msg.lines().next().unwrap_or("");
-    if first_line.len() <= max_len {
-        first_line.to_string()
-    } else {
-        format!("{}...", &first_line[..max_len - 3])
-    }
-}
-
 fn format_labels(node: &AncestryNode, col_colors: &[usize], plain: bool) -> String {
     let mut parts = Vec::new();
     for b in &node.branches {
@@ -201,7 +192,7 @@ impl fmt::Display for AncestryGraph {
 
             let short_id = &node.info.id.to_string()[..8];
             let labels = format_labels(node, &col_colors, self.plain);
-            let msg = truncate_message(&node.info.message, 60);
+            let msg = super::truncate_message(&node.info.message, 60);
             if self.plain {
                 writeln!(f, "{prefix}{short_id}{labels} {msg}")?;
             } else {

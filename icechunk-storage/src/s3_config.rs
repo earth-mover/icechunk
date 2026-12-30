@@ -12,6 +12,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::redact::Redacted;
+
 /// Checksum algorithm to use for S3 write requests.
 ///
 /// When unset, the AWS Rust SDK picks its own default for the `x-amz-checksum-*`
@@ -169,12 +171,27 @@ impl fmt::Display for S3Options {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct S3StaticCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
     pub expires_after: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for S3StaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { access_key_id, secret_access_key: _, session_token, expires_after } =
+            self;
+        let key_id_start: String = access_key_id.chars().take(4).collect();
+        f.debug_struct("S3StaticCredentials")
+            .field("access_key_id", &format!("{key_id_start}****"))
+            .field("secret_access_key", &Redacted)
+            .field("session_token", &session_token.as_ref().map(|_| Redacted))
+            .field("expires_after", expires_after)
+            .finish()
+    }
 }
 
 #[async_trait]
@@ -193,4 +210,23 @@ pub enum S3Credentials {
     Anonymous,
     Static(S3StaticCredentials),
     Refreshable(Arc<dyn S3CredentialsFetcher>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_secrets() {
+        let credentials = S3Credentials::Static(S3StaticCredentials {
+            access_key_id: "access-key".to_string(),
+            secret_access_key: "hunter2".to_string(),
+            session_token: Some("hunter2".to_string()),
+            expires_after: None,
+        });
+        assert_eq!(
+            format!("{credentials:?}"),
+            "Static(S3StaticCredentials { access_key_id: \"acce****\", secret_access_key: ****, session_token: Some(****), expires_after: None })"
+        );
+    }
 }
