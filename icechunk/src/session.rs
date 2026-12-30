@@ -164,11 +164,12 @@ pub enum SessionErrorKind {
     #[error("invalid snapshot timestamp ordering. parent: `{parent}`, child: `{child}` ")]
     InvalidSnapshotTimestampOrdering { parent: DateTime<Utc>, child: DateTime<Utc> },
     #[error(
-        "snapshot timestamp is invalid, please verify if the machine clock has drifted: local clock: `{snapshot_time}`, object store clock: `{object_store_time}`"
+        "snapshot timestamp is invalid, please verify if the machine clock has drifted: local clock: `{snapshot_time}`, object store clock: `{object_store_time}`, local clock after the upload: `{upload_finished_time}`"
     )]
     InvalidSnapshotTimestamp {
         object_store_time: DateTime<Utc>,
         snapshot_time: DateTime<Utc>,
+        upload_finished_time: DateTime<Utc>,
     },
     #[error("unknown flush error")]
     OtherFlushError,
@@ -3087,6 +3088,20 @@ pub enum CommitMethod {
     Amend,
 }
 
+/// Whether the local clock is more than 10 minutes away from the object store's.
+///
+/// The store can date the object at any point during the upload, and an upload can
+/// take many minutes when an attempt times out and is retried. Only the time outside
+/// of the upload counts as drift.
+fn clock_drifted(
+    upload_started: DateTime<Utc>,
+    upload_finished: DateTime<Utc>,
+    object_store_time: DateTime<Utc>,
+) -> bool {
+    (upload_started - object_store_time).num_seconds() > 600
+        || (object_store_time - upload_finished).num_seconds() > 600
+}
+
 async fn do_flush(
     mut flush_data: FlushProcess<'_>,
     message: &str,
@@ -3304,10 +3319,13 @@ async fn do_flush(
     let new_snapshot = Arc::new(new_snapshot);
     let new_snapshot_c = Arc::clone(&new_snapshot);
     let asset_manager = Arc::clone(&flush_data.asset_manager);
-    let snapshot_timestamp = crate::rt::spawn(
+    let upload_times = crate::rt::spawn(
         async move {
             asset_manager.write_snapshot(Arc::clone(&new_snapshot_c)).await?;
-            asset_manager.get_snapshot_last_modified(&new_snapshot_c.id()).await
+            let upload_finished = Utc::now();
+            let last_modified =
+                asset_manager.get_snapshot_last_modified(&new_snapshot_c.id()).await?;
+            Ok::<_, RepositoryError>((last_modified, upload_finished))
         }
         .in_current_span(),
     );
@@ -3345,19 +3363,21 @@ async fn do_flush(
         .await
         .inject()?;
 
-    let snapshot_timestamp = snapshot_timestamp.await.capture()?.inject()?;
+    let (snapshot_timestamp, upload_finished) = upload_times.await.capture()?.inject()?;
 
     // Fail if there is too much clock difference with the object store
     // This is to prevent issues with snapshot ordering and expiration
-    if (snapshot_timestamp - new_ts).num_seconds().abs() > 600 {
+    if clock_drifted(new_ts, upload_finished, snapshot_timestamp) {
         tracing::error!(
             snapshot_timestamp = %new_ts,
+            upload_finished = %upload_finished,
             object_store_timestamp = %snapshot_timestamp,
             "Snapshot timestamp drifted from object store clock, aborting commit"
         );
         return Err(SessionError::capture(SessionErrorKind::InvalidSnapshotTimestamp {
             object_store_time: snapshot_timestamp,
             snapshot_time: new_ts,
+            upload_finished_time: upload_finished,
         }));
     }
 
@@ -7469,6 +7489,24 @@ mod tests {
         ));
 
         Ok(())
+    }
+
+    #[test]
+    fn clock_drift_excludes_upload_time() {
+        let start = Utc::now();
+        let at = |seconds| start + chrono::TimeDelta::seconds(seconds);
+
+        // fast upload
+        assert!(!clock_drifted(start, at(1), at(0)));
+        assert!(!clock_drifted(start, at(1), at(-600)));
+        assert!(clock_drifted(start, at(1), at(-601)));
+        assert!(!clock_drifted(start, at(1), at(601)));
+        assert!(clock_drifted(start, at(1), at(602)));
+
+        // an attempt that times out after 10 minutes, then a successful retry
+        assert!(!clock_drifted(start, at(602), at(602)));
+        assert!(clock_drifted(start, at(602), at(-601)));
+        assert!(clock_drifted(start, at(602), at(1203)));
     }
 
     #[tokio_test]
