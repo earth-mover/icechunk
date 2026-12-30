@@ -105,44 +105,6 @@ impl Repository {
         }
     }
 
-    // pub(super) async fn resolve_in_v3(
-    //     &self,
-    //     info: &Arc<RepoInfoV3>,
-    //     version: &VersionInfo,
-    // ) -> RepositoryResult<SnapshotId> {
-    //     match version {
-    //         VersionInfo::SnapshotId(id) => {
-    //             SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data)
-    //                 .expect(id)
-    //                 .await?;
-    //             Ok(id.clone())
-    //         }
-    //         VersionInfo::TagRef(tag) => Self::tag_target_v3(info, tag),
-    //         VersionInfo::BranchTipRef(branch) => Self::branch_tip_v3(info, branch),
-    //         VersionInfo::AsOf { branch, at } => {
-    //             let tip = Self::branch_tip_v3(info, branch)?;
-    //             let ancestry = snapshots::ancestry(
-    //                 Arc::clone(&self.asset_manager),
-    //                 Arc::clone(info),
-    //                 tip,
-    //             );
-    //             let mut at_or_before = pin!(
-    //                 ancestry.try_skip_while(|snap| ready(Ok(snap.flushed_at > *at)))
-    //             );
-    //             match at_or_before.try_next().await? {
-    //                 Some(snap) => Ok(snap.id),
-    //                 None => Err(RepositoryError::capture(
-    //                     RepositoryErrorKind::InvalidAsOfSpec {
-    //                         branch: branch.clone(),
-    //                         at: *at,
-    //                     },
-    //                 )),
-    //             }
-    //         },
-    //         VersionInfo::Relative { .. } => {todo!()}
-    //     }
-    // }
-
     /// Refuses unless the repository can be modified (see
     /// [`crate::asset_manager::check_modifiable`]). Returns the repo info
     /// it checked.
@@ -316,8 +278,6 @@ impl Repository {
         info: &Arc<RepoInfoV3>,
         version: &VersionInfo,
     ) -> RepositoryResult<SnapshotId> {
-        // let info = self.repo_info_v3().await?;
-        // self.resolve_in_v3(&info, version).await
         match version.try_into() {
             Ok(ref_version_info) => {
                 self.resolve_ref_version_v3(info, &ref_version_info).await
