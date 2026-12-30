@@ -1454,17 +1454,6 @@ impl Repository {
         self.snapshot_info_ancestry_v1(&snapshot_id).await
     }
 
-    #[instrument(skip(self))]
-    async fn ancestry_ref_v1(
-        &self,
-        version: &RefVersionInfo,
-    ) -> RepositoryResult<
-        impl Stream<Item = RepositoryResult<SnapshotInfo>> + MaybeSend + use<>,
-    > {
-        let snapshot_id = self.resolve_ref_version_v1(version).await?;
-        self.snapshot_info_ancestry_v1(&snapshot_id).await
-    }
-
     /// The ops log, newest first, and the version of the repo info it was read from.
     #[instrument(skip(self))]
     pub async fn ops_log(
