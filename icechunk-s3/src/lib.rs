@@ -136,9 +136,6 @@ pub struct S3Storage {
     /// from [`Self::base_config`], sharing one connection pool and identity cache.
     #[serde(skip)]
     clients: ClientCache<Client>,
-    /// Legacy cell solely for deprecated [`Self::get_client`] (`&Arc<Client>`).
-    #[serde(skip)]
-    compat_client: OnceCell<Arc<Client>>,
 }
 
 impl fmt::Display for S3Storage {
@@ -288,9 +285,28 @@ fn with_timeout(
     }
 }
 
+fn build_https_client(
+    tls_context: Option<aws_smithy_http_client::tls::TlsContext>,
+) -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
+    Builder::new().build_with_connector_fn(move |settings, components| {
+        let mut conn = ConnectorBuilder::default()
+            .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc));
+        if let Some(ctx) = tls_context.clone() {
+            conn = conn.tls_context(ctx);
+        }
+        conn.set_connector_settings(settings.cloned());
+        if let Some(components) = components {
+            conn.set_sleep_impl(components.sleep_impl());
+        }
+        conn.set_proxy_config(Some(ProxyConfig::from_env()));
+        conn.build()
+    })
+}
+
 /// The SDK default HTTPS client, with `pem` as the only trust roots. `None` trusts nothing.
 fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHttpClient {
-    use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
+    use aws_smithy_http_client::tls;
     let mut trust_store = tls::TrustStore::empty();
     if let Some(pem) = pem {
         trust_store = trust_store.with_pem_certificate(pem);
@@ -300,17 +316,7 @@ fn https_client_with_roots(pem: Option<Vec<u8>>) -> aws_sdk_s3::config::SharedHt
         .with_trust_store(trust_store)
         .build()
         .expect("TlsContextBuilder::build is infallible");
-    Builder::new().build_with_connector_fn(move |settings, components| {
-        let mut conn = ConnectorBuilder::default()
-            .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
-            .tls_context(ctx.clone());
-        conn.set_connector_settings(settings.cloned());
-        if let Some(components) = components {
-            conn.set_sleep_impl(components.sleep_impl());
-        }
-        conn.set_proxy_config(Some(ProxyConfig::from_env()));
-        conn.build()
-    })
+    build_https_client(Some(ctx))
 }
 
 /// AWS SDK behavior version of the S3 client. The nightly deprecations check compares it with
@@ -322,13 +328,10 @@ fn behavior_version() -> BehaviorVersion {
     BehaviorVersion::v2026_11_17()
 }
 
-/// The SDK default HTTPS client using system roots so every derived `Client`
-/// shares a single underlying HTTP connector / connection pool.
+/// The SDK default HTTPS client using system roots and proxy env vars so every
+/// derived `Client` shares a single underlying HTTP connector / connection pool.
 fn default_https_client() -> aws_sdk_s3::config::SharedHttpClient {
-    use aws_smithy_http_client::{Builder, tls};
-    Builder::new()
-        .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
-        .build_https()
+    build_https_client(None)
 }
 
 /// Build the invariant base [`aws_sdk_s3::Config`] shared across all
@@ -679,7 +682,6 @@ impl S3Storage {
         icechunk_storage::tls::tls_ca_bundle()?;
         let base_config = OnceCell::new();
         let clients = ClientCache::default();
-        let compat_client = OnceCell::new();
         let prefix = prefix.unwrap_or_default();
         let prefix = prefix.strip_suffix("/").unwrap_or(prefix.as_str()).to_string();
         // A known layout pre-seeds the cell so `probe_layout` is never reached;
@@ -699,7 +701,6 @@ impl S3Storage {
         Ok(S3Storage {
             base_config,
             clients,
-            compat_client,
             config,
             bucket,
             prefix,
@@ -740,15 +741,6 @@ impl S3Storage {
 
         let key = ClientSettingsKey::from_settings(settings);
         self.clients.get_or_insert_with(&key, || Arc::new(client_from_base(base, &key)))
-    }
-
-    /// Legacy compatibility accessor.
-    #[deprecated(
-        note = "freezes the first Settings passed (#2342); use `client_for` instead"
-    )]
-    #[instrument(skip_all)]
-    pub async fn get_client(&self, settings: &Settings) -> &Arc<Client> {
-        self.compat_client.get_or_init(|| self.client_for(settings)).await
     }
 
     /// Build the object key for a repository-relative path under the given layout.
@@ -2205,6 +2197,11 @@ mod tests {
     #[test]
     fn https_client_with_roots_builds() {
         https_client_with_roots(Some(TEST_CA.to_vec()));
+    }
+
+    #[test]
+    fn default_https_client_builds() {
+        default_https_client();
     }
 
     #[test]

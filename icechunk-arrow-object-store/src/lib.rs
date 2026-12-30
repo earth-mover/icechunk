@@ -354,9 +354,16 @@ where
 {
     #[cfg(not(target_family = "wasm"))]
     {
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|e| other_error(format!("client builder task failed: {e}")))?
+        // Shuttle swaps out the executor so there is no Tokio reactor running;
+        // run inline in that case rather than panicking in `spawn_blocking`.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle
+                .spawn_blocking(f)
+                .await
+                .map_err(|e| other_error(format!("client builder task failed: {e}")))?
+        } else {
+            f()
+        }
     }
     #[cfg(target_family = "wasm")]
     {

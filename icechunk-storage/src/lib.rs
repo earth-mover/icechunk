@@ -1,5 +1,4 @@
 pub mod attribution;
-#[cfg(feature = "client-cache")]
 #[doc(hidden)]
 pub mod client_cache;
 pub mod maybe_send;

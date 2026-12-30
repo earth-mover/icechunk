@@ -14,7 +14,7 @@ publish = true
 rust-version.workspace = true
 
 [dependencies]
-icechunk-storage = { workspace = true, features = ["client-cache"] }
+icechunk-storage.workspace = true
 icechunk-types.workspace = true
 
 async-trait.workspace = true

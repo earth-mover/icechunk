@@ -408,12 +408,14 @@ async fn create(
     } else {
         // V1 repos: write config.yaml separately
         let storage_c = Arc::clone(&storage);
+        let storage_settings_c = storage_settings.clone();
         let config_c = config.clone();
         let attribution_c = attribution.clone();
         let update_config = async move {
             if has_overriden_config {
                 let version = Repository::store_config(
                     storage_c,
+                    &storage_settings_c,
                     &config_c,
                     &storage::VersionInfo::for_creation(),
                     attribution_c,
