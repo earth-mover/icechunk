@@ -84,11 +84,12 @@ pub struct CliConfig {
 #[cfg(test)]
 mod tests {
     use std::env::temp_dir;
-    use std::fs::File;
+    use std::fs;
 
-    use serde_yaml_ng::{from_reader, to_writer};
-
-    use crate::config::S3Options;
+    use crate::{
+        config::{AzureStaticCredentials, S3Options},
+        yaml,
+    };
 
     use super::*;
 
@@ -115,16 +116,84 @@ mod tests {
         _repos.repos.insert(alias.clone(), repo_def);
 
         // Assert: serde round-trip
-        let serialized = serde_yaml_ng::to_string(&_repos).unwrap();
-        let deserialized: CliConfig = serde_yaml_ng::from_str(&serialized).unwrap();
+        let serialized = yaml::to_string(&_repos).unwrap();
+        let deserialized: CliConfig = yaml::from_slice(serialized.as_bytes()).unwrap();
         assert!(matches!(deserialized, _repos));
 
         // Assert: file round-trip
         let path = temp_dir().join("test_serialization.yaml");
-        let file = File::create(&path).unwrap();
-        to_writer(file, &_repos).unwrap();
-        let file = File::open(path).unwrap();
-        let deserialized: CliConfig = from_reader(file).unwrap();
+        fs::write(&path, serialized).unwrap();
+        let deserialized: CliConfig = yaml::from_slice(&fs::read(path).unwrap()).unwrap();
         assert!(matches!(deserialized, _repos));
+    }
+
+    #[icechunk_macros::test]
+    fn test_reads_config_written_by_2_6_1() {
+        let config: CliConfig = yaml::from_slice(
+            br#"repos:
+  my-repo: !Azure
+    location:
+      account: account
+      container: '0123'
+      prefix: null
+    object_store_config:
+      allow_http: off
+    credentials:
+      az_credential_type: static
+      az_static_credential_type: access_key
+      __field0: 'a+/=: #'
+    config:
+      inline_chunk_threshold_bytes: 512
+      get_partial_values_concurrency: null
+      compression: null
+      max_concurrent_requests: null
+      max_concurrent_decodes: null
+      caching: null
+      storage: null
+      virtual_chunk_containers: {}
+      manifest: null
+      previous_file: null
+      repo_update_retries: null
+      num_updates_per_repo_info_file: null
+"#,
+        )
+        .unwrap();
+
+        let expected = CliConfig {
+            repos: HashMap::from([(
+                RepositoryAlias("my-repo".to_string()),
+                RepositoryDefinition::Azure {
+                    location: AzureRepoLocation {
+                        account: "account".to_string(),
+                        container: "0123".to_string(),
+                        prefix: None,
+                    },
+                    object_store_config: HashMap::from([(
+                        "allow_http".to_string(),
+                        "off".to_string(),
+                    )]),
+                    credentials: AzureCredentials::Static(
+                        AzureStaticCredentials::AccessKey("a+/=: #".to_string()),
+                    ),
+                    config: RepositoryConfig {
+                        inline_chunk_threshold_bytes: Some(512),
+                        virtual_chunk_containers: Some(HashMap::new()),
+                        ..Default::default()
+                    },
+                },
+            )]),
+        };
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+
+        let serialized = yaml::to_string(&expected).unwrap();
+        assert!(serialized.starts_with("repos:\n  my-repo: !Azure\n    location:\n"));
+        let roundtrip: CliConfig = yaml::from_slice(serialized.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&roundtrip).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
     }
 }

@@ -36,10 +36,10 @@ rand.workspace = true
 regex.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, features = ["hex"] }
-serde_yaml_ng.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-error.workspace = true

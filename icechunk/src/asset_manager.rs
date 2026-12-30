@@ -68,6 +68,7 @@ use crate::{
         self, Attribution, AttributionLabels, ListInfo, RequestAttribution,
         StorageContext, StorageErrorKind, VersionInfo, VersionedUpdateResult, listing,
     },
+    yaml,
 };
 
 /// Reads and writes Icechunk assets with caching and concurrency control.
@@ -336,7 +337,11 @@ impl AssetManager {
             Ok((mut result, version)) => {
                 let mut data = Vec::with_capacity(1_024);
                 result.read_to_end(&mut data).await.capture()?;
-                let config = serde_yaml_ng::from_slice(data.as_slice()).capture()?;
+                let config = yaml::from_slice(data.as_slice())
+                    .map_err(|err| {
+                        RepositoryErrorKind::ConfigDeserializationError(err.into())
+                    })
+                    .capture()?;
                 Ok(Some((config, version)))
             }
             Err(StorageError { kind: StorageErrorKind::ObjectNotFound, .. }) => Ok(None),
@@ -350,7 +355,13 @@ impl AssetManager {
         previous_version: &VersionInfo,
         backup_path: Option<&str>,
     ) -> RepositoryResult<Option<VersionInfo>> {
-        let bytes = Bytes::from(serde_yaml_ng::to_string(config).capture()?);
+        let bytes = Bytes::from(
+            yaml::to_string(config)
+                .map_err(|err| {
+                    RepositoryErrorKind::ConfigDeserializationError(err.into())
+                })
+                .capture()?,
+        );
         let content_type = Some("application/yaml");
         if let Some(backup_path) = backup_path {
             let backup_path = format!("{OVERWRITTEN_FILES_PATH}/{backup_path}");

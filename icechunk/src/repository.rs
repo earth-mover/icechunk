@@ -154,7 +154,7 @@ pub enum RepositoryErrorKind {
     )]
     ConflictingPathNotFound(NodeId),
     #[error("error in config deserialization")]
-    ConfigDeserializationError(#[from] serde_yaml_ng::Error),
+    ConfigDeserializationError(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("config was updated by other session")]
     ConfigWasUpdated,
     #[error("branch update conflict: `({expected_parent:?}) != ({actual_parent:?})`")]

@@ -7,9 +7,8 @@ use chrono::Local;
 use clap::{Args, Parser, Subcommand};
 use dialoguer::{Input, Select};
 use futures::stream::StreamExt as _;
-use serde_yaml_ng;
 use std::collections::HashMap;
-use std::fs::{File, create_dir_all};
+use std::fs::{self, create_dir_all};
 use std::io::stdout;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +19,7 @@ use crate::storage::{
     new_azure_blob_storage, new_gcs_storage, new_local_filesystem_storage,
     new_tigris_storage,
 };
-use crate::{Repository, RepositoryConfig, Storage, new_s3_storage};
+use crate::{Repository, RepositoryConfig, Storage, new_s3_storage, yaml};
 
 use crate::cli::config::{CliConfig, RepositoryAlias, RepositoryDefinition};
 use crate::config::{AzureCredentials, GcsCredentials, S3Credentials, S3Options};
@@ -233,9 +232,9 @@ fn config_path() -> Result<PathBuf, anyhow::Error> {
 
 fn load_config() -> Result<CliConfig> {
     let path = config_path()?;
-    let file = File::open(path).context("Failed to open config")?;
+    let bytes = fs::read(path).context("Failed to open config")?;
     let deserialized: CliConfig =
-        serde_yaml_ng::from_reader(file).context("Failed to parse config")?;
+        yaml::from_slice(&bytes).context("Failed to parse config")?;
     Ok(deserialized)
 }
 
@@ -243,8 +242,8 @@ fn write_config(config: &CliConfig) -> Result<(), anyhow::Error> {
     let path = config_path()?;
     create_dir_all(path.parent().ok_or(anyhow::anyhow!("No parent directory"))?)
         .context("Failed to create config directory")?;
-    let file = File::create(path).context("Failed to create config file")?;
-    serde_yaml_ng::to_writer(file, &config).context("Failed to write config to file")?;
+    let serialized = yaml::to_string(config).context("Failed to serialize config")?;
+    fs::write(path, serialized).context("Failed to write config to file")?;
     Ok(())
 }
 
@@ -699,7 +698,7 @@ fn add_repo_to_config(
 }
 
 async fn config_list(config: &CliConfig, mut writer: impl std::io::Write) -> Result<()> {
-    let serialized = serde_yaml_ng::to_string(&config)?;
+    let serialized = yaml::to_string(config)?;
     writeln!(writer, "{serialized}")?;
 
     Ok(())

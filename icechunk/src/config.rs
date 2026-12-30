@@ -829,6 +829,7 @@ mod tests {
         config::S3Options,
         strategies::{repository_config, s3_static_credentials},
         virtual_chunks::VirtualChunkContainer,
+        yaml,
     };
     use icechunk_format::roundtrip_serialization_tests;
 
@@ -1094,7 +1095,7 @@ virtual_chunk_containers:
         yaml_parts.push("\nmanifest: null\n".to_string());
         let yaml = yaml_parts.join("");
 
-        let config: RepositoryConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        let config: RepositoryConfig = yaml::from_slice(yaml.as_bytes()).unwrap();
 
         let vccs = config.virtual_chunk_containers.as_ref().unwrap();
 
@@ -1228,7 +1229,7 @@ virtual_chunk_containers:
       allow_http: "true"
 manifest: null
 "#;
-        let config: RepositoryConfig = serde_yaml_ng::from_str(old_yaml)
+        let config: RepositoryConfig = yaml::from_slice(old_yaml.as_bytes())
             .expect("old 2.0.5 YAML must deserialize cleanly with new HttpConfig type");
 
         let vccs = config.virtual_chunk_containers.as_ref().unwrap();
@@ -1278,10 +1279,10 @@ manifest: null
             ..Default::default()
         };
 
-        let yaml = serde_yaml_ng::to_string(&original)
+        let yaml = yaml::to_string(&original)
             .expect("RepositoryConfig with HTTP headers must serialize to YAML");
 
-        let roundtripped: RepositoryConfig = serde_yaml_ng::from_str(&yaml)
+        let roundtripped: RepositoryConfig = yaml::from_slice(yaml.as_bytes())
             .expect("serialized YAML must deserialize back cleanly");
 
         let vccs = roundtripped.virtual_chunk_containers.as_ref().unwrap();
