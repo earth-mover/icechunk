@@ -381,8 +381,9 @@ impl Repository {
 
     /// Reopen the repository changing its config and or virtual chunk credentials
     ///
-    /// If `config` is `Some`, the returned repository starts with empty caches.
-    /// If it is `None`, it shares its caches with `self`.
+    /// The returned repository shares its caches with `self`, unless `config`
+    /// changes the caching, compression, concurrency or storage settings. In that
+    /// case it starts with empty caches.
     #[instrument(skip_all)]
     pub async fn reopen(
         &self,
@@ -394,7 +395,6 @@ impl Repository {
         //   - Persisted repo config (saved alongside the data, if any)
         //   - Backend storage defaults (e.g. S3 retry/concurrency settings)
         let storage_defaults = self.storage.default_settings().await.inject()?;
-        let has_new_config = config.is_some();
         // merge user config on top of persisted config and library defaults
         // no storage merging happening yet
         let repo_config = self.config().clone();
@@ -408,23 +408,22 @@ impl Repository {
         let config =
             RepositoryConfig { storage: Some(storage_settings.clone()), ..config };
 
-        // The asset manager fixes its cache sizes, compression level and
-        // concurrency limits when it is built, so a new config needs a new one.
-        let asset_manager = if has_new_config {
-            Arc::new(
-                AssetManager::new_with_config(
-                    Arc::clone(&self.storage),
-                    storage_settings.clone(),
-                    self.spec_version,
-                    config.caching(),
-                    config.compression().level(),
-                    config.max_concurrent_requests(),
-                    config.max_concurrent_decodes(),
-                )
-                .with_attribution(self.attribution().clone()),
-            )
-        } else {
+        // Settings are fixed when an asset manager is built. Keep the current one,
+        // and its warm caches, unless the new config changes one of them.
+        let new_asset_manager = AssetManager::new_with_config(
+            Arc::clone(&self.storage),
+            storage_settings.clone(),
+            self.spec_version,
+            config.caching(),
+            config.compression().level(),
+            config.max_concurrent_requests(),
+            config.max_concurrent_decodes(),
+        )
+        .with_attribution(self.attribution().clone());
+        let asset_manager = if self.asset_manager.has_same_settings(&new_asset_manager) {
             Arc::clone(&self.asset_manager)
+        } else {
+            Arc::new(new_asset_manager)
         };
 
         Self::new(
@@ -2178,9 +2177,10 @@ mod tests {
     use crate::{
         Repository, Storage,
         config::{
-            CachingConfig, ManifestConfig, ManifestPreloadConfig, ManifestSplitCondition,
-            ManifestSplitDim, ManifestSplitDimCondition, ManifestSplittingConfig,
-            ManifestVirtualChunkLocationCompressionConfig, RepositoryConfig,
+            CachingConfig, CompressionConfig, ManifestConfig, ManifestPreloadConfig,
+            ManifestSplitCondition, ManifestSplitDim, ManifestSplitDimCondition,
+            ManifestSplittingConfig, ManifestVirtualChunkLocationCompressionConfig,
+            RepositoryConfig,
         },
         conflicts::basic_solver::BasicConflictSolver,
         format::{
@@ -2405,7 +2405,8 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_reopen_with_config_keeps_attribution() -> Result<(), Box<dyn Error>> {
+    async fn test_reopen_with_new_settings_keeps_attribution()
+    -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
         let attribution = Attribution::new().with_client("weatherlib/0.9")?;
         let repo = Repository::create(storage)
@@ -2413,22 +2414,77 @@ mod tests {
             .execute()
             .await?;
 
-        let reopened = repo.reopen(Some(RepositoryConfig::default()), None).await?;
+        let config =
+            RepositoryConfig { max_concurrent_requests: Some(7), ..Default::default() };
+        let reopened = repo.reopen(Some(config), None).await?;
+        assert!(!Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
         assert_eq!(reopened.attribution(), &attribution);
         Ok(())
     }
 
     #[tokio_test]
-    async fn test_reopen_without_config_shares_asset_manager()
+    async fn test_reopen_rebuilds_asset_manager_only_for_its_settings()
     -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        let repo = Repository::create(storage).execute().await?;
+        Repository::create(Arc::clone(&storage)).execute().await?;
+        let repo = Repository::open(storage).execute().await?;
+        let default = RepositoryConfig::default;
 
-        let reopened = repo.reopen(None, None).await?;
-        assert!(Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
+        let shared = [
+            None,
+            Some(default()),
+            Some(repo.config().clone()),
+            Some(RepositoryConfig { inline_chunk_threshold_bytes: Some(7), ..default() }),
+            Some(RepositoryConfig {
+                manifest: Some(ManifestConfig {
+                    splitting: Some(ManifestSplittingConfig::with_size(7)),
+                    ..ManifestConfig::default()
+                }),
+                ..default()
+            }),
+        ];
+        for config in shared {
+            let reopened = repo.reopen(config.clone(), Some(HashMap::new())).await?;
+            assert!(
+                Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()),
+                "{config:?}"
+            );
+        }
 
-        let reopened = repo.reopen(None, Some(HashMap::new())).await?;
-        assert!(Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
+        let rebuilt = [
+            RepositoryConfig {
+                caching: Some(CachingConfig {
+                    num_bytes_chunks: Some(7),
+                    ..CachingConfig::default()
+                }),
+                ..default()
+            },
+            RepositoryConfig {
+                compression: Some(CompressionConfig {
+                    level: Some(7),
+                    ..CompressionConfig::default()
+                }),
+                ..default()
+            },
+            RepositoryConfig { max_concurrent_requests: Some(7), ..default() },
+            RepositoryConfig {
+                storage: Some(storage::Settings {
+                    concurrency: Some(storage::ConcurrencySettings {
+                        max_concurrent_requests_for_object: Some(NonZeroU16::MIN),
+                        ideal_concurrent_request_size: None,
+                    }),
+                    ..storage::Settings::default()
+                }),
+                ..default()
+            },
+        ];
+        for config in rebuilt {
+            let reopened = repo.reopen(Some(config.clone()), None).await?;
+            assert!(
+                !Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()),
+                "{config:?}"
+            );
+        }
         Ok(())
     }
 

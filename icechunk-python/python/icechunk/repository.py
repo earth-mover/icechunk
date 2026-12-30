@@ -713,8 +713,9 @@ class Repository:
         ----------
         config : RepositoryConfig, optional
             The new repository configuration. If not provided, uses the existing configuration.
-            If provided, the returned repository starts with empty caches. Otherwise it
-            shares its caches with this one.
+            The returned repository shares its caches with this one, unless this changes
+            the caching, compression, concurrency or storage settings. In that case it
+            starts with empty caches.
         authorize_virtual_chunk_access : dict[str, AnyCredential | None], optional
             New virtual chunk access credentials.
 
@@ -743,8 +744,9 @@ class Repository:
         ----------
         config : RepositoryConfig, optional
             The new repository configuration. If not provided, uses the existing configuration.
-            If provided, the returned repository starts with empty caches. Otherwise it
-            shares its caches with this one.
+            The returned repository shares its caches with this one, unless this changes
+            the caching, compression, concurrency or storage settings. In that case it
+            starts with empty caches.
         authorize_virtual_chunk_access : dict[str, AnyCredential | None], optional
             New virtual chunk access credentials.
 
