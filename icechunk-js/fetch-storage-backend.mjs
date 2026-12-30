@@ -1,4 +1,37 @@
 /**
+ * `s` without its trailing slashes. Not `/\/+$/`, which is quadratic in a run
+ * of slashes that something else follows.
+ */
+function trimTrailingSlashes(s) {
+  let end = s.length
+  while (end > 0 && s[end - 1] === '/') end--
+  return s.slice(0, end)
+}
+
+/**
+ * The contents of each `<tag>...</tag>` in `xml`, in order. Not a lazy regex,
+ * which is quadratic in the number of unclosed tags.
+ */
+function* elements(xml, tag) {
+  const open = `<${tag}>`
+  const close = `</${tag}>`
+  let pos = 0
+  while (true) {
+    const start = xml.indexOf(open, pos)
+    if (start === -1) return
+    const end = xml.indexOf(close, start + open.length)
+    if (end === -1) return
+    yield xml.slice(start + open.length, end)
+    pos = end + close.length
+  }
+}
+
+/** The contents of the first `<tag>` in `xml`, or undefined. */
+function firstElement(xml, tag) {
+  return elements(xml, tag).next().value
+}
+
+/**
  * The callbacks of the read-only fetch storage, for `Storage.newCustom`.
  *
  * Kept apart from any `Storage` class so each build (napi in
@@ -8,8 +41,7 @@
  * @param {string} baseUrl - Base URL of the icechunk repository (no trailing slash)
  */
 export function fetchStorageBackend(baseUrl) {
-  // Normalize: strip trailing slash
-  const base = baseUrl.replace(/\/+$/, '')
+  const base = trimTrailingSlashes(baseUrl)
 
   function throwForStatus(resp, url) {
     if (resp.ok) return
@@ -101,13 +133,10 @@ export function fetchStorageBackend(baseUrl) {
 
       const xml = await resp.text()
       const results = []
-      const contentRegex = /<Contents>([\s\S]*?)<\/Contents>/g
-      let match
-      while ((match = contentRegex.exec(xml)) !== null) {
-        const block = match[1]
-        const key = block.match(/<Key>(.*?)<\/Key>/)?.[1]
-        const lastModified = block.match(/<LastModified>(.*?)<\/LastModified>/)?.[1]
-        const size = block.match(/<Size>(.*?)<\/Size>/)?.[1]
+      for (const block of elements(xml, 'Contents')) {
+        const key = firstElement(block, 'Key')
+        const lastModified = firstElement(block, 'LastModified')
+        const size = firstElement(block, 'Size')
         if (key && lastModified && size) {
           const id = key.startsWith(keyPrefix) ? key.slice(keyPrefix.length) : key
           results.push({
