@@ -2183,7 +2183,8 @@ impl Repository {
         version: &VersionInfo,
     ) -> RepositoryResult<SnapshotId> {
         if self.spec_version >= SpecVersionBin::V3 {
-            return self.resolve_version_v3(version).await;
+            let info = self.repo_info_v3().await?;
+            return self.resolve_version_v3(&info, version).await;
         }
         self.resolve_version_using(version, None).await
     }
@@ -2227,7 +2228,10 @@ impl Repository {
                 };
                 self.resolve_version_v2(ri, version).await
             }
-            SpecVersionBin::V3 => self.resolve_version_v3(version).await,
+            SpecVersionBin::V3 => {
+                let info = self.repo_info_v3().await?;
+                self.resolve_version_v3(&info, version).await
+            },
         }
     }
 
@@ -2430,8 +2434,8 @@ impl Repository {
         }
         let info = self.repo_info_v3().await.inject()?;
         let (from, to) = futures::try_join!(
-            self.resolve_in_v3(&info, from),
-            self.resolve_in_v3(&info, to),
+            self.resolve_version_v3(&info, from),
+            self.resolve_version_v3(&info, to)
         )
         .inject()?;
         let am = &self.asset_manager;
@@ -2448,7 +2452,7 @@ impl Repository {
     ) -> RepositoryResult<Session> {
         if self.spec_version >= SpecVersionBin::V3 {
             let info = self.repo_info_v3().await?;
-            let snapshot_id = self.resolve_in_v3(&info, version).await?;
+            let snapshot_id = self.resolve_version_v3(&info, version).await?;
             let session = self.snapshot_session(&snapshot_id);
             self.preload_manifests(snapshot_id);
             return Ok(session);
@@ -2631,7 +2635,7 @@ impl Repository {
         let mut info = self.fail_unless_modifiable_v3("Cannot merge").await?;
         let required_flags = self.merge_commit_flags();
         raise_if_commit_flags_disabled(&info.data, "merge", &required_flags).inject()?;
-        let mut source_id = self.resolve_in_v3(&info, source).await?;
+        let mut source_id = self.resolve_version_v3(&info, source).await?;
         let message = options.message.unwrap_or_else(|| {
             let name = match source {
                 VersionInfo::BranchTipRef(name) | VersionInfo::TagRef(name) => {

@@ -35,7 +35,7 @@ use crate::{
 
 use super::{
     Repository, RepositoryError, RepositoryErrorKind, RepositoryResult, VersionInfo,
-    version_named_from,
+    RefVersionInfo, version_named_from, UnresolvedVersionInfo,
 };
 
 fn ref_not_found(name: &str) -> RepositoryError {
@@ -68,21 +68,21 @@ impl Repository {
 
     /// The snapshot `version` names in `info`. A snapshot id must be in `info`; a
     /// branch or a tag resolves without reading a snapshot entry.
-    pub(super) async fn resolve_in_v3(
+    async fn resolve_ref_version_v3(
         &self,
         info: &Arc<RepoInfoV3>,
-        version: &VersionInfo,
+        version: &RefVersionInfo,
     ) -> RepositoryResult<SnapshotId> {
         match version {
-            VersionInfo::SnapshotId(id) => {
+            RefVersionInfo::SnapshotId(id) => {
                 SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data)
                     .expect(id)
                     .await?;
                 Ok(id.clone())
             }
-            VersionInfo::TagRef(tag) => Self::tag_target_v3(info, tag),
-            VersionInfo::BranchTipRef(branch) => Self::branch_tip_v3(info, branch),
-            VersionInfo::AsOf { branch, at } => {
+            RefVersionInfo::TagRef(tag) => Self::tag_target_v3(info, tag),
+            RefVersionInfo::BranchTipRef(branch) => Self::branch_tip_v3(info, branch),
+            RefVersionInfo::AsOf { branch, at } => {
                 let tip = Self::branch_tip_v3(info, branch)?;
                 let ancestry = snapshots::ancestry(
                     Arc::clone(&self.asset_manager),
@@ -102,9 +102,47 @@ impl Repository {
                     )),
                 }
             },
-            VersionInfo::Relative { .. } => {todo!()}
         }
     }
+
+
+    // pub(super) async fn resolve_in_v3(
+    //     &self,
+    //     info: &Arc<RepoInfoV3>,
+    //     version: &VersionInfo,
+    // ) -> RepositoryResult<SnapshotId> {
+    //     match version {
+    //         VersionInfo::SnapshotId(id) => {
+    //             SnapshotTable::new(Arc::clone(&self.asset_manager), &info.data)
+    //                 .expect(id)
+    //                 .await?;
+    //             Ok(id.clone())
+    //         }
+    //         VersionInfo::TagRef(tag) => Self::tag_target_v3(info, tag),
+    //         VersionInfo::BranchTipRef(branch) => Self::branch_tip_v3(info, branch),
+    //         VersionInfo::AsOf { branch, at } => {
+    //             let tip = Self::branch_tip_v3(info, branch)?;
+    //             let ancestry = snapshots::ancestry(
+    //                 Arc::clone(&self.asset_manager),
+    //                 Arc::clone(info),
+    //                 tip,
+    //             );
+    //             let mut at_or_before = pin!(
+    //                 ancestry.try_skip_while(|snap| ready(Ok(snap.flushed_at > *at)))
+    //             );
+    //             match at_or_before.try_next().await? {
+    //                 Some(snap) => Ok(snap.id),
+    //                 None => Err(RepositoryError::capture(
+    //                     RepositoryErrorKind::InvalidAsOfSpec {
+    //                         branch: branch.clone(),
+    //                         at: *at,
+    //                     },
+    //                 )),
+    //             }
+    //         },
+    //         VersionInfo::Relative { .. } => {todo!()}
+    //     }
+    // }
 
     /// Refuses unless the repository can be modified (see
     /// [`crate::asset_manager::check_modifiable`]). Returns the repo info
@@ -276,10 +314,39 @@ impl Repository {
 
     pub(super) async fn resolve_version_v3(
         &self,
+        info: &Arc<RepoInfoV3>,
         version: &VersionInfo,
     ) -> RepositoryResult<SnapshotId> {
-        let info = self.repo_info_v3().await?;
-        self.resolve_in_v3(&info, version).await
+        // let info = self.repo_info_v3().await?;
+        // self.resolve_in_v3(&info, version).await
+        match version.try_into() {
+            Ok(ref_version_info) => { self.resolve_ref_version_v3(
+                info, &ref_version_info
+            ).await },
+            Err(UnresolvedVersionInfo::Relative { base, offset }) => {
+                let head_snapshot_id = self.resolve_ref_version_v3(
+                    info, &base
+                ).await?;
+                let ancestry = snapshots::ancestry(
+                    Arc::clone(&self.asset_manager),
+                    Arc::clone(info),
+                    head_snapshot_id.clone(),
+                );
+                let snap = pin!(ancestry.skip(offset)).next().await;
+
+                match snap {
+                    Some(relative_snapshot) => {
+                        Ok(relative_snapshot?.id)
+                    },
+                    None => Err(RepositoryError::capture(
+                        RepositoryErrorKind::InvalidRelativeOffset {
+                            snapshot_id: head_snapshot_id.to_string(),
+                            offset,
+                        },
+                    ))
+                }
+            }
+        }
     }
 
     pub(super) async fn version_named_v3(
@@ -300,7 +367,7 @@ impl Repository {
     ) -> RepositoryResult<MaybeSendBoxStream<'static, RepositoryResult<SnapshotInfo>>>
     {
         let info = self.repo_info_v3().await?;
-        let snapshot_id = self.resolve_in_v3(&info, version).await?;
+        let snapshot_id = self.resolve_version_v3(&info, version).await?;
         Ok(maybe_send_boxed!(snapshots::ancestry(
             Arc::clone(&self.asset_manager),
             info,
