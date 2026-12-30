@@ -150,8 +150,15 @@ jobs:
           - runner: ubuntu-latest
             target: aarch64
             manylinux: 2_28
-        # 3.14t has no stable ABI and needs its own wheel; 3.15t builds abi3t
-        python: ['3.12', '3.14t', '3.15t']
+        # main: 3.12 builds abi3, 3.14t has no stable ABI and needs its own wheel,
+        # 3.15t builds abi3t. support/v1.x: no abi3, so one wheel per version, and its
+        # PyO3 doesn't support 3.15.
+        python: ['3.11', '3.12', '3.13', '3.14', '3.14t', '3.15t']
+        exclude:
+          - { branch: main, python: '3.11' }
+          - { branch: main, python: '3.13' }
+          - { branch: main, python: '3.14' }
+          - { branch: support/v1.x, python: '3.15t' }
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -210,8 +217,15 @@ jobs:
             target: x86_64
           - runner: ubuntu-latest
             target: aarch64
-        # 3.14t has no stable ABI and needs its own wheel; 3.15t builds abi3t
-        python: ['3.12', '3.14t', '3.15t']
+        # main: 3.12 builds abi3, 3.14t has no stable ABI and needs its own wheel,
+        # 3.15t builds abi3t. support/v1.x: no abi3, so one wheel per version, and its
+        # PyO3 doesn't support 3.15.
+        python: ['3.11', '3.12', '3.13', '3.14', '3.14t', '3.15t']
+        exclude:
+          - { branch: main, python: '3.11' }
+          - { branch: main, python: '3.13' }
+          - { branch: main, python: '3.14' }
+          - { branch: support/v1.x, python: '3.15t' }
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -264,8 +278,15 @@ jobs:
         platform:
           - runner: windows-latest
             target: x64
-        # 3.14t has no stable ABI and needs its own wheel; 3.15t builds abi3t
-        python: ['3.12', '3.14t', '3.15t']
+        # main: 3.12 builds abi3, 3.14t has no stable ABI and needs its own wheel,
+        # 3.15t builds abi3t. support/v1.x: no abi3, so one wheel per version, and its
+        # PyO3 doesn't support 3.15.
+        python: ['3.11', '3.12', '3.13', '3.14', '3.14t', '3.15t']
+        exclude:
+          - { branch: main, python: '3.11' }
+          - { branch: main, python: '3.13' }
+          - { branch: main, python: '3.14' }
+          - { branch: support/v1.x, python: '3.15t' }
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -314,8 +335,15 @@ jobs:
             target: x86_64
           - runner: macos-15
             target: aarch64
-        # 3.14t has no stable ABI and needs its own wheel; 3.15t builds abi3t
-        python: ['3.12', '3.14t', '3.15t']
+        # main: 3.12 builds abi3, 3.14t has no stable ABI and needs its own wheel,
+        # 3.15t builds abi3t. support/v1.x: no abi3, so one wheel per version, and its
+        # PyO3 doesn't support 3.15.
+        python: ['3.11', '3.12', '3.13', '3.14', '3.14t', '3.15t']
+        exclude:
+          - { branch: main, python: '3.11' }
+          - { branch: main, python: '3.13' }
+          - { branch: main, python: '3.14' }
+          - { branch: support/v1.x, python: '3.15t' }
     steps:
       - uses: actions/checkout@v7.0.1
         with:
