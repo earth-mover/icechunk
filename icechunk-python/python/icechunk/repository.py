@@ -1926,6 +1926,7 @@ class Repository:
         tag: str | None = None,
         snapshot_id: str | None = None,
         as_of: datetime.datetime | None = None,
+        offset: int | None = None,
     ) -> Session:
         """
         Create a read-only session.
@@ -1945,6 +1946,9 @@ class Repository:
         as_of: datetime.datetime, optional
             When combined with the branch argument, it will open the session at the last
             snapshot that is at or before this datetime
+        offset: int, optional
+            When combined with branch, or tag, or snapshot, or branch and as_of arguments
+            it will open session `offset` number of commits from specified anchor point.
 
         Returns
         -------
@@ -1957,7 +1961,7 @@ class Repository:
         """
         return Session(
             self._repository.readonly_session(
-                branch=branch, tag=tag, snapshot_id=snapshot_id, as_of=as_of
+                branch=branch, tag=tag, snapshot_id=snapshot_id, as_of=as_of, offset=offset,
             )
         )
 
@@ -1968,6 +1972,7 @@ class Repository:
         tag: str | None = None,
         snapshot_id: str | None = None,
         as_of: datetime.datetime | None = None,
+        offset: int | None = None,
     ) -> Session:
         """
         Create a read-only session (async version).
@@ -1987,6 +1992,9 @@ class Repository:
         as_of: datetime.datetime, optional
             When combined with the branch argument, it will open the session at the last
             snapshot that is at or before this datetime
+        offset: int, optional
+            When combined with branch, or tag, or snapshot, or branch and as_of arguments
+            it will open session `offset` number of commits from specified anchor point.
 
         Returns
         -------
@@ -1999,7 +2007,7 @@ class Repository:
         """
         return Session(
             await self._repository.readonly_session_async(
-                branch=branch, tag=tag, snapshot_id=snapshot_id, as_of=as_of
+                branch=branch, tag=tag, snapshot_id=snapshot_id, as_of=as_of, offset=offset,
             )
         )
 

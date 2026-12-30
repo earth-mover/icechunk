@@ -2922,6 +2922,7 @@ class PyRepository:
         tag: str | None = None,
         snapshot_id: str | None = None,
         as_of: datetime.datetime | None = None,
+        offset: int | None = None,
     ) -> PySession: ...
     async def readonly_session_async(
         self,
@@ -2930,6 +2931,7 @@ class PyRepository:
         tag: str | None = None,
         snapshot_id: str | None = None,
         as_of: datetime.datetime | None = None,
+        offset: int | None = None,
     ) -> PySession: ...
     def writable_session(self, branch: str) -> PySession: ...
     async def writable_session_async(self, branch: str) -> PySession: ...

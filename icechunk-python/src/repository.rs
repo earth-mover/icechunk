@@ -42,8 +42,8 @@ use icechunk::{
         stats::repo_chunks_storage,
     },
     repository::{
-        CreateMode, Mode, RepositoryBuilder, RepositoryError, RepositoryErrorKind,
-        VersionInfo,
+        CreateMode, Mode, RefVersionInfo, RepositoryBuilder, RepositoryError,
+        RepositoryErrorKind, VersionInfo,
     },
     storage::Attribution,
 };
@@ -2438,7 +2438,7 @@ impl PyRepository {
         tag: Option<String>,
         snapshot_id: Option<String>,
     ) -> PyResult<PyAsyncCloseableIterator> {
-        let version = args_to_version_info(branch, tag, snapshot_id, None)?;
+        let version = args_to_version_info(branch, tag, snapshot_id, None, None)?;
         let repo = Arc::clone(&self.0);
         // Do the storage reads in the first `__anext__`, not here.
         // A blocking call here stalls the caller's asyncio event loop.
@@ -3175,8 +3175,9 @@ impl PyRepository {
         to_tag: Option<String>,
         to_snapshot_id: Option<String>,
     ) -> PyResult<PyDiff> {
-        let from = args_to_version_info(from_branch, from_tag, from_snapshot_id, None)?;
-        let to = args_to_version_info(to_branch, to_tag, to_snapshot_id, None)?;
+        let from =
+            args_to_version_info(from_branch, from_tag, from_snapshot_id, None, None)?;
+        let to = args_to_version_info(to_branch, to_tag, to_snapshot_id, None, None)?;
 
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {
@@ -3199,8 +3200,9 @@ impl PyRepository {
         to_tag: Option<String>,
         to_snapshot_id: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let from = args_to_version_info(from_branch, from_tag, from_snapshot_id, None)?;
-        let to = args_to_version_info(to_branch, to_tag, to_snapshot_id, None)?;
+        let from =
+            args_to_version_info(from_branch, from_tag, from_snapshot_id, None, None)?;
+        let to = args_to_version_info(to_branch, to_tag, to_snapshot_id, None, None)?;
         let repository = Arc::clone(&self.0);
 
         pyo3_async_runtimes::tokio::future_into_py::<_, PyDiff>(py, async move {
@@ -3209,7 +3211,7 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (*, branch = None, tag = None, snapshot_id = None, as_of = None))]
+    #[pyo3(signature = (*, branch = None, tag = None, snapshot_id = None, as_of = None, offset = None))]
     pub(crate) fn readonly_session(
         &self,
         py: Python<'_>,
@@ -3217,10 +3219,11 @@ impl PyRepository {
         tag: Option<String>,
         snapshot_id: Option<String>,
         as_of: Option<DateTime<Utc>>,
+        offset: Option<usize>,
     ) -> PyResult<PySession> {
         // This function calls block_on, so we need to allow other thread python to make progress
         py.detach(move || {
-            let version = args_to_version_info(branch, tag, snapshot_id, as_of)?;
+            let version = args_to_version_info(branch, tag, snapshot_id, as_of, offset)?;
             let session =
                 pyo3_async_runtimes::tokio::get_runtime().block_on(async move {
                     self.0
@@ -3235,7 +3238,7 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (*, branch = None, tag = None, snapshot_id = None, as_of = None))]
+    #[pyo3(signature = (*, branch = None, tag = None, snapshot_id = None, as_of = None, offset = None))]
     fn readonly_session_async<'py>(
         &'py self,
         py: Python<'py>,
@@ -3243,8 +3246,9 @@ impl PyRepository {
         tag: Option<String>,
         snapshot_id: Option<String>,
         as_of: Option<DateTime<Utc>>,
+        offset: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let version = args_to_version_info(branch, tag, snapshot_id, as_of)?;
+        let version = args_to_version_info(branch, tag, snapshot_id, as_of, offset)?;
         let repository = Arc::clone(&self.0);
 
         pyo3_async_runtimes::tokio::future_into_py::<_, PySession>(py, async move {
@@ -4231,7 +4235,7 @@ fn args_to_optional_version_info(
     if branch.is_none() && tag.is_none() && snapshot.is_none() {
         return Ok(None);
     }
-    args_to_version_info(branch, tag, snapshot, None).map(Some)
+    args_to_version_info(branch, tag, snapshot, None, None).map(Some)
 }
 
 fn args_to_version_info(
@@ -4239,6 +4243,7 @@ fn args_to_version_info(
     tag: Option<String>,
     snapshot: Option<String>,
     as_of: Option<DateTime<Utc>>,
+    offset: Option<usize>,
 ) -> PyResult<VersionInfo> {
     let n = [&branch, &tag, &snapshot].iter().filter(|r| !r.is_none()).count();
     if n > 1 {
@@ -4253,22 +4258,51 @@ fn args_to_version_info(
         ));
     }
 
+    if offset.is_some() && n == 0 {
+        return Err(PyValueError::new_err(
+            "Must provide one of branch, tag, snapshot id, or branch and as_of",
+        ));
+    }
+
     if let Some(branch) = branch {
-        if let Some(at) = as_of {
+        if let (Some(at), Some(offset)) = (as_of, offset) {
+            Ok(VersionInfo::Relative {
+                base: RefVersionInfo::AsOf { branch: branch, at },
+                offset,
+            })
+        } else if let Some(at) = as_of {
             Ok(VersionInfo::AsOf { branch, at })
+        } else if let Some(offset) = offset {
+            Ok(VersionInfo::Relative {
+                base: RefVersionInfo::BranchTipRef(branch),
+                offset: offset,
+            })
         } else {
             Ok(VersionInfo::BranchTipRef(branch))
         }
     } else if let Some(tag_name) = tag {
-        Ok(VersionInfo::TagRef(tag_name))
+        if let Some(offset) = offset {
+            Ok(VersionInfo::Relative {
+                base: RefVersionInfo::TagRef(tag_name),
+                offset: offset,
+            })
+        } else {
+            Ok(VersionInfo::TagRef(tag_name))
+        }
     } else if let Some(snapshot_id) = snapshot {
         let snapshot_id = SnapshotId::try_from(snapshot_id.as_str()).map_err(|_| {
             PyIcechunkStoreError::RepositoryError(RepositoryError::capture(
                 RepositoryErrorKind::InvalidSnapshotId(snapshot_id.clone()),
             ))
         })?;
-
-        Ok(VersionInfo::SnapshotId(snapshot_id))
+        if let Some(offset) = offset {
+            Ok(VersionInfo::Relative {
+                base: RefVersionInfo::SnapshotId(snapshot_id),
+                offset: offset,
+            })
+        } else {
+            Ok(VersionInfo::SnapshotId(snapshot_id))
+        }
     } else {
         Err(PyValueError::new_err("Must provide one of branch, tag, or snapshot_id"))
     }
