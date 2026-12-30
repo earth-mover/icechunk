@@ -380,6 +380,9 @@ impl Repository {
     }
 
     /// Reopen the repository changing its config and or virtual chunk credentials
+    ///
+    /// If `config` is `Some`, the returned repository starts with empty caches.
+    /// If it is `None`, it shares its caches with `self`.
     #[instrument(skip_all)]
     pub async fn reopen(
         &self,
@@ -391,6 +394,7 @@ impl Repository {
         //   - Persisted repo config (saved alongside the data, if any)
         //   - Backend storage defaults (e.g. S3 retry/concurrency settings)
         let storage_defaults = self.storage.default_settings().await.inject()?;
+        let has_new_config = config.is_some();
         // merge user config on top of persisted config and library defaults
         // no storage merging happening yet
         let repo_config = self.config().clone();
@@ -404,13 +408,32 @@ impl Repository {
         let config =
             RepositoryConfig { storage: Some(storage_settings.clone()), ..config };
 
+        // The asset manager fixes its cache sizes, compression level and
+        // concurrency limits when it is built, so a new config needs a new one.
+        let asset_manager = if has_new_config {
+            Arc::new(
+                AssetManager::new_with_config(
+                    Arc::clone(&self.storage),
+                    storage_settings.clone(),
+                    self.spec_version,
+                    config.caching(),
+                    config.compression().level(),
+                    config.max_concurrent_requests(),
+                    config.max_concurrent_decodes(),
+                )
+                .with_attribution(self.attribution().clone()),
+            )
+        } else {
+            Arc::clone(&self.asset_manager)
+        };
+
         Self::new(
             self.spec_version,
             config,
             self.config_version.clone(),
             Arc::clone(&self.storage),
             storage_settings,
-            Arc::clone(&self.asset_manager),
+            asset_manager,
             authorize_virtual_chunk_access
                 .unwrap_or_else(|| self.authorized_virtual_containers.clone()),
         )
@@ -2286,6 +2309,126 @@ mod tests {
         assert_ne!(version, storage::VersionInfo::for_creation());
         assert_eq!(&Repository::fetch_config(storage).await?.unwrap().0, repo.config());
 
+        Ok(())
+    }
+
+    #[tokio_test]
+    #[apply(spec_version_cases)]
+    async fn test_reopen_applies_new_cache_size(
+        #[case] spec_version: SpecVersionBin,
+    ) -> Result<(), Box<dyn Error>> {
+        let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let config_with_cache = |num_chunk_refs| RepositoryConfig {
+            inline_chunk_threshold_bytes: Some(0),
+            caching: Some(CachingConfig {
+                num_chunk_refs: Some(num_chunk_refs),
+                ..CachingConfig::default()
+            }),
+            // preloading would add manifest fetches of its own
+            manifest: Some(ManifestConfig {
+                preload: Some(ManifestPreloadConfig {
+                    max_total_refs: Some(0),
+                    preload_if: None,
+                    max_arrays_to_scan: None,
+                }),
+                ..ManifestConfig::default()
+            }),
+            // one request per object, so that requests count fetches
+            storage: Some(storage::Settings {
+                concurrency: Some(storage::ConcurrencySettings {
+                    max_concurrent_requests_for_object: Some(NonZeroU16::MIN),
+                    ideal_concurrent_request_size: None,
+                }),
+                ..storage::Settings::default()
+            }),
+            ..RepositoryConfig::default()
+        };
+
+        let repo = Repository::create(Arc::clone(&backend))
+            .config(config_with_cache(1))
+            .spec_version(spec_version)
+            .execute()
+            .await?;
+        let path: Path = "/array".try_into()?;
+        let mut session = repo.writable_session("main").await?;
+        session.add_group(Path::root(), Bytes::new()).await?;
+        session
+            .add_array(
+                path.clone(),
+                ArrayShape::new(vec![(4, 4)]).unwrap(),
+                None,
+                Bytes::new(),
+            )
+            .await?;
+        for idx in 0..4 {
+            let coords = ChunkIndices(vec![idx]);
+            let payload =
+                session.get_chunk_writer(&path, &coords)?(Bytes::from_static(b"chunk"))
+                    .await?;
+            session.set_chunk_ref(path.clone(), coords, Some(payload)).await?;
+        }
+        session.commit("write chunks").max_concurrent_nodes(8).execute().await?;
+
+        let logging = Arc::new(LoggingStorage::new(backend));
+        let storage: Arc<dyn Storage + Send + Sync> =
+            Arc::<LoggingStorage>::clone(&logging);
+        let small =
+            Repository::open(storage).config(config_with_cache(1)).execute().await?;
+        let big = small.reopen(Some(config_with_cache(1_000)), None).await?;
+
+        for (repo, expected_fetches) in [(&small, 2), (&big, 1)] {
+            let session = repo
+                .readonly_session(&VersionInfo::BranchTipRef("main".to_string()))
+                .await?;
+            logging.clear();
+            for idx in 0..2 {
+                let chunk = get_chunk(
+                    session
+                        .get_chunk_reader(
+                            &path,
+                            &ChunkIndices(vec![idx]),
+                            &ByteRange::ALL,
+                        )
+                        .await?,
+                )
+                .await?;
+                assert_eq!(chunk, Some(Bytes::from_static(b"chunk")));
+            }
+            let manifest_fetches = logging
+                .fetch_operations()
+                .iter()
+                .filter(|(_, key)| key.starts_with(MANIFESTS_FILE_PATH))
+                .count();
+            assert_eq!(manifest_fetches, expected_fetches);
+        }
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_reopen_with_config_keeps_attribution() -> Result<(), Box<dyn Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let attribution = Attribution::new().with_client("weatherlib/0.9")?;
+        let repo = Repository::create(storage)
+            .attribution(attribution.clone())
+            .execute()
+            .await?;
+
+        let reopened = repo.reopen(Some(RepositoryConfig::default()), None).await?;
+        assert_eq!(reopened.attribution(), &attribution);
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_reopen_without_config_shares_asset_manager()
+    -> Result<(), Box<dyn Error>> {
+        let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
+        let repo = Repository::create(storage).execute().await?;
+
+        let reopened = repo.reopen(None, None).await?;
+        assert!(Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
+
+        let reopened = repo.reopen(None, Some(HashMap::new())).await?;
+        assert!(Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
         Ok(())
     }
 

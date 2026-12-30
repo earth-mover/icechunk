@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `Repository.reopen` applies new cache sizes. It used to report the new `CachingConfig` but keep the old caches, so manifests too big for the old cache were downloaded again on every read. When `reopen` gets a `config`, the repository it returns starts with empty caches.
+
 ## Python Icechunk Library 2.6.1
 
 ### Features
