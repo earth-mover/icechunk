@@ -59,6 +59,7 @@ pub mod store;
 #[cfg(test)]
 pub mod strategies;
 pub mod virtual_chunks;
+mod yaml;
 
 pub use config::{ObjectStoreConfig, RepositoryConfig};
 pub use repository::Repository;

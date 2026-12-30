@@ -84,10 +84,10 @@ rstest_reuse = "0.7.0"
 rustls-pki-types = { version = "1.14.0", features = ["std"] }
 rustls-webpki = "0.103.16"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize", "serialize"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.157"
 serde_with = "3.20.0"
-serde_yaml_ng = "0.10.0"
 shuttle = "0.9.1"
 shuttle-tokio = { version = "1.0.0", features = ["rt-multi-thread", "macros"] }
 strsim = "0.11"
