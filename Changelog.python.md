@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## Python Icechunk Library 1.1.22
 
 ### Fixes
 
-- `to_icechunk` works with the latest xarray, which removed two arguments of `ZarrStore.open_group`.
+- **Security:** Errors, logs and reprs hide credentials, HTTP headers and store options ([GHSA-64qc-28jg-2f8x](https://github.com/earth-mover/icechunk/security/advisories/GHSA-64qc-28jg-2f8x)).
+- `to_icechunk` works with the latest xarray, which removed two arguments of `ZarrStore.open_group` ([#2733](https://github.com/earth-mover/icechunk/pull/2733)).
 
 ## Python Icechunk Library 1.1.21
 

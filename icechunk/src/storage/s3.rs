@@ -51,7 +51,7 @@ use super::{
     CHUNK_PREFIX, CONFIG_PATH, DeleteObjectsResult, FetchConfigResult, GetRefResult,
     ListInfo, MANIFEST_PREFIX, REF_PREFIX, Reader, SNAPSHOT_PREFIX, Settings,
     StorageErrorKind, StorageResult, TRANSACTION_PREFIX, UpdateConfigResult, VersionInfo,
-    WriteRefResult, split_in_multiple_equal_requests,
+    WriteRefResult, redact::redacted_headers, split_in_multiple_equal_requests,
 };
 
 #[allow(clippy::unwrap_used)]
@@ -62,7 +62,7 @@ static RETRYABLE_ERROR: LazyLock<regex::Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct S3Storage {
     // config and credentials are stored so we are able to serialize and deserialize the struct
     config: S3Options,
@@ -79,6 +79,31 @@ pub struct S3Storage {
     client: OnceCell<Arc<Client>>,
 }
 
+impl fmt::Debug for S3Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self {
+            config,
+            credentials,
+            bucket,
+            prefix,
+            can_write,
+            extra_read_headers,
+            extra_write_headers,
+            client: _,
+        } = self;
+        f.debug_struct("S3Storage")
+            .field("config", config)
+            .field("credentials", credentials)
+            .field("bucket", bucket)
+            .field("prefix", prefix)
+            .field("can_write", can_write)
+            .field("extra_read_headers", &redacted_headers(extra_read_headers))
+            .field("extra_write_headers", &redacted_headers(extra_write_headers))
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Display for S3Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -88,10 +113,21 @@ impl fmt::Display for S3Storage {
         )
     }
 }
-#[derive(Debug)]
+
 struct ExtraHeadersInterceptor {
     extra_read_headers: Vec<(String, String)>,
     extra_write_headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for ExtraHeadersInterceptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { extra_read_headers, extra_write_headers } = self;
+        f.debug_struct("ExtraHeadersInterceptor")
+            .field("extra_read_headers", &redacted_headers(extra_read_headers))
+            .field("extra_write_headers", &redacted_headers(extra_write_headers))
+            .finish()
+    }
 }
 
 impl Intercept for ExtraHeadersInterceptor {
@@ -122,7 +158,7 @@ impl Intercept for ExtraHeadersInterceptor {
     }
 }
 
-#[instrument(skip(credentials))]
+#[instrument(skip(credentials, extra_read_headers, extra_write_headers))]
 pub async fn mk_client(
     config: &S3Options,
     credentials: S3Credentials,
@@ -1201,6 +1237,69 @@ mod tests {
     use crate::config::{S3Credentials, S3Options, S3StaticCredentials};
 
     use super::*;
+
+    /// Collects the fields of all spans.
+    #[derive(Clone, Default)]
+    struct SpanFields(Arc<std::sync::Mutex<String>>);
+
+    impl tracing::field::Visit for SpanFields {
+        fn record_debug(
+            &mut self,
+            field: &tracing::field::Field,
+            value: &dyn fmt::Debug,
+        ) {
+            self.0.lock().unwrap().push_str(&format!("{field}={value:?} "));
+        }
+    }
+
+    impl tracing::Subscriber for SpanFields {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target().starts_with("icechunk")
+        }
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            span.record(&mut self.clone());
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio_test]
+    async fn debug_and_logs_hide_headers() {
+        let headers = vec![("authorization".to_string(), "hunter2".to_string())];
+        let storage = S3Storage::new(
+            S3Options {
+                region: Some("us-east-1".to_string()),
+                endpoint_url: None,
+                anonymous: true,
+                allow_http: false,
+                force_path_style: false,
+                network_stream_timeout_seconds: None,
+                requester_pays: false,
+            },
+            "bucket".to_string(),
+            None,
+            S3Credentials::Anonymous,
+            true,
+            headers.clone(),
+            headers,
+        )
+        .unwrap();
+        let spans = SpanFields::default();
+        {
+            let _guard = tracing::subscriber::set_default(spans.clone());
+            storage.get_client(&Settings::default()).await;
+        }
+
+        let logged = spans.0.lock().unwrap().clone();
+        assert!(logged.contains("us-east-1"), "{logged}");
+        for text in [logged, format!("{storage:?}")] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
 
     #[tokio_test]
     async fn test_serialize_s3_storage() {

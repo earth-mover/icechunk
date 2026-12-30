@@ -52,7 +52,7 @@ use super::{
     FetchConfigResult, Generation, GetRefResult, ListInfo, MANIFEST_PREFIX, REF_PREFIX,
     Reader, RetriesSettings, SNAPSHOT_PREFIX, Settings, Storage, StorageError,
     StorageErrorKind, StorageResult, TRANSACTION_PREFIX, UpdateConfigResult, VersionInfo,
-    WriteRefResult,
+    WriteRefResult, redact::RedactedValues,
 };
 
 #[allow(clippy::unwrap_used)]
@@ -63,7 +63,7 @@ static RETRYABLE_ERROR: LazyLock<regex::Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct ObjectStorage {
     backend: Arc<dyn ObjectStoreBackend>,
     #[serde(skip)]
@@ -71,6 +71,15 @@ pub struct ObjectStorage {
     /// does not support async cfunction calls from deserialization. This gives
     /// us a way to lazily initialize the client.
     client: OnceCell<Arc<dyn ObjectStore>>,
+}
+
+impl Debug for ObjectStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The `Debug` output of the client contains tokens
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { backend, client: _ } = self;
+        f.debug_struct("ObjectStorage").field("backend", backend).finish_non_exhaustive()
+    }
 }
 
 impl ObjectStorage {
@@ -833,10 +842,21 @@ impl ObjectStoreBackend for LocalFileSystemObjectStoreBackend {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct HttpObjectStoreBackend {
     pub url: String,
     pub config: Option<HashMap<ClientConfigKey, String>>,
+}
+
+impl Debug for HttpObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { url, config } = self;
+        f.debug_struct("HttpObjectStoreBackend")
+            .field("url", url)
+            .field("config", &config.as_ref().map(|c| RedactedValues(c.keys())))
+            .finish()
+    }
 }
 
 impl fmt::Display for HttpObjectStoreBackend {
@@ -848,8 +868,8 @@ impl fmt::Display for HttpObjectStoreBackend {
             self.config
                 .as_ref()
                 .map(|c| c
-                    .iter()
-                    .map(|(k, v)| format!("{k:?}={v}"))
+                    .keys()
+                    .map(|k| format!("{k:?}=<redacted>"))
                     .collect::<Vec<_>>()
                     .join(", "))
                 .unwrap_or("None".to_string())
@@ -1005,13 +1025,27 @@ impl ObjectStoreBackend for S3ObjectStoreBackend {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct AzureObjectStoreBackend {
     pub account: String,
     pub container: String,
     pub prefix: Option<String>,
     pub credentials: Option<AzureCredentials>,
     pub config: Option<HashMap<AzureConfigKey, String>>,
+}
+
+impl Debug for AzureObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { account, container, prefix, credentials, config } = self;
+        f.debug_struct("AzureObjectStoreBackend")
+            .field("account", account)
+            .field("container", container)
+            .field("prefix", prefix)
+            .field("credentials", credentials)
+            .field("config", &config.as_ref().map(|c| RedactedValues(c.keys())))
+            .finish()
+    }
 }
 
 impl fmt::Display for AzureObjectStoreBackend {
@@ -1086,12 +1120,25 @@ impl ObjectStoreBackend for AzureObjectStoreBackend {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct GcsObjectStoreBackend {
     pub bucket: String,
     pub prefix: Option<String>,
     pub credentials: Option<GcsCredentials>,
     pub config: Option<HashMap<GoogleConfigKey, String>>,
+}
+
+impl Debug for GcsObjectStoreBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { bucket, prefix, credentials, config } = self;
+        f.debug_struct("GcsObjectStoreBackend")
+            .field("bucket", bucket)
+            .field("prefix", prefix)
+            .field("credentials", credentials)
+            .field("config", &config.as_ref().map(|c| RedactedValues(c.keys())))
+            .finish()
+    }
 }
 
 impl fmt::Display for GcsObjectStoreBackend {
@@ -1252,6 +1299,53 @@ mod tests {
     use crate::format::{ChunkId, ManifestId, SnapshotId};
 
     use super::ObjectStorage;
+
+    #[tokio_test]
+    async fn storage_debug_and_display_hide_secrets() {
+        use super::*;
+
+        const SECRET: &str = "hunter2";
+        let proxy = ClientConfigKey::ProxyUrl;
+        let proxy_url = format!("http://user:{SECRET}@localhost");
+        let backends: [Arc<dyn ObjectStoreBackend>; 3] = [
+            Arc::new(HttpObjectStoreBackend {
+                url: "https://example.com".to_string(),
+                config: Some(HashMap::from([(proxy, proxy_url.clone())])),
+            }),
+            Arc::new(AzureObjectStoreBackend {
+                account: "account".to_string(),
+                container: "container".to_string(),
+                prefix: None,
+                credentials: None,
+                config: Some(HashMap::from([(
+                    AzureConfigKey::Client(proxy),
+                    proxy_url.clone(),
+                )])),
+            }),
+            Arc::new(GcsObjectStoreBackend {
+                bucket: "bucket".to_string(),
+                prefix: None,
+                credentials: Some(GcsCredentials::Static(
+                    GcsStaticCredentials::BearerToken(GcsBearerCredential {
+                        bearer: SECRET.to_string(),
+                        expires_after: None,
+                    }),
+                )),
+                config: Some(HashMap::from([(
+                    GoogleConfigKey::Client(proxy),
+                    proxy_url,
+                )])),
+            }),
+        ];
+        for backend in backends {
+            let storage = ObjectStorage { backend, client: OnceCell::new() };
+            // The clients hold credentials too
+            storage.get_client(&Settings::default()).await;
+            for text in [format!("{storage:?}"), storage.to_string()] {
+                assert!(!text.contains(SECRET), "{text}");
+            }
+        }
+    }
 
     #[tokio_test]
     async fn test_serialize_object_store() {

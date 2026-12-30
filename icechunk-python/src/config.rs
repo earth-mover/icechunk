@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::{
     collections::HashMap,
-    fmt::Display,
+    fmt::{self, Display},
     hash::DefaultHasher,
     num::{NonZeroU16, NonZeroU64},
     path::PathBuf,
@@ -24,7 +24,7 @@ use icechunk::{
         ManifestSplitDim, ManifestSplitDimCondition, ManifestSplittingConfig,
         S3Credentials, S3CredentialsFetcher, S3Options, S3StaticCredentials,
     },
-    storage::{self, ConcurrencySettings},
+    storage::{self, ConcurrencySettings, redact::Redacted},
     virtual_chunks::VirtualChunkContainer,
 };
 use pyo3::{
@@ -34,8 +34,36 @@ use pyo3::{
 
 use crate::errors::PyIcechunkStoreError;
 
+/// Implements `Debug` with the output of the core type, which hides secrets.
+macro_rules! debug_as_core {
+    ($($py:ty => $core:ty),* $(,)?) => {
+        $(impl fmt::Debug for $py {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&<$core>::from(self.clone()), f)
+            }
+        })*
+    };
+}
+
+debug_as_core! {
+    PyS3StaticCredentials => S3StaticCredentials,
+    PyS3Credentials => S3Credentials,
+    PyGcsStaticCredentials => GcsStaticCredentials,
+    PyGcsBearerCredential => GcsBearerCredential,
+    PyGcsCredentials => GcsCredentials,
+    PyAzureStaticCredentials => AzureStaticCredentials,
+    PyAzureCredentials => AzureCredentials,
+    PyCredentials => Credentials,
+}
+
+impl fmt::Debug for PyObjectStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&ObjectStoreConfig::from(self), f)
+    }
+}
+
 #[pyclass(name = "S3StaticCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PyS3StaticCredentials {
     #[pyo3(get, set)]
     access_key_id: String,
@@ -90,10 +118,9 @@ impl PyS3StaticCredentials {
     pub fn __repr__(&self) -> String {
         // TODO: escape
         format!(
-            r#"S3StaticCredentials(access_key_id="{ak}", secret_access_key="{sk}", session_token={st}, expires_after={ea})"#,
-            ak = self.access_key_id.as_str(),
-            sk = self.secret_access_key.as_str(),
-            st = format_option(self.session_token.as_ref()),
+            r#"S3StaticCredentials(access_key_id="{ak}****", secret_access_key=****, session_token={st}, expires_after={ea})"#,
+            ak = self.access_key_id.chars().take(4).collect::<String>(),
+            st = format_option(self.session_token.as_ref().map(|_| "****")),
             ea = format_option(self.expires_after.as_ref().map(datetime_repr))
         )
     }
@@ -137,10 +164,22 @@ pub(crate) fn datetime_repr(d: &DateTime<Utc>) -> String {
     )
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PythonCredentialsFetcher<CredType> {
     pub pickled_function: Vec<u8>,
     pub initial: Option<CredType>,
+}
+
+impl<CredType: fmt::Debug> fmt::Debug for PythonCredentialsFetcher<CredType> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A pickled function can contain secrets
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { pickled_function: _, initial } = self;
+        f.debug_struct("PythonCredentialsFetcher")
+            .field("pickled_function", &Redacted)
+            .field("initial", initial)
+            .finish()
+    }
 }
 
 impl<CredType> PythonCredentialsFetcher<CredType> {
@@ -226,7 +265,7 @@ impl GcsCredentialsFetcher for PythonCredentialsFetcher<GcsBearerCredential> {
 }
 
 #[pyclass(name = "S3Credentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyS3Credentials {
     FromEnv(),
     Anonymous(),
@@ -254,7 +293,7 @@ impl From<PyS3Credentials> for S3Credentials {
 }
 
 #[pyclass(name = "GcsStaticCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyGcsStaticCredentials {
     ServiceAccount(String),
     ServiceAccountKey(String),
@@ -285,7 +324,7 @@ impl From<PyGcsStaticCredentials> for GcsStaticCredentials {
 }
 
 #[pyclass(name = "GcsBearerCredential")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PyGcsBearerCredential {
     #[pyo3(get)]
     pub bearer: String,
@@ -315,7 +354,7 @@ impl From<GcsBearerCredential> for PyGcsBearerCredential {
 }
 
 #[pyclass(name = "GcsCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyGcsCredentials {
     Anonymous(),
     FromEnv(),
@@ -343,7 +382,7 @@ impl From<PyGcsCredentials> for GcsCredentials {
 }
 
 #[pyclass(name = "AzureStaticCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyAzureStaticCredentials {
     AccessKey(String),
     SasToken(String),
@@ -367,14 +406,14 @@ impl From<PyAzureStaticCredentials> for AzureStaticCredentials {
 }
 
 #[pyclass(name = "AzureCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyAzureCredentials {
     FromEnv(),
     Static(PyAzureStaticCredentials),
 }
 
 #[pyclass(name = "Credentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyCredentials {
     S3(PyS3Credentials),
     Gcs(PyGcsCredentials),
@@ -488,7 +527,7 @@ impl From<S3Options> for PyS3Options {
 }
 
 #[pyclass(name = "ObjectStoreConfig", eq)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PyObjectStoreConfig {
     InMemory(),
     LocalFileSystem(PathBuf),

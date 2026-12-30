@@ -13,7 +13,14 @@ pub use object_store::gcp::GcpCredential;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::{format::Path, storage, virtual_chunks::VirtualChunkContainer};
+use crate::{
+    format::Path,
+    storage::{
+        self,
+        redact::{Redacted, RedactedValues},
+    },
+    virtual_chunks::VirtualChunkContainer,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct S3Options {
@@ -51,7 +58,8 @@ impl fmt::Display for S3Options {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// `Debug` hides the values of options.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectStoreConfig {
     InMemory,
@@ -64,6 +72,31 @@ pub enum ObjectStoreConfig {
     /// but a key in this map should be "account"
     Azure(HashMap<String, String>),
     Tigris(S3Options),
+}
+
+impl fmt::Debug for ObjectStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory => f.write_str("InMemory"),
+            Self::LocalFileSystem(path) => {
+                f.debug_tuple("LocalFileSystem").field(path).finish()
+            }
+            Self::Http(opts) => {
+                f.debug_tuple("Http").field(&RedactedValues(opts.keys())).finish()
+            }
+            Self::S3Compatible(opts) => {
+                f.debug_tuple("S3Compatible").field(opts).finish()
+            }
+            Self::S3(opts) => f.debug_tuple("S3").field(opts).finish(),
+            Self::Gcs(opts) => {
+                f.debug_tuple("Gcs").field(&RedactedValues(opts.keys())).finish()
+            }
+            Self::Azure(opts) => {
+                f.debug_tuple("Azure").field(&RedactedValues(opts.keys())).finish()
+            }
+            Self::Tigris(opts) => f.debug_tuple("Tigris").field(opts).finish(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Default, Serialize, Deserialize, Clone, Copy)]
@@ -499,12 +532,27 @@ impl RepositoryConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct S3StaticCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
     pub expires_after: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for S3StaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { access_key_id, secret_access_key: _, session_token, expires_after } =
+            self;
+        let key_id_start: String = access_key_id.chars().take(4).collect();
+        f.debug_struct("S3StaticCredentials")
+            .field("access_key_id", &format!("{key_id_start}****"))
+            .field("secret_access_key", &Redacted)
+            .field("session_token", &session_token.as_ref().map(|_| Redacted))
+            .field("expires_after", expires_after)
+            .finish()
+    }
 }
 
 #[async_trait]
@@ -524,7 +572,7 @@ pub enum S3Credentials {
     Refreshable(Arc<dyn S3CredentialsFetcher>),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 // We need to adjacently tag because we more than one variant with matching inner types https://github.com/serde-rs/serde/issues/1307
 #[serde(tag = "gcs_static_credential_type", content = "__field0")]
 #[serde(rename_all = "snake_case")]
@@ -535,10 +583,40 @@ pub enum GcsStaticCredentials {
     BearerToken(GcsBearerCredential),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+impl fmt::Debug for GcsStaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ServiceAccount(path) => {
+                f.debug_tuple("ServiceAccount").field(path).finish()
+            }
+            Self::ServiceAccountKey(_) => {
+                f.debug_tuple("ServiceAccountKey").field(&Redacted).finish()
+            }
+            Self::ApplicationCredentials(path) => {
+                f.debug_tuple("ApplicationCredentials").field(path).finish()
+            }
+            Self::BearerToken(credential) => {
+                f.debug_tuple("BearerToken").field(credential).finish()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GcsBearerCredential {
     pub bearer: String,
     pub expires_after: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for GcsBearerCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { bearer: _, expires_after } = self;
+        f.debug_struct("GcsBearerCredential")
+            .field("bearer", &Redacted)
+            .field("expires_after", expires_after)
+            .finish()
+    }
 }
 
 impl From<&GcsBearerCredential> for GcpCredential {
@@ -564,7 +642,7 @@ pub enum GcsCredentials {
     Refreshable(Arc<dyn GcsCredentialsFetcher>),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 // We need to adjacently tag because we more than one variant with matching inner types https://github.com/serde-rs/serde/issues/1307
 #[serde(tag = "az_static_credential_type", content = "__field0")]
 #[serde(rename_all = "snake_case")]
@@ -572,6 +650,17 @@ pub enum AzureStaticCredentials {
     AccessKey(String),
     SASToken(String),
     BearerToken(String),
+}
+
+impl fmt::Debug for AzureStaticCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::AccessKey(_) => "AccessKey",
+            Self::SASToken(_) => "SASToken",
+            Self::BearerToken(_) => "BearerToken",
+        };
+        f.debug_tuple(variant).field(&Redacted).finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -600,6 +689,75 @@ mod tests {
     };
 
     use proptest::prelude::*;
+
+    #[icechunk_macros::test]
+    fn debug_hides_secrets() {
+        use super::{
+            AzureCredentials, AzureStaticCredentials, Credentials, GcsBearerCredential,
+            GcsCredentials, GcsStaticCredentials, S3Credentials, S3StaticCredentials,
+        };
+        use std::collections::HashMap;
+
+        let secret = || "hunter2".to_string();
+        let s3 = |session_token| {
+            Credentials::S3(S3Credentials::Static(S3StaticCredentials {
+                access_key_id: "access-key".to_string(),
+                secret_access_key: secret(),
+                session_token,
+                expires_after: None,
+            }))
+        };
+        let gcs = |credentials| Credentials::Gcs(GcsCredentials::Static(credentials));
+        let azure =
+            |credentials| Credentials::Azure(AzureCredentials::Static(credentials));
+        let bearer = GcsBearerCredential { bearer: secret(), expires_after: None };
+
+        for (credentials, expected) in [
+            (
+                s3(Some(secret())),
+                r#"S3(Static(S3StaticCredentials { access_key_id: "acce****", secret_access_key: ****, session_token: Some(****), expires_after: None }))"#,
+            ),
+            (
+                s3(None),
+                r#"S3(Static(S3StaticCredentials { access_key_id: "acce****", secret_access_key: ****, session_token: None, expires_after: None }))"#,
+            ),
+            (
+                gcs(GcsStaticCredentials::ServiceAccountKey(secret())),
+                "Gcs(Static(ServiceAccountKey(****)))",
+            ),
+            (
+                gcs(GcsStaticCredentials::BearerToken(bearer)),
+                "Gcs(Static(BearerToken(GcsBearerCredential { bearer: ****, expires_after: None })))",
+            ),
+            (
+                gcs(GcsStaticCredentials::ServiceAccount("/key.json".into())),
+                r#"Gcs(Static(ServiceAccount("/key.json")))"#,
+            ),
+            (
+                azure(AzureStaticCredentials::AccessKey(secret())),
+                "Azure(Static(AccessKey(****)))",
+            ),
+            (
+                azure(AzureStaticCredentials::SASToken(secret())),
+                "Azure(Static(SASToken(****)))",
+            ),
+            (
+                azure(AzureStaticCredentials::BearerToken(secret())),
+                "Azure(Static(BearerToken(****)))",
+            ),
+        ] {
+            assert_eq!(format!("{credentials:?}"), expected);
+        }
+
+        let values = || HashMap::from([("key".to_string(), secret())]);
+        for (store, expected) in [
+            (ObjectStoreConfig::Http(values()), r#"Http({"key": ****})"#),
+            (ObjectStoreConfig::Gcs(values()), r#"Gcs({"key": ****})"#),
+            (ObjectStoreConfig::Azure(values()), r#"Azure({"key": ****})"#),
+        ] {
+            assert_eq!(format!("{store:?}"), expected);
+        }
+    }
 
     #[icechunk_macros::test]
     fn test_config_serialization() {

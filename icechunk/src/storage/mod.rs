@@ -43,6 +43,7 @@ use thiserror::Error;
 pub mod logging;
 
 pub mod object_store;
+pub mod redact;
 pub mod s3;
 
 pub use object_store::ObjectStorage;
