@@ -34,8 +34,8 @@ use crate::{
 };
 
 use super::{
-    Repository, RepositoryError, RepositoryErrorKind, RepositoryResult, VersionInfo,
-    RefVersionInfo, version_named_from, UnresolvedVersionInfo,
+    RefVersionInfo, Repository, RepositoryError, RepositoryErrorKind, RepositoryResult,
+    UnresolvedVersionInfo, VersionInfo, version_named_from,
 };
 
 fn ref_not_found(name: &str) -> RepositoryError {
@@ -101,10 +101,9 @@ impl Repository {
                         },
                     )),
                 }
-            },
+            }
         }
     }
-
 
     // pub(super) async fn resolve_in_v3(
     //     &self,
@@ -320,13 +319,11 @@ impl Repository {
         // let info = self.repo_info_v3().await?;
         // self.resolve_in_v3(&info, version).await
         match version.try_into() {
-            Ok(ref_version_info) => { self.resolve_ref_version_v3(
-                info, &ref_version_info
-            ).await },
+            Ok(ref_version_info) => {
+                self.resolve_ref_version_v3(info, &ref_version_info).await
+            }
             Err(UnresolvedVersionInfo::Relative { base, offset }) => {
-                let head_snapshot_id = self.resolve_ref_version_v3(
-                    info, &base
-                ).await?;
+                let head_snapshot_id = self.resolve_ref_version_v3(info, &base).await?;
                 let ancestry = snapshots::ancestry(
                     Arc::clone(&self.asset_manager),
                     Arc::clone(info),
@@ -335,15 +332,13 @@ impl Repository {
                 let snap = pin!(ancestry.skip(offset)).next().await;
 
                 match snap {
-                    Some(relative_snapshot) => {
-                        Ok(relative_snapshot?.id)
-                    },
+                    Some(relative_snapshot) => Ok(relative_snapshot?.id),
                     None => Err(RepositoryError::capture(
                         RepositoryErrorKind::InvalidRelativeOffset {
                             snapshot_id: head_snapshot_id.to_string(),
                             offset,
                         },
-                    ))
+                    )),
                 }
             }
         }
