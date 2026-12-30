@@ -381,9 +381,9 @@ impl Repository {
 
     /// Reopen the repository changing its config and or virtual chunk credentials
     ///
-    /// The returned repository shares its caches with `self`, unless `config`
-    /// changes the caching, compression, concurrency or storage settings. In that
-    /// case it starts with empty caches.
+    /// If `config` is `Some`, the returned repository has its own caches, which
+    /// start with the entries cached by `self`. If it is `None`, it shares its
+    /// caches with `self`.
     #[instrument(skip_all)]
     pub async fn reopen(
         &self,
@@ -395,6 +395,7 @@ impl Repository {
         //   - Persisted repo config (saved alongside the data, if any)
         //   - Backend storage defaults (e.g. S3 retry/concurrency settings)
         let storage_defaults = self.storage.default_settings().await.inject()?;
+        let has_new_config = config.is_some();
         // merge user config on top of persisted config and library defaults
         // no storage merging happening yet
         let repo_config = self.config().clone();
@@ -408,22 +409,23 @@ impl Repository {
         let config =
             RepositoryConfig { storage: Some(storage_settings.clone()), ..config };
 
-        // Settings are fixed when an asset manager is built. Keep the current one,
-        // and its warm caches, unless the new config changes one of them.
-        let new_asset_manager = AssetManager::new_with_config(
-            Arc::clone(&self.storage),
-            storage_settings.clone(),
-            self.spec_version,
-            config.caching(),
-            config.compression().level(),
-            config.max_concurrent_requests(),
-            config.max_concurrent_decodes(),
-        )
-        .with_attribution(self.attribution().clone());
-        let asset_manager = if self.asset_manager.has_same_settings(&new_asset_manager) {
-            Arc::clone(&self.asset_manager)
+        // The asset manager fixes its cache sizes, compression level and
+        // concurrency limits when it is built, so a new config needs a new one.
+        let asset_manager = if has_new_config {
+            let asset_manager = AssetManager::new_with_config(
+                Arc::clone(&self.storage),
+                storage_settings.clone(),
+                self.spec_version,
+                config.caching(),
+                config.compression().level(),
+                config.max_concurrent_requests(),
+                config.max_concurrent_decodes(),
+            )
+            .with_attribution(self.attribution().clone());
+            asset_manager.copy_caches_from(&self.asset_manager);
+            Arc::new(asset_manager)
         } else {
-            Arc::new(new_asset_manager)
+            Arc::clone(&self.asset_manager)
         };
 
         Self::new(
@@ -2177,14 +2179,13 @@ mod tests {
     use crate::{
         Repository, Storage,
         config::{
-            CachingConfig, CompressionConfig, ManifestConfig, ManifestPreloadConfig,
-            ManifestSplitCondition, ManifestSplitDim, ManifestSplitDimCondition,
-            ManifestSplittingConfig, ManifestVirtualChunkLocationCompressionConfig,
-            RepositoryConfig,
+            CachingConfig, ManifestConfig, ManifestPreloadConfig, ManifestSplitCondition,
+            ManifestSplitDim, ManifestSplitDimCondition, ManifestSplittingConfig,
+            ManifestVirtualChunkLocationCompressionConfig, RepositoryConfig,
         },
         conflicts::basic_solver::BasicConflictSolver,
         format::{
-            ByteRange, ChunkIndices, MANIFESTS_FILE_PATH,
+            ByteRange, ChunkIndices, MANIFESTS_FILE_PATH, SNAPSHOTS_FILE_PATH,
             manifest::{
                 ChunkPayload, ManifestSplits, VirtualChunkLocation, VirtualChunkRef,
             },
@@ -2314,7 +2315,7 @@ mod tests {
 
     #[tokio_test]
     #[apply(spec_version_cases)]
-    async fn test_reopen_applies_new_cache_size(
+    async fn test_reopen_resizes_and_keeps_caches(
         #[case] spec_version: SpecVersionBin,
     ) -> Result<(), Box<dyn Error>> {
         let backend: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
@@ -2374,39 +2375,45 @@ mod tests {
             Arc::<LoggingStorage>::clone(&logging);
         let small =
             Repository::open(storage).config(config_with_cache(1)).execute().await?;
-        let big = small.reopen(Some(config_with_cache(1_000)), None).await?;
 
-        for (repo, expected_fetches) in [(&small, 2), (&big, 1)] {
+        // reads two chunks, returns the number of snapshot and manifest fetches
+        let count_fetches = async |repo: &Repository| -> Result<_, Box<dyn Error>> {
+            logging.clear();
             let session = repo
                 .readonly_session(&VersionInfo::BranchTipRef("main".to_string()))
                 .await?;
-            logging.clear();
             for idx in 0..2 {
-                let chunk = get_chunk(
-                    session
-                        .get_chunk_reader(
-                            &path,
-                            &ChunkIndices(vec![idx]),
-                            &ByteRange::ALL,
-                        )
-                        .await?,
-                )
-                .await?;
-                assert_eq!(chunk, Some(Bytes::from_static(b"chunk")));
+                let reader = session
+                    .get_chunk_reader(&path, &ChunkIndices(vec![idx]), &ByteRange::ALL)
+                    .await?;
+                assert_eq!(get_chunk(reader).await?, Some(Bytes::from_static(b"chunk")));
             }
-            let manifest_fetches = logging
-                .fetch_operations()
-                .iter()
-                .filter(|(_, key)| key.starts_with(MANIFESTS_FILE_PATH))
-                .count();
-            assert_eq!(manifest_fetches, expected_fetches);
-        }
+            let operations = logging.fetch_operations();
+            let count =
+                |prefix| operations.iter().filter(|(_, k)| k.starts_with(prefix)).count();
+            Ok((count(SNAPSHOTS_FILE_PATH), count(MANIFESTS_FILE_PATH)))
+        };
+
+        // the manifest does not fit in the cache
+        assert_eq!(count_fetches(&small).await?, (1, 2));
+
+        // the snapshot is already cached, the manifest now fits
+        let big = small.reopen(Some(config_with_cache(1_000)), None).await?;
+        assert_eq!(count_fetches(&big).await?, (0, 1));
+
+        let bigger = big.reopen(Some(config_with_cache(2_000)), None).await?;
+        assert_eq!(count_fetches(&bigger).await?, (0, 0));
+
+        let small = bigger.reopen(Some(config_with_cache(1)), None).await?;
+        assert_eq!(count_fetches(&small).await?, (0, 2));
+        // the caches of the original are not affected
+        assert_eq!(count_fetches(&bigger).await?, (0, 0));
         Ok(())
     }
 
     #[tokio_test]
-    async fn test_reopen_with_new_settings_keeps_attribution()
-    -> Result<(), Box<dyn Error>> {
+    async fn test_reopen_with_config_rebuilds_asset_manager() -> Result<(), Box<dyn Error>>
+    {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
         let attribution = Attribution::new().with_client("weatherlib/0.9")?;
         let repo = Repository::create(storage)
@@ -2415,76 +2422,22 @@ mod tests {
             .await?;
 
         let config =
-            RepositoryConfig { max_concurrent_requests: Some(7), ..Default::default() };
+            RepositoryConfig { max_concurrent_decodes: Some(7), ..Default::default() };
         let reopened = repo.reopen(Some(config), None).await?;
         assert!(!Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
+        assert_eq!(reopened.asset_manager().max_concurrent_decodes(), 7);
         assert_eq!(reopened.attribution(), &attribution);
         Ok(())
     }
 
     #[tokio_test]
-    async fn test_reopen_rebuilds_asset_manager_only_for_its_settings()
+    async fn test_reopen_without_config_shares_asset_manager()
     -> Result<(), Box<dyn Error>> {
         let storage: Arc<dyn Storage + Send + Sync> = new_in_memory_storage().await?;
-        Repository::create(Arc::clone(&storage)).execute().await?;
-        let repo = Repository::open(storage).execute().await?;
-        let default = RepositoryConfig::default;
+        let repo = Repository::create(storage).execute().await?;
 
-        let shared = [
-            None,
-            Some(default()),
-            Some(repo.config().clone()),
-            Some(RepositoryConfig { inline_chunk_threshold_bytes: Some(7), ..default() }),
-            Some(RepositoryConfig {
-                manifest: Some(ManifestConfig {
-                    splitting: Some(ManifestSplittingConfig::with_size(7)),
-                    ..ManifestConfig::default()
-                }),
-                ..default()
-            }),
-        ];
-        for config in shared {
-            let reopened = repo.reopen(config.clone(), Some(HashMap::new())).await?;
-            assert!(
-                Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()),
-                "{config:?}"
-            );
-        }
-
-        let rebuilt = [
-            RepositoryConfig {
-                caching: Some(CachingConfig {
-                    num_bytes_chunks: Some(7),
-                    ..CachingConfig::default()
-                }),
-                ..default()
-            },
-            RepositoryConfig {
-                compression: Some(CompressionConfig {
-                    level: Some(7),
-                    ..CompressionConfig::default()
-                }),
-                ..default()
-            },
-            RepositoryConfig { max_concurrent_requests: Some(7), ..default() },
-            RepositoryConfig {
-                storage: Some(storage::Settings {
-                    concurrency: Some(storage::ConcurrencySettings {
-                        max_concurrent_requests_for_object: Some(NonZeroU16::MIN),
-                        ideal_concurrent_request_size: None,
-                    }),
-                    ..storage::Settings::default()
-                }),
-                ..default()
-            },
-        ];
-        for config in rebuilt {
-            let reopened = repo.reopen(Some(config.clone()), None).await?;
-            assert!(
-                !Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()),
-                "{config:?}"
-            );
-        }
+        let reopened = repo.reopen(None, Some(HashMap::new())).await?;
+        assert!(Arc::ptr_eq(repo.asset_manager(), reopened.asset_manager()));
         Ok(())
     }
 

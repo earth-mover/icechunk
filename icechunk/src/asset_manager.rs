@@ -273,46 +273,27 @@ impl AssetManager {
         )
     }
 
-    /// Whether both were built with the same settings. Storage, attribution and
-    /// cache contents are not compared.
-    pub(crate) fn has_same_settings(&self, other: &Self) -> bool {
-        // No `..`: a field added to the struct must be compared or ignored here.
-        let Self {
-            storage_settings,
-            spec_version,
-            num_snapshot_nodes,
-            num_chunk_refs,
-            num_transaction_changes,
-            num_bytes_attributes,
-            num_bytes_chunks,
-            compression_level,
-            max_concurrent_requests,
-            max_concurrent_decodes,
-            use_repo_info_cache,
-            storage: _,
-            manifest_cache_size_warned: _,
-            snapshot_cache_size_warned: _,
-            snapshot_cache: _,
-            manifest_cache: _,
-            transactions_cache: _,
-            chunk_cache: _,
-            request_semaphore: _,
-            decode_semaphore: _,
-            repo_cache: _,
-            attribution: _,
-            attribution_labels: _,
-        } = self;
-        *storage_settings == other.storage_settings
-            && *spec_version == other.spec_version
-            && *num_snapshot_nodes == other.num_snapshot_nodes
-            && *num_chunk_refs == other.num_chunk_refs
-            && *num_transaction_changes == other.num_transaction_changes
-            && *num_bytes_attributes == other.num_bytes_attributes
-            && *num_bytes_chunks == other.num_bytes_chunks
-            && *compression_level == other.compression_level
-            && *max_concurrent_requests == other.max_concurrent_requests
-            && *max_concurrent_decodes == other.max_concurrent_decodes
-            && *use_repo_info_cache == other.use_repo_info_cache
+    /// Copy the cached entries of `other`, which must use the same storage.
+    ///
+    /// Entries that do not fit in the caches of `self` are evicted.
+    pub(crate) fn copy_caches_from(&self, other: &Self) {
+        for (id, snapshot) in other.snapshot_cache.iter() {
+            self.snapshot_cache.insert(id, snapshot);
+        }
+        for (id, manifest) in other.manifest_cache.iter() {
+            self.manifest_cache.insert(id, manifest);
+        }
+        for (id, transaction_log) in other.transactions_cache.iter() {
+            self.transactions_cache.insert(id, transaction_log);
+        }
+        for (key, chunk) in other.chunk_cache.iter() {
+            self.chunk_cache.insert(key, chunk);
+        }
+        if let (Ok(mut repo_cache), Ok(other_repo_cache)) =
+            (self.repo_cache.write(), other.repo_cache.read())
+        {
+            repo_cache.clone_from(&other_repo_cache);
+        }
     }
 
     pub fn clone_for_spec_version(&self, spec_version: SpecVersionBin) -> Self {

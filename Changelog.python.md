@@ -4,7 +4,7 @@
 
 ### Fixes
 
-- `Repository.reopen` applies the new caching, compression, concurrency and storage settings. It used to keep the old ones, even though `repo.config` showed the new ones. For example, raising `num_chunk_refs` had no effect, so manifests that did not fit in the old cache were downloaded again on later reads. When any of these settings change, the repository that `reopen` returns starts with empty caches. Otherwise it shares its caches with the original.
+- `Repository.reopen` applies the new caching, compression, concurrency and storage settings. It used to keep the old ones, even though `repo.config` showed the new ones. For example, raising `num_chunk_refs` had no effect, so manifests that did not fit in the old cache were downloaded again on later reads. Entries that are already cached are kept, if they fit in the new caches.
 
 ## Python Icechunk Library 2.6.1
 
