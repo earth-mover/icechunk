@@ -15,6 +15,7 @@ use std::{
     num::NonZeroU16,
     ops::{Bound, RangeBounds as _},
     sync::Arc,
+    pin::pin,
 };
 
 use crate::{compat::MaybeSend, rt::JoinError};
@@ -109,7 +110,7 @@ pub enum VersionInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnresolvedVersionInfo {
-    AsOf { branch: String, at: DateTime<Utc> },
+    // AsOf { branch: String, at: DateTime<Utc> },
     Relative { base: RefVersionInfo, offset: usize },
 }
 
@@ -118,6 +119,7 @@ pub enum RefVersionInfo {
     SnapshotId(SnapshotId),
     TagRef(String),
     BranchTipRef(String),
+    AsOf { branch: String, at: DateTime<Utc> },
 }
 
 impl TryFrom<&VersionInfo> for RefVersionInfo {
@@ -130,7 +132,8 @@ impl TryFrom<&VersionInfo> for RefVersionInfo {
             VersionInfo::BranchTipRef(name) => {
                 Ok(RefVersionInfo::BranchTipRef(name.clone()))
             }
-            VersionInfo::AsOf { branch, at } => Err(UnresolvedVersionInfo::AsOf{branch: branch.clone(), at: *at}),
+            // VersionInfo::AsOf { branch, at } => Err(UnresolvedVersionInfo::AsOf{branch: branch.clone(), at: *at}),
+            VersionInfo::AsOf { branch, at } => Ok(RefVersionInfo::AsOf{branch: branch.clone(), at: *at}),
             VersionInfo::Relative { base, offset } => {
                 // offset zero means same as pure ref version info
                 if *offset == 0 {
@@ -2107,23 +2110,27 @@ impl Repository {
                     .await?;
                 Ok(sid.clone())
             }
-            RefVersionInfo::TagRef(tag) => {
-                let ref_data =
-                    refs::fetch_tag(self.storage.as_ref(), &self.storage_context(), tag)
-                        .await
-                        .inject()?;
-                Ok(ref_data.snapshot)
-            }
-            RefVersionInfo::BranchTipRef(branch) => {
-                let ref_data = refs::fetch_branch_tip_v1(
-                    self.storage.as_ref(),
-                    &self.storage_context(),
-                    branch,
-                )
-                .await
-                .inject()?;
-                Ok(ref_data.snapshot)
-            }
+            RefVersionInfo::TagRef(tag) => { self.lookup_tag_v1(tag).await }
+            RefVersionInfo::BranchTipRef(branch) => { self.lookup_branch_v1(branch).await },
+            RefVersionInfo::AsOf{branch, at} => {
+                let tip = self.lookup_branch_v1(branch).await?;
+                let snap = self.snapshot_info_ancestry_v1(&tip)
+                    .await?
+                    .try_skip_while(|parent| ready(Ok(parent.flushed_at > *at)))
+                    .take(1)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+
+                match snap.into_iter().next() {
+                    Some(snap) => Ok(snap.id),
+                    None => Err(RepositoryError::capture(
+                        RepositoryErrorKind::InvalidAsOfSpec {
+                            branch: branch.clone(),
+                            at: *at,
+                        },
+                    )),
+                }
+            },
         }
     }
 
@@ -2141,7 +2148,32 @@ impl Repository {
             RefVersionInfo::TagRef(tag) => self.lookup_tag_v2(tag, Some(repo_info)).await,
             RefVersionInfo::BranchTipRef(branch) => {
                 self.lookup_branch_v2(branch, Some(repo_info)).await
-            }
+            },
+            RefVersionInfo::AsOf { branch, at } => {
+                let snap_id = repo_info.resolve_branch(branch.as_str()).inject()?;
+                let ancestry = repo_info.ancestry(&snap_id).inject()?;
+                let snap: Vec<_> = ancestry
+                    .skip_while(|parent| {
+                        if let Ok(parent) = parent {
+                            parent.flushed_at > *at
+                        } else {
+                            false
+                        }
+                    })
+                    .take(1)
+                    .try_collect()
+                    .inject()?;
+
+                match snap.into_iter().next() {
+                    Some(snap) => Ok(snap.id),
+                    None => Err(RepositoryError::capture(
+                        RepositoryErrorKind::InvalidAsOfSpec {
+                            branch: branch.clone(),
+                            at: *at,
+                        },
+                    )),
+                }
+            },
         }
     }
 
@@ -2212,26 +2244,23 @@ impl Repository {
     ) -> RepositoryResult<SnapshotId> {
         match version.try_into() {
             Ok(ref_version_info) => self.resolve_ref_version_v1(&ref_version_info).await,
-            Err(UnresolvedVersionInfo::AsOf{branch, at}) => {
-                let tip = RefVersionInfo::BranchTipRef(branch.clone());
-                let snap = self
-                    .ancestry_ref_v1(&tip)
-                    .await?
-                    .try_skip_while(|parent| ready(Ok(parent.flushed_at > at)))
-                    .take(1)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-                match snap.into_iter().next() {
-                    Some(snap) => Ok(snap.id),
+            Err(UnresolvedVersionInfo::Relative { base, offset }) => {
+                let head_snapshot_id = self.resolve_ref_version_v1(&base).await?;
+                let ancestry = self.snapshot_info_ancestry_v1(&head_snapshot_id).await?;//.left_stream().left_stream();
+                let snap = pin!(ancestry.skip(offset)).next().await;
+
+                match snap {
+                    Some(relative_snapshot) => {
+                        Ok(relative_snapshot?.id)
+                    },
                     None => Err(RepositoryError::capture(
-                        RepositoryErrorKind::InvalidAsOfSpec {
-                            branch: branch.clone(),
-                            at,
+                        RepositoryErrorKind::InvalidRelativeOffset {
+                            snapshot_id: head_snapshot_id.to_string(),
+                            offset,
                         },
-                    )),
+                    ))
                 }
             },
-            Err(UnresolvedVersionInfo::Relative { .. }) => {todo!()},
         }
     }
 
@@ -2245,31 +2274,6 @@ impl Repository {
             Ok(ref_version_info) => {
                 self.resolve_ref_version_v2(repo_info, &ref_version_info).await
             }
-            Err(UnresolvedVersionInfo::AsOf { branch, at }) => {
-                let snap_id = repo_info.resolve_branch(branch.as_str()).inject()?;
-                let ancestry = repo_info.ancestry(&snap_id).inject()?;
-                let snap: Vec<_> = ancestry
-                    .skip_while(|parent| {
-                        if let Ok(parent) = parent {
-                            parent.flushed_at > at
-                        } else {
-                            false
-                        }
-                    })
-                    .take(1)
-                    .try_collect()
-                    .inject()?;
-
-                match snap.into_iter().next() {
-                    Some(snap) => Ok(snap.id),
-                    None => Err(RepositoryError::capture(
-                        RepositoryErrorKind::InvalidAsOfSpec {
-                            branch: branch.clone(),
-                            at,
-                        },
-                    )),
-                }
-            },
             Err(UnresolvedVersionInfo::Relative { base, offset }) => {
                 let head_snapshot_id = self.resolve_ref_version_v2(
                     repo_info, &base
