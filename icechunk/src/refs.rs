@@ -263,7 +263,7 @@ pub async fn list_refs(
     // we have all the candidate refs, but we need to filter out deleted tags
     // we try to resolve all tags in parallel, and filter out the ones that don't resolve
     // TODO: this can probably be optimized by smarter `ref_names`
-    let futs: FuturesUnordered<_> = candidate_refs
+    let mut futs: FuturesUnordered<_> = candidate_refs
         .iter()
         .filter_map(|r| match r {
             Ref::Tag(name) => Some(async {
@@ -272,12 +272,16 @@ pub async fn list_refs(
             Ref::Branch(_) => None,
         })
         .collect();
-    let deleted_tags: BTreeSet<_> = futs
-        .filter_map(|(tag_name, result)| {
-            ready(if result.is_err() { Some(Ref::Tag(tag_name)) } else { None })
-        })
-        .collect()
-        .await;
+    let mut deleted_tags = BTreeSet::new();
+    while let Some((tag_name, result)) = futs.next().await {
+        match result {
+            Ok(_) => {}
+            Err(RefError { kind: RefErrorKind::RefNotFound(_), .. }) => {
+                deleted_tags.insert(Ref::Tag(tag_name));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
     Ok(candidate_refs.difference(&deleted_tags).cloned().collect())
 }
@@ -737,6 +741,41 @@ mod tests {
         .await;
         res1?;
         res2?;
+        Ok(())
+    }
+
+    #[tokio_test]
+    async fn test_list_refs_propagates_non_not_found_tag_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let storage = new_local_filesystem_storage(dir.path()).await?;
+        let storage_settings = storage.default_settings().await?;
+        let ctx = StorageContext::unattributed(&storage_settings);
+
+        create_tag(storage.as_ref(), &ctx, "v1", SnapshotId::random()).await?;
+        assert_eq!(list_tags(storage.as_ref(), &ctx).await?, ["v1".to_string()].into());
+
+        // Corrupt the tag's ref.json so fetch_tag fails with a non-RefNotFound error.
+        let ref_file =
+            dir.path().join(V1_REFS_FILE_PATH).join("tag.v1").join(REF_KEY_NAME);
+        std::fs::write(&ref_file, b"not valid json")?;
+
+        let err = list_refs(storage.as_ref(), &ctx)
+            .await
+            .expect_err("list_refs must propagate non-RefNotFound tag errors");
+        assert!(
+            matches!(err.kind(), RefErrorKind::Serialization(_)),
+            "expected Serialization error, got {err:?}"
+        );
+
+        let err = list_tags(storage.as_ref(), &ctx)
+            .await
+            .expect_err("list_tags must propagate non-RefNotFound tag errors");
+        assert!(
+            matches!(err.kind(), RefErrorKind::Serialization(_)),
+            "expected Serialization error, got {err:?}"
+        );
+
         Ok(())
     }
 }
