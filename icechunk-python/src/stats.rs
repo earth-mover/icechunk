@@ -18,6 +18,7 @@ impl From<ChunkStorageStats> for PyChunkStorageStats {
 
 impl PyRepr for PyChunkStorageStats {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.stats.ChunkStorageStats"
     }

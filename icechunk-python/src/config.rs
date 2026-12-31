@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher as _};
 use std::{
     collections::HashMap,
+    fmt,
     hash::DefaultHasher,
     num::{NonZeroU16, NonZeroU64},
     path::PathBuf,
@@ -27,7 +28,10 @@ use icechunk::{
         S3ChecksumAlgorithm, S3Credentials, S3CredentialsFetcher, S3Options,
         S3StaticCredentials,
     },
-    storage::{self, ConcurrencySettings, StorageContext},
+    storage::{
+        self, ConcurrencySettings, StorageContext,
+        redact::{Redacted, RedactedValues},
+    },
     virtual_chunks::VirtualChunkContainer,
 };
 use pyo3::{
@@ -37,14 +41,44 @@ use pyo3::{
 };
 
 use crate::display::{
-    PyRepr, ReprMode, dataclass_html_repr, dataclass_str, py_bool, py_option,
-    py_option_bool_or_default, py_option_nested_repr, py_option_nested_repr_or_default,
-    py_option_or_default, py_option_str,
+    Html, PyRepr, Rendered, ReprMode, dataclass_html_repr, dataclass_str, map_html_repr,
+    py_bool, py_option, py_option_bool_or_default, py_option_nested_repr,
+    py_option_nested_repr_or_default, py_option_or_default, py_option_str,
+    rendered_fields,
 };
 use crate::errors::PyIcechunkStoreError;
 
+/// Implements `Debug` with the output of the core type, which hides secrets.
+macro_rules! debug_as_core {
+    ($($py:ty => $core:ty),* $(,)?) => {
+        $(impl fmt::Debug for $py {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&<$core>::from(self.clone()), f)
+            }
+        })*
+    };
+}
+
+debug_as_core! {
+    PyS3StaticCredentials => S3StaticCredentials,
+    PyS3Credentials => S3Credentials,
+    PyGcsStaticCredentials => GcsStaticCredentials,
+    PyGcsBearerCredential => GcsBearerCredential,
+    PyGcsCredentials => GcsCredentials,
+    PyAzureRefreshableCredential => AzureRefreshableCredential,
+    PyAzureStaticCredentials => AzureStaticCredentials,
+    PyAzureCredentials => AzureCredentials,
+    PyCredentials => Credentials,
+}
+
+impl fmt::Debug for PyObjectStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&ObjectStoreConfig::from(self), f)
+    }
+}
+
 #[pyclass(from_py_object, name = "S3StaticCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PyS3StaticCredentials {
     #[pyo3(get, set)]
     access_key_id: String,
@@ -81,6 +115,7 @@ impl From<PyS3StaticCredentials> for S3StaticCredentials {
 // Non-executable: contains secrets that should not be printed in full
 impl PyRepr for PyS3StaticCredentials {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.credentials.S3StaticCredentials"
     }
@@ -88,7 +123,7 @@ impl PyRepr for PyS3StaticCredentials {
         vec![
             (
                 "access_key_id",
-                format!("{}****", &self.access_key_id[..4.min(self.access_key_id.len())]),
+                format!("{}****", self.access_key_id.chars().take(4).collect::<String>()),
             ),
             ("secret_access_key", "****".to_string()),
             (
@@ -152,10 +187,22 @@ pub(crate) fn datetime_repr(d: &DateTime<Utc>) -> String {
     )
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PythonCredentialsFetcher<CredType> {
     pub pickled_function: Vec<u8>,
     pub initial: Option<CredType>,
+}
+
+impl<CredType: fmt::Debug> fmt::Debug for PythonCredentialsFetcher<CredType> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A pickled function can contain secrets
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { pickled_function: _, initial } = self;
+        f.debug_struct("PythonCredentialsFetcher")
+            .field("pickled_function", &Redacted)
+            .field("initial", initial)
+            .finish()
+    }
 }
 
 impl<CredType> PythonCredentialsFetcher<CredType> {
@@ -271,7 +318,7 @@ impl GcsCredentialsFetcher for PythonCredentialsFetcher<GcsBearerCredential> {
 }
 
 #[pyclass(from_py_object, name = "S3Credentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyS3Credentials {
     FromEnv(),
     Anonymous(),
@@ -299,7 +346,7 @@ impl From<PyS3Credentials> for S3Credentials {
 }
 
 #[pyclass(from_py_object, name = "GcsStaticCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyGcsStaticCredentials {
     ServiceAccount(String),
     ServiceAccountKey(String),
@@ -330,7 +377,7 @@ impl From<PyGcsStaticCredentials> for GcsStaticCredentials {
 }
 
 #[pyclass(from_py_object, name = "GcsBearerCredential")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PyGcsBearerCredential {
     #[pyo3(get)]
     pub bearer: String,
@@ -360,7 +407,7 @@ impl From<GcsBearerCredential> for PyGcsBearerCredential {
 }
 
 #[pyclass(from_py_object, name = "GcsCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyGcsCredentials {
     Anonymous(),
     FromEnv(),
@@ -388,7 +435,7 @@ impl From<PyGcsCredentials> for GcsCredentials {
 }
 
 #[pyclass(from_py_object, name = "AzureRefreshableCredential")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyAzureRefreshableCredential {
     AccessKey { key: String, expires_after: Option<DateTime<Utc>> },
     SasToken { token: String, expires_after: Option<DateTime<Utc>> },
@@ -428,7 +475,7 @@ impl From<AzureRefreshableCredential> for PyAzureRefreshableCredential {
 }
 
 #[pyclass(from_py_object, name = "AzureStaticCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyAzureStaticCredentials {
     AccessKey(String),
     SasToken(String),
@@ -452,7 +499,7 @@ impl From<PyAzureStaticCredentials> for AzureStaticCredentials {
 }
 
 #[pyclass(from_py_object, name = "AzureCredentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyAzureCredentials {
     Anonymous(),
     FromEnv(),
@@ -464,7 +511,7 @@ pub enum PyAzureCredentials {
 }
 
 #[pyclass(from_py_object, name = "Credentials")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PyCredentials {
     S3(PyS3Credentials),
     Gcs(PyGcsCredentials),
@@ -576,6 +623,7 @@ pub struct PyS3Options {
 
 impl PyRepr for PyS3Options {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.storage.S3Options"
     }
@@ -678,7 +726,7 @@ impl From<S3Options> for PyS3Options {
 }
 
 #[pyclass(from_py_object, name = "ObjectStoreConfig", eq)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PyObjectStoreConfig {
     InMemory(),
     LocalFileSystem(PathBuf),
@@ -688,6 +736,19 @@ pub enum PyObjectStoreConfig {
     Azure(Option<HashMap<String, String>>),
     Tigris(PyS3Options),
     Http(Option<HashMap<String, String>>, Option<HashMap<String, String>>),
+}
+
+/// Python syntax for a map of options, without the values.
+///
+/// It isn't valid Python unless the map is empty: `eval` must not produce a config
+/// with fake values.
+fn redacted_options(options: &Option<HashMap<String, String>>) -> String {
+    match options {
+        None => "None".to_string(),
+        Some(options) => {
+            format!("{:?}", RedactedValues(options.keys().sorted_unstable()))
+        }
+    }
 }
 
 impl From<&PyObjectStoreConfig> for ObjectStoreConfig {
@@ -744,62 +805,68 @@ impl PyObjectStoreConfig {
             Self::S3Compatible(opts) | Self::S3(opts) | Self::Tigris(opts) => {
                 opts.fields(mode)
             }
-            Self::Gcs(opts) => vec![("config", format!("{opts:?}"))],
-            Self::Azure(config) => vec![("config", format!("{config:?}"))],
+            Self::Gcs(config) | Self::Azure(config) => {
+                vec![("config", redacted_options(config))]
+            }
             Self::Http(opts, headers) => {
-                vec![("opts", format!("{opts:?}")), ("headers", format!("{headers:?}"))]
+                vec![
+                    ("opts", redacted_options(opts)),
+                    ("headers", redacted_options(headers)),
+                ]
             }
         }
     }
 
-    pub(crate) fn render(&self, mode: ReprMode) -> String {
+    pub(crate) fn render(&self, mode: ReprMode) -> Rendered {
         match mode {
-            ReprMode::Repr => {
-                // Executable repr: variants take positional args, so we
-                // can't use dataclass_repr's key=value format. Instead
-                // produce e.g. `icechunk.ObjectStoreConfig.S3(icechunk.S3Options(...))`
-                let cls = self.cls_name();
-                match self {
-                    Self::InMemory() => format!("{cls}()"),
-                    Self::LocalFileSystem(path) => {
-                        format!("{cls}(\"{}\")", path.display())
-                    }
-                    Self::S3Compatible(opts) | Self::S3(opts) | Self::Tigris(opts) => {
-                        format!("{cls}({})", <PyS3Options as PyRepr>::__repr__(opts))
-                    }
-                    Self::Gcs(opts) => format!("{cls}({opts:?})"),
-                    Self::Azure(config) => format!("{cls}({config:?})"),
-                    Self::Http(opts, headers) => {
-                        format!("{cls}({opts:?}, {headers:?})")
-                    }
-                }
-            }
-            ReprMode::Str | ReprMode::Html => {
-                let fields = self.fields(mode);
-                let refs: Vec<(&str, &str)> =
-                    fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                match mode {
-                    ReprMode::Str => dataclass_str(self.cls_name(), &refs),
-                    ReprMode::Html => dataclass_html_repr(self.cls_name(), &refs),
-                    ReprMode::Repr => unreachable!(),
-                }
-            }
+            ReprMode::Str => self.__str__().into(),
+            ReprMode::Repr => self.__repr__().into(),
+            ReprMode::Html => self.html().into(),
         }
+    }
+
+    fn html(&self) -> Html {
+        dataclass_html_repr(
+            self.cls_name(),
+            &rendered_fields(self.fields(ReprMode::Html)),
+        )
     }
 }
 
 #[pymethods]
 impl PyObjectStoreConfig {
     fn __repr__(&self) -> String {
-        self.render(ReprMode::Repr)
+        // Executable repr: variants take positional args, so we
+        // can't use dataclass_repr's key=value format. Instead
+        // produce e.g. `icechunk.ObjectStoreConfig.S3(icechunk.S3Options(...))`
+        let cls = self.cls_name();
+        match self {
+            Self::InMemory() => format!("{cls}()"),
+            Self::LocalFileSystem(path) => {
+                format!("{cls}(\"{}\")", path.display())
+            }
+            Self::S3Compatible(opts) | Self::S3(opts) | Self::Tigris(opts) => {
+                format!("{cls}({})", <PyS3Options as PyRepr>::__repr__(opts))
+            }
+            Self::Gcs(config) | Self::Azure(config) => {
+                format!("{cls}({})", redacted_options(config))
+            }
+            Self::Http(opts, headers) => {
+                format!(
+                    "{cls}({}, {})",
+                    redacted_options(opts),
+                    redacted_options(headers)
+                )
+            }
+        }
     }
 
     fn __str__(&self) -> String {
-        self.render(ReprMode::Str)
+        dataclass_str(self.cls_name(), &rendered_fields(self.fields(ReprMode::Str)))
     }
 
     fn _repr_html_(&self) -> String {
-        self.render(ReprMode::Html)
+        self.html().into_string()
     }
 }
 
@@ -839,13 +906,14 @@ pub struct PyVirtualChunkContainer {
 
 impl PyRepr for PyVirtualChunkContainer {
     const EXECUTABLE: bool = true;
+    type Value = Rendered;
     fn cls_name() -> &'static str {
         "icechunk.virtual.VirtualChunkContainer"
     }
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Rendered)> {
         vec![
-            ("name", py_option_str(&self.name)),
-            ("url_prefix", format!("\"{}\"", self.url_prefix)),
+            ("name", py_option_str(&self.name).into()),
+            ("url_prefix", format!("\"{}\"", self.url_prefix).into()),
             ("store", self.store.render(mode)),
         ]
     }
@@ -942,6 +1010,7 @@ pub struct PyCompressionConfig {
 
 impl PyRepr for PyCompressionConfig {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.config.CompressionConfig"
     }
@@ -1013,6 +1082,7 @@ pub(crate) struct PyAttribution(pub(crate) Attribution);
 
 impl PyRepr for PyAttribution {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.Attribution"
     }
@@ -1092,6 +1162,7 @@ pub struct PyCachingConfig {
 
 impl PyRepr for PyCachingConfig {
     const EXECUTABLE: bool = true;
+    type Value = String;
 
     fn cls_name() -> &'static str {
         "icechunk.config.CachingConfig"
@@ -1240,6 +1311,7 @@ impl From<&PyStorageRetriesSettings> for RetriesSettings {
 
 impl PyRepr for PyStorageRetriesSettings {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.storage.StorageRetriesSettings"
     }
@@ -1330,6 +1402,7 @@ impl From<&PyStorageTimeoutSettings> for storage::TimeoutSettings {
 
 impl PyRepr for PyStorageTimeoutSettings {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.storage.StorageTimeoutSettings"
     }
@@ -1412,10 +1485,11 @@ impl From<&PyRepoUpdateRetryConfig> for RepoUpdateRetryConfig {
 
 impl PyRepr for PyRepoUpdateRetryConfig {
     const EXECUTABLE: bool = true;
+    type Value = Rendered;
     fn cls_name() -> &'static str {
         "icechunk.config.RepoUpdateRetryConfig"
     }
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Rendered)> {
         vec![(
             "default",
             py_option_nested_repr_or_default(&self.default, mode, || {
@@ -1473,6 +1547,7 @@ impl From<&PyStorageConcurrencySettings> for ConcurrencySettings {
 
 impl PyRepr for PyStorageConcurrencySettings {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.storage.StorageConcurrencySettings"
     }
@@ -1604,10 +1679,11 @@ impl Eq for PyStorageSettings {}
 
 impl PyRepr for PyStorageSettings {
     const EXECUTABLE: bool = true;
+    type Value = Rendered;
     fn cls_name() -> &'static str {
         "icechunk.storage.StorageSettings"
     }
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Rendered)> {
         let d = storage::Settings::default();
         // Scalar fields first, then nested objects
         vec![
@@ -1617,7 +1693,8 @@ impl PyRepr for PyStorageSettings {
                     &self.unsafe_use_conditional_create,
                     d.unsafe_use_conditional_create(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "unsafe_use_conditional_update",
@@ -1625,7 +1702,8 @@ impl PyRepr for PyStorageSettings {
                     &self.unsafe_use_conditional_update,
                     d.unsafe_use_conditional_update(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "unsafe_use_metadata",
@@ -1633,18 +1711,23 @@ impl PyRepr for PyStorageSettings {
                     &self.unsafe_use_metadata,
                     d.unsafe_use_metadata(),
                     mode,
-                ),
+                )
+                .into(),
             ),
-            ("storage_class", py_option_str(&self.storage_class)),
-            ("metadata_storage_class", py_option_str(&self.metadata_storage_class)),
-            ("chunks_storage_class", py_option_str(&self.chunks_storage_class)),
+            ("storage_class", py_option_str(&self.storage_class).into()),
+            (
+                "metadata_storage_class",
+                py_option_str(&self.metadata_storage_class).into(),
+            ),
+            ("chunks_storage_class", py_option_str(&self.chunks_storage_class).into()),
             (
                 "minimum_size_for_multipart_upload",
                 py_option_or_default(
                     &self.minimum_size_for_multipart_upload,
                     &d.minimum_size_for_multipart_upload().to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "concurrency",
@@ -1877,6 +1960,7 @@ pub struct PyManifestPreloadConfig {
 
 impl PyRepr for PyManifestPreloadConfig {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.config.ManifestPreloadConfig"
     }
@@ -2156,6 +2240,7 @@ pub struct PyManifestSplittingConfig {
 
 impl PyRepr for PyManifestSplittingConfig {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.config.ManifestSplittingConfig"
     }
@@ -2271,6 +2356,7 @@ pub struct PyManifestVirtualChunkLocationCompressionConfig {
 
 impl PyRepr for PyManifestVirtualChunkLocationCompressionConfig {
     const EXECUTABLE: bool = true;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.config.ManifestVirtualChunkLocationCompressionConfig"
     }
@@ -2392,10 +2478,11 @@ pub struct PyManifestConfig {
 
 impl PyRepr for PyManifestConfig {
     const EXECUTABLE: bool = true;
+    type Value = Rendered;
     fn cls_name() -> &'static str {
         "icechunk.config.ManifestConfig"
     }
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Rendered)> {
         vec![
             (
                 "preload",
@@ -2425,7 +2512,8 @@ impl PyRepr for PyManifestConfig {
                         .max_concurrent_manifest_fetches_during_commit()
                         .to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
         ]
     }
@@ -2628,68 +2716,63 @@ impl From<RepositoryConfig> for PyRepositoryConfig {
 
 impl PyRepr for PyRepositoryConfig {
     const EXECUTABLE: bool = true;
+    type Value = Rendered;
 
     fn cls_name() -> &'static str {
         "icechunk.config.RepositoryConfig"
     }
 
-    fn fields(&self, mode: ReprMode) -> Vec<(&str, String)> {
+    fn fields(&self, mode: ReprMode) -> Vec<(&str, Rendered)> {
+        use std::fmt::Write as _;
+
         // Scalar fields first, then nested objects, so simple values
         // aren't broken up by large nested blocks in str/html output.
         let vccs = match &self.virtual_chunk_containers {
-            None => "None".to_string(),
-            Some(map) if map.is_empty() => "{}".to_string(),
-            Some(map) => {
-                use std::fmt::Write as _;
-                let mut out = String::new();
-                match mode {
-                    ReprMode::Html => {
-                        let _ = write!(out, "<div class=\"icechunk-repr\">");
-                        for (prefix, vcc) in map {
-                            let _ = write!(
-                                out,
-                                "<details><summary class=\"icechunk-field-name\">{prefix}</summary>{}</details>",
-                                vcc.render(ReprMode::Html),
-                            );
+            None => "None".to_string().into(),
+            Some(map) if map.is_empty() => "{}".to_string().into(),
+            Some(map) => match mode {
+                ReprMode::Html => map_html_repr(
+                    map.iter().map(|(prefix, vcc)| (prefix.as_str(), vcc.html())),
+                )
+                .into(),
+                ReprMode::Repr => {
+                    // Black/ruff-style dict formatting:
+                    // {
+                    //     "key": VirtualChunkContainer(
+                    //         ...
+                    //     ),
+                    // }
+                    let mut out = String::new();
+                    let _ = writeln!(out, "{{");
+                    for (prefix, vcc) in map {
+                        let rendered = vcc.__repr__();
+                        let mut lines = rendered.lines();
+                        if let Some(first) = lines.next() {
+                            let _ = write!(out, "    \"{prefix}\": {first}");
                         }
-                        let _ = write!(out, "</div>");
-                    }
-                    ReprMode::Repr => {
-                        // Black/ruff-style dict formatting:
-                        // {
-                        //     "key": VirtualChunkContainer(
-                        //         ...
-                        //     ),
-                        // }
-                        let _ = writeln!(out, "{{");
-                        for (prefix, vcc) in map {
-                            let rendered = vcc.render(ReprMode::Repr);
-                            let mut lines = rendered.lines();
-                            if let Some(first) = lines.next() {
-                                let _ = write!(out, "    \"{prefix}\": {first}");
-                            }
-                            for line in lines {
-                                let _ = write!(out, "\n    {line}");
-                            }
-                            let _ = writeln!(out, ",");
+                        for line in lines {
+                            let _ = write!(out, "\n    {line}");
                         }
-                        let _ = write!(out, "}}");
+                        let _ = writeln!(out, ",");
                     }
-                    ReprMode::Str => {
-                        // Readable dict:
-                        // s3://my-data/:
-                        //     <icechunk.VirtualChunkContainer>
-                        //     url_prefix: ...
-                        for (prefix, vcc) in map {
-                            let _ = writeln!(out, "{prefix}:");
-                            for line in vcc.render(ReprMode::Str).lines() {
-                                let _ = writeln!(out, "    {line}");
-                            }
-                        }
-                    }
+                    let _ = write!(out, "}}");
+                    out.into()
                 }
-                out
-            }
+                ReprMode::Str => {
+                    // Readable dict:
+                    // s3://my-data/:
+                    //     <icechunk.VirtualChunkContainer>
+                    //     url_prefix: ...
+                    let mut out = String::new();
+                    for (prefix, vcc) in map {
+                        let _ = writeln!(out, "{prefix}:");
+                        for line in vcc.__str__().lines() {
+                            let _ = writeln!(out, "    {line}");
+                        }
+                    }
+                    out.into()
+                }
+            },
         };
         let d = RepositoryConfig::default();
         vec![
@@ -2699,7 +2782,8 @@ impl PyRepr for PyRepositoryConfig {
                     &self.inline_chunk_threshold_bytes,
                     &d.inline_chunk_threshold_bytes().to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "get_partial_values_concurrency",
@@ -2707,7 +2791,8 @@ impl PyRepr for PyRepositoryConfig {
                     &self.get_partial_values_concurrency,
                     &d.get_partial_values_concurrency().to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "max_concurrent_requests",
@@ -2715,7 +2800,8 @@ impl PyRepr for PyRepositoryConfig {
                     &self.max_concurrent_requests,
                     &d.max_concurrent_requests().to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "max_concurrent_decodes",
@@ -2723,7 +2809,8 @@ impl PyRepr for PyRepositoryConfig {
                     &self.max_concurrent_decodes,
                     &d.max_concurrent_decodes().to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "num_updates_per_repo_info_file",
@@ -2731,7 +2818,8 @@ impl PyRepr for PyRepositoryConfig {
                     &self.num_updates_per_repo_info_file,
                     &d.num_updates_per_repo_info_file().to_string(),
                     mode,
-                ),
+                )
+                .into(),
             ),
             (
                 "compression",
@@ -2869,6 +2957,7 @@ pub(crate) struct PyStorageObjectInfo {
 
 impl PyRepr for PyStorageObjectInfo {
     const EXECUTABLE: bool = false;
+    type Value = String;
     fn cls_name() -> &'static str {
         "icechunk.storage.StorageObjectInfo"
     }
@@ -2900,6 +2989,7 @@ pub(crate) struct PyStorage(pub Arc<dyn Storage + Send + Sync>);
 
 impl PyRepr for PyStorage {
     const EXECUTABLE: bool = false;
+    type Value = String;
 
     fn cls_name() -> &'static str {
         "icechunk.Storage"

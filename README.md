@@ -27,6 +27,7 @@ that enhance performance, collaboration, and safety in a cloud-computing context
 - Documentation for the [Icechunk Rust Crate](https://icechunk.io/en/latest/icechunk-rust)
 - The [Contributor Guide](https://icechunk.io/en/latest/contributing)
 - The [Icechunk Spec](https://icechunk.io/en/latest/spec)
+- The [Security Policy](https://github.com/earth-mover/icechunk/blob/main/SECURITY.md): how to report a vulnerability privately
 
 ## Crate Structure
 

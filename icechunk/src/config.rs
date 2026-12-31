@@ -8,7 +8,7 @@
 //! - [`ManifestSplittingConfig`] - Controls how manifests are partitioned
 
 use std::{
-    collections::HashMap, num::NonZeroU16, ops::Bound, path::PathBuf, sync::OnceLock,
+    collections::HashMap, fmt, num::NonZeroU16, ops::Bound, path::PathBuf, sync::OnceLock,
 };
 
 use itertools::Either;
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     format::Path,
-    storage::{self, RetriesSettings},
+    storage::{self, RetriesSettings, redact::RedactedValues},
     virtual_chunks::VirtualChunkContainer,
 };
 
@@ -47,9 +47,9 @@ pub use icechunk_arrow_object_store::object_store::gcp::GcpCredential;
 ///
 /// The `headers` field carries static HTTP headers that are injected into every
 /// request made by the underlying HTTP client (e.g. `"authorization": "Bearer …"`).
-/// Header values are **not** included in `Debug`/`Display` output to avoid leaking
-/// credentials in logs.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+/// `Debug` hides the values of options and headers, to avoid leaking credentials in
+/// logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct HttpConfig {
     /// Generic transport options (`ClientConfigKey` names → values).
     #[serde(default, flatten)]
@@ -59,8 +59,21 @@ pub struct HttpConfig {
     pub headers: HashMap<String, String>,
 }
 
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Don't use `..`: a new field must be shown or redacted explicitly
+        let Self { opts, headers } = self;
+        f.debug_struct("HttpConfig")
+            .field("opts", &RedactedValues(opts.keys()))
+            .field("headers", &RedactedValues(headers.keys()))
+            .finish()
+    }
+}
+
 /// Storage backend configuration.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// `Debug` hides the values of options and headers.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectStoreConfig {
     InMemory,
@@ -76,6 +89,32 @@ pub enum ObjectStoreConfig {
     #[cfg(feature = "object-store-azure")]
     Azure(HashMap<String, String>),
     Tigris(S3Options),
+}
+
+impl fmt::Debug for ObjectStoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory => f.write_str("InMemory"),
+            #[cfg(feature = "object-store-fs")]
+            Self::LocalFileSystem(path) => {
+                f.debug_tuple("LocalFileSystem").field(path).finish()
+            }
+            Self::Http(config) => f.debug_tuple("Http").field(config).finish(),
+            Self::S3Compatible(opts) => {
+                f.debug_tuple("S3Compatible").field(opts).finish()
+            }
+            Self::S3(opts) => f.debug_tuple("S3").field(opts).finish(),
+            #[cfg(feature = "object-store-gcs")]
+            Self::Gcs(opts) => {
+                f.debug_tuple("Gcs").field(&RedactedValues(opts.keys())).finish()
+            }
+            #[cfg(feature = "object-store-azure")]
+            Self::Azure(opts) => {
+                f.debug_tuple("Azure").field(&RedactedValues(opts.keys())).finish()
+            }
+            Self::Tigris(opts) => f.debug_tuple("Tigris").field(opts).finish(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Default, Serialize, Deserialize, Clone, Copy)]

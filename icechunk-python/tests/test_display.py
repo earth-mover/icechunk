@@ -1,6 +1,9 @@
 """Tests for __str__, __repr__, and _repr_html_ display methods."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
+from pathlib import Path
 
 import pytest
 
@@ -222,6 +225,10 @@ class TestCredentialRedaction:
         # Should show first few chars of access key
         assert "AKIA" in repr_str
 
+    def test_non_ascii_access_key(self) -> None:
+        creds = S3StaticCredentials(access_key_id="aé€😀z", secret_access_key="secret")
+        assert "access_key_id: aé€😀****" in repr(creds)
+
 
 # =============================================================================
 # __str__ tests
@@ -320,6 +327,148 @@ class TestReprHtml:
         html = ss._repr_html_()
         assert '<div class="icechunk-repr">' in html
         assert "retries" in html
+
+
+class HtmlContent(HTMLParser):
+    """The element names and the visible text of an HTML fragment."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.tags: set[str] = set()
+        self.text = ""
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.add(tag)
+
+    def handle_data(self, data: str) -> None:
+        self.text += data
+
+
+def snapshot_message(text: str, tmp_path: Path) -> object:
+    repo = Repository.create(in_memory_storage())
+    repo.writable_session("main").commit(text, allow_empty=True)
+    return next(iter(repo.ancestry(branch="main")))
+
+
+def snapshot_metadata(text: str, tmp_path: Path) -> object:
+    repo = Repository.create(in_memory_storage())
+    session = repo.writable_session("main")
+    session.commit("commit", metadata={"key": text}, allow_empty=True)
+    return next(iter(repo.ancestry(branch="main")))
+
+
+def repo_with_branch(name: str) -> Repository:
+    repo = Repository.create(in_memory_storage())
+    repo.create_branch(name, repo.lookup_branch("main"))
+    return repo
+
+
+def session_branch(text: str, tmp_path: Path) -> object:
+    return repo_with_branch(text).writable_session(text)
+
+
+def store_branch(text: str, tmp_path: Path) -> object:
+    return repo_with_branch(text).writable_session(text).store
+
+
+def ops_log_branch(text: str, tmp_path: Path) -> object:
+    return next(iter(repo_with_branch(text).ops_log()))
+
+
+def config_with_container(url_prefix: str) -> RepositoryConfig:
+    config = RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        VirtualChunkContainer(url_prefix, icechunk.s3_store(region="us-east-1"))
+    )
+    return config
+
+
+def config_container_prefix(text: str, tmp_path: Path) -> object:
+    return config_with_container(f"s3://bucket/{text}/")
+
+
+def saved_config_container_prefix(text: str, tmp_path: Path) -> object:
+    storage = in_memory_storage()
+    config = config_with_container(f"s3://bucket/{text}/")
+    Repository.create(storage, config=config).save_config()
+    return Repository.open(storage)
+
+
+def container_name(text: str, tmp_path: Path) -> object:
+    return VirtualChunkContainer("s3://bucket/", ObjectStoreConfig.InMemory(), text)
+
+
+def object_store_region(text: str, tmp_path: Path) -> object:
+    return ObjectStoreConfig.S3(S3Options(region=text))
+
+
+def storage_class(text: str, tmp_path: Path) -> object:
+    return RepositoryConfig(storage=StorageSettings(storage_class=text))
+
+
+def preload_condition(text: str, tmp_path: Path) -> object:
+    condition = ManifestPreloadCondition.name_matches(text)
+    return ManifestConfig(preload=ManifestPreloadConfig(preload_if=condition))
+
+
+def diff_path(text: str, tmp_path: Path) -> object:
+    repo = Repository.create(in_memory_storage())
+    session = repo.writable_session("main")
+    zarr.create_group(session.store, path=text)
+    snapshot_id = session.commit("commit")
+    return repo.diff(
+        from_snapshot_id=repo.lookup_snapshot(snapshot_id).parent_id,
+        to_snapshot_id=snapshot_id,
+    )
+
+
+def conflict_path(text: str, tmp_path: Path) -> object:
+    return Conflict(ConflictType.ChunkDoubleUpdate, text)
+
+
+def repo_storage_path(text: str, tmp_path: Path) -> object:
+    storage = icechunk.local_filesystem_storage(str(tmp_path / text))
+    return Repository.create(storage)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("<img src=x onerror=alert(1)>", id="element"),
+        # Icechunk 2.0.0 to 2.6.0 trusted any value that contained `<div`
+        pytest.param("<div><img src=x onerror=alert(1)>", id="element-in-div"),
+        pytest.param("&lt;img&gt; & co", id="entities"),
+    ],
+)
+@pytest.mark.parametrize(
+    "displayed_object",
+    [
+        snapshot_message,
+        snapshot_metadata,
+        session_branch,
+        store_branch,
+        ops_log_branch,
+        config_container_prefix,
+        saved_config_container_prefix,
+        container_name,
+        object_store_region,
+        storage_class,
+        preload_condition,
+        diff_path,
+        conflict_path,
+        repo_storage_path,
+    ],
+)
+def test_html_repr_shows_repository_text_as_text(
+    displayed_object: Callable[[str, Path], object], text: str, tmp_path: Path
+) -> None:
+    """Text from a repository must never become HTML elements."""
+    obj = displayed_object(text, tmp_path)
+    content = HtmlContent(obj._repr_html_())  # type: ignore[attr-defined]
+    assert content.tags <= {"style", "div", "span", "details", "summary"}
+    assert text in content.text
 
 
 # =============================================================================
@@ -710,6 +859,22 @@ class TestAncestryGraph:
         assert "<circle" in svg
         assert "First commit" in svg
         assert "main" in svg
+
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            pytest.param("é" * 60, "é" * 60, id="fits"),
+            pytest.param("é" * 61, "é" * 57 + "...", id="too-long"),
+        ],
+    )
+    def test_long_messages_are_cut_between_characters(
+        self, repo: Repository, message: str, expected: str
+    ) -> None:
+        repo.writable_session("main").commit(message, allow_empty=True)
+        graph = repo.ancestry_graph(branch="main", plain=True)
+        for output in (str(graph), graph._repr_svg_()):
+            assert expected in output
+            assert expected + "é" not in output
 
     def test_plain_flag(self, repo: Repository) -> None:
         """plain=True should strip ANSI codes, plain=False should include them."""

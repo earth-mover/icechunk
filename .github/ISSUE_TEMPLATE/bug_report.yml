@@ -2,6 +2,11 @@ name: 🐛 Bug Report
 description: File a bug report to help us improve
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Is this a security issue?** Please don't report it here. Follow our [Security Policy](https://github.com/earth-mover/icechunk/blob/main/SECURITY.md) to report it privately.
+
   - type: textarea
     id: what-happened
     attributes:

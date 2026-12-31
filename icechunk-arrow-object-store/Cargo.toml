@@ -1,6 +1,6 @@
 [package]
 name = "icechunk-arrow-object-store"
-version = "2.6.0"
+version = "2.6.1"
 description = "Apache Arrow object_store storage backend for icechunk"
 readme = "../README.md"
 repository = "https://github.com/earth-mover/icechunk"
@@ -23,6 +23,7 @@ chrono.workspace = true
 futures.workspace = true
 http.workspace = true
 object_store.workspace = true
+percent-encoding.workspace = true
 rand.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }

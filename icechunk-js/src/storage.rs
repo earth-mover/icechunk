@@ -606,7 +606,7 @@ mod native {
 
     /// S3 static credentials
     #[napi(object, js_name = "S3StaticCredentials")]
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub struct JsS3StaticCredentials {
         pub access_key_id: String,
         pub secret_access_key: String,
@@ -737,7 +737,7 @@ mod native {
 
     /// GCS bearer credential with optional expiry
     #[napi(object, js_name = "GcsBearerCredential")]
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub struct JsGcsBearerCredential {
         pub bearer: String,
         pub expires_after: Option<chrono::DateTime<chrono::Utc>>,
@@ -837,7 +837,7 @@ mod native {
 
     /// HTTP object store configuration carrying transport options and static auth headers.
     #[napi(object, js_name = "HttpConfig")]
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Default)]
     pub struct JsHttpConfig {
         /// Generic transport options (`ClientConfigKey` names → values).
         pub opts: HashMap<String, String>,
@@ -847,7 +847,7 @@ mod native {
 
     /// Object store configuration for virtual chunk containers
     #[napi(js_name = "ObjectStoreConfig")]
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub enum JsObjectStoreConfig {
         InMemory,
         LocalFileSystem(String),
@@ -857,6 +857,13 @@ mod native {
         Gcs(HashMap<String, String>),
         Azure(HashMap<String, String>),
         Tigris(JsS3Options),
+    }
+
+    impl std::fmt::Debug for JsObjectStoreConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // The core type hides secrets
+            std::fmt::Debug::fmt(&icechunk::ObjectStoreConfig::from(self.clone()), f)
+        }
     }
 
     impl From<JsObjectStoreConfig> for icechunk::ObjectStoreConfig {

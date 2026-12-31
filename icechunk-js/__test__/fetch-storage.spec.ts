@@ -107,6 +107,39 @@ test('getObjectRange rejects a 206 for other bytes', async (t) => {
   await t.throwsAsync(getRange(server.url, 10, 14), { message: /expected 4 bytes, received 3/ })
 })
 
+test('listObjects parses an S3 listing, whatever trailing slashes the base URL has', async (t) => {
+  const contents = (key: string, size: number) =>
+    `<Contents>\n<Key>${key}</Key><LastModified>2026-01-02T03:04:05.000Z</LastModified><Size>${size}</Size>\n</Contents>`
+  const xml =
+    `<ListBucketResult><Name>bucket</Name>${contents('repo/snapshots/a', 1)}` +
+    `<Contents><Key>repo/snapshots/no-size</Key></Contents>${contents('repo/snapshots/b', 0)}</ListBucketResult>`
+  const server = await serve({ files: { '': new TextEncoder().encode(xml) } })
+  t.teardown(server.close)
+  const createdAt = new Date('2026-01-02T03:04:05.000Z')
+  for (const slashes of ['', '/', '///']) {
+    t.deepEqual(await fetchStorageBackend(`${server.url}/repo${slashes}`).listObjects(null, 'snapshots/'), [
+      { id: 'a', createdAt, sizeBytes: 1 },
+      { id: 'b', createdAt, sizeBytes: 0 },
+    ])
+  }
+})
+
+// Each of these took over ten seconds when parsed with a backtracking regex.
+test('long runs of slashes or unclosed tags are handled in linear time', async (t) => {
+  const n = 200_000
+  const listings = ['<Contents>'.repeat(n), `<Contents>${'<Key>'.repeat(n)}</Contents>`]
+  for (const xml of listings) {
+    const server = await serve({ files: { '': new TextEncoder().encode(xml) } })
+    t.teardown(server.close)
+    const start = performance.now()
+    t.deepEqual(await fetchStorageBackend(`${server.url}/repo`).listObjects(null, ''), [])
+    t.true(performance.now() - start < 2000)
+  }
+  const start = performance.now()
+  fetchStorageBackend(`http://x${'/'.repeat(n)}a`)
+  t.true(performance.now() - start < 2000)
+})
+
 // A sharded array is where a whole-object reply used to be read as a range: the
 // shard index (the last bytes of the shard) is read with a ranged GET.
 const SIDE = 64

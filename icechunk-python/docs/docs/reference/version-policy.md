@@ -40,7 +40,7 @@ Users should always feel safe upgrading to the latest patch release.
 
 ## Support Window
 
-When a new major version is released, the previous major version will continue to receive **bug fixes and security patches for at least one year**. For example, if Icechunk 2.0 is released on April 1, 2026, Icechunk 1.x will receive bug and security fixes until at least April 1, 2027.
+When a new major version is released, the previous major version will continue to receive **bug fixes and security patches for at least one year**. Icechunk 2.0 was released on April 8, 2026, so Icechunk 1.x will receive bug and security fixes until at least April 8, 2027.
 
 ## Migration and Compatibility
 
