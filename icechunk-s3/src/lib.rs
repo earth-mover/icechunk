@@ -158,7 +158,8 @@ impl fmt::Debug for S3Storage {
             extra_write_headers,
             key_layout,
             allow_empty_prefix_creation,
-            client: _,
+            base_config: _,
+            clients: _,
         } = self;
         f.debug_struct("S3Storage")
             .field("config", config)
@@ -2234,7 +2235,7 @@ mod tests {
         let spans = SpanFields::default();
         {
             let _guard = tracing::subscriber::set_default(spans.clone());
-            storage.get_client(&Settings::default()).await;
+            storage.client_for(&Settings::default()).await;
         }
 
         let logged = spans.0.lock().unwrap().clone();
