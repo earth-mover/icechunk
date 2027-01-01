@@ -489,6 +489,7 @@ impl Repository {
             // V1 repos: write config.yaml only (no repo info)
             Repository::store_config(
                 Arc::clone(self.storage()),
+                self.storage_settings(),
                 self.config(),
                 &self.config_version,
                 self.asset_manager.attribution().clone(),
@@ -695,18 +696,18 @@ impl Repository {
         Ok(())
     }
 
-    #[instrument(skip(storage, config, attribution))]
+    #[instrument(skip(storage, storage_settings, config, attribution))]
     pub(crate) async fn store_config(
         storage: Arc<dyn Storage + Send + Sync>,
+        storage_settings: &storage::Settings,
         config: &RepositoryConfig,
         previous_version: &storage::VersionInfo,
         attribution: Attribution,
     ) -> RepositoryResult<storage::VersionInfo> {
         raise_if_cant_write(storage.as_ref(), "Cannot save configuration").await?;
-        let settings = storage.default_settings().await.inject()?;
         let am = AssetManager::new_no_cache(
             storage,
-            settings,
+            storage_settings.clone(),
             SpecVersionBin::current(),
             1, // we are only reading, compression doesn't matter
             DEFAULT_MAX_CONCURRENT_REQUESTS,

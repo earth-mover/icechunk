@@ -2090,3 +2090,529 @@ async fn test_invalid_native_s3_header_errors_not_panics()
     assert!(result.is_err(), "invalid header should fail the write, not panic");
     Ok(())
 }
+
+mod client_settings_regression {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use futures::TryStreamExt as _;
+    use icechunk::{
+        Repository, RepositoryConfig, Storage,
+        config::{S3Credentials, S3Options, S3StaticCredentials},
+        storage::{
+            RetriesSettings, Settings, StorageContext, TimeoutSettings, new_http_storage,
+            new_in_memory_storage, new_s3_object_store_storage, new_s3_storage,
+        },
+    };
+    use icechunk_macros::tokio_test;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+        sync::Mutex,
+    };
+
+    #[derive(Clone)]
+    enum MockBehavior {
+        NotFoundXml,
+        RepoThenHangOr404 { repo_bytes: Vec<u8> },
+        Fail503ThenOk { succeed_after: Option<usize>, ok_body: Vec<u8> },
+    }
+
+    struct FaultMockServer {
+        endpoint: String,
+        should_hang: Arc<AtomicBool>,
+        requests: Arc<AtomicUsize>,
+        behavior: Arc<Mutex<MockBehavior>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl FaultMockServer {
+        async fn start(initial: MockBehavior) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let should_hang = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let behavior = Arc::new(Mutex::new(initial));
+
+            let h = Arc::clone(&should_hang);
+            let req_count = Arc::clone(&requests);
+            let beh = Arc::clone(&behavior);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let h = Arc::clone(&h);
+                    let req_count = Arc::clone(&req_count);
+                    let beh = Arc::clone(&beh);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let raw_target = parts.next().unwrap_or("/");
+                        let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+                        let call_idx = req_count.fetch_add(1, Ordering::SeqCst) + 1;
+
+                        if h.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                            return;
+                        }
+
+                        let mode = beh.lock().await.clone();
+                        let (status, content_type, etag, body): (
+                            &str,
+                            &str,
+                            Option<&str>,
+                            Vec<u8>,
+                        ) = match mode {
+                            MockBehavior::NotFoundXml => (
+                                "404 Not Found",
+                                "application/xml",
+                                None,
+                                b"<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>"
+                                    .to_vec(),
+                            ),
+                            MockBehavior::RepoThenHangOr404 { repo_bytes } => {
+                                if path.ends_with("/repo") {
+                                    (
+                                        "200 OK",
+                                        "application/octet-stream",
+                                        Some("\"repo-v0\""),
+                                        repo_bytes,
+                                    )
+                                } else {
+                                    (
+                                        "404 Not Found",
+                                        "application/xml",
+                                        None,
+                                        b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                                    )
+                                }
+                            }
+                            MockBehavior::Fail503ThenOk { succeed_after, ok_body } => {
+                                if succeed_after.is_some_and(|n| call_idx > n) {
+                                    (
+                                        "200 OK",
+                                        "application/octet-stream",
+                                        Some("\"ok-v1\""),
+                                        ok_body,
+                                    )
+                                } else {
+                                    (
+                                        "503 Service Unavailable",
+                                        "application/xml",
+                                        None,
+                                        b"<Error><Code>ServiceUnavailable</Code><Message>slow down</Message></Error>".to_vec(),
+                                    )
+                                }
+                            }
+                        };
+
+                        let mut resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            body.len()
+                        );
+                        if let Some(etag) = etag {
+                            resp.push_str(&format!("ETag: {etag}\r\n"));
+                        }
+                        resp.push_str("\r\n");
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = stream.write_all(&body).await;
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+
+            Self {
+                endpoint: format!("http://{addr}"),
+                should_hang,
+                requests,
+                behavior,
+                _task: task,
+            }
+        }
+
+        fn s3_options(&self) -> S3Options {
+            S3Options::default()
+                .with_region("us-east-1")
+                .with_endpoint_url(&self.endpoint)
+                .with_allow_http(true)
+                .with_force_path_style(true)
+        }
+
+        fn static_creds() -> S3Credentials {
+            S3Credentials::Static(S3StaticCredentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+                expires_after: None,
+            })
+        }
+    }
+
+    fn timeout_config(
+        operation_ms: Option<u32>,
+        attempt_ms: Option<u32>,
+    ) -> RepositoryConfig {
+        RepositoryConfig {
+            storage: Some(Settings {
+                timeouts: Some(TimeoutSettings {
+                    operation_timeout_ms: operation_ms,
+                    operation_attempt_timeout_ms: attempt_ms,
+                    connect_timeout_ms: Some(200),
+                    read_timeout_ms: Some(200),
+                }),
+                retries: Some(RetriesSettings {
+                    max_tries: std::num::NonZeroU16::new(1),
+                    initial_backoff_ms: Some(1),
+                    max_backoff_ms: Some(2),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio_test]
+    async fn test_exists_does_not_freeze_timeout_settings() {
+        let server = FaultMockServer::start(MockBehavior::NotFoundXml).await;
+        let opts = server.s3_options();
+        let creds = FaultMockServer::static_creds();
+
+        let s3_native = new_s3_storage(
+            opts.clone(),
+            "testbucket".into(),
+            Some("p".into()),
+            Some(creds.clone()),
+            vec![],
+            vec![],
+            Some(false),
+        )
+        .unwrap();
+
+        let s3_obj = new_s3_object_store_storage(
+            opts,
+            "testbucket".into(),
+            Some("p".into()),
+            Some(creds),
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let http_obj = new_http_storage(&server.endpoint, None, None).unwrap();
+
+        // Test A: `S3Storage` honors `operation_timeout_ms`, whereas `ObjectStorage`
+        // honors `operation_attempt_timeout_ms` (`operation_timeout_ms` alone is ignored).
+        let cases: Vec<(&str, Arc<dyn Storage + Send + Sync>, RepositoryConfig)> = vec![
+            ("native-s3-op-timeout", s3_native, timeout_config(Some(200), Some(0))),
+            ("object-store-s3-attempt-timeout", s3_obj, timeout_config(None, Some(200))),
+            (
+                "object-store-http-attempt-timeout",
+                http_obj,
+                timeout_config(None, Some(200)),
+            ),
+        ];
+
+        for (label, storage, cfg) in cases {
+            server.should_hang.store(false, Ordering::SeqCst);
+            let exists = Repository::exists(Arc::clone(&storage), None).await.unwrap();
+            assert!(!exists, "{label}: repo must initially not exist");
+
+            server.should_hang.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            let err = Repository::open(storage).config(cfg).execute().await;
+            let elapsed = started.elapsed();
+            assert!(err.is_err(), "{label}: open must fail on timeout");
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "{label}: timeout took {elapsed:?}, meaning default frozen client ignored 200ms timeout"
+            );
+        }
+    }
+
+    #[tokio_test]
+    async fn test_exists_does_not_freeze_retries_settings() {
+        let server = FaultMockServer::start(MockBehavior::NotFoundXml).await;
+        let opts = server.s3_options();
+        let creds = FaultMockServer::static_creds();
+
+        let backends: Vec<(&str, Arc<dyn Storage + Send + Sync>)> = vec![
+            (
+                "native-s3",
+                new_s3_storage(
+                    opts.clone(),
+                    "testbucket".into(),
+                    Some("p".into()),
+                    Some(creds.clone()),
+                    vec![],
+                    vec![],
+                    Some(false),
+                )
+                .unwrap(),
+            ),
+            (
+                "object-store-s3",
+                new_s3_object_store_storage(
+                    opts,
+                    "testbucket".into(),
+                    Some("p".into()),
+                    Some(creds),
+                    vec![],
+                    vec![],
+                )
+                .await
+                .unwrap(),
+            ),
+            (
+                "object-store-http",
+                new_http_storage(&server.endpoint, None, None).unwrap(),
+            ),
+        ];
+
+        for (label, storage) in backends {
+            *server.behavior.lock().await = MockBehavior::NotFoundXml;
+            assert!(!Repository::exists(Arc::clone(&storage), None).await.unwrap());
+
+            // Same Storage instance now switches to custom retry budgets on get_object:
+            // 1) max_tries = 4 recovers after two 503s on the 3rd HTTP attempt.
+            *server.behavior.lock().await = MockBehavior::Fail503ThenOk {
+                succeed_after: Some(2),
+                ok_body: b"recovered-payload".to_vec(),
+            };
+            server.requests.store(0, Ordering::SeqCst);
+            let retry_4 = Settings {
+                retries: Some(RetriesSettings {
+                    max_tries: std::num::NonZeroU16::new(4),
+                    initial_backoff_ms: Some(1),
+                    max_backoff_ms: Some(2),
+                }),
+                ..Default::default()
+            };
+            let ctx4 = StorageContext::unattributed(&retry_4);
+            let (mut reader, _) =
+                storage.get_object(&ctx4, "chunks/c0", None).await.unwrap();
+            let mut got = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut got).await.unwrap();
+            assert_eq!(
+                got, b"recovered-payload",
+                "{label}: expected 3rd attempt payload"
+            );
+            assert_eq!(server.requests.load(Ordering::SeqCst), 3, "{label}");
+
+            // 2) Exhaustion with max_tries = 4 issues exactly 4 attempts.
+            *server.behavior.lock().await =
+                MockBehavior::Fail503ThenOk { succeed_after: None, ok_body: vec![] };
+            server.requests.store(0, Ordering::SeqCst);
+            let res4 = storage.get_object(&ctx4, "chunks/c1", None).await;
+            assert!(res4.is_err(), "{label}: 503 x4 should fail");
+            assert_eq!(server.requests.load(Ordering::SeqCst), 4, "{label}");
+
+            // 3) Switching to max_tries = 1 on the SAME Storage executes exactly 1 attempt.
+            let retry_1 = Settings {
+                retries: Some(RetriesSettings {
+                    max_tries: std::num::NonZeroU16::new(1),
+                    initial_backoff_ms: Some(1),
+                    max_backoff_ms: Some(2),
+                }),
+                ..Default::default()
+            };
+            let ctx1 = StorageContext::unattributed(&retry_1);
+            server.requests.store(0, Ordering::SeqCst);
+            let res1 = storage.get_object(&ctx1, "chunks/c2", None).await;
+            assert!(res1.is_err(), "{label}: 503 x1 should fail immediately");
+            assert_eq!(server.requests.load(Ordering::SeqCst), 1, "{label}");
+        }
+    }
+
+    #[tokio_test]
+    async fn test_persisted_config_storage_timeouts_take_effect_on_open() {
+        // 1. Create a real V2 repo in memory with persisted 200ms storage timeouts & 1 try.
+        let mem = new_in_memory_storage().await.unwrap();
+        let persisted_cfg = timeout_config(Some(200), Some(200));
+        let mem_repo = Repository::create(Arc::clone(&mem))
+            .config(persisted_cfg)
+            .execute()
+            .await
+            .unwrap();
+        let _ = mem_repo.save_config().await.unwrap();
+
+        let (mut r, _) = mem
+            .get_object(&StorageContext::unattributed(&Settings::default()), "repo", None)
+            .await
+            .unwrap();
+        let mut repo_bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut r, &mut repo_bytes).await.unwrap();
+
+        let server = FaultMockServer::start(MockBehavior::RepoThenHangOr404 {
+            repo_bytes: repo_bytes.clone(),
+        })
+        .await;
+        let storage = new_s3_storage(
+            server.s3_options(),
+            "testbucket".into(),
+            Some("p".into()),
+            Some(FaultMockServer::static_creds()),
+            vec![],
+            vec![],
+            Some(false),
+        )
+        .unwrap();
+
+        // 2. Open WITHOUT user config — RepoInfo persisted storage settings must apply!
+        let opened = Repository::open(storage).execute().await.unwrap();
+
+        // 3. Hang socket for subsequent branch/snapshot read -> must time out in << 5s.
+        server.should_hang.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let res = opened
+            .readonly_session(&icechunk::repository::VersionInfo::BranchTipRef(
+                "main".to_string(),
+            ))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(res.is_err());
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "persisted config timeout did not apply cleanly ({elapsed:?})"
+        );
+    }
+
+    #[tokio_test]
+    async fn test_s3_list_objects_paginator_honors_post_exists_settings() {
+        let server = FaultMockServer::start(MockBehavior::NotFoundXml).await;
+        let storage = new_s3_storage(
+            server.s3_options(),
+            "testbucket".into(),
+            Some("p".into()),
+            Some(FaultMockServer::static_creds()),
+            vec![],
+            vec![],
+            Some(false),
+        )
+        .unwrap();
+
+        // Warm default client first.
+        assert!(!Repository::exists(Arc::clone(&storage), None).await.unwrap());
+
+        // Paginator must respect custom 200ms operation timeout after default client init.
+        server.should_hang.store(true, Ordering::SeqCst);
+        let timeout_settings = timeout_config(Some(200), Some(200)).storage.unwrap();
+        let ctx_timeout = StorageContext::unattributed(&timeout_settings);
+        let started = std::time::Instant::now();
+        let stream = storage.list_objects(&ctx_timeout, "snapshots").await.unwrap();
+        let collected: Result<Vec<_>, _> = stream.try_collect().await;
+        assert!(collected.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Paginator must also respect custom retries (max_tries = 1 vs 3 with S3 XML 200).
+        server.should_hang.store(false, Ordering::SeqCst);
+        let list_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p/snapshots/0AAA</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>1</Size></Contents></ListBucketResult>".to_vec();
+        *server.behavior.lock().await = MockBehavior::Fail503ThenOk {
+            succeed_after: Some(2),
+            ok_body: list_xml.clone(),
+        };
+        server.requests.store(0, Ordering::SeqCst);
+        let retry1 = Settings {
+            retries: Some(RetriesSettings {
+                max_tries: std::num::NonZeroU16::new(1),
+                initial_backoff_ms: Some(1),
+                max_backoff_ms: Some(2),
+            }),
+            ..Default::default()
+        };
+        let err_stream = storage
+            .list_objects(&StorageContext::unattributed(&retry1), "snapshots")
+            .await
+            .unwrap();
+        assert!(err_stream.try_collect::<Vec<_>>().await.is_err());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+
+        server.requests.store(0, Ordering::SeqCst);
+        let retry3 = Settings {
+            retries: Some(RetriesSettings {
+                max_tries: std::num::NonZeroU16::new(3),
+                initial_backoff_ms: Some(1),
+                max_backoff_ms: Some(2),
+            }),
+            ..Default::default()
+        };
+        let ok_stream = storage
+            .list_objects(&StorageContext::unattributed(&retry3), "snapshots")
+            .await
+            .unwrap();
+        let items = ok_stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "0AAA");
+        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio_test]
+    async fn test_storage_serde_roundtrip_reinitializes_settings_cleanly() {
+        let server = FaultMockServer::start(MockBehavior::NotFoundXml).await;
+        let opts = server.s3_options();
+        let creds = FaultMockServer::static_creds();
+
+        let s3_native: Arc<dyn Storage + Send + Sync> = new_s3_storage(
+            opts.clone(),
+            "testbucket".into(),
+            Some("p".into()),
+            Some(creds.clone()),
+            vec![],
+            vec![],
+            Some(false),
+        )
+        .unwrap();
+        let s3_obj: Arc<dyn Storage + Send + Sync> = new_s3_object_store_storage(
+            opts,
+            "testbucket".into(),
+            Some("p".into()),
+            Some(creds),
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let http_obj: Arc<dyn Storage + Send + Sync> =
+            new_http_storage(&server.endpoint, None, None).unwrap();
+        let in_mem = new_in_memory_storage().await.unwrap();
+
+        for storage in [s3_native, s3_obj, http_obj] {
+            server.should_hang.store(false, Ordering::SeqCst);
+            assert!(!Repository::exists(Arc::clone(&storage), None).await.unwrap());
+
+            let json = serde_json::to_string(&storage).unwrap();
+            let from_json: Arc<dyn Storage + Send + Sync> =
+                serde_json::from_str(&json).unwrap();
+            let bytes = rmp_serde::to_vec(&storage).unwrap();
+            let from_rmp: Arc<dyn Storage + Send + Sync> =
+                rmp_serde::from_slice(&bytes).unwrap();
+
+            for restored in [from_json, from_rmp] {
+                server.should_hang.store(true, Ordering::SeqCst);
+                let cfg = timeout_config(Some(200), Some(200));
+                let started = std::time::Instant::now();
+                assert!(Repository::open(restored).config(cfg).execute().await.is_err());
+                assert!(started.elapsed() < Duration::from_secs(5));
+            }
+        }
+
+        // InMemory deserializes cleanly to an isolated empty store without panicking.
+        let json = serde_json::to_string(&in_mem).unwrap();
+        let restored: Arc<dyn Storage + Send + Sync> =
+            serde_json::from_str(&json).unwrap();
+        assert!(!Repository::exists(restored, None).await.unwrap());
+    }
+}

@@ -4371,6 +4371,7 @@ mod tests {
         // .await?;
         Repository::store_config(
             Arc::clone(&storage),
+            &storage_settings,
             &RepositoryConfig::default(),
             &storage::VersionInfo::for_creation(),
             storage::Attribution::default(),

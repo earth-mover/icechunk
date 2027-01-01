@@ -1,4 +1,6 @@
 pub mod attribution;
+#[doc(hidden)]
+pub mod client_cache;
 pub mod maybe_send;
 pub mod readback;
 #[doc(hidden)]

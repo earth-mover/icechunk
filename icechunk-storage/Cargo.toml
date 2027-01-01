@@ -23,6 +23,7 @@ chrono.workspace = true
 futures.workspace = true
 itertools.workspace = true
 percent-encoding.workspace = true
+quick_cache.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 serde.workspace = true
@@ -35,6 +36,7 @@ url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

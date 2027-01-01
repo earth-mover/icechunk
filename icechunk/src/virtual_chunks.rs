@@ -1522,8 +1522,10 @@ impl ObjectStoreFetcher {
             extra_read_headers: Vec::new(),
             extra_write_headers: Vec::new(),
         };
+        let key = icechunk_storage::ClientSettingsKey::from_settings(&settings)
+            .for_object_store();
         let client = backend
-            .mk_object_store(&settings, Role::Read)
+            .mk_object_store(&key, Role::Read)
             .map_err(|e| VirtualReferenceErrorKind::OtherError(Box::new(e)))
             .capture()?;
         Ok(ObjectStoreFetcher { client, settings })
@@ -1547,8 +1549,10 @@ impl ObjectStoreFetcher {
             config: Some(config),
             headers: if headers.is_empty() { None } else { Some(headers.clone()) },
         };
+        let key = icechunk_storage::ClientSettingsKey::from_settings(&settings)
+            .for_object_store();
         let client = backend
-            .mk_object_store(&settings, Role::Read)
+            .mk_object_store(&key, Role::Read)
             .map_err(|e| VirtualReferenceErrorKind::OtherError(Box::new(e)))
             .capture()?;
         Ok(ObjectStoreFetcher { client, settings })
@@ -1580,8 +1584,10 @@ impl ObjectStoreFetcher {
                 .unwrap_or_default(),
             extra_write_headers: Vec::new(),
         };
+        let key = icechunk_storage::ClientSettingsKey::from_settings(&settings)
+            .for_object_store();
         let client = backend
-            .mk_object_store(&settings, Role::Read)
+            .mk_object_store(&key, Role::Read)
             .map_err(|e| VirtualReferenceErrorKind::OtherError(Box::new(e)))
             .capture()?;
 
@@ -1611,8 +1617,10 @@ impl ObjectStoreFetcher {
             config: Some(config),
         };
 
+        let key = icechunk_storage::ClientSettingsKey::from_settings(&settings)
+            .for_object_store();
         let client = backend
-            .mk_object_store(&settings, Role::Read)
+            .mk_object_store(&key, Role::Read)
             .map_err(|e| VirtualReferenceErrorKind::OtherError(Box::new(e)))
             .capture()?;
 

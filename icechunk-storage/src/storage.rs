@@ -192,7 +192,7 @@ pub struct TimeoutSettings {
 }
 
 /// A [`TimeoutSettings`] field, decoded.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Timeout {
     /// Use the client default.
     Unset,
@@ -365,7 +365,113 @@ impl Settings {
         // per AWS  recommendation: 100 MB
         self.minimum_size_for_multipart_upload.unwrap_or(100 * 1024 * 1024)
     }
+}
 
+/// Normalized subset of [`Settings`] baked into client instances.
+///
+/// Private fields + `#[non_exhaustive]` keep `icechunk-storage` SemVer-safe when
+/// additive client-baked settings are introduced, while exhaustive struct
+/// destructuring inside [`Self::from_settings`] ensures any new field added to
+/// [`Settings`], [`RetriesSettings`], or [`TimeoutSettings`] fails compilation
+/// until explicitly classified.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientSettingsKey {
+    max_tries: NonZeroU16,
+    initial_backoff_ms: u32,
+    max_backoff_ms: u32,
+    connect_timeout: Timeout,
+    read_timeout: Timeout,
+    operation_timeout: Timeout,
+    operation_attempt_timeout: Timeout,
+}
+
+impl ClientSettingsKey {
+    /// Extract all client-baked fields from `settings`.
+    #[must_use]
+    pub fn from_settings(settings: &Settings) -> Self {
+        let Settings {
+            retries,
+            timeouts: _,
+            // Explicitly ignored per-request fields (do not add `..`):
+            concurrency: _,
+            unsafe_use_conditional_update: _,
+            unsafe_use_conditional_create: _,
+            unsafe_use_metadata: _,
+            storage_class: _,
+            metadata_storage_class: _,
+            chunks_storage_class: _,
+            minimum_size_for_multipart_upload: _,
+        } = settings;
+
+        let resolved_retries = settings.retries();
+        let RetriesSettings { max_tries: _, initial_backoff_ms: _, max_backoff_ms: _ } =
+            retries.as_ref().unwrap_or(resolved_retries);
+
+        let resolved_timeouts = settings.timeouts().copied().unwrap_or_default();
+        let TimeoutSettings {
+            connect_timeout_ms: _,
+            read_timeout_ms: _,
+            operation_timeout_ms: _,
+            operation_attempt_timeout_ms: _,
+        } = resolved_timeouts;
+
+        Self {
+            max_tries: resolved_retries.max_tries(),
+            initial_backoff_ms: resolved_retries.initial_backoff_ms(),
+            max_backoff_ms: resolved_retries.max_backoff_ms(),
+            connect_timeout: resolved_timeouts.connect_timeout(),
+            read_timeout: resolved_timeouts.read_timeout(),
+            operation_timeout: resolved_timeouts.operation_timeout(),
+            operation_attempt_timeout: resolved_timeouts.operation_attempt_timeout(),
+        }
+    }
+
+    /// Normalize away timeout fields (`read_timeout`, `operation_timeout`) that
+    /// Arrow `object_store` ignores, preventing spurious HTTP pool rebuilds.
+    #[must_use]
+    pub const fn for_object_store(&self) -> Self {
+        Self { read_timeout: Timeout::Unset, operation_timeout: Timeout::Unset, ..*self }
+    }
+
+    #[must_use]
+    pub const fn max_tries(&self) -> NonZeroU16 {
+        self.max_tries
+    }
+
+    #[must_use]
+    pub const fn initial_backoff_ms(&self) -> u32 {
+        self.initial_backoff_ms
+    }
+
+    #[must_use]
+    pub const fn max_backoff_ms(&self) -> u32 {
+        self.max_backoff_ms
+    }
+
+    #[must_use]
+    pub const fn connect_timeout(&self) -> Timeout {
+        self.connect_timeout
+    }
+
+    #[must_use]
+    pub const fn read_timeout(&self) -> Timeout {
+        self.read_timeout
+    }
+
+    #[must_use]
+    pub const fn operation_timeout(&self) -> Timeout {
+        self.operation_timeout
+    }
+
+    #[must_use]
+    pub const fn operation_attempt_timeout(&self) -> Timeout {
+        self.operation_attempt_timeout
+    }
+}
+
+impl Settings {
     pub fn merge(&self, other: Self) -> Self {
         Self {
             concurrency: match (&self.concurrency, other.concurrency) {
@@ -929,5 +1035,77 @@ mod tests {
         assert_eq!(filtered(&ids, &["0B"]), vec!["0B"]);
         assert!(filtered(&ids, &[]).is_empty());
         assert!(filtered(&ids, &["1"]).is_empty());
+    }
+
+    #[test]
+    fn client_settings_key_normalizes_defaults_and_ignores_per_request_fields() {
+        let base = Settings::default();
+        let explicit_default = Settings {
+            retries: Some(RetriesSettings::default()),
+            timeouts: Some(TimeoutSettings::default()),
+            concurrency: Some(ConcurrencySettings {
+                max_concurrent_requests_for_object: Some(
+                    NonZeroU16::new(42).unwrap_or(NonZeroU16::MIN),
+                ),
+                ideal_concurrent_request_size: None,
+            }),
+            unsafe_use_conditional_update: Some(false),
+            unsafe_use_conditional_create: Some(false),
+            unsafe_use_metadata: Some(false),
+            storage_class: Some("STANDARD_IA".to_string()),
+            metadata_storage_class: Some("GLACIER".to_string()),
+            chunks_storage_class: Some("ONEZONE_IA".to_string()),
+            minimum_size_for_multipart_upload: Some(1024),
+        };
+        assert_eq!(
+            ClientSettingsKey::from_settings(&base),
+            ClientSettingsKey::from_settings(&explicit_default)
+        );
+    }
+
+    #[test]
+    fn client_settings_key_distinguishes_timeouts_and_object_store_projection() {
+        let custom = Settings {
+            timeouts: Some(TimeoutSettings {
+                connect_timeout_ms: Some(500),
+                read_timeout_ms: Some(900),
+                operation_timeout_ms: Some(1500),
+                operation_attempt_timeout_ms: Some(300),
+            }),
+            retries: Some(RetriesSettings {
+                max_tries: NonZeroU16::new(3),
+                initial_backoff_ms: Some(25),
+                max_backoff_ms: Some(250),
+            }),
+            ..Default::default()
+        };
+        let key = ClientSettingsKey::from_settings(&custom);
+        assert_ne!(key, ClientSettingsKey::from_settings(&Settings::default()));
+
+        let only_read_and_op_differ = Settings {
+            timeouts: Some(TimeoutSettings {
+                connect_timeout_ms: Some(500),
+                read_timeout_ms: Some(9999),
+                operation_timeout_ms: Some(8888),
+                operation_attempt_timeout_ms: Some(300),
+            }),
+            retries: custom.retries,
+            ..Default::default()
+        };
+        let other = ClientSettingsKey::from_settings(&only_read_and_op_differ);
+        assert_ne!(key, other);
+        assert_eq!(key.for_object_store(), other.for_object_store());
+
+        let disabled_vs_unset = Settings {
+            timeouts: Some(TimeoutSettings {
+                connect_timeout_ms: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_ne!(
+            ClientSettingsKey::from_settings(&disabled_vs_unset),
+            ClientSettingsKey::from_settings(&Settings::default())
+        );
     }
 }
