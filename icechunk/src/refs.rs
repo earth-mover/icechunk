@@ -7,8 +7,7 @@ use std::{collections::BTreeSet, future::ready, pin::Pin};
 use async_recursion::async_recursion;
 use bytes::Bytes;
 use futures::{
-    FutureExt as _, StreamExt as _, TryStreamExt as _,
-    stream::{FuturesOrdered, FuturesUnordered},
+    FutureExt as _, StreamExt as _, TryStreamExt as _, stream::FuturesOrdered,
 };
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
@@ -247,43 +246,36 @@ pub async fn list_refs(
     storage: &(dyn Storage + Send + Sync),
     ctx: &StorageContext<'_>,
 ) -> RefResult<BTreeSet<Ref>> {
-    let all = storage
+    let objects: Vec<_> = storage
         .list_objects(ctx, format!("{V1_REFS_FILE_PATH}/").as_str())
         .await
         .inject()?
-        .map_ok(|li| ref_name_from_object_name(&li.id));
-    let candidate_refs: BTreeSet<_> = all
-        .map(|r| r.inject())
-        .try_filter_map(|path: Option<String>| match path {
-            Some(path) => ready(Ref::from_path(path.as_str()).map(Some)),
-            None => ready(Ok(None)),
-        })
+        .map_ok(|li| li.id)
         .try_collect()
-        .await?;
-    // we have all the candidate refs, but we need to filter out deleted tags
-    // we try to resolve all tags in parallel, and filter out the ones that don't resolve
-    // TODO: this can probably be optimized by smarter `ref_names`
-    let mut futs: FuturesUnordered<_> = candidate_refs
-        .iter()
-        .filter_map(|r| match r {
-            Ref::Tag(name) => Some(async {
-                (name.clone(), fetch_tag(storage, ctx, name.as_str()).await)
-            }),
-            Ref::Branch(_) => None,
-        })
-        .collect();
+        .await
+        .inject()?;
+
+    // The listing already contains the deletion markers, so no tag needs to be
+    // fetched here. Callers that need a tag's content fetch it afterwards and
+    // receive any error from that fetch.
+    let mut refs = BTreeSet::new();
     let mut deleted_tags = BTreeSet::new();
-    while let Some((tag_name, result)) = futs.next().await {
-        match result {
-            Ok(_) => {}
-            Err(RefError { kind: RefErrorKind::RefNotFound(_), .. }) => {
-                deleted_tags.insert(Ref::Tag(tag_name));
-            }
-            Err(err) => return Err(err),
+    for id in objects {
+        let Some(ref_name) = ref_name_from_object_name(&id) else {
+            continue;
+        };
+        let r = Ref::from_path(ref_name.as_str())?;
+        if matches!(r, Ref::Tag(_))
+            && id
+                .split_once('/')
+                .is_some_and(|(_, file)| file == TAG_DELETE_MARKER_KEY_NAME)
+        {
+            deleted_tags.insert(r.clone());
         }
+        refs.insert(r);
     }
 
-    Ok(candidate_refs.difference(&deleted_tags).cloned().collect())
+    Ok(refs.difference(&deleted_tags).cloned().collect())
 }
 
 #[instrument(skip(storage, ctx))]
@@ -745,32 +737,39 @@ mod tests {
     }
 
     #[tokio_test]
-    async fn test_list_refs_propagates_non_not_found_tag_errors()
+    async fn test_list_refs_keeps_unreadable_tags_and_fetch_reports_errors()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
         let storage = new_local_filesystem_storage(dir.path()).await?;
         let storage_settings = storage.default_settings().await?;
         let ctx = StorageContext::unattributed(&storage_settings);
+        let snapshot = SnapshotId::random();
 
-        create_tag(storage.as_ref(), &ctx, "v1", SnapshotId::random()).await?;
+        create_tag(storage.as_ref(), &ctx, "v1", snapshot.clone()).await?;
+        create_tag(storage.as_ref(), &ctx, "deleted", snapshot.clone()).await?;
+        delete_tag(storage.as_ref(), &ctx, "deleted").await?;
+        update_branch(storage.as_ref(), &ctx, "main", snapshot, None).await?;
         assert_eq!(list_tags(storage.as_ref(), &ctx).await?, ["v1".to_string()].into());
 
-        // Corrupt the tag's ref.json so fetch_tag fails with a non-RefNotFound error.
+        // Corrupt the tag's ref.json. Listing must still report the tag, and a
+        // later fetch (as done by garbage collection and upgrades) must fail.
         let ref_file =
             dir.path().join(V1_REFS_FILE_PATH).join("tag.v1").join(REF_KEY_NAME);
         std::fs::write(&ref_file, b"not valid json")?;
 
-        let err = list_refs(storage.as_ref(), &ctx)
-            .await
-            .expect_err("list_refs must propagate non-RefNotFound tag errors");
-        assert!(
-            matches!(err.kind(), RefErrorKind::Serialization(_)),
-            "expected Serialization error, got {err:?}"
+        assert_eq!(
+            list_refs(storage.as_ref(), &ctx).await?,
+            BTreeSet::from([Ref::Branch("main".to_string()), Ref::Tag("v1".to_string())])
+        );
+        assert_eq!(list_tags(storage.as_ref(), &ctx).await?, ["v1".to_string()].into());
+        assert_eq!(
+            list_branches(storage.as_ref(), &ctx).await?,
+            ["main".to_string()].into()
         );
 
-        let err = list_tags(storage.as_ref(), &ctx)
+        let err = fetch_tag(storage.as_ref(), &ctx, "v1")
             .await
-            .expect_err("list_tags must propagate non-RefNotFound tag errors");
+            .expect_err("fetch_tag must propagate non-RefNotFound errors");
         assert!(
             matches!(err.kind(), RefErrorKind::Serialization(_)),
             "expected Serialization error, got {err:?}"
