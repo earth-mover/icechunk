@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- In spec 1 repositories, listing references no longer silently omits tags when reading them fails, which could cause garbage collection and upgrades to lose those tags. Deleted tags are now identified from the listing itself ([#2741](https://github.com/earth-mover/icechunk/pull/2741)).
+
 ## Python Icechunk Library 2.6.1
 
 ### Features
